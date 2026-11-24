@@ -1,4 +1,7 @@
+using System.Globalization;
 using System.Text.Json;
+using Azure;
+using Azure.Identity;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Logging;
 
@@ -19,12 +22,19 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
     static readonly TimeSpan Overlap = TimeSpan.FromMinutes(15);
 
     [Function("TenantWatch")]
-    public async Task Run([TimerTrigger("0 */1 * * * *")] TimerInfo timer, CancellationToken ct)
+    public Task Run([TimerTrigger("0 */1 * * * *")] TimerInfo timer, CancellationToken ct) =>
+        RunAsync(slow: DateTime.UtcNow.Minute % 5 == 0, ct);
+
+    /// <summary>
+    /// The run itself. <paramref name="slow"/> is a fifth minute, when the Conditional Access
+    /// and incident reads run too: given, so a test can take either kind of run through.
+    /// </summary>
+    internal async Task RunAsync(bool slow, CancellationToken ct)
     {
-        var slow = DateTime.UtcNow.Minute % 5 == 0;
         int organizations = 0, alerts = 0, failures = 0;
         var notSent = new Dictionary<int, int>();
         var outcomes = new Outcomes();
+        var whatFailed = new Failed();
         var secondTries = new Budget(10);
         foreach (var tenant in await store.TenantsAsync(ct))
         {
@@ -33,23 +43,91 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             // registered key that cannot be used once stopped everyone later in the list.
             try
             {
-                var (watched, sent, failed) = await WatchOneAsync(tenant, slow, notSent, outcomes, secondTries, ct);
+                var (watched, sent, failed) = await WatchOneAsync(tenant, slow, notSent, outcomes, whatFailed, secondTries, ct);
                 if (watched) organizations++;
                 alerts += sent;
                 failures += failed;
             }
-            catch (Exception) when (!ct.IsCancellationRequested)
+            catch (Exception e) when (!ct.IsCancellationRequested)
             {
+                // Counted where the organization's run stopped: a store step, or a read that
+                // failed in a way the read itself does not catch.
                 failures++;
+                whatFailed.Add(whatFailed.At, Kind(e));
             }
         }
         // Counts only: no tenant, account, policy or device. The relay's answers to alerts
         // that did not go are counted by status, because the relay keeps no request log and
         // nothing else says why a phone was not reached. `outcomes` says the same for every
-        // alert, with Apple's word for a refusal and which of Apple's services the address is for.
-        log.LogInformation("TenantWatch organizations={Organizations} alerts={Alerts} failures={Failures} notSent={NotSent} outcomes={Outcomes}",
-            organizations, alerts, failures, NotSent(notSent), outcomes.ToString());
+        // alert, with Apple's word for a refusal and which of Apple's services the address is
+        // for. `failed` says which read or step failed and how, in fixed words.
+        LogRun(log, organizations, alerts, failures, whatFailed, notSent, outcomes);
     }
+
+    /// <summary>
+    /// The run's one line. Get-WatchRuns.ps1 finds it by its start, "TenantWatch
+    /// organizations", and leaves out a quiet run by "alerts=0 failures=0", so neither may change.
+    /// </summary>
+    internal static void LogRun(ILogger log, int organizations, int alerts, int failures, Failed failed, Dictionary<int, int> notSent, Outcomes outcomes) =>
+        log.LogInformation("TenantWatch organizations={Organizations} alerts={Alerts} failures={Failures} failed={Failed} notSent={NotSent} outcomes={Outcomes}",
+            organizations, alerts, failures, failed.ToString(), NotSent(notSent), outcomes.ToString());
+
+    // The reads and steps, as the run line names them. Fixed words: nothing on the line comes
+    // from an organization, an account, a phone or an exception's message.
+    internal const string SignIns = "signIns", DirectoryAudits = "directoryAudits", Incidents = "incidents", Store = "store", Send = "send";
+
+    /// <summary>
+    /// What failed in a run, as the read or step, the kind of failure and how many:
+    /// "directoryAudits 429 x1, signIns timeout x2", or "none". Before 2026-11-24 a failed
+    /// read was caught without a word, and seven runs said only "failures=1".
+    /// </summary>
+    internal sealed class Failed
+    {
+        readonly SortedDictionary<string, int> counts = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The read or step an organization's run is in, so a failure that stops the
+        /// organization's run is counted where it happened.
+        /// </summary>
+        public string At { get; set; } = Store;
+
+        public void Add(string step, string kind)
+        {
+            var what = step + " " + kind;
+            counts[what] = counts.GetValueOrDefault(what) + 1;
+        }
+
+        public override string ToString() =>
+            counts.Count == 0 ? "none" : string.Join(", ", counts.Select(c => $"{c.Key} x{c.Value}"));
+    }
+
+    /// <summary>
+    /// The kind of a failure, as a fixed word. "timeout" is a request that got no answer in
+    /// time: the client's 20 seconds, or a storage or token library's own limit. The host's
+    /// own cancellation never gets here, because no catch in a run takes it. Then an HTTP
+    /// status for an answer that was a refusal or an error; "token" when no token could be
+    /// had, so the service was never asked; "notInTenant" for Entra's answer that TenantKeep
+    /// Watch is not in the organization; "network" for no connection; "body" for an answer
+    /// not of the shape expected; and "other". Nothing from the exception's message, which
+    /// can name the organization.
+    /// </summary>
+    internal static string Kind(Exception e) => e switch
+    {
+        GraphException { IsNotInTenant: true } => "notInTenant",
+        GraphException { IsToken: true } => "token",
+        GraphException g => ((int)g.Status).ToString(CultureInfo.InvariantCulture),
+        RequestFailedException { Status: > 0 } r => r.Status.ToString(CultureInfo.InvariantCulture),
+        RequestFailedException { InnerException: { } inner } => Kind(inner),
+        RequestFailedException => "network",
+        // The storage library's answer when every try failed: the last try says what happened.
+        AggregateException { InnerExceptions.Count: > 0 } a => Kind(a.InnerExceptions[^1]),
+        OperationCanceledException or TimeoutException => "timeout",
+        AuthenticationFailedException => "token",
+        HttpRequestException { StatusCode: { } status } => ((int)status).ToString(CultureInfo.InvariantCulture),
+        HttpRequestException or IOException => "network",
+        JsonException or KeyNotFoundException or InvalidOperationException => "body",
+        _ => "other",
+    };
 
     /// <summary>
     /// The alerts that did not go, as the relay's status and how many: "403x1,429x2", or
@@ -100,39 +178,57 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         public bool Take() => left > 0 && left-- > 0;
     }
 
-    async Task<(bool Watched, int Alerts, int Failures)> WatchOneAsync(TenantRecord tenant, bool slow, Dictionary<int, int> notSent, Outcomes outcomes, Budget secondTries, CancellationToken ct)
+    /// <summary>
+    /// One check's read, on its own: a tenant without Entra ID P1 is refused the sign-in log,
+    /// and that must not stop its Conditional Access and incident checks from running. A
+    /// failure is counted in <paramref name="failed"/> by the read's name and its kind. The
+    /// host's own cancellation is not caught: it ends the run, which then writes no line.
+    /// Whether the read failed, and whether Entra said the app is not in the tenant.
+    /// </summary>
+    internal static async Task<(bool Failed, bool NotInTenant)> ReadAsync(string read, Func<Task> check, Failed failed, CancellationToken ct)
+    {
+        failed.At = read;
+        try
+        {
+            await check();
+            return (false, false);
+        }
+        catch (GraphException e)
+        {
+            failed.Add(read, Kind(e));
+            return (true, e.IsNotInTenant);
+        }
+        catch (Exception e) when (e is HttpRequestException or JsonException or KeyNotFoundException or InvalidOperationException
+                                  || (e is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            // A network error, a timeout, or a body that is not the shape expected. A
+            // timeout is the HttpClient's own cancellation, never the host's: that is
+            // ct, and this filter lets it through.
+            failed.Add(read, Kind(e));
+            return (true, false);
+        }
+    }
+
+    async Task<(bool Watched, int Alerts, int Failures)> WatchOneAsync(TenantRecord tenant, bool slow, Dictionary<int, int> notSent, Outcomes outcomes, Failed whatFailed, Budget secondTries, CancellationToken ct)
     {
         // No more phones than an organization may register, so no organization's alerts can
         // hold the run, or the relay's one ceiling, for long (second review, R2-5).
+        whatFailed.At = Store;
         var devices = await store.DevicesAsync(tenant.TenantId, DeviceFunctions.MaxPhonesPerOrganization, ct);
         if (devices.Count == 0) return (false, 0, 0);
         var pending = new List<(string Kind, string Title, string Body, string Link, bool Urgent)>();
         bool failed = false, notInTenant = false, ran = false;
 
-        // Each check on its own: a tenant without Entra ID P1 is refused the sign-in log,
-        // and that must not stop its Conditional Access and incident checks from running.
-        async Task Check(Func<Task> check)
+        async Task Check(string read, Func<Task> check)
         {
             ran = true;
-            try
-            {
-                await check();
-            }
-            catch (GraphException e)
-            {
-                failed = true;
-                notInTenant |= e.IsNotInTenant;
-            }
-            catch (Exception e) when (e is HttpRequestException or JsonException or KeyNotFoundException or InvalidOperationException
-                                      || (e is OperationCanceledException && !ct.IsCancellationRequested))
-            {
-                // A network error, a timeout, or a body that is not the shape expected.
-                failed = true;
-            }
+            var (readFailed, gone) = await ReadAsync(read, check, whatFailed, ct);
+            failed |= readFailed;
+            notInTenant |= gone;
         }
 
         if (tenant.BreakGlass.Length > 0)
-            await Check(async () =>
+            await Check(SignIns, async () =>
             {
                 if (await NewBreakGlassAsync(tenant, ct) is > 0 and var n)
                     pending.Add(("breakGlassSignIn", "Break-glass sign-in",
@@ -141,14 +237,14 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             });
         if (slow && !notInTenant)
         {
-            await Check(async () =>
+            await Check(DirectoryAudits, async () =>
             {
                 if (await NewPolicyChangesAsync(tenant, ct) is > 0 and var p)
                     pending.Add(("conditionalAccessChange", "Conditional Access change",
                         p == 1 ? $"{tenant.Label}: a Conditional Access policy changed" : $"{tenant.Label}: {p} Conditional Access changes",
                         "tenantkeep://conditionalAccess", false));
             });
-            await Check(async () =>
+            await Check(Incidents, async () =>
             {
                 if (await NewIncidentsAsync(tenant, ct) is { Count: > 0 } incidents)
                     pending.Add(("securityIncident", "Security incident",
@@ -158,6 +254,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         Settle(tenant, ran, notInTenant, failed, DateTimeOffset.UtcNow);
         var ranFor = tenant.BreakGlassIds;
         var outcome = Snapshot(tenant);
+        whatFailed.At = Store;
         await store.SaveAsync(tenant, now => Reapply(outcome, ranFor, to: now), ct);
 
         int alerts = 0, failures = failed ? 1 : 0;
@@ -165,6 +262,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             foreach (var device in devices)
             {
                 // Each phone on its own too: one that cannot be sent to does not cost the others their alert.
+                var step = Send;
                 try
                 {
                     var (status, reason) = await sender.SendAsync(tenant.TenantId, device, alert.Kind, alert.Title, alert.Body, alert.Link, alert.Urgent, ct, secondTries.Take);
@@ -178,13 +276,18 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                         failures++;
                         notSent[status] = notSent.GetValueOrDefault(status) + 1;
                     }
-                    if (DeadAddress(status, reason)) await store.DeleteDeviceAsync(tenant.TenantId, device.RowKey, ct);
+                    if (DeadAddress(status, reason))
+                    {
+                        step = Store;
+                        await store.DeleteDeviceAsync(tenant.TenantId, device.RowKey, ct);
+                    }
                 }
-                catch (Exception) when (!ct.IsCancellationRequested)
+                catch (Exception e) when (!ct.IsCancellationRequested)
                 {
                     failures++;
                     notSent[0] = notSent.GetValueOrDefault(0) + 1;
                     outcomes.Add(0, null, device.Environment, device.LastSeen);
+                    whatFailed.Add(step, Kind(e));
                 }
             }
         return (true, alerts, failures);

@@ -79,6 +79,13 @@ public sealed class WatchStore
         devices = service.GetTableClient("devices");
     }
 
+    /// <summary>The two tables given, so a test can take a whole run through tables of its own.</summary>
+    internal WatchStore(TableClient tenants, TableClient devices)
+    {
+        this.tenants = tenants;
+        this.devices = devices;
+    }
+
     async Task EnsureAsync(CancellationToken ct)
     {
         if (Volatile.Read(ref ready) == 1) return;
@@ -112,6 +119,7 @@ public sealed class WatchStore
     public async Task SaveAsync(TenantRecord tenant, Action<TenantRecord> change, CancellationToken ct)
     {
         await EnsureAsync(ct);
+        var refused = 0;
         for (var attempt = 0; attempt < 3; attempt++)
         {
             try
@@ -124,12 +132,16 @@ public sealed class WatchStore
             }
             catch (RequestFailedException e) when (e.Status is 409 or 412)
             {
+                refused = e.Status;
                 var now = await TenantAsync(tenant.TenantId, ct) ?? new TenantRecord { RowKey = tenant.RowKey };
                 change(now);
                 tenant = now;
             }
         }
-        throw new InvalidOperationException("An organization's row kept changing while it was written.");
+        // The table's own answer to the last write: 412 for a row changed since it was read,
+        // 409 for one added meanwhile. The run line then says "store 412", a status the table
+        // gave, not "store body", which is what an InvalidOperationException means for a read.
+        throw new RequestFailedException(refused, "An organization's row kept changing while it was written.");
     }
 
     public async Task<List<DeviceRecord>> DevicesAsync(string tenantId, CancellationToken ct)

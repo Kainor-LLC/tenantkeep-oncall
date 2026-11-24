@@ -7,10 +7,18 @@ using Azure.Identity;
 
 namespace Kainor.TenantKeep.Watch;
 
-/// <summary>A Graph call refused or failed; carries only the status, and whether Entra said the app is not in the tenant.</summary>
-public sealed class GraphException(HttpStatusCode status, bool notInTenant = false) : Exception($"Microsoft Graph answered {(int)status}.")
+/// <summary>
+/// A Graph call refused or failed; carries only the status, whether Entra said the app is not
+/// in the tenant, and whether it failed at the token, before Microsoft Graph was asked.
+/// </summary>
+public sealed class GraphException(HttpStatusCode status, bool notInTenant = false, bool atToken = false) : Exception($"Microsoft Graph answered {(int)status}.")
 {
     public HttpStatusCode Status { get; } = status;
+    /// <summary>
+    /// No token for the organization could be had, so Microsoft Graph was never asked and
+    /// <see cref="Status"/> is not its answer. The run line says "token" for it, not "503".
+    /// </summary>
+    public bool IsToken { get; } = atToken;
     /// <summary>
     /// The organization has not approved TenantKeep Watch, removed it, or approved less than
     /// a read needs. Right for a registration, which answers with the approval link.
@@ -31,22 +39,38 @@ public sealed class GraphException(HttpStatusCode status, bool notInTenant = fal
 /// federated credential trusts this function's managed identity, whose token is the
 /// assertion. A tenant that has not approved the app, or removed it, fails here.
 /// </summary>
-public sealed class GraphReader(WatchOptions options, TokenCredential managedIdentity, HttpClient http)
+public sealed class GraphReader
 {
     static readonly string[] GraphScope = ["https://graph.microsoft.com/.default"];
     static readonly string[] ExchangeScope = ["api://AzureADTokenExchange/.default"];
-    readonly ConcurrentDictionary<string, ClientAssertionCredential> credentials = new();
+    readonly ConcurrentDictionary<string, TokenCredential> credentials = new();
+    readonly Func<string, TokenCredential> credentialFor;
+    readonly HttpClient http;
 
-    TokenCredential For(string tenantId) => credentials.GetOrAdd(tenantId, t =>
-        new ClientAssertionCredential(t, options.WatchClientId, async ct =>
-            (await managedIdentity.GetTokenAsync(new TokenRequestContext(ExchangeScope), ct)).Token));
-
-    public async Task<JsonDocument> GetAsync(string tenantId, string pathAndQuery, CancellationToken ct)
+    public GraphReader(WatchOptions options, TokenCredential managedIdentity, HttpClient http)
+        : this(t => new ClientAssertionCredential(t, options.WatchClientId, async ct =>
+            (await managedIdentity.GetTokenAsync(new TokenRequestContext(ExchangeScope), ct)).Token), http)
     {
-        AccessToken token;
+    }
+
+    /// <summary>Each organization's credential from <paramref name="credentialFor"/>, so a test can take a whole run through without Entra.</summary>
+    internal GraphReader(Func<string, TokenCredential> credentialFor, HttpClient http)
+    {
+        this.credentialFor = credentialFor;
+        this.http = http;
+    }
+
+    TokenCredential For(string tenantId) => credentials.GetOrAdd(tenantId, credentialFor);
+
+    public async Task<JsonDocument> GetAsync(string tenantId, string pathAndQuery, CancellationToken ct) =>
+        await RequestAsync(http, (await TokenAsync(For(tenantId), ct)).Token, pathAndQuery, ct);
+
+    /// <summary>The token for one organization. Its own method so a test can run its failures without a network.</summary>
+    internal static async Task<AccessToken> TokenAsync(TokenCredential credential, CancellationToken ct)
+    {
         try
         {
-            token = await For(tenantId).GetTokenAsync(new TokenRequestContext(GraphScope), ct);
+            return await credential.GetTokenAsync(new TokenRequestContext(GraphScope), ct);
         }
         catch (AuthenticationFailedException e)
         {
@@ -55,11 +79,16 @@ public sealed class GraphReader(WatchOptions options, TokenCredential managedIde
             // unavailable, throttling) is a passing one: reporting those as 401 too had the
             // nightly cleanup delete every organization the failure touched.
             throw IsNotInTenant(e)
-                ? new GraphException(HttpStatusCode.Unauthorized, notInTenant: true)
-                : new GraphException(HttpStatusCode.ServiceUnavailable);
+                ? new GraphException(HttpStatusCode.Unauthorized, notInTenant: true, atToken: true)
+                : new GraphException(HttpStatusCode.ServiceUnavailable, atToken: true);
         }
+    }
+
+    /// <summary>The read itself, with a token in hand. Its own method so a test can run it against an answer of its choosing.</summary>
+    internal static async Task<JsonDocument> RequestAsync(HttpClient http, string token, string pathAndQuery, CancellationToken ct)
+    {
         using var request = new HttpRequestMessage(HttpMethod.Get, "https://graph.microsoft.com/v1.0" + pathAndQuery);
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Token);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         using var response = await http.SendAsync(request, ct);
         if (!response.IsSuccessStatusCode) throw new GraphException(response.StatusCode);
         await using var body = await response.Content.ReadAsStreamAsync(ct);

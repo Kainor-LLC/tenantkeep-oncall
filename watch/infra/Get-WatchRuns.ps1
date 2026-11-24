@@ -10,9 +10,11 @@
     works from a network that blocks the log query hosts.
 
     The service writes one line a minute, and that line holds counts only: organizations
-    watched, alerts the relay accepted, failures, and the relay's answers to the alerts that
-    did not go ("403x1" is one alert answered 403; status 0 is no answer at all). It names
-    no organization, account, policy or phone, so neither does this.
+    watched, alerts the relay accepted, failures, which read or step failed and how
+    ("failed=signIns timeout x1" is one read of the sign-in log that got no answer in time),
+    and the relay's answers to the alerts that did not go ("403x1" is one alert answered
+    403; status 0 is no answer at all). It names no organization, account, policy or phone,
+    so neither does this. A run is printed as its whole line, so every part of it shows.
 
     A phone whose sign-in the service refuses sees only "401". The service logs the kind of
     refusal (Expired, InvalidAudience, InvalidIssuer, noScope, noToken), and nothing from

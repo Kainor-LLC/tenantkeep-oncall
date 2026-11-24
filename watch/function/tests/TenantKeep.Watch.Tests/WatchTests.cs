@@ -432,4 +432,375 @@ public class WatchTests
         Assert.Equal("Argument", PhoneToken.Reason(new ArgumentException("the token")));
         Assert.Equal("invalid", PhoneToken.Reason(null));
     }
+
+    // V2.1-PLAN.md, item 8: seven runs on 2026-11-23 and 24 said "failures=1" and nothing
+    // more, four of them after the HttpClient's 20 seconds. The run line now says which read
+    // or step failed and how.
+
+    /// <summary>An HTTP answer of the test's choosing, so no read leaves the machine.</summary>
+    sealed class Answering(Func<CancellationToken, Task<HttpResponseMessage>> answer) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => answer(ct);
+    }
+
+    /// <summary>A Graph that never answers: the read waits until something cancels it.</summary>
+    static HttpClient Silent(TimeSpan timeout) => new(new Answering(async ct =>
+    {
+        await Task.Delay(Timeout.Infinite, ct);
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+    })) { Timeout = timeout };
+
+    static HttpClient Answers(System.Net.HttpStatusCode status, string body = """{"value":[]}""") =>
+        new(new Answering(_ => Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(body) })));
+
+    /// <summary>A sign-in log read, through the same request a run makes.</summary>
+    static Func<Task> SignInRead(HttpClient http, CancellationToken ct) => async () =>
+    {
+        using var page = await GraphReader.RequestAsync(http, "a-token", "/auditLogs/signIns?$top=100", ct);
+    };
+
+    /// <summary>The lines a run writes, as Application Insights receives them.</summary>
+    sealed class Lines : Microsoft.Extensions.Logging.ILogger<TenantWatch>
+    {
+        public List<string> Written { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Written.Add(formatter(state, exception));
+    }
+
+    sealed class Refusing(Exception refusal) : Azure.Core.TokenCredential
+    {
+        public override Azure.Core.AccessToken GetToken(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken) => throw refusal;
+        public override ValueTask<Azure.Core.AccessToken> GetTokenAsync(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken) =>
+            ValueTask.FromException<Azure.Core.AccessToken>(refusal);
+    }
+
+    [Fact]
+    public async Task ARunSaysWhichReadFailedAndHow()
+    {
+        var failed = new TenantWatch.Failed();
+        var live = CancellationToken.None;
+
+        // No answer within the client's limit, as on the four runs that took 20 seconds.
+        using (var silent = Silent(TimeSpan.FromMilliseconds(200)))
+            Assert.Equal((true, false), await TenantWatch.ReadAsync(TenantWatch.SignIns, SignInRead(silent, live), failed, live));
+        // Graph busy, and a body that is not Graph's.
+        using (var busy = Answers(System.Net.HttpStatusCode.TooManyRequests))
+            Assert.Equal((true, false), await TenantWatch.ReadAsync(TenantWatch.DirectoryAudits, SignInRead(busy, live), failed, live));
+        using (var proxy = Answers(System.Net.HttpStatusCode.OK, "<html>Bad Gateway</html>"))
+            Assert.Equal((true, false), await TenantWatch.ReadAsync(TenantWatch.Incidents, SignInRead(proxy, live), failed, live));
+        // A read that worked counts nothing.
+        using (var fine = Answers(System.Net.HttpStatusCode.OK))
+            Assert.Equal((false, false), await TenantWatch.ReadAsync(TenantWatch.SignIns, SignInRead(fine, live), failed, live));
+
+        var lines = new Lines();
+        TenantWatch.LogRun(lines, organizations: 1, alerts: 0, failures: 1, failed, [], new TenantWatch.Outcomes());
+        var line = Assert.Single(lines.Written);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=directoryAudits 429 x1, incidents body x1, signIns timeout x1 notSent=none outcomes=none", line);
+
+        // Get-WatchRuns.ps1 finds runs by their start and leaves out quiet ones by "alerts=0 failures=0".
+        Assert.StartsWith("TenantWatch organizations", line);
+        Assert.DoesNotContain("alerts=0 failures=0", line);
+        var quiet = new Lines();
+        TenantWatch.LogRun(quiet, 1, 0, 0, new TenantWatch.Failed(), [], new TenantWatch.Outcomes());
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none notSent=none outcomes=none", Assert.Single(quiet.Written));
+    }
+
+    [Fact]
+    public async Task TheHostEndingARunIsNotATimedOutRead()
+    {
+        // The same read that never answers, with the client's limit far off and the host
+        // shutting the run down: that is not the read's failure, and is not counted.
+        var failed = new TenantWatch.Failed();
+        using var silent = Silent(TimeSpan.FromMinutes(5));
+        using var host = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            TenantWatch.ReadAsync(TenantWatch.SignIns, SignInRead(silent, host.Token), failed, host.Token));
+        Assert.Equal("none", failed.ToString());
+    }
+
+    [Fact]
+    public async Task AReadWithNoTokenSaysTokenNotAnAnswerGraphNeverGave()
+    {
+        var failed = new TenantWatch.Failed();
+        var live = CancellationToken.None;
+        var passing = new Refusing(new Azure.Identity.AuthenticationFailedException("ManagedIdentityCredential authentication failed: Service request failed. Status: 503"));
+        var gone = new Refusing(new Azure.Identity.AuthenticationFailedException("AADSTS700016: Application with identifier 'x' was not found in the directory 'y'."));
+
+        Assert.Equal((true, false), await TenantWatch.ReadAsync(TenantWatch.SignIns, () => GraphReader.TokenAsync(passing, live), failed, live));
+        Assert.Equal((true, true), await TenantWatch.ReadAsync(TenantWatch.SignIns, () => GraphReader.TokenAsync(gone, live), failed, live));
+        Assert.Equal("signIns notInTenant x1, signIns token x1", failed.ToString());
+
+        // What the registration and the nightly cleanup act on is as it was.
+        var refused = await Assert.ThrowsAsync<GraphException>(() => GraphReader.TokenAsync(gone, live));
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, refused.Status);
+        Assert.True(refused.IsNotInTenant);
+        Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, (await Assert.ThrowsAsync<GraphException>(() => GraphReader.TokenAsync(passing, live))).Status);
+    }
+
+    [Fact]
+    public void AFailedStepSaysItsKindInAFixedWordAndNothingFromItsMessage()
+    {
+        // Messages that name an organization and a phone, as a library's can.
+        const string tenant = "11111111-1111-4111-8111-111111111111";
+        var phone = new string('b', 64);
+        var failed = new TenantWatch.Failed();
+
+        // The tables, as the storage library fails: an answer, or every try failed.
+        failed.Add(TenantWatch.Store, TenantWatch.Kind(new Azure.RequestFailedException(503, $"tenant {tenant} unavailable")));
+        failed.Add(TenantWatch.Store, TenantWatch.Kind(new AggregateException($"Retry failed after 4 tries for {tenant}.",
+            new Azure.RequestFailedException(0, "no answer", new HttpRequestException($"No such host for {tenant}")))));
+        failed.Add(TenantWatch.Store, TenantWatch.Kind(new AggregateException(new TaskCanceledException($"exceeded the configured timeout for {tenant}"))));
+        // A row someone else added meanwhile, as the table answers the second writer.
+        failed.Add(TenantWatch.Store, TenantWatch.Kind(new Azure.RequestFailedException(409, "The specified entity already exists.")));
+        // An alert that could not be handed to the relay at all.
+        failed.Add(TenantWatch.Send, TenantWatch.Kind(new Azure.Identity.AuthenticationFailedException($"no token for {tenant}")));
+        failed.Add(TenantWatch.Send, TenantWatch.Kind(new System.Security.Cryptography.CryptographicException($"the key for {phone}")));
+        failed.Add(TenantWatch.Send, TenantWatch.Kind(new JsonException($"entitlement for {tenant}")));
+
+        var line = failed.ToString();
+        Assert.Equal("send body x1, send other x1, send token x1, store 409 x1, store 503 x1, store network x1, store timeout x1", line);
+        Assert.DoesNotContain("1111", line);
+        Assert.DoesNotContain("bbbb", line);
+    }
+
+    // A whole run, offline (second review of item 8, R2-1). The tests above prove each part on
+    // its own, and a run that dropped what its parts reported still passed them. These take
+    // organizations with one phone each through the run's own path, from the list of
+    // organizations to the line it writes, against tables, credentials and answers of the
+    // test's choosing. Nothing leaves the machine.
+
+    const string Org = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", OtherOrg = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
+
+    /// <summary>What a table answered, with no headers.</summary>
+    sealed class TableAnswer(int status) : Azure.Response
+    {
+        public override int Status => status;
+        public override string ReasonPhrase => "";
+        public override Stream? ContentStream { get; set; }
+        public override string ClientRequestId { get; set; } = "";
+        public override void Dispose() { }
+        protected override bool ContainsHeader(string name) => false;
+        protected override IEnumerable<Azure.Core.HttpHeader> EnumerateHeaders() => [];
+        protected override bool TryGetHeader(string name, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out string? value)
+        {
+            value = null;
+            return false;
+        }
+        protected override bool TryGetHeaderValues(string name, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IEnumerable<string>? values)
+        {
+            values = null;
+            return false;
+        }
+    }
+
+    /// <summary>A query's rows, or its failure, which comes as the storage library's does: while the rows are read.</summary>
+    sealed class Rows<T>(List<T> rows, Exception? failure) : Azure.AsyncPageable<T> where T : notnull
+    {
+        public override async IAsyncEnumerable<Azure.Page<T>> AsPages(string? continuationToken = null, int? pageSizeHint = null)
+        {
+            await Task.Yield();
+            if (failure is not null) throw failure;
+            yield return Azure.Page<T>.FromValues(rows, null, new TableAnswer(200));
+        }
+    }
+
+    /// <summary>A table in memory that fails where the test says: a query by the partition it reads, a write or a delete by the row.</summary>
+    sealed class Table : Azure.Data.Tables.TableClient
+    {
+        public List<Azure.Data.Tables.ITableEntity> Held { get; } = [];
+        public Func<string, Exception?> QueryFails { get; init; } = _ => null;
+        public Func<string, Exception?> WriteFails { get; init; } = _ => null;
+        public Func<string, Exception?> DeleteFails { get; init; } = _ => null;
+
+        public override Task<Azure.Response<Azure.Data.Tables.Models.TableItem>> CreateIfNotExistsAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(Azure.Response.FromValue<Azure.Data.Tables.Models.TableItem>(null!, new TableAnswer(204)));
+
+        public override Azure.AsyncPageable<T> QueryAsync<T>(System.Linq.Expressions.Expression<Func<T, bool>> filter, int? maxPerPage = null, IEnumerable<string>? select = null, CancellationToken cancellationToken = default)
+        {
+            var rows = Held.OfType<T>().Where(filter.Compile()).ToList();
+            return new Rows<T>(rows, rows.Select(r => QueryFails(r.PartitionKey)).FirstOrDefault(e => e is not null));
+        }
+
+        public override Task<Azure.NullableResponse<T>> GetEntityIfExistsAsync<T>(string partitionKey, string rowKey, IEnumerable<string>? select = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult<Azure.NullableResponse<T>>(Azure.Response.FromValue(Held.OfType<T>().Single(r => r.PartitionKey == partitionKey && r.RowKey == rowKey), new TableAnswer(200)));
+
+        public override Task<Azure.Response> AddEntityAsync<T>(T entity, CancellationToken cancellationToken = default) => Written(entity.RowKey);
+
+        public override Task<Azure.Response> UpdateEntityAsync<T>(T entity, Azure.ETag ifMatch, Azure.Data.Tables.TableUpdateMode mode = Azure.Data.Tables.TableUpdateMode.Merge, CancellationToken cancellationToken = default) =>
+            Written(entity.RowKey);
+
+        public override Task<Azure.Response> DeleteEntityAsync(string partitionKey, string rowKey, Azure.ETag ifMatch = default, CancellationToken cancellationToken = default) =>
+            DeleteFails(rowKey) is { } e ? Task.FromException<Azure.Response>(e) : Task.FromResult<Azure.Response>(new TableAnswer(204));
+
+        Task<Azure.Response> Written(string rowKey) =>
+            WriteFails(rowKey) is { } e ? Task.FromException<Azure.Response>(e) : Task.FromResult<Azure.Response>(new TableAnswer(204));
+    }
+
+    sealed class Granting : Azure.Core.TokenCredential
+    {
+        public override Azure.Core.AccessToken GetToken(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken) =>
+            new("not-a-token", DateTimeOffset.MaxValue);
+        public override ValueTask<Azure.Core.AccessToken> GetTokenAsync(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(GetToken(requestContext, cancellationToken));
+    }
+
+    /// <summary>Microsoft Graph and the relay, answering by the host and path asked for; one path may never answer.</summary>
+    sealed class Routing(Func<string, HttpResponseMessage> answer, string? neverAnswers) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var path = request.RequestUri!.Host + request.RequestUri.AbsolutePath;
+            if (neverAnswers is not null && path.EndsWith(neverAnswers, StringComparison.Ordinal)) await Task.Delay(Timeout.Infinite, ct);
+            return answer(path);
+        }
+    }
+
+    static HttpResponseMessage Reply(int status, string body = """{"value":[]}""") =>
+        new((System.Net.HttpStatusCode)status) { Content = new StringContent(body) };
+
+    static bool Is(string path, string read) => path.EndsWith("/" + read, StringComparison.Ordinal);
+
+    /// <summary>A break-glass sign-in the run has not seen, so the run has an alert to send.</summary>
+    static HttpResponseMessage OneSignIn() =>
+        Reply(200, $$"""{"value":[{"id":"sign-in-1","createdDateTime":"{{DateTimeOffset.UtcNow:O}}"}]}""");
+
+    const string RelayRoute = "relay.invalid/relay/service";
+
+    /// <summary>
+    /// One run through <see cref="TenantWatch.RunAsync"/>, over organizations that each have a
+    /// break-glass account, one phone, and cursors from a minute ago, so nothing is a baseline.
+    /// </summary>
+    static async Task RunAsync(Lines lines, string[] organizations, Func<string, HttpResponseMessage> answer, bool slow = false,
+        Table? tenants = null, Table? devices = null, Exception? noRelayToken = null, string? neverAnswers = null,
+        TimeSpan? clientLimit = null, CancellationToken host = default)
+    {
+        tenants ??= new Table();
+        devices ??= new Table();
+        using var phone = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        var minuteAgo = DateTimeOffset.UtcNow.AddMinutes(-1);
+        foreach (var organization in organizations)
+        {
+            tenants.Held.Add(new TenantRecord
+            {
+                RowKey = organization, Label = "Organization", BreakGlassIds = "99999999-9999-4999-8999-999999999999", ETag = new Azure.ETag("read"),
+                SignInCursor = minuteAgo, PolicyCursor = minuteAgo, IncidentCursor = minuteAgo,
+            });
+            var address = new string('c', 64);
+            devices.Held.Add(new DeviceRecord
+            {
+                PartitionKey = organization, RowKey = DeviceRecord.KeyFor(address), DeviceToken = address, Environment = "production",
+                PublicKey = Base64Url.Encode(Hpke.PublicBytes(phone)), LastSeen = minuteAgo,
+            });
+        }
+        var options = new WatchOptions
+        {
+            StorageAccount = "unused", WatchClientId = "unused", SenderKeySecretUri = "https://vault.invalid/secrets/unused",
+            RelayUrl = "https://relay.invalid/relay", EntitlementUrl = "https://entitlement.invalid/", RelayServiceAudience = "api://relay",
+            AlertsApiAudience = "unused",
+        };
+        using var http = new HttpClient(new Routing(answer, neverAnswers)) { Timeout = clientLimit ?? TimeSpan.FromSeconds(20) };
+        using var senderKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        Azure.Core.TokenCredential relay = noRelayToken is null ? new Granting() : new Refusing(noRelayToken);
+        var watch = new TenantWatch(new WatchStore(tenants, devices), new GraphReader(_ => new Granting(), http),
+            new AlertSender(options, relay, http, senderKey), lines);
+        await watch.RunAsync(slow, host);
+    }
+
+    /// <summary>The one line a run wrote.</summary>
+    static async Task<string> LineAsync(string[] organizations, Func<string, HttpResponseMessage> answer, bool slow = false,
+        Table? tenants = null, Table? devices = null, Exception? noRelayToken = null, string? neverAnswers = null, TimeSpan? clientLimit = null)
+    {
+        var lines = new Lines();
+        await RunAsync(lines, organizations, answer, slow, tenants, devices, noRelayToken, neverAnswers, clientLimit);
+        return Assert.Single(lines.Written);
+    }
+
+    [Fact]
+    public async Task ARunsOwnLineSaysASignInReadThatGotNoAnswer()
+    {
+        // As on the four runs that took 20 seconds, with the client's limit made short.
+        var line = await LineAsync([Org], _ => Reply(200), neverAnswers: "/signIns", clientLimit: TimeSpan.FromMilliseconds(200));
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=signIns timeout x1 notSent=none outcomes=none", line);
+        // Get-WatchRuns.ps1 keeps it: it starts as a run's line does, and is not a quiet run's.
+        Assert.StartsWith("TenantWatch organizations", line);
+        Assert.DoesNotContain("alerts=0 failures=0", line);
+    }
+
+    [Fact]
+    public async Task EachReadOfAFifthMinuteRunIsNamedForItself()
+    {
+        var line = await LineAsync([Org], path =>
+            Is(path, "signIns") ? Reply(503)
+            : Is(path, "directoryAudits") ? Reply(429)
+            : Is(path, "incidents") ? Reply(200, "<html>Bad Gateway</html>")
+            : Reply(200), slow: true);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=directoryAudits 429 x1, incidents body x1, signIns 503 x1 notSent=none outcomes=none", line);
+    }
+
+    [Fact]
+    public async Task ASaveThatFailsAfterAGoodReadIsTheStoresAndSaysWhatTheTableAnswered()
+    {
+        // The first organization's table answers 503. The second's row is written by someone
+        // else during each of the three tries to save it, which the table answers 412.
+        var tenants = new Table
+        {
+            WriteFails = row => row == Org ? new Azure.RequestFailedException(503, "busy") : new Azure.RequestFailedException(412, "changed"),
+        };
+        var line = await LineAsync([Org, OtherOrg], _ => Reply(200), tenants: tenants);
+        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=2 failed=store 412 x1, store 503 x1 notSent=none outcomes=none", line);
+    }
+
+    [Fact]
+    public async Task AReadThatFailsPastItsOwnCatchIsNamedForTheReadAndTheNextOrganizationStartsAtTheStore()
+    {
+        // The first organization's sign-in read throws what a read does not catch, so its run
+        // stops there. The second organization's phones cannot be read.
+        var devices = new Table { QueryFails = partition => partition == OtherOrg ? new Azure.RequestFailedException(503, "busy") : null };
+        var line = await LineAsync([Org, OtherOrg], path => Is(path, "signIns") ? throw new NotSupportedException("unexpected") : Reply(200), devices: devices);
+        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=2 failed=signIns other x1, store 503 x1 notSent=none outcomes=none", line);
+    }
+
+    [Fact]
+    public async Task AnAlertThatCouldNotBeHandedToTheRelayIsTheSendStepsFailure()
+    {
+        Func<string, HttpResponseMessage> answer = path => Is(path, "signIns") ? OneSignIn() : path == RelayRoute ? Reply(202, "") : Reply(200);
+        // With a token for the relay, the alert goes.
+        Assert.Equal("TenantWatch organizations=1 alerts=1 failures=0 failed=none notSent=none outcomes=202 production x1; newest 202 production",
+            await LineAsync([Org], answer));
+        // Without one, it is never sent.
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=send token x1 notSent=0x1 outcomes=0 production x1; newest 0 production",
+            await LineAsync([Org], answer, noRelayToken: new Azure.Identity.AuthenticationFailedException("no token")));
+        // A relay that does not answer, at the first try or the second, is the relay's 0 and no step's failure.
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none notSent=0x1 outcomes=0 production x1; newest 0 production",
+            await LineAsync([Org], answer, neverAnswers: "/relay/service", clientLimit: TimeSpan.FromMilliseconds(200)));
+    }
+
+    [Fact]
+    public async Task AFailedDropOfAnAddressAppleRefusedIsTheStoresNotTheSends()
+    {
+        var devices = new Table { DeleteFails = _ => new Azure.RequestFailedException(500, "busy") };
+        var line = await LineAsync([Org], path => Is(path, "signIns") ? OneSignIn()
+            : path == RelayRoute ? Reply(502, """{"error":"apns_rejected","message":"Apple refused the notification: BadDeviceToken."}""")
+            : Reply(200), devices: devices);
+        // Only failed= is this change's: the rest of the line counts that one alert twice, as it
+        // did before.
+        Assert.Contains(" failed=store 500 x1 notSent=", line);
+    }
+
+    [Fact]
+    public async Task ARunEndsWithoutItsLineWhenTheHostStopsItOrTheListOfOrganizationsCannotBeRead()
+    {
+        var stopped = new Lines();
+        using (var host = new CancellationTokenSource(TimeSpan.FromMilliseconds(200)))
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                RunAsync(stopped, [Org], _ => Reply(200), neverAnswers: "/signIns", clientLimit: TimeSpan.FromMinutes(5), host: host.Token));
+        Assert.Empty(stopped.Written);
+
+        var unlisted = new Lines();
+        var tenants = new Table { QueryFails = _ => new Azure.RequestFailedException(503, "busy") };
+        await Assert.ThrowsAsync<Azure.RequestFailedException>(() => RunAsync(unlisted, [Org], _ => Reply(200), tenants: tenants));
+        Assert.Empty(unlisted.Written);
+    }
 }

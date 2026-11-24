@@ -27,6 +27,10 @@ public sealed class AlertSender(WatchOptions options, TokenCredential credential
     readonly ConcurrentDictionary<string, (string Token, DateTimeOffset Fetched)> entitlements = new();
     ECDiffieHellman? key;
 
+    /// <summary>With the sender key in hand, so a test can take a whole run through without Key Vault.</summary>
+    internal AlertSender(WatchOptions options, TokenCredential credential, HttpClient http, ECDiffieHellman senderKey)
+        : this(options, credential, http) => key = senderKey;
+
     async Task<ECDiffieHellman> KeyAsync(CancellationToken ct)
     {
         if (key is not null) return key;

@@ -109,6 +109,25 @@ that sent an alert or had a failure, and each phone the service refused to regis
 pwsh ./watch/infra/Get-WatchRuns.ps1
 ```
 
+`failed=` says which read or step failed in the run, and how, as counts: `signIns timeout x1`
+is one read of the sign-in log that got no answer within the client's 20 seconds. The reads
+are `signIns` (the break-glass sign-ins), `directoryAudits` (Conditional Access changes) and
+`incidents`. The steps are `store`, the service's own tables, and `send`, an alert that
+could not be handed to the relay at all, such as when there was no token for the relay. A
+step that fails while an alert is being sent, `send` or the `store` step that drops an
+address Apple refused, counts in `notSent=` as `0` too; a relay that did not answer counts
+in `notSent=` as `0` and is not listed in `failed=`. The kind is `timeout`; an HTTP status
+such as `429` or `503`, or `412` (`409` for a row added meanwhile) when someone else wrote
+an organization's row during each of the three tries to save it; `token`, when Microsoft
+Entra ID gave no token, so nothing was asked; `notInTenant`, Entra's answer that the
+organization has not approved TenantKeep Watch; `network`, no connection; `body`, an answer
+not in the shape expected; or `other`. `failures=` counts an organization once however many
+of its reads failed, so `failed=` can list more. An incidents read answered 403, as for an
+organization without Microsoft Defender XDR, is skipped, and is neither counted nor listed.
+A run ends without writing its line when it cannot read the list of organizations, and its
+exception goes to the host instead, or when the host stops it, at a restart or a publish,
+which is not a failure.
+
 `notSent=403x1` on a line means one alert was answered 403 by the relay; `0` is a request
 that got no answer. `outcomes=` says what became of every alert in the run:
 `202 production x1, 502 BadDeviceToken sandbox x2; newest 202 production` is one alert
