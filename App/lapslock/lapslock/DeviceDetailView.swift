@@ -70,6 +70,20 @@ final class DeviceDetailModel {
     /// loading: before the read began it said no keys were backed up.
     private(set) var keysRead = false
     var bitLockerListError: String?
+    /// True when the list could not load because TenantKeep has not been allowed to read key
+    /// details in this organization: the silent token needed consent. The section then says
+    /// so and offers to ask. Sign-in never asks for this permission (`SignInScopes`).
+    private(set) var bitLockerListNeedsPermission = false
+    /// True while that ask is with Microsoft.
+    private(set) var isAskingForBitLockerPermission = false
+    /// Why the last ask did not end in permission, for the section to show.
+    private(set) var bitLockerPermissionNote: String?
+    /// The link an administrator approves the two BitLocker permissions from, once an ask
+    /// ended where one may have to.
+    private(set) var bitLockerApprovalURL: URL?
+    /// Builds that link when it is needed, for the organization and registration of the
+    /// moment. Nil in demo, which never needs one.
+    @ObservationIgnored private let bitLockerApprovalLink: (@MainActor () async -> URL?)?
     var revealedKeyInfo: BitLockerKeyInfo?
 
     let device: ManagedDeviceSummary
@@ -133,11 +147,13 @@ final class DeviceDetailModel {
         // so the initializer is too. Previews and tests that pass nothing get a private
         // in-memory meter and never touch the Keychain.
         meter: RevealMeter? = nil,
-        isPro: Bool = false
+        isPro: Bool = false,
+        bitLockerApprovalLink: (@MainActor () async -> URL?)? = nil
     ) {
         self.device = device
         self.provider = provider
         self.bitLocker = bitLocker
+        self.bitLockerApprovalLink = bitLockerApprovalLink
         self.capabilities = provider.capabilities
         self.isDemo = isDemo
         self.actionsEnabled = actionsEnabled
@@ -438,6 +454,10 @@ final class DeviceDetailModel {
     // MARK: - BitLocker
 
     /// Loads key METADATA only, no key values, low-privilege scope. Safe before any gate.
+    ///
+    /// Silent, always: this runs when the screen opens, and opening a screen never shows a
+    /// Microsoft prompt. Where the organization has not granted the list permission, the
+    /// section says so and offers `askForBitLockerListPermission()`.
     func loadBitLockerKeys() async {
         guard let entraDeviceId = device.entraDeviceId else { return }
         guard device.platform == .windows else { return }
@@ -449,9 +469,43 @@ final class DeviceDetailModel {
         }
         do {
             bitLockerKeys = try await bitLocker.keys(forEntraDeviceId: entraDeviceId)
+            bitLockerListNeedsPermission = false
         } catch {
+            bitLockerListNeedsPermission = Self.bitLockerListNeedsPermission(error)
             bitLockerListError = Self.describeBitLockerList(error)
         }
+    }
+
+    /// The BitLocker section's button, after the list needed permission: asks Microsoft for
+    /// `BitLockerKey.ReadBasic.All` alone, with its prompt, then loads the list. Only ever
+    /// from a tap. Where the ask ends with an administrator possibly having to approve, the
+    /// section is given the approval link for the two BitLocker permissions.
+    func askForBitLockerListPermission() async {
+        guard bitLockerListNeedsPermission, !isAskingForBitLockerPermission else { return }
+        isAskingForBitLockerPermission = true
+        bitLockerPermissionNote = nil
+        bitLockerApprovalURL = nil
+        do {
+            try await bitLocker.requestListPermission()
+        } catch {
+            bitLockerPermissionNote = Self.describeBitLockerPermission(error)
+            if Self.anAdministratorMayHaveToApprove(error) {
+                bitLockerApprovalURL = await bitLockerApprovalLink?()
+            }
+            isAskingForBitLockerPermission = false
+            return
+        }
+        isAskingForBitLockerPermission = false
+        await loadBitLockerKeys()
+    }
+
+    /// The approval link for reading BitLocker keys: the two BitLocker permissions and
+    /// nothing else, for `tenant`, through the registration `route` sends this
+    /// organization's reads through (the read-only one, or the original one while the
+    /// organization has not moved).
+    static func bitLockerApprovalLink(route: RegistrationRoute, tenant: String?) -> URL? {
+        AdminConsentLink.url(registration: route.client(for: .read), tenant: tenant,
+                             scopes: [LapsCredentialScopes.bitLockerKeysBasic, LapsCredentialScopes.bitLockerKeys])
     }
 
     /// Reveals one recovery key. Same order as the password path: gate, then fetch.
@@ -507,7 +561,7 @@ final class DeviceDetailModel {
                               endpoint: "/v1.0/informationProtection/bitlocker/recoveryKeys/{id}",
                               platform: device.platform, since: started)
         } catch {
-            errorMessage = Self.describe(error)
+            errorMessage = Self.describeBitLockerReveal(error)
             lastFailureWasMissingRole = (error as? CredentialError).map { if case .notAuthorized = $0 { return true } else { return false } } ?? false
             await Self.record(.credentialReveal, Self.outcome(for: error),
                               endpoint: "/v1.0/informationProtection/bitlocker/recoveryKeys/{id}",
@@ -529,6 +583,7 @@ final class DeviceDetailModel {
     /// Error copy for the key LIST, which is a softer failure than a failed reveal, 
     /// the rest of the screen still works.
     static func describeBitLockerList(_ error: Error) -> String? {
+        if let auth = error as? AuthError { return describeBitLockerSignIn(auth) }
         guard let e = error as? CredentialError else { return "Couldn't load BitLocker recovery keys." }
         switch e {
         case .notAuthorized:
@@ -536,7 +591,7 @@ final class DeviceDetailModel {
         case .missingIdentifier(let detail):
             return detail
         case .consentRequired:
-            return "Your session expired. Sign in again to continue."
+            return graphRefusedTheSignIn
         case .throttled:
             return "Microsoft Graph is rate limiting this tenant. Try again shortly."
         case .serviceUnavailable:
@@ -544,6 +599,85 @@ final class DeviceDetailModel {
         default:
             return "Couldn't load BitLocker recovery keys."
         }
+    }
+
+    /// The token for the list is asked for silently, so these come from the sign-in layer
+    /// before any request reaches Graph. Each says what happened and nothing more: none of
+    /// them means the session expired, and the session check says so on its own when one has.
+    private static func describeBitLockerSignIn(_ error: AuthError) -> String {
+        switch error {
+        case .interactionRequired, .consentRequired:
+            return bitLockerNotAllowed
+        case .userCancelled:
+            return "The Microsoft prompt was closed, so the recovery keys weren't loaded."
+        case .noAccount:
+            return "You're signed out, so the recovery keys can't load. Sign in again to see them."
+        case .tenantMismatch:
+            return "Microsoft answered for a different organization than this one, so TenantKeep didn't use the answer."
+        case .differentAccount:
+            return "Microsoft answered for a different account than yours, so TenantKeep didn't use the answer."
+        case .underlying:
+            return "Couldn't load BitLocker recovery keys."
+        }
+    }
+
+    /// The list's silent token needed consent: TenantKeep has not been allowed to list keys
+    /// here, and the section offers to ask. Consent arrives as interaction required through
+    /// `SessionPinnedAuth`, so both mean the same here.
+    static func bitLockerListNeedsPermission(_ error: Error) -> Bool {
+        switch error as? AuthError {
+        case .interactionRequired?, .consentRequired?: return true
+        default: return false
+        }
+    }
+
+    static let bitLockerNotAllowed = "TenantKeep has not been allowed to read BitLocker recovery key details in this organization."
+
+    /// A Graph 401: Microsoft refused the token sent with the request. Not "your session
+    /// expired", which is the session check's to say.
+    static let graphRefusedTheSignIn = "Microsoft didn't accept the sign-in sent with this request. Try again."
+
+    /// What the ask for the list permission came back with, when it did not end in permission.
+    static func describeBitLockerPermission(_ error: Error) -> String {
+        guard let auth = error as? AuthError else {
+            return "Couldn't ask for permission. Check your connection and try again."
+        }
+        if ConsentDiagnostics.state(from: auth) == .organizationApprovalRequired {
+            return "An administrator needs to approve this permission for your organization."
+        }
+        switch auth {
+        case .userCancelled:
+            return "Permission wasn't granted."
+        case .differentAccount:
+            return "Microsoft signed in a different account, so TenantKeep did not use it and removed it from this device. If that account approved the permission for your organization, ask again to continue as yourself."
+        case .noAccount:
+            return "You're signed out. Sign in again, then ask for permission."
+        case .tenantMismatch:
+            return "Microsoft answered for a different organization than this one, so TenantKeep didn't use the answer."
+        case .underlying:
+            return "Permission wasn't granted. Check your connection and try again."
+        default:
+            return "Couldn't ask for permission. Check your connection and try again."
+        }
+    }
+
+    /// Whether the approval link is offered after an ask. Consent named outright gets it.
+    /// So do a closed prompt and a failure the sign-in layer does not name, because
+    /// Microsoft's "approval required" page ends as one of those two (which one is not yet
+    /// seen on a device). Not a sign-out, another account or another organization, where
+    /// the link is not the next step.
+    static func anAdministratorMayHaveToApprove(_ error: Error) -> Bool {
+        switch error as? AuthError {
+        case .consentRequired?, .userCancelled?, .underlying?: return true
+        default: return false
+        }
+    }
+
+    /// A failed key reveal's line: the shared copy, except a Graph 401, which the shared
+    /// copy calls an expired session.
+    static func describeBitLockerReveal(_ error: Error) -> String {
+        if case .consentRequired? = error as? CredentialError { return graphRefusedTheSignIn }
+        return describe(error)
     }
 
     // MARK: - session lifecycle
@@ -1081,6 +1215,8 @@ struct DeviceDetailView: View {
                         ProgressView()
                         Text("Loading recovery keys…").font(.footnote).foregroundStyle(.secondary)
                     }
+                } else if model.bitLockerListNeedsPermission {
+                    bitLockerPermissionRows
                 } else if let error = model.bitLockerListError {
                     explanation(error, icon: "exclamationmark.triangle")
                 } else if model.bitLockerKeys.isEmpty {
@@ -1105,6 +1241,45 @@ struct DeviceDetailView: View {
             } footer: {
                 bitLockerFooter
             }
+        }
+    }
+
+    /// The organization has not granted the list permission. Says so, and asks for it only
+    /// when the button is tapped; where an administrator may have to approve, hands over the
+    /// link for the two BitLocker permissions, as the organization switcher hands over its own.
+    @ViewBuilder
+    private var bitLockerPermissionRows: some View {
+        explanation(DeviceDetailModel.bitLockerNotAllowed, icon: "lock.shield")
+        Button {
+            Task { await model.askForBitLockerListPermission() }
+        } label: {
+            HStack(spacing: 10) {
+                Label("Ask for permission", systemImage: "key")
+                Spacer(minLength: 0)
+                if model.isAskingForBitLockerPermission {
+                    ProgressView()
+                        .accessibilityLabel("Asking")
+                }
+            }
+        }
+        .disabled(model.isAskingForBitLockerPermission)
+        .accessibilityLabel("Ask for permission to read BitLocker recovery key details")
+        .accessibilityHint("Opens Microsoft's permission screen for this one permission.")
+        if let note = model.bitLockerPermissionNote {
+            explanation(note, icon: "exclamationmark.triangle")
+        }
+        if let url = model.bitLockerApprovalURL {
+            Text("An administrator can approve it for everyone in your organization from this link. It asks for the two BitLocker permissions and nothing else.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            ShareLink(item: url, message: Text("Please approve TenantKeep On-Call reading BitLocker recovery keys in our organization. This link asks for those two permissions only.")) {
+                Label("Send the approval link to an administrator", systemImage: "square.and.arrow.up")
+            }
+            .accessibilityLabel("Send the approval link to an administrator")
+            Link(destination: url) {
+                Label("Open the approval page", systemImage: "safari")
+            }
+            .accessibilityLabel("Open the approval page")
         }
     }
 

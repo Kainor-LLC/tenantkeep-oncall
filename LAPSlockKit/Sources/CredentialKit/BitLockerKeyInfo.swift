@@ -114,8 +114,15 @@ public protocol BitLockerKeyProviding: Sendable {
     /// Scope needed to retrieve an actual key value.
     var revealScopes: [String] { get }
 
-    /// Lists the recovery keys backed up from a device. No key material returned.
+    /// Lists the recovery keys backed up from a device. No key material returned. Asks for
+    /// its token silently, never with a prompt, so opening a device's screen shows nothing
+    /// from Microsoft. Where the organization has not granted `listScopes`, it throws
+    /// `AuthError.interactionRequired`.
     func keys(forEntraDeviceId entraDeviceId: String) async throws -> [BitLockerKeyInfo]
+
+    /// Asks for `listScopes` alone, with Microsoft's prompt where it needs one, and does
+    /// nothing else. Only when the person chooses to, after the list needed permission.
+    func requestListPermission() async throws
 
     /// Retrieves one key value. Caller MUST have passed the biometric gate first.
     func reveal(keyId: String, info: BitLockerKeyInfo) async throws -> RevealedRecoveryKey

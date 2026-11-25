@@ -216,7 +216,8 @@
       <table class="scopes">
         <thead><tr><th>When</th><th>Scopes</th></tr></thead>
         <tbody>
-          <tr><td>Sign-in (read-only baseline)</td><td><code>DeviceManagementManagedDevices.Read.All</code><br><code>Device.Read.All</code><br><code>DeviceLocalCredential.ReadBasic.All</code><br><code>BitLockerKey.ReadBasic.All</code></td></tr>
+          <tr><td>Sign-in (read-only baseline)</td><td><code>DeviceManagementManagedDevices.Read.All</code><br><code>Device.Read.All</code><br><code>DeviceLocalCredential.ReadBasic.All</code></td></tr>
+          <tr><td>A Windows device's BitLocker section, when you ask (never at sign-in)</td><td><code>BitLockerKey.ReadBasic.All</code></td></tr>
           <tr><td>First reveal</td><td><code>DeviceLocalCredential.Read.All</code><br><code>BitLockerKey.Read.All</code></td></tr>
           <tr><td>Rotation toggle enabled</td><td><code>DeviceManagementManagedDevices.ReadWrite.All</code></td></tr>
           <tr><td>User display names toggle (off by default; the toggle names the permission it adds)</td><td><code>User.ReadBasic.All</code></td></tr>

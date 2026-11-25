@@ -74,7 +74,56 @@ final class BitLockerServiceTests: XCTestCase {
         let baseline = LapsCredentialScopes.signInBaseline
         XCTAssertFalse(baseline.contains(LapsCredentialScopes.reveal))
         XCTAssertFalse(baseline.contains(LapsCredentialScopes.bitLockerKeys))
-        XCTAssertTrue(baseline.contains(LapsCredentialScopes.bitLockerKeysBasic))
+        // Nor the list permission. Until 2.1 this asserted the opposite, which was this
+        // copy's claim and never what the sign-in asked for: the sign-in has asked for
+        // three permissions since before 1.0, and the key list never loaded in an
+        // organization that consented through sign-in. It is asked for on a device's
+        // screen now, when the person chooses to.
+        XCTAssertFalse(baseline.contains(LapsCredentialScopes.bitLockerKeysBasic))
+    }
+
+    /// One list, AuthKit's, which the sign-in itself asks for. Two copies drifted before 1.0.
+    func test_signInBaselineIsTheListTheSignInAsksFor() {
+        XCTAssertEqual(LapsCredentialScopes.signInBaseline, SignInScopes.all)
+        XCTAssertEqual(LapsCredentialScopes.signInBaseline, [
+            LapsCredentialScopes.intuneDevices, LapsCredentialScopes.entraDevices, LapsCredentialScopes.metadataBasic
+        ])
+    }
+
+    /// Opening a device's screen lists its keys, and the list never shows a Microsoft
+    /// prompt: one silent request for the list permission alone. In an organization that
+    /// has not granted it, that request's answer comes back as it is, for the screen to
+    /// offer to ask, and nothing is sent to Graph.
+    func test_theListAsksSilentlyForItsPermissionAlone() async {
+        let auth = RecordingAuth(grants: false)
+        let s = BitLockerService(auth: auth)
+        do {
+            _ = try await s.keys(forEntraDeviceId: "entra-1")
+            XCTFail("expected interactionRequired")
+        } catch let error as AuthError {
+            XCTAssertEqual(error, .interactionRequired)
+        } catch {
+            XCTFail("unexpected error \(error)")
+        }
+        let asks = await auth.asks
+        XCTAssertEqual(asks, [RecordingAuth.Ask(scopes: ["BitLockerKey.ReadBasic.All"], interactive: false)])
+    }
+
+    /// The device screen's button: one request, for the list permission and nothing else,
+    /// allowed to show Microsoft's prompt. Not the key values' permission, which waits for a
+    /// reveal.
+    func test_askingForTheListPermissionAsksForItAloneWithAPrompt() async throws {
+        let auth = RecordingAuth()
+        try await BitLockerService(auth: auth).requestListPermission()
+        let asks = await auth.asks
+        XCTAssertEqual(asks, [RecordingAuth.Ask(scopes: ["BitLockerKey.ReadBasic.All"], interactive: true)])
+    }
+
+    /// The demo never needs permission and asks Microsoft for nothing.
+    func test_theDemoAsksForNothing() async throws {
+        try await DemoBitLockerService(latency: .milliseconds(1)).requestListPermission()
+        let keys = try await DemoBitLockerService(latency: .milliseconds(1)).keys(forEntraDeviceId: "entra-1")
+        XCTAssertFalse(keys.isEmpty)
     }
 
     func test_listRequiresEntraDeviceId() async {
@@ -157,6 +206,31 @@ final class DemoBitLockerServiceTests: XCTestCase {
 }
 
 // MARK: - test double
+
+/// Keeps every token request, and refuses a silent one the way an organization that has not
+/// granted the permission does: Microsoft needs to ask. An interactive one is granted when
+/// `grants`; otherwise refused too, so a test of the list never reaches the network.
+private actor RecordingAuth: AuthManaging {
+    struct Ask: Equatable {
+        let scopes: [String]
+        let interactive: Bool
+    }
+    private(set) var asks: [Ask] = []
+    private let grants: Bool
+    init(grants: Bool = true) { self.grants = grants }
+    var currentAccount: AdminAccount? {
+        get async { AdminAccount(id: "acct", tenantId: "tenant-1", username: "admin@example.com") }
+    }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        asks.append(Ask(scopes: scopes, interactive: allowInteractive))
+        guard allowInteractive, grants else { throw AuthError.interactionRequired }
+        return "fake-token"
+    }
+    func signIn() async throws -> AdminAccount {
+        AdminAccount(id: "acct", tenantId: "tenant-1", username: "admin@example.com")
+    }
+    func signOut(account: AdminAccount) async throws {}
+}
 
 private struct FakeAuth: AuthManaging {
     var currentAccount: AdminAccount? {

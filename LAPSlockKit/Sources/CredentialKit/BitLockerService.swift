@@ -60,6 +60,17 @@ public struct BitLockerService: BitLockerKeyProviding {
             }
     }
 
+    /// The device screen's button, after the list came back needing permission: one token
+    /// request for `listScopes` and nothing more, with a prompt where Microsoft needs one.
+    /// The token is not used here; the list that follows asks again, silently.
+    ///
+    /// Not asked at sign-in on purpose: the restore asks for the sign-in permissions
+    /// silently and drops the session when that fails, so an organization that has not
+    /// granted this would lose every session (`SignInScopes` in AuthKit).
+    public func requestListPermission() async throws {
+        _ = try await auth.token(scopes: listScopes, allowInteractive: true)
+    }
+
     // MARK: - reveal (key material)
 
     public func reveal(keyId: String, info: BitLockerKeyInfo) async throws -> RevealedRecoveryKey {
@@ -141,6 +152,8 @@ public struct DemoBitLockerService: BitLockerKeyProviding {
         ]
     }
 
+    /// The demo list never needs permission, so there is nothing to ask for.
+    public func requestListPermission() async throws {}
 
     public func reveal(keyId: String, info: BitLockerKeyInfo) async throws -> RevealedRecoveryKey {
         try await Task.sleep(for: latency)

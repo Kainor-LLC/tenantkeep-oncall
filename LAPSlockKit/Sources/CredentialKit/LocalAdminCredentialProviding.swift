@@ -36,7 +36,9 @@ public enum LapsCredentialScopes {
     /// the Settings switch, never at sign-in. DeviceActionsKit writes the same string out
     /// rather than import it, and a test pins the two together.
     public static let macOSReveal = "DeviceManagementManagedDevices.PrivilegedOperations.All"
-    /// BitLocker recovery key metadata (no key values).
+    /// BitLocker recovery key metadata (no key values). Never requested at sign-in: on a
+    /// Windows device's screen, the list asks for it silently, and where the organization
+    /// has not granted it the section offers a button that asks for it alone.
     public static let bitLockerKeysBasic = "BitLockerKey.ReadBasic.All"
     /// Permission to MODIFY devices. Required to rotate a BitLocker recovery key.
     /// Never requested at sign-in and never requested unless the user explicitly enables
@@ -52,7 +54,11 @@ public enum LapsCredentialScopes {
     /// Granted at sign-in. Deliberately EXCLUDES both reveal scopes, a first consent
     /// screen should read "reads device inventory", not "reads every password and disk
     /// encryption key in your tenant".
-    public static let signInBaseline = [intuneDevices, entraDevices, metadataBasic, bitLockerKeysBasic]
+    ///
+    /// AuthKit's `SignInScopes.all`, the list the sign-in itself asks for, so the two
+    /// cannot drift. They did before 1.0: this copy also named `bitLockerKeysBasic`, which
+    /// the sign-in never asked for.
+    public static let signInBaseline = SignInScopes.all
 }
 
 /// What a provider can actually do today. The UI reads this; it never hardcodes per-OS rules.

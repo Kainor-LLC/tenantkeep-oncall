@@ -408,6 +408,16 @@ final class AppRootModel {
         AdminConsentLink.url(registration: registration, tenant: operatingTenantId ?? signedInTenantId)
     }
 
+    /// The link that approves reading BitLocker keys, the two permissions alone, for the
+    /// organization being worked in, through the registration its reads go through now.
+    /// Read from the sign-in manager when the link is shown: a customer can move to the
+    /// read-only app while a device screen is open.
+    func bitLockerApprovalURL() async -> URL? {
+        guard let auth else { return nil }
+        let route = await auth.registrationRoute
+        return DeviceDetailModel.bitLockerApprovalLink(route: route, tenant: operatingTenantId ?? signedInTenantId)
+    }
+
     /// Contract section 7.7: `storeKit || tier != free`. StoreKit is not wired yet, so the
     /// second operand is a literal false. When it lands, it goes here and nowhere else.
     private(set) var isPro = false
@@ -1759,7 +1769,8 @@ struct AppRootView: View {
                                     isDemo: false,
                                     actionsEnabled: AppSettings.shared.deviceActionsEffective,
                                     meter: RevealMeters.live,
-                                    isPro: root.isPro
+                                    isPro: root.isPro,
+                                    bitLockerApprovalLink: { await root.bitLockerApprovalURL() }
                                 ),
                                 // Not offered when the organization turned Privileged Access off,
                                 // which also takes "Activate your role" off the device screen.

@@ -875,17 +875,13 @@ public actor MSALAuthManager: AuthManaging {
     // MARK: - helpers
 
     /// Browse/metadata scopes granted at sign-in (§4).
-    /// The reveal scope (DeviceLocalCredential.Read.All) is requested later, on demand.
+    /// The reveal scopes and `BitLockerKey.ReadBasic.All` are requested later, on demand.
     ///
-    /// NOTE: these mirror CredentialKit's `LapsCredentialScopes.signInBaseline`. They are
-    /// duplicated rather than imported on purpose, AuthKitMSAL must not depend on
-    /// CredentialKit, or the credential module would end up in MSAL's link graph and
-    /// break the §3.1 isolation boundary. If you change one, change both.
-    private static let baseScopes = [
-        "DeviceManagementManagedDevices.Read.All",
-        "Device.Read.All",
-        "DeviceLocalCredential.ReadBasic.All"
-    ]
+    /// AuthKit's `SignInScopes.all`, the one list, which CredentialKit's
+    /// `LapsCredentialScopes.signInBaseline` also reads. Read from AuthKit and never from
+    /// CredentialKit: AuthKitMSAL must not depend on CredentialKit, or the credential
+    /// module would end up in MSAL's link graph and break the §3.1 isolation boundary.
+    private static let baseScopes = SignInScopes.all
 
     private static func account(from result: MSALResult) throws -> AdminAccount {
         let tid = result.tenantProfile.tenantId
