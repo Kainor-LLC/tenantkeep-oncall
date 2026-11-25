@@ -35,6 +35,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         var notSent = new Dictionary<int, int>();
         var outcomes = new Outcomes();
         var whatFailed = new Failed();
+        var whatSkipped = new Skipped();
         var secondTries = new Budget(10);
         foreach (var tenant in await store.TenantsAsync(ct))
         {
@@ -43,7 +44,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             // registered key that cannot be used once stopped everyone later in the list.
             try
             {
-                var (watched, sent, failed) = await WatchOneAsync(tenant, slow, notSent, outcomes, whatFailed, secondTries, ct);
+                var (watched, sent, failed) = await WatchOneAsync(tenant, slow, notSent, outcomes, whatFailed, whatSkipped, secondTries, ct);
                 if (watched) organizations++;
                 alerts += sent;
                 failures += failed;
@@ -60,17 +61,19 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         // that did not go are counted by status, because the relay keeps no request log and
         // nothing else says why a phone was not reached. `outcomes` says the same for every
         // alert, with Apple's word for a refusal and which of Apple's services the address is
-        // for. `failed` says which read or step failed and how, in fixed words.
-        LogRun(log, organizations, alerts, failures, whatFailed, notSent, outcomes);
+        // for. `failed` says which read or step failed and how, in fixed words. `skipped` says
+        // which reads were skipped on purpose, in the same words, and is no failure.
+        LogRun(log, organizations, alerts, failures, whatFailed, whatSkipped, notSent, outcomes);
     }
 
     /// <summary>
     /// The run's one line. Get-WatchRuns.ps1 finds it by its start, "TenantWatch
-    /// organizations", and leaves out a quiet run by "alerts=0 failures=0", so neither may change.
+    /// organizations", leaves out a quiet run by "alerts=0 failures=0", and counts a run that
+    /// skipped a read by " skipped=" without " skipped=none", so none of these may change.
     /// </summary>
-    internal static void LogRun(ILogger log, int organizations, int alerts, int failures, Failed failed, Dictionary<int, int> notSent, Outcomes outcomes) =>
-        log.LogInformation("TenantWatch organizations={Organizations} alerts={Alerts} failures={Failures} failed={Failed} notSent={NotSent} outcomes={Outcomes}",
-            organizations, alerts, failures, failed.ToString(), NotSent(notSent), outcomes.ToString());
+    internal static void LogRun(ILogger log, int organizations, int alerts, int failures, Failed failed, Skipped skipped, Dictionary<int, int> notSent, Outcomes outcomes) =>
+        log.LogInformation("TenantWatch organizations={Organizations} alerts={Alerts} failures={Failures} failed={Failed} skipped={Skipped} notSent={NotSent} outcomes={Outcomes}",
+            organizations, alerts, failures, failed.ToString(), skipped.ToString(), NotSent(notSent), outcomes.ToString());
 
     // The reads and steps, as the run line names them. Fixed words: nothing on the line comes
     // from an organization, an account, a phone or an exception's message.
@@ -94,6 +97,27 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         public void Add(string step, string kind)
         {
             var what = step + " " + kind;
+            counts[what] = counts.GetValueOrDefault(what) + 1;
+        }
+
+        public override string ToString() =>
+            counts.Count == 0 ? "none" : string.Join(", ", counts.Select(c => $"{c.Key} x{c.Value}"));
+    }
+
+    /// <summary>
+    /// The reads a run skipped on purpose, as the read, the answer and how many, in the words
+    /// <see cref="Failed"/> uses: "incidents 403 x2", or "none". A skip is not a failure: it
+    /// is not counted in failures=, not listed under failed=, and does not change an
+    /// organization's state. Today the one skip is the incidents read answered 403, which
+    /// until 2026-11-24 the run line did not mention at all.
+    /// </summary>
+    internal sealed class Skipped
+    {
+        readonly SortedDictionary<string, int> counts = new(StringComparer.Ordinal);
+
+        public void Add(string read, string answer)
+        {
+            var what = read + " " + answer;
             counts[what] = counts.GetValueOrDefault(what) + 1;
         }
 
@@ -209,7 +233,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         }
     }
 
-    async Task<(bool Watched, int Alerts, int Failures)> WatchOneAsync(TenantRecord tenant, bool slow, Dictionary<int, int> notSent, Outcomes outcomes, Failed whatFailed, Budget secondTries, CancellationToken ct)
+    async Task<(bool Watched, int Alerts, int Failures)> WatchOneAsync(TenantRecord tenant, bool slow, Dictionary<int, int> notSent, Outcomes outcomes, Failed whatFailed, Skipped whatSkipped, Budget secondTries, CancellationToken ct)
     {
         // No more phones than an organization may register, so no organization's alerts can
         // hold the run, or the relay's one ceiling, for long (second review, R2-5).
@@ -246,7 +270,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             });
             await Check(Incidents, async () =>
             {
-                if (await NewIncidentsAsync(tenant, ct) is { Count: > 0 } incidents)
+                if (await NewIncidentsAsync(tenant, whatSkipped, ct) is { Count: > 0 } incidents)
                     pending.Add(("securityIncident", "Security incident",
                         IncidentBody(tenant.Label, incidents), "tenantkeep://security", incidents.Contains("high")));
             });
@@ -393,10 +417,12 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
 
     /// <summary>
     /// The severities of incidents that are new, or whose severity rose, and are still open.
-    /// An organization without Microsoft Defender XDR answers 403 here; that is not a missing
-    /// approval, so it is skipped rather than failing the organization.
+    /// An organization without Microsoft Defender XDR answers 403 here, as does one that
+    /// approved less than this read needs. The read is then skipped rather than failing the
+    /// organization: counted in <paramref name="skipped"/>, never as a failure, and the
+    /// incident cursor stays where it was.
     /// </summary>
-    async Task<List<string>> NewIncidentsAsync(TenantRecord tenant, CancellationToken ct)
+    async Task<List<string>> NewIncidentsAsync(TenantRecord tenant, Skipped skipped, CancellationToken ct)
     {
         var (since, baseline) = Since(tenant.IncidentCursor);
         var filter = $"lastUpdateDateTime ge {since.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}";
@@ -408,6 +434,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         }
         catch (GraphException e) when (e.Status == System.Net.HttpStatusCode.Forbidden)
         {
+            skipped.Add(Incidents, Kind(e));
             return [];
         }
         using (page)

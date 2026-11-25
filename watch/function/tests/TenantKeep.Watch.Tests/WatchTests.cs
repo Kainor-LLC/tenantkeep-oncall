@@ -495,16 +495,16 @@ public class WatchTests
             Assert.Equal((false, false), await TenantWatch.ReadAsync(TenantWatch.SignIns, SignInRead(fine, live), failed, live));
 
         var lines = new Lines();
-        TenantWatch.LogRun(lines, organizations: 1, alerts: 0, failures: 1, failed, [], new TenantWatch.Outcomes());
+        TenantWatch.LogRun(lines, organizations: 1, alerts: 0, failures: 1, failed, new TenantWatch.Skipped(), [], new TenantWatch.Outcomes());
         var line = Assert.Single(lines.Written);
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=directoryAudits 429 x1, incidents body x1, signIns timeout x1 notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=directoryAudits 429 x1, incidents body x1, signIns timeout x1 skipped=none notSent=none outcomes=none", line);
 
         // Get-WatchRuns.ps1 finds runs by their start and leaves out quiet ones by "alerts=0 failures=0".
         Assert.StartsWith("TenantWatch organizations", line);
         Assert.DoesNotContain("alerts=0 failures=0", line);
         var quiet = new Lines();
-        TenantWatch.LogRun(quiet, 1, 0, 0, new TenantWatch.Failed(), [], new TenantWatch.Outcomes());
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none notSent=none outcomes=none", Assert.Single(quiet.Written));
+        TenantWatch.LogRun(quiet, 1, 0, 0, new TenantWatch.Failed(), new TenantWatch.Skipped(), [], new TenantWatch.Outcomes());
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none", Assert.Single(quiet.Written));
     }
 
     [Fact]
@@ -670,7 +670,8 @@ public class WatchTests
 
     /// <summary>
     /// One run through <see cref="TenantWatch.RunAsync"/>, over organizations that each have a
-    /// break-glass account, one phone, and cursors from a minute ago, so nothing is a baseline.
+    /// break-glass account, one phone, cursors from a minute ago, so nothing is a baseline,
+    /// and the state "ok" that the run a minute ago left.
     /// </summary>
     static async Task RunAsync(Lines lines, string[] organizations, Func<string, HttpResponseMessage> answer, bool slow = false,
         Table? tenants = null, Table? devices = null, Exception? noRelayToken = null, string? neverAnswers = null,
@@ -685,7 +686,7 @@ public class WatchTests
             tenants.Held.Add(new TenantRecord
             {
                 RowKey = organization, Label = "Organization", BreakGlassIds = "99999999-9999-4999-8999-999999999999", ETag = new Azure.ETag("read"),
-                SignInCursor = minuteAgo, PolicyCursor = minuteAgo, IncidentCursor = minuteAgo,
+                SignInCursor = minuteAgo, PolicyCursor = minuteAgo, IncidentCursor = minuteAgo, State = "ok", LastRun = minuteAgo,
             });
             var address = new string('c', 64);
             devices.Held.Add(new DeviceRecord
@@ -722,7 +723,7 @@ public class WatchTests
     {
         // As on the four runs that took 20 seconds, with the client's limit made short.
         var line = await LineAsync([Org], _ => Reply(200), neverAnswers: "/signIns", clientLimit: TimeSpan.FromMilliseconds(200));
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=signIns timeout x1 notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=signIns timeout x1 skipped=none notSent=none outcomes=none", line);
         // Get-WatchRuns.ps1 keeps it: it starts as a run's line does, and is not a quiet run's.
         Assert.StartsWith("TenantWatch organizations", line);
         Assert.DoesNotContain("alerts=0 failures=0", line);
@@ -736,7 +737,56 @@ public class WatchTests
             : Is(path, "directoryAudits") ? Reply(429)
             : Is(path, "incidents") ? Reply(200, "<html>Bad Gateway</html>")
             : Reply(200), slow: true);
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=directoryAudits 429 x1, incidents body x1, signIns 503 x1 notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=directoryAudits 429 x1, incidents body x1, signIns 503 x1 skipped=none notSent=none outcomes=none", line);
+    }
+
+    // Decided 2026-11-24, after item 8: an incidents read answered 403, by an organization
+    // without Microsoft Defender XDR or one that approved less than that read needs, was
+    // turned into nothing without a word. The line now says so in its own part, and it is
+    // still no failure.
+
+    [Fact]
+    public async Task AnIncidentsReadAnswered403IsASkipNotAFailureAndLeavesTheStateAlone()
+    {
+        var tenants = new Table();
+        var before = DateTimeOffset.UtcNow;
+        var line = await LineAsync([Org], path => Is(path, "incidents") ? Reply(403, "") : Reply(200), slow: true, tenants: tenants);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=incidents 403 x1 notSent=none outcomes=none", line);
+
+        var organization = Assert.Single(tenants.Held.OfType<TenantRecord>());
+        Assert.Equal("ok", organization.State);
+        Assert.Null(organization.NoConsentSince);
+        // This run settled the organization, so "ok" is its answer and not the last run's.
+        Assert.True(organization.LastRun >= before);
+
+        // Get-WatchRuns.ps1 leaves a run whose only news is a skip out of its list, by
+        // "alerts=0 failures=0", and counts it among the runs that skipped a read.
+        Assert.Contains("alerts=0 failures=0", line);
+        Assert.Contains(" skipped=", line);
+        Assert.DoesNotContain(" skipped=none", line);
+
+        // A quiet run, on a fifth minute or not, still says it is one.
+        foreach (var slow in new[] { true, false })
+        {
+            var quiet = await LineAsync([Org], _ => Reply(200), slow: slow);
+            Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none", quiet);
+            Assert.Contains("alerts=0 failures=0", quiet);
+        }
+    }
+
+    [Fact]
+    public async Task ASkipIsCountedApartFromAFailureInTheSameRun()
+    {
+        // Two organizations, each refused the incidents read and each throttled on the
+        // directory audit log: two skips and two failures, each in its own part.
+        var tenants = new Table();
+        var line = await LineAsync([Org, OtherOrg], path =>
+            Is(path, "incidents") ? Reply(403, "")
+            : Is(path, "directoryAudits") ? Reply(429)
+            : Reply(200), slow: true, tenants: tenants);
+        Assert.Equal("TenantWatch organizations=2 alerts=0 failures=2 failed=directoryAudits 429 x2 skipped=incidents 403 x2 notSent=none outcomes=none", line);
+        // The failure sets the state, and the skip beside it neither hides it nor adds to it.
+        Assert.Equal(["error", "error"], tenants.Held.OfType<TenantRecord>().Select(t => t.State));
     }
 
     [Fact]
@@ -749,7 +799,7 @@ public class WatchTests
             WriteFails = row => row == Org ? new Azure.RequestFailedException(503, "busy") : new Azure.RequestFailedException(412, "changed"),
         };
         var line = await LineAsync([Org, OtherOrg], _ => Reply(200), tenants: tenants);
-        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=2 failed=store 412 x1, store 503 x1 notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=2 failed=store 412 x1, store 503 x1 skipped=none notSent=none outcomes=none", line);
     }
 
     [Fact]
@@ -759,7 +809,7 @@ public class WatchTests
         // stops there. The second organization's phones cannot be read.
         var devices = new Table { QueryFails = partition => partition == OtherOrg ? new Azure.RequestFailedException(503, "busy") : null };
         var line = await LineAsync([Org, OtherOrg], path => Is(path, "signIns") ? throw new NotSupportedException("unexpected") : Reply(200), devices: devices);
-        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=2 failed=signIns other x1, store 503 x1 notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=2 failed=signIns other x1, store 503 x1 skipped=none notSent=none outcomes=none", line);
     }
 
     [Fact]
@@ -767,13 +817,13 @@ public class WatchTests
     {
         Func<string, HttpResponseMessage> answer = path => Is(path, "signIns") ? OneSignIn() : path == RelayRoute ? Reply(202, "") : Reply(200);
         // With a token for the relay, the alert goes.
-        Assert.Equal("TenantWatch organizations=1 alerts=1 failures=0 failed=none notSent=none outcomes=202 production x1; newest 202 production",
+        Assert.Equal("TenantWatch organizations=1 alerts=1 failures=0 failed=none skipped=none notSent=none outcomes=202 production x1; newest 202 production",
             await LineAsync([Org], answer));
         // Without one, it is never sent.
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=send token x1 notSent=0x1 outcomes=0 production x1; newest 0 production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=send token x1 skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production",
             await LineAsync([Org], answer, noRelayToken: new Azure.Identity.AuthenticationFailedException("no token")));
         // A relay that does not answer, at the first try or the second, is the relay's 0 and no step's failure.
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none notSent=0x1 outcomes=0 production x1; newest 0 production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production",
             await LineAsync([Org], answer, neverAnswers: "/relay/service", clientLimit: TimeSpan.FromMilliseconds(200)));
     }
 
@@ -786,7 +836,7 @@ public class WatchTests
             : Reply(200), devices: devices);
         // Only failed= is this change's: the rest of the line counts that one alert twice, as it
         // did before.
-        Assert.Contains(" failed=store 500 x1 notSent=", line);
+        Assert.Contains(" failed=store 500 x1 skipped=none notSent=", line);
     }
 
     [Fact]

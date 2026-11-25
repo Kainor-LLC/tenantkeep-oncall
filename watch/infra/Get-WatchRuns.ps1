@@ -1,8 +1,9 @@
 #Requires -Version 7.4
 <#
 .SYNOPSIS
-    Says whether the alert service is running, and lists its runs that sent an alert or had
-    a failure, and the phones it refused to register.
+    Says whether the alert service is running, lists its runs that sent an alert or had a
+    failure, counts its runs that skipped a read on purpose, and lists the phones it refused
+    to register.
 
 .DESCRIPTION
     Run in Kainor's tenant, signed in with the Azure CLI (az login --tenant kainor.com). It
@@ -12,9 +13,12 @@
     The service writes one line a minute, and that line holds counts only: organizations
     watched, alerts the relay accepted, failures, which read or step failed and how
     ("failed=signIns timeout x1" is one read of the sign-in log that got no answer in time),
-    and the relay's answers to the alerts that did not go ("403x1" is one alert answered
-    403; status 0 is no answer at all). It names no organization, account, policy or phone,
-    so neither does this. A run is printed as its whole line, so every part of it shows.
+    which reads it skipped on purpose ("skipped=incidents 403 x1" is one organization whose
+    incidents read was answered 403, as for one without Microsoft Defender XDR, which is not
+    a failure), and the relay's answers to the alerts that did not go ("403x1" is one alert
+    answered 403; status 0 is no answer at all). It names no organization, account, policy
+    or phone, so neither does this. A run is printed as its whole line, so every part of it
+    shows.
 
     A phone whose sign-in the service refuses sees only "401". The service logs the kind of
     refusal (Expired, InvalidAudience, InvalidIssuer, noScope, noToken), and nothing from
@@ -64,13 +68,38 @@ function Format-Time($Value) {
     return "$Value"
 }
 
-$summary = Read-Log "$runs | summarize runs = count(), latest = max(timestamp)"
+# A run that skipped a read says what in " skipped="; one that skipped nothing says
+# " skipped=none". A run from before the service was published with that part has none, so
+# it cannot say either way: `saying` counts the runs that can, and the all-clear is printed
+# only when every run in the window is one of them.
+$summary = Read-Log "$runs | summarize runs = count(), latest = max(timestamp), skipping = countif(message contains ' skipped=' and message !contains ' skipped=none'), saying = countif(message contains ' skipped=')"
 if ($summary.Count -eq 0 -or $summary[0][0] -eq 0) {
     Write-Host "No run in the last $Hours hours. The service runs every minute, so it is stopped or its log is not arriving."
     return
 }
-Write-Host "Runs in the last $Hours hours: $($summary[0][0]). Last run: $(Format-Time $summary[0][1]) UTC."
+$total = $summary[0][0]
+$skipping = $summary[0][2]
+$saying = $summary[0][3]
+$older = $total - $saying
+Write-Host "Runs in the last $Hours hours: $total. Last run: $(Format-Time $summary[0][1]) UTC."
+if ($skipping -gt 0) {
+    Write-Host "Runs that skipped a read on purpose: $skipping. A skip is not a failure, so a run whose only news is a skip is not listed below."
+}
+elseif ($older -eq 0) {
+    Write-Host 'No run skipped a read.'
+}
+elseif ($saying -gt 0) {
+    Write-Host "None of the $saying runs whose line has a skipped= part skipped a read."
+}
+if ($older -eq $total) {
+    Write-Host "No run in the last $Hours hours says whether it skipped a read: all $total are from before the service was published with skipped= on its line."
+}
+elseif ($older -gt 0) {
+    Write-Host "$older of the $total runs are from before the service was published with skipped= on its line, so they cannot say whether they skipped a read."
+}
 
+# A run whose only news is a skip still says "alerts=0 failures=0", so it is left out here:
+# an organization without Microsoft Defender XDR would otherwise add a line every fifth minute.
 $notable = Read-Log "$runs | where message !contains 'alerts=0 failures=0' | project timestamp, message | order by timestamp asc"
 if ($notable.Count -eq 0) {
     Write-Host 'No run sent an alert or had a failure.'

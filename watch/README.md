@@ -102,8 +102,9 @@ func azure functionapp publish kainor-watch-prod-func --dotnet-isolated
 ## Checking It
 
 The service has no endpoint that reports its state. Its log has one line a minute holding
-counts only, and this prints how many runs there were, when the last one was, each run
-that sent an alert or had a failure, and each phone the service refused to register:
+counts only, and this prints how many runs there were, when the last one was, how many
+skipped a read on purpose, each run that sent an alert or had a failure, and each phone
+the service refused to register:
 
 ```
 pwsh ./watch/infra/Get-WatchRuns.ps1
@@ -122,8 +123,22 @@ an organization's row during each of the three tries to save it; `token`, when M
 Entra ID gave no token, so nothing was asked; `notInTenant`, Entra's answer that the
 organization has not approved TenantKeep Watch; `network`, no connection; `body`, an answer
 not in the shape expected; or `other`. `failures=` counts an organization once however many
-of its reads failed, so `failed=` can list more. An incidents read answered 403, as for an
-organization without Microsoft Defender XDR, is skipped, and is neither counted nor listed.
+of its reads failed, so `failed=` can list more.
+
+`skipped=` says which reads the run skipped on purpose, counted the same way, or `none`.
+The one skip today is `incidents 403`: an incidents read answered 403, as for an
+organization without Microsoft Defender XDR, or one that approved less than that read
+needs. `incidents 403 x2` is two organizations so answered in one run. A skip is not a
+failure: it is not counted in `failures=`, is never listed in `failed=`, and leaves the
+organization's state as its other reads leave it. When Entra answers the sign-in read
+`notInTenant`, the run does not go on to that organization's other two reads, and does not
+list them under `skipped=`: `failed=signIns notInTenant` already says why.
+`Get-WatchRuns.ps1` does not list a run whose only news is a skip, because an organization
+without Defender would add one every fifth minute; it prints how many runs in the window
+skipped a read instead. A run from before the service was published with `skipped=` on its
+line cannot say whether it skipped one, so the script counts those runs apart, and says
+that no run skipped a read only when every run in the window can say.
+
 A run ends without writing its line when it cannot read the list of organizations, and its
 exception goes to the host instead, or when the host stops it, at a restart or a publish,
 which is not a failure.
