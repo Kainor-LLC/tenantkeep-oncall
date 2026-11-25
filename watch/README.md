@@ -115,9 +115,13 @@ is one read of the sign-in log that got no answer within the client's 20 seconds
 are `signIns` (the break-glass sign-ins), `directoryAudits` (Conditional Access changes) and
 `incidents`. The steps are `store`, the service's own tables, and `send`, an alert that
 could not be handed to the relay at all, such as when there was no token for the relay. A
-step that fails while an alert is being sent, `send` or the `store` step that drops an
-address Apple refused, counts in `notSent=` as `0` too; a relay that did not answer counts
-in `notSent=` as `0` and is not listed in `failed=`. The kind is `timeout`; an HTTP status
+`send` failure counts in `notSent=` and `outcomes=` as `0` too; a relay that did not answer
+counts there as `0` and is not listed in `failed=`. A `store` failure while dropping an
+address Apple refused is a failure of its own, and the alert is still counted once, with the
+relay's answer and no `0`: a `502 BadDeviceToken` whose address could not be dropped is
+`failures=2`, `failed=store 503 x1` and `notSent=502x1`, and a `410` is `failures=1`,
+`failed=store 503 x1` and `notSent=none`, because a `410` on its own is neither a failure
+nor counted in `notSent=`. The kind is `timeout`; an HTTP status
 such as `429` or `503`, or `412` (`409` for a row added meanwhile) when someone else wrote
 an organization's row during each of the three tries to save it; `token`, when Microsoft
 Entra ID gave no token, so nothing was asked; `notInTenant`, Entra's answer that the

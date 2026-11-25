@@ -675,7 +675,7 @@ public class WatchTests
     /// </summary>
     static async Task RunAsync(Lines lines, string[] organizations, Func<string, HttpResponseMessage> answer, bool slow = false,
         Table? tenants = null, Table? devices = null, Exception? noRelayToken = null, string? neverAnswers = null,
-        TimeSpan? clientLimit = null, CancellationToken host = default)
+        TimeSpan? clientLimit = null, CancellationToken host = default, string? phoneKey = null)
     {
         tenants ??= new Table();
         devices ??= new Table();
@@ -692,7 +692,7 @@ public class WatchTests
             devices.Held.Add(new DeviceRecord
             {
                 PartitionKey = organization, RowKey = DeviceRecord.KeyFor(address), DeviceToken = address, Environment = "production",
-                PublicKey = Base64Url.Encode(Hpke.PublicBytes(phone)), LastSeen = minuteAgo,
+                PublicKey = phoneKey ?? Base64Url.Encode(Hpke.PublicBytes(phone)), LastSeen = minuteAgo,
             });
         }
         var options = new WatchOptions
@@ -711,10 +711,11 @@ public class WatchTests
 
     /// <summary>The one line a run wrote.</summary>
     static async Task<string> LineAsync(string[] organizations, Func<string, HttpResponseMessage> answer, bool slow = false,
-        Table? tenants = null, Table? devices = null, Exception? noRelayToken = null, string? neverAnswers = null, TimeSpan? clientLimit = null)
+        Table? tenants = null, Table? devices = null, Exception? noRelayToken = null, string? neverAnswers = null, TimeSpan? clientLimit = null,
+        string? phoneKey = null)
     {
         var lines = new Lines();
-        await RunAsync(lines, organizations, answer, slow, tenants, devices, noRelayToken, neverAnswers, clientLimit);
+        await RunAsync(lines, organizations, answer, slow, tenants, devices, noRelayToken, neverAnswers, clientLimit, phoneKey: phoneKey);
         return Assert.Single(lines.Written);
     }
 
@@ -825,18 +826,49 @@ public class WatchTests
         // A relay that does not answer, at the first try or the second, is the relay's 0 and no step's failure.
         Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production",
             await LineAsync([Org], answer, neverAnswers: "/relay/service", clientLimit: TimeSpan.FromMilliseconds(200)));
+        // A phone's key that is not a point on the curve: the alert cannot be sealed, so it is never sent.
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=send other x1 skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production",
+            await LineAsync([Org], answer, phoneKey: Base64Url.Encode([4, .. Enumerable.Repeat((byte)1, 64)])));
     }
+
+    // Decided 2026-11-24, after item 8: when dropping an address Apple refused failed, the
+    // send's catch also counted the alert as a 0 in notSent= and outcomes=, and that 0 could
+    // become newest, for an alert the relay did answer. The alert is now counted once, with
+    // the relay's answer, and the failed drop as a failure of its own, the store's.
+
+    /// <summary>A run with one alert to send, which the relay answers with this status and body, in RELAY-API.md section 7.2's words.</summary>
+    static Func<string, HttpResponseMessage> AppleRefuses(int status, string body) =>
+        path => Is(path, "signIns") ? OneSignIn() : path == RelayRoute ? Reply(status, body) : Reply(200);
+
+    const string BadDeviceToken = """{"error":"apns_rejected","message":"Apple refused the notification: BadDeviceToken."}""";
+    const string Unregistered = """{"error":"device_unregistered","message":"Apple no longer recognizes this device token. Pair the phone again."}""";
 
     [Fact]
     public async Task AFailedDropOfAnAddressAppleRefusedIsTheStoresNotTheSends()
     {
+        // The drop works: the alert Apple refused is one failure, one 502 and one outcome.
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=502x1 outcomes=502 BadDeviceToken production x1; newest 502 BadDeviceToken production",
+            await LineAsync([Org], AppleRefuses(502, BadDeviceToken)));
+
+        // The drop fails: the alert is counted as before, with the relay's answer and no 0,
+        // and the drop is a second failure, the store's.
         var devices = new Table { DeleteFails = _ => new Azure.RequestFailedException(500, "busy") };
-        var line = await LineAsync([Org], path => Is(path, "signIns") ? OneSignIn()
-            : path == RelayRoute ? Reply(502, """{"error":"apns_rejected","message":"Apple refused the notification: BadDeviceToken."}""")
-            : Reply(200), devices: devices);
-        // Only failed= is this change's: the rest of the line counts that one alert twice, as it
-        // did before.
-        Assert.Contains(" failed=store 500 x1 skipped=none notSent=", line);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=2 failed=store 500 x1 skipped=none notSent=502x1 outcomes=502 BadDeviceToken production x1; newest 502 BadDeviceToken production",
+            await LineAsync([Org], AppleRefuses(502, BadDeviceToken), devices: devices));
+    }
+
+    [Fact]
+    public async Task AFailedDropOfAnAddressForAnAppThatIsGoneIsTheStoresAndTheAlertIsCountedOnce()
+    {
+        // The drop works: Apple's own 410 is no failure and no alert that did not go.
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=410 device_unregistered production x1; newest 410 device_unregistered production",
+            await LineAsync([Org], AppleRefuses(410, Unregistered)));
+
+        // The drop fails: that is the run's one failure, so failed= never stands beside
+        // failures=0, and the alert is still counted once, as the relay answered it.
+        var devices = new Table { DeleteFails = _ => new Azure.RequestFailedException(500, "busy") };
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=store 500 x1 skipped=none notSent=none outcomes=410 device_unregistered production x1; newest 410 device_unregistered production",
+            await LineAsync([Org], AppleRefuses(410, Unregistered), devices: devices));
     }
 
     [Fact]

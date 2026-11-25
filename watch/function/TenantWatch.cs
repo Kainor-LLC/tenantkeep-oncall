@@ -286,7 +286,6 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             foreach (var device in devices)
             {
                 // Each phone on its own too: one that cannot be sent to does not cost the others their alert.
-                var step = Send;
                 try
                 {
                     var (status, reason) = await sender.SendAsync(tenant.TenantId, device, alert.Kind, alert.Title, alert.Body, alert.Link, alert.Urgent, ct, secondTries.Take);
@@ -302,16 +301,29 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                     }
                     if (DeadAddress(status, reason))
                     {
-                        step = Store;
-                        await store.DeleteDeviceAsync(tenant.TenantId, device.RowKey, ct);
+                        // The relay answered, and the alert is counted above with its answer. A
+                        // drop that fails is a second thing gone wrong, the store's, and is not
+                        // the alert's: until 2026-11-24 the catch below counted it again as a 0.
+                        try
+                        {
+                            await store.DeleteDeviceAsync(tenant.TenantId, device.RowKey, ct);
+                        }
+                        catch (Exception e) when (!ct.IsCancellationRequested)
+                        {
+                            failures++;
+                            whatFailed.Add(Store, Kind(e));
+                        }
                     }
                 }
                 catch (Exception e) when (!ct.IsCancellationRequested)
                 {
+                    // The alert was never handed to the relay: no token or entitlement for it,
+                    // no sender key, or no sealing. A relay that does not answer is the 0
+                    // SendAsync returns, and does not come here.
                     failures++;
                     notSent[0] = notSent.GetValueOrDefault(0) + 1;
                     outcomes.Add(0, null, device.Environment, device.LastSeen);
-                    whatFailed.Add(step, Kind(e));
+                    whatFailed.Add(Send, Kind(e));
                 }
             }
         return (true, alerts, failures);
