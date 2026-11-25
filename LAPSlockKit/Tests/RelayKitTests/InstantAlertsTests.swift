@@ -19,6 +19,18 @@ final class InstantAlertsTests: XCTestCase {
         XCTAssertEqual(json?["breakGlass"] as? [String], ["bg@contoso.com"])
     }
 
+    /// The service tells the two apart (V2.1-PLAN.md, item 6): an empty list clears the
+    /// organization's list, and no list keeps it. So an empty one must reach it as an empty
+    /// array, and none must not reach it at all.
+    func test_anEmptyListIsSentAsAnEmptyArrayAndNoneIsLeftOut() throws {
+        let code = PairingCode(deviceToken: String(repeating: "a", count: 64), environment: "production", publicKey: key)
+        let clearing = try JSONSerialization.jsonObject(with: JSONEncoder().encode(InstantAlertsRegistration(code: code, breakGlass: []))) as? [String: Any]
+        XCTAssertEqual(clearing?["breakGlass"] as? [String], [])
+        let keeping = try JSONSerialization.jsonObject(with: JSONEncoder().encode(InstantAlertsRegistration(code: code, breakGlass: nil))) as? [String: Any]
+        XCTAssertNotNil(keeping?["deviceToken"])
+        XCTAssertFalse(keeping?.keys.contains("breakGlass") ?? true)
+    }
+
     func test_registeredGivesTheSenderKeyToPin() {
         let answer = InstantAlertsAnswer.parse(status: 200, body: body([
             "tenantId": "AAAA-1", "label": "Contoso", "senderKey": Base64URL.encode(key),

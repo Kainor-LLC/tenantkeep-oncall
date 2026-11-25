@@ -156,10 +156,13 @@ final class AppWiringTests: XCTestCase {
         let turnOn = body(of: "func turnOn() async {", in: relay)
         let asked = try XCTUnwrap(turnOn.range(of: "guard await AlertsRunner.requestAuthorization() else {"))
         let key = try XCTUnwrap(turnOn.range(of: "try phone.turnOn(environment: Self.environment)"))
-        let push = try XCTUnwrap(turnOn.range(of: "UIApplication.shared.registerForRemoteNotifications()"))
+        let push = try XCTUnwrap(turnOn.range(of: "dependencies.push(true)"))
         XCTAssertLessThan(asked.lowerBound, key.lowerBound, "no key is made for a phone that cannot be alerted")
         XCTAssertLessThan(asked.lowerBound, push.lowerBound)
         XCTAssertTrue(turnOn.contains("status = .problem(Self.notificationsOffMessage)"))
+        // The app's own `push` is Apple's registration (item 6 put it behind a seam for tests).
+        XCTAssertTrue(body(of: "static func live() -> RelayDependencies {", in: relay)
+            .contains("if on { UIApplication.shared.registerForRemoteNotifications() } else { UIApplication.shared.unregisterForRemoteNotifications() }"))
 
         // A phone that is registered and silent says so, with the way to fix it.
         XCTAssertTrue(relay.contains("if !relay.notificationsAllowed {"))
@@ -190,8 +193,10 @@ final class AppWiringTests: XCTestCase {
         let relay = try appSource("RelaySettingsView.swift")
         let registered = body(of: "func registered(token: Data) {", in: relay)
         XCTAssertTrue(registered.contains("phone.setDeviceToken(token, environment: Self.environment)"), registered)
-        XCTAssertTrue(registered.contains("if changed { UserDefaults.standard.removeObject(forKey: Self.checkInKey) }"),
+        XCTAssertTrue(registered.contains("if changed { defaults.removeObject(forKey: Self.checkInKey) }"),
                       "a changed address or service is registered again at once")
+        XCTAssertTrue(body(of: "static func live() -> RelayDependencies {", in: relay).contains("defaults: .standard,"),
+                      "the app's own settings, behind the seam item 6 added for tests")
     }
 
     /// The Mac menu bar app activates a role through the app the organization approved for
@@ -446,7 +451,7 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(started.contains("if began != who { await turnOff() }"))
         let turnOff = body(of: "func turnOff() async {", in: relay)
         XCTAssertTrue(turnOff.contains("await Self.within(seconds: 8,"), "the token wait has a limit of its own (R2-18)")
-        XCTAssertTrue(turnOff.contains("UserDefaults.standard.removeObject(forKey: Self.personKey)"))
+        XCTAssertTrue(turnOff.contains("defaults.removeObject(forKey: Self.personKey)"))
     }
 
     /// Second review, R2-22: a pass lost on the network may exist, and the log says so.
@@ -501,9 +506,17 @@ final class AppWiringTests: XCTestCase {
     func testEveryCheckInMovesTheReminderOn() throws {
         let relay = try appSource("RelaySettingsView.swift")
         XCTAssertTrue(relay.contains("static let reminderAfter: TimeInterval = 25 * 86_400"))
-        XCTAssertTrue(body(of: "func turnOff() async {", in: relay).contains("removePendingNotificationRequests(withIdentifiers: [Self.reminderId])"))
-        let registered = try XCTUnwrap(relay.range(of: "UserDefaults.standard.set(Date(), forKey: Self.checkInKey)"))
-        let reminded = try XCTUnwrap(relay.range(of: "remindBeforeTheServiceForgets()", range: registered.upperBound..<relay.endIndex))
+        // Since item 6 the reminder is reached through a seam a test can stand in for: the
+        // app's own sets it at a check-in and only removes it when Instant alerts go off.
+        XCTAssertTrue(body(of: "func turnOff() async {", in: relay).contains("dependencies.reminder(false)"))
+        XCTAssertTrue(body(of: "static func live() -> RelayDependencies {", in: relay)
+            .contains("reminder: { set in RelayCoordinator.remindBeforeTheServiceForgets(set) })"))
+        let remind = body(of: "static func remindBeforeTheServiceForgets(_ set: Bool) {", in: relay)
+        let removed = try XCTUnwrap(remind.range(of: "center.removePendingNotificationRequests(withIdentifiers: [Self.reminderId])"))
+        let onlyRemoved = try XCTUnwrap(remind.range(of: "guard set, NotificationDetail.current() != .none else { return }"))
+        XCTAssertLessThan(removed.lowerBound, onlyRemoved.lowerBound, "turning off removes it and sets none")
+        let registered = try XCTUnwrap(relay.range(of: "defaults.set(Date(), forKey: Self.checkInKey)"))
+        let reminded = try XCTUnwrap(relay.range(of: "dependencies.reminder(true)", range: registered.upperBound..<relay.endIndex))
         XCTAssertLessThan(registered.lowerBound, reminded.lowerBound)
     }
 

@@ -1,8 +1,11 @@
 import XCTest
+import CryptoKit
 import ActionGateKit
 import ApprovalsKit
 import CredentialKit
 import ManagedConfigKit
+import NotificationsKit
+import RelayKit
 import WatchBridgeKit
 @testable import lapslock
 
@@ -92,5 +95,675 @@ final class TemporaryAccessPassLogTests: XCTestCase {
             XCTAssertFalse(failure.mayHaveHappened)
         } else { XCTFail("expected a failure") }
         XCTAssertEqual(UserActionsModel.passOutcome(for: .notAuthorized), .notAuthorized(eligible: []))
+    }
+}
+
+/// Kainor's alert service, stood in for: it answers each request as told and keeps what it
+/// was sent. Nothing in these tests reaches the real service.
+private final class StandInAlertService: @unchecked Sendable {
+    private let lock = NSLock()
+    private var received: [URLRequest] = []
+    private var status = 200
+    private var answersFor = "t-home"
+    /// Run while a registration is on its way, as something else on the phone could be.
+    private var meanwhile: (@Sendable () -> Void)?
+    private let senderKey = P256.KeyAgreement.PrivateKey().publicKey.x963Representation.base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+
+    /// How the next requests are answered: `status`, and on 200 a registration for `tenant`.
+    func answer(status: Int = 200, for tenant: String = "t-home", meanwhile: (@Sendable () -> Void)? = nil) {
+        lock.withLock {
+            self.status = status
+            answersFor = tenant
+            self.meanwhile = meanwhile
+        }
+    }
+
+    func send(_ request: URLRequest) -> (Data, URLResponse) {
+        let (status, tenant, meanwhile) = lock.withLock { () -> (Int, String, (@Sendable () -> Void)?) in
+            received.append(request)
+            return (self.status, answersFor, self.meanwhile)
+        }
+        meanwhile?()
+        let body: [String: Any] = status == 200
+            ? ["tenantId": tenant, "label": "Contoso", "senderKey": senderKey, "breakGlassAccounts": 0, "canConfigure": true]
+            : [:]
+        let data = (try? JSONSerialization.data(withJSONObject: body)) ?? Data()
+        return (data, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+
+    /// The break-glass list each registration carried, in order: nil where it sent none.
+    var lists: [[String]?] {
+        lock.withLock { received }.filter { $0.httpMethod == "POST" }.map { request in
+            let json = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
+            return json["breakGlass"] as? [String]
+        }
+    }
+
+    /// How many times the phone asked to be removed.
+    var removals: Int { lock.withLock { received }.filter { $0.httpMethod == "DELETE" }.count }
+}
+
+/// Holds the first caller of `first()` until `release()`, and lets every later one pass. Put
+/// where turning Instant alerts off waits on Microsoft for its token, it lets a test act while
+/// turning off waits.
+@MainActor
+private final class Hold {
+    private var held: CheckedContinuation<Void, Never>?
+    private var watcher: CheckedContinuation<Void, Never>?
+    private var used = false
+
+    func first() async {
+        guard !used else { return }
+        used = true
+        await withCheckedContinuation { continuation in
+            held = continuation
+            watcher?.resume()
+            watcher = nil
+        }
+    }
+
+    /// Returns once the first caller is held.
+    func untilHeld() async {
+        guard !used else { return }
+        await withCheckedContinuation { watcher = $0 }
+    }
+
+    func release() {
+        held?.resume()
+        held = nil
+    }
+}
+
+/// V2.1-PLAN.md, item 6, decided by Connor on 2026-11-24: removing the organization's last
+/// break-glass account, on a phone whose administrator may change its list, asks first, then
+/// sends Kainor's alert service an empty list once. A list never filled sends nothing. A clear
+/// goes only with the registration it was confirmed under, by the person who confirmed it.
+/// Each test runs Instant alerts' own code, over stand-ins for the alert key, the service and
+/// the app's settings, so none touches this simulator's alert key or calls the real service.
+@MainActor
+final class BreakGlassListClearingTests: XCTestCase {
+    private let contoso = NotificationTenant(id: "t-home", label: "contoso.com")
+
+    /// The preferences on this phone: `t-home` with `accounts`, and a confirmed clear waiting
+    /// to be sent there when `pending`; `t-other`, with none, and a clear waiting when
+    /// `otherPending`.
+    private func store(_ accounts: [String], pending: Bool = false, otherPending: Bool = false) -> InMemoryNotificationPreferencesStore {
+        InMemoryNotificationPreferencesStore(NotificationPreferences(tenants: [
+            TenantAlertPreferences(tenantId: "t-home", label: "contoso.com", enabled: true, kinds: [.breakGlassSignIn],
+                                   breakGlassUPNs: accounts, breakGlassClearPending: pending),
+            TenantAlertPreferences(tenantId: "t-other", label: "fabrikam.com", enabled: true, kinds: [.breakGlassSignIn],
+                                   breakGlassClearPending: otherPending),
+        ]))
+    }
+
+    private func kept(_ store: InMemoryNotificationPreferencesStore, _ tenant: String = "t-home") -> TenantAlertPreferences? {
+        (try? store.load())?.tenant(tenant)
+    }
+
+    /// Instant alerts over stand-ins: an alert key in memory, settings of their own, `store`
+    /// for the preferences and `service` for Kainor's alert service. When `registered`, they
+    /// were turned on as `registeredAs` and the service answered for `t-home`, saying whether
+    /// this administrator may change the list; otherwise no answer is kept, as after a turn-off,
+    /// or a reinstall, which keeps the Keychain and loses the app's other settings. The session
+    /// is `signedIn`'s, in `t-home`, with `managed` as the organization's accounts from Intune.
+    /// Its tokens are issued in `tokenIssuedIn`, as during a switch of organization they can
+    /// be in another one than the session's; nil gives a token whose organization cannot be read.
+    private func relay(_ store: InMemoryNotificationPreferencesStore, _ service: StandInAlertService,
+                       registered: Bool = true, registeredAs: String? = "person-1", signedIn: String? = "person-1",
+                       canConfigure: Bool = true, managed: [String] = [], tokenIssuedIn: String? = "t-home") -> RelayCoordinator {
+        let suite = "lapslockTests.instantAlerts." + UUID().uuidString
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let defaults = UserDefaults(suiteName: suite)!
+        let state = RelayState(keyReference: P256.KeyAgreement.PrivateKey().rawRepresentation, enclave: false,
+                               deviceToken: String(repeating: "ab", count: 32), environment: "sandbox",
+                               pins: registered ? ["t-home": "pinned"] : [:])
+        if registered {
+            let answer = RelayCoordinator.Saved(label: "Contoso", accounts: 1, canConfigure: canConfigure, tenantId: "t-home")
+            defaults.set(try? JSONEncoder().encode(answer), forKey: RelayCoordinator.stateKey)
+            if let registeredAs { defaults.set(RelayCoordinator.digest(registeredAs), forKey: RelayCoordinator.personKey) }
+        }
+        let coordinator = RelayCoordinator(RelayDependencies(
+            phone: RelayPhone(store: MemoryRelayStateStore(state)), defaults: defaults, preferences: store,
+            send: { service.send($0) }, push: { _ in }, reminder: { _ in }))
+        coordinator.setup = InstantAlertsSetup(
+            token: { _ in tokenIssuedIn.map { Self.token(["tid": $0]) } ?? "stand-in" }, tenantId: "t-home",
+            watching: { _, own in TenantAlertPreferences.cleanUPNs(own + managed) },
+            person: { signedIn })
+        return coordinator
+    }
+
+    /// A stand-in for a Microsoft token carrying `claims`: a header, the claims and a
+    /// signature, each base64url, as Entra's are. Nothing here checks its signature, and the
+    /// stand-in service does not read it.
+    private static func token(_ claims: [String: Any]) -> String {
+        func part(_ object: [String: Any]) -> String {
+            ((try? JSONSerialization.data(withJSONObject: object)) ?? Data()).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        }
+        return part(["alg": "RS256", "typ": "JWT"]) + "." + part(claims) + "." + part(["stand-in": true])
+    }
+
+    /// One registration, as the daily check-in or Update makes it.
+    private func register(_ alerts: RelayCoordinator) async throws {
+        let setup = try XCTUnwrap(alerts.setup)
+        await alerts.register(try alerts.phone.pairingCode(), setup: setup, interactive: false, quiet: true)
+    }
+
+    /// A clear waiting for `t-home` with no accounts left, written into what is stored as
+    /// confirming one writes it.
+    private func waitingClear(in store: InMemoryNotificationPreferencesStore) {
+        var all = (try? store.load()) ?? NotificationPreferences()
+        var home = all.tenant("t-home") ?? TenantAlertPreferences(tenantId: "t-home", label: "contoso.com")
+        home.breakGlassUPNs = []
+        home.breakGlassClearPending = true
+        all.upsert(home)
+        try? store.save(all)
+    }
+
+    /// Turns `alerts` off, and runs `meanwhile` while turning off waits on Microsoft for its
+    /// token, before the service is told. The switch still reads On then, and the service's
+    /// answer and the person are still kept.
+    private func whileTurningOff(_ alerts: RelayCoordinator, _ meanwhile: () async throws -> Void) async throws {
+        let setup = try XCTUnwrap(alerts.setup)
+        let hold = Hold()
+        alerts.setup = InstantAlertsSetup(token: { interactive in
+            await hold.first()
+            return try await setup.token(interactive)
+        }, tenantId: setup.tenantId, watching: setup.watching, person: setup.person)
+        let off = Task { await alerts.turnOff() }
+        await hold.untilHeld()
+        do {
+            try await meanwhile()
+        } catch {
+            hold.release()
+            await off.value
+            throw error
+        }
+        hold.release()
+        await off.value
+    }
+
+    // MARK: - the question, on the Notifications screen
+
+    func testRemovingTheLastAccountAsksFirstAndCancellingKeepsIt() async throws {
+        let store = store(["bg@contoso.com"])
+        var asked: [(String, [String])] = []
+        let model = NotificationsSettingsModel(tenants: [contoso], store: store, clearsOrganizationList: { tenant, own in
+            asked.append((tenant, own))
+            return true
+        })
+        model.removeUPN("bg@contoso.com", for: contoso)
+        XCTAssertEqual(model.confirmingClear, NotificationsSettingsModel.ListClearing(upn: "bg@contoso.com", tenant: contoso))
+        XCTAssertEqual(asked.map(\.0), ["t-home"])
+        XCTAssertEqual(asked.first?.1, [], "asked about what would be left")
+        XCTAssertEqual(kept(store)?.breakGlassUPNs, ["bg@contoso.com"], "nothing changes before the answer")
+
+        model.cancelClear()
+        XCTAssertNil(model.confirmingClear)
+        XCTAssertEqual(kept(store)?.breakGlassUPNs, ["bg@contoso.com"])
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+        let service = StandInAlertService()
+        try await register(relay(store, service))
+        XCTAssertEqual(service.lists, [["bg@contoso.com"]], "the next registration sends the account as before")
+    }
+
+    func testConfirmingRemovesTheAccountAndTheNextRegistrationSendsAnEmptyList() async throws {
+        let store = store(["bg@contoso.com"])
+        let model = NotificationsSettingsModel(tenants: [contoso], store: store, clearsOrganizationList: { _, _ in true })
+        model.removeUPN("bg@contoso.com", for: contoso)
+        let clearing = try XCTUnwrap(model.confirmingClear)
+        // SwiftUI can reset the question's binding as it closes, before its button runs.
+        model.cancelClear()
+        model.confirmClear(clearing)
+        XCTAssertNil(model.confirmingClear)
+        XCTAssertEqual(kept(store)?.breakGlassUPNs, [])
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, true)
+        let service = StandInAlertService()
+        try await register(relay(store, service))
+        XCTAssertEqual(service.lists, [[]], "an empty list, sent as one")
+    }
+
+    /// Asked again at the answer: Instant alerts turned off while the question was up leave no
+    /// registration for a clear to go with, so the account goes and nothing waits.
+    func testAConfirmationAfterInstantAlertsWentOffKeepsNoClear() throws {
+        let store = store(["bg@contoso.com"])
+        var on = true
+        let model = NotificationsSettingsModel(tenants: [contoso], store: store, clearsOrganizationList: { _, _ in on })
+        model.removeUPN("bg@contoso.com", for: contoso)
+        let clearing = try XCTUnwrap(model.confirmingClear)
+        on = false
+        model.confirmClear(clearing)
+        XCTAssertEqual(kept(store)?.breakGlassUPNs, [])
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+    }
+
+    func testOnlyTheLastAccountWhereTheListCanBeChangedIsAsked() async throws {
+        // One of two: removed at once, nothing asked, nothing waiting.
+        let two = store(["bg1@contoso.com", "bg2@contoso.com"])
+        var asked = 0
+        let model = NotificationsSettingsModel(tenants: [contoso], store: two, clearsOrganizationList: { _, _ in asked += 1; return true })
+        model.removeUPN("bg1@contoso.com", for: contoso)
+        XCTAssertNil(model.confirmingClear)
+        XCTAssertEqual(asked, 0)
+        XCTAssertEqual(kept(two)?.breakGlassUPNs, ["bg2@contoso.com"])
+
+        // The last one where this phone cannot change the list: removed at once, and nothing is
+        // sent for it. In demo there is no answer at all, and the same holds.
+        for answer in [false, nil] as [Bool?] {
+            let one = store(["bg@contoso.com"])
+            let decide: (@MainActor (String, [String]) -> Bool)?
+            if let answer { decide = { _, _ in answer } } else { decide = nil }
+            let quiet = NotificationsSettingsModel(tenants: [contoso], store: one, clearsOrganizationList: decide)
+            quiet.removeUPN("bg@contoso.com", for: contoso)
+            XCTAssertNil(quiet.confirmingClear)
+            XCTAssertEqual(kept(one)?.breakGlassUPNs, [])
+            XCTAssertEqual(kept(one)?.breakGlassClearPending, false)
+            let service = StandInAlertService()
+            try await register(relay(one, service))
+            XCTAssertEqual(service.lists, [nil], "no list, so the service keeps the organization's")
+        }
+    }
+
+    func testAddingAnAccountEndsAWaitingClear() async throws {
+        let store = store([], pending: true)
+        let model = NotificationsSettingsModel(tenants: [contoso], store: store, clearsOrganizationList: { _, _ in true })
+        model.newUPN["t-home"] = "bg2@contoso.com"
+        model.addUPN(for: contoso)
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+        let service = StandInAlertService()
+        try await register(relay(store, service))
+        XCTAssertEqual(service.lists, [["bg2@contoso.com"]])
+    }
+
+    /// The screen reads the item again before each change: once the service has taken the
+    /// empty list, a change made on a screen opened before that does not bring the clear back.
+    func testAChangeOnTheScreenDoesNotBringBackAClearAlreadySent() async throws {
+        let store = store(["bg@contoso.com"])
+        let model = NotificationsSettingsModel(tenants: [contoso], store: store, clearsOrganizationList: { _, _ in true })
+        model.removeUPN("bg@contoso.com", for: contoso)
+        model.confirmClear(try XCTUnwrap(model.confirmingClear))
+        let service = StandInAlertService()
+        let alerts = relay(store, service)
+        try await register(alerts)
+        model.setKind(.serviceIncident, on: true, for: contoso)
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+        XCTAssertEqual(kept(store)?.kinds, [.breakGlassSignIn, .serviceIncident])
+        try await register(alerts)
+        XCTAssertEqual(service.lists, [[], nil])
+    }
+
+    /// R1-2: the question does not promise the list stays empty, since another administrator's
+    /// phone that still lists accounts sends them again at its next check-in.
+    func testTheQuestionSaysItIsTheWholeOrganizationAndPromisesNoMore() {
+        let text = NotificationsSettingsSection.clearMessage(.init(upn: "bg@contoso.com", tenant: contoso))
+        XCTAssertTrue(text.contains("bg@contoso.com is the last break-glass account for contoso.com"), text)
+        XCTAssertTrue(text.contains("for the whole organization, not only on this phone"), text)
+        XCTAssertTrue(text.contains("another such phone that still lists accounts does at its next daily check-in"), text)
+        XCTAssertTrue(text.contains("If Instant alerts are turned off before then, signing out included, nothing is cleared."), text)
+        XCTAssertFalse(text.contains("until an administrator adds accounts again"), text)
+        // R4-3: asked for an organization other than the one being worked in, the clear goes
+        // with a registration made in its own, not with this phone's next check-in.
+        XCTAssertTrue(text.contains("This phone clears the list the next time it checks in while you are working in contoso.com: at its daily check-in, or when you tap Update under Instant Alerts."), text)
+        XCTAssertFalse(text.contains("clears the list at its next check-in, or when you tap Update"), text)
+        XCTAssertFalse(text.contains("\u{2014}"), "no em dashes")
+        XCTAssertFalse(text.contains("!"))
+    }
+
+    // MARK: - what a registration sends, and what the answer does (R1-3)
+
+    /// The empty list reaches the service as one, waits through a registration that was not
+    /// taken, and once taken is not sent again.
+    func testTheEmptyListIsSentUntilTheServiceTakesItAndThenNoList() async throws {
+        let store = store([], pending: true)
+        let service = StandInAlertService()
+        let alerts = relay(store, service)
+        service.answer(status: 503)
+        try await register(alerts)
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, true, "not taken: it waits")
+        service.answer()
+        try await register(alerts)
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+        try await register(alerts)
+        XCTAssertEqual(service.lists, [[], [], nil], "check-ins go back to sending no list")
+    }
+
+    func testAListNeverFilledSendsNothingAndClearsNothing() async throws {
+        let store = store([])
+        let service = StandInAlertService()
+        let alerts = relay(store, service)
+        try await register(alerts)
+        try await register(alerts)
+        XCTAssertEqual(service.lists, [nil, nil])
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+        let fresh = StandInAlertService()
+        try await register(relay(InMemoryNotificationPreferencesStore(), fresh))
+        XCTAssertEqual(fresh.lists, [nil], "nor a phone with no preferences at all")
+    }
+
+    /// The organization's accounts from Intune go in the clear's place, and once the service
+    /// takes them the clear ends: removing them from Intune later clears nothing.
+    func testTheOrganizationsAccountsFromIntuneAreSentAndTheirRegistrationEndsTheClear() async throws {
+        let store = store([], pending: true)
+        let service = StandInAlertService()
+        try await register(relay(store, service, managed: ["bg-intune@contoso.com"]))
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+        try await register(relay(store, service))
+        XCTAssertEqual(service.lists, [["bg-intune@contoso.com"], nil])
+    }
+
+    /// R1-5, the half this change holds: an answer for another organization than the
+    /// session's is not that organization's clear sent.
+    func testAnAnswerForAnotherOrganizationEndsNothing() async throws {
+        let store = store([], pending: true)
+        let service = StandInAlertService()
+        service.answer(for: "t-customer")
+        try await register(relay(store, service))
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, true)
+    }
+
+    /// R4-1: the service clears the list of the organization the token names. While the app
+    /// switches organization, or as a tapped alert about another one switches it at launch, a
+    /// registration made with the session's setup can carry a token for another organization.
+    /// Then no request carries the empty list, and the clear waits for a token from its own.
+    func testAWaitingClearGoesOnlyWithATokenIssuedInItsOrganization() async throws {
+        let store = store([], pending: true)
+        let service = StandInAlertService()
+        // The service answers for the organization the token names, as the real one does.
+        service.answer(for: "t-customer")
+        try await register(relay(store, service, tokenIssuedIn: "t-customer"))
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, true)
+        // Nor with a token whose organization cannot be read.
+        service.answer()
+        try await register(relay(store, service, tokenIssuedIn: nil))
+        XCTAssertEqual(service.lists, [nil, nil], "no request carried the empty list")
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, true, "the clear still waits")
+
+        try await register(relay(store, service, tokenIssuedIn: "T-HOME"))
+        XCTAssertEqual(service.lists, [nil, nil, []], "sent with a token from its own organization")
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+    }
+
+    /// The organization is the token's `tid` claim, and nothing else stands in for it.
+    func testTheTokensOrganizationIsItsTidClaim() {
+        XCTAssertEqual(RelayCoordinator.organization(ofToken: Self.token(["tid": "T-Home", "oid": "o-1"])), "t-home")
+        XCTAssertNil(RelayCoordinator.organization(ofToken: Self.token(["oid": "o-1"])), "no tid")
+        XCTAssertNil(RelayCoordinator.organization(ofToken: Self.token(["tid": ""])))
+        XCTAssertNil(RelayCoordinator.organization(ofToken: Self.token(["tid": 7])))
+        XCTAssertNil(RelayCoordinator.organization(ofToken: "stand-in"))
+        XCTAssertNil(RelayCoordinator.organization(ofToken: "a.b"))
+        XCTAssertNil(RelayCoordinator.organization(ofToken: "a.!!!.c"))
+        XCTAssertNil(RelayCoordinator.organization(ofToken: ""))
+    }
+
+    /// A registration on its way when the clear is confirmed did not carry it: its answer
+    /// leaves the clear waiting for the next one.
+    func testAClearConfirmedWhileARegistrationIsOnItsWayWaitsForTheNext() async throws {
+        let store = store(["bg@contoso.com"])
+        let service = StandInAlertService()
+        let alerts = relay(store, service)
+        service.answer(meanwhile: {
+            var all = (try? store.load()) ?? NotificationPreferences()
+            all.upsert(TenantAlertPreferences(tenantId: "t-home", label: "contoso.com", enabled: true, kinds: [.breakGlassSignIn],
+                                              breakGlassUPNs: [], breakGlassClearPending: true))
+            try? store.save(all)
+        })
+        try await register(alerts)
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, true)
+        service.answer()
+        try await register(alerts)
+        XCTAssertEqual(service.lists, [["bg@contoso.com"], []])
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+    }
+
+    // MARK: - only with the registration it was confirmed under (R1-1)
+
+    /// Every route to Off goes through `turnOff`: the switch, the organization's settings and
+    /// an Intune wipe call it, and sign-out and another person's session are below.
+    func testTurningInstantAlertsOffEndsEveryWaitingClear() async {
+        let store = store([], pending: true, otherPending: true)
+        let service = StandInAlertService()
+        let alerts = relay(store, service)
+        await alerts.turnOff()
+        XCTAssertEqual(service.removals, 1, "the stand-in was told")
+        XCTAssertFalse(alerts.phone.isOn)
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+        XCTAssertEqual(kept(store, "t-other")?.breakGlassClearPending, false)
+        XCTAssertEqual(service.lists, [], "nothing was registered on the way out")
+    }
+
+    /// R4-6: turning off waits on Microsoft and the service, and Instant alerts still read as
+    /// on meanwhile. A clear that reaches what is stored then, after the first end, ends too.
+    /// Since R5-4 confirming a removal then sets none (the test below), so this one is
+    /// written straight into what is stored.
+    func testAClearConfirmedWhileInstantAlertsAreTurningOffEndsWithThem() async {
+        let store = store(["bg@contoso.com"])
+        let service = StandInAlertService()
+        let alerts = relay(store, service)
+        service.answer(meanwhile: {
+            // What confirming the removal writes, while the service is told.
+            var all = (try? store.load()) ?? NotificationPreferences()
+            all.upsert(TenantAlertPreferences(tenantId: "t-home", label: "contoso.com", enabled: true, kinds: [.breakGlassSignIn],
+                                              breakGlassUPNs: [], breakGlassClearPending: true))
+            try? store.save(all)
+        })
+        await alerts.turnOff()
+        XCTAssertEqual(service.removals, 1)
+        XCTAssertEqual(kept(store)?.breakGlassUPNs, [])
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+    }
+
+    /// R5-1: a clear waiting when turning off begins is ended in what is stored before
+    /// anything is waited on, so a check-in made while the service is told carries none, and
+    /// an app closed then keeps none.
+    func testAWaitingClearEndsBeforeTurningOffWaitsOnAnything() async throws {
+        let store = store([], pending: true, otherPending: true)
+        let service = StandInAlertService()
+        let alerts = relay(store, service)
+        try await whileTurningOff(alerts) {
+            XCTAssertEqual(service.removals, 0, "the service is not told yet")
+            XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+            XCTAssertEqual(kept(store, "t-other")?.breakGlassClearPending, false)
+            try await register(alerts)
+        }
+        XCTAssertEqual(service.lists, [nil], "the check-in made meanwhile carried no clear")
+        XCTAssertEqual(service.removals, 1)
+        XCTAssertFalse(alerts.phone.isOn)
+    }
+
+    /// R5-4: while Instant alerts are turning off, they change no organization's list. A
+    /// removal confirmed then takes the account and leaves no clear, nothing more would be
+    /// asked, and a check-in made then carries no clear, however one got into what is stored.
+    func testWhileInstantAlertsAreTurningOffNothingClearsTheList() async throws {
+        let store = store(["bg@contoso.com"])
+        let service = StandInAlertService()
+        let alerts = relay(store, service)
+        let model = NotificationsSettingsModel(tenants: [contoso], store: store, clearsOrganizationList: { tenant, own in
+            alerts.clearsBreakGlassList(of: tenant, leaving: own)
+        })
+        model.removeUPN("bg@contoso.com", for: contoso)
+        let clearing = try XCTUnwrap(model.confirmingClear, "asked before turning off")
+        try await whileTurningOff(alerts) {
+            XCTAssertFalse(alerts.clearsBreakGlassList(of: "t-home", leaving: []), "not asked while turning off")
+            model.confirmClear(clearing)
+            XCTAssertEqual(kept(store)?.breakGlassUPNs, [])
+            XCTAssertEqual(kept(store)?.breakGlassClearPending, false, "confirmed while turning off: no clear")
+            // As a failed save of the first end would leave it.
+            waitingClear(in: store)
+            try await register(alerts)
+            XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+        }
+        XCTAssertEqual(service.lists, [nil], "the check-in made meanwhile carried no clear")
+        XCTAssertEqual(service.removals, 1)
+    }
+
+    /// Turning off is over once it is done: Instant alerts turned on again in the same launch
+    /// ask about the last account as before.
+    func testTurnedOffAndOnAgainTheQuestionIsAskedAsBefore() async throws {
+        let store = store(["bg@contoso.com"])
+        let service = StandInAlertService()
+        let alerts = relay(store, service)
+        await alerts.turnOff()
+        XCTAssertFalse(alerts.clearsBreakGlassList(of: "t-home", leaving: []), "off")
+        try alerts.phone.turnOn(environment: "sandbox")
+        try alerts.phone.setDeviceToken(Data(repeating: 0xab, count: 32), environment: "sandbox")
+        try await register(alerts)
+        XCTAssertTrue(alerts.clearsBreakGlassList(of: "t-home", leaving: []), "on again")
+    }
+
+    func testSigningOutEndsAWaitingClear() async {
+        let store = store([], pending: true)
+        let alerts = relay(store, StandInAlertService())
+        await alerts.turnOffForSignOut()
+        XCTAssertFalse(alerts.phone.isOn)
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+    }
+
+    func testAnotherPersonsSessionEndsAWaitingClear() async {
+        let store = store([], pending: true)
+        let alerts = relay(store, StandInAlertService())
+        await alerts.sessionStarted(for: "person-1")
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, true, "the same person's session keeps it")
+        await alerts.sessionStarted(for: "person-2")
+        XCTAssertFalse(alerts.phone.isOn)
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+    }
+
+    /// No answer kept, as after a turn-off or a reinstall: the registration that turns Instant
+    /// alerts on sends no clear, and ends every one waiting, so the next check-in sends none.
+    func testARegistrationThatTurnsInstantAlertsOnNeverSendsAWaitingClear() async throws {
+        let store = store([], pending: true, otherPending: true)
+        let service = StandInAlertService()
+        let alerts = relay(store, service, registered: false)
+        try await register(alerts)
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+        XCTAssertEqual(kept(store, "t-other")?.breakGlassClearPending, false)
+        try await register(alerts)
+        XCTAssertEqual(service.lists, [nil, nil])
+    }
+
+    /// The registration in force is someone else's, or the person signed in is not known:
+    /// nothing is cleared, and no clear is left waiting for them.
+    func testARegistrationUnderSomeoneElsesSessionNeverSendsAWaitingClear() async throws {
+        for signedIn in ["person-2", nil] as [String?] {
+            let store = store([], pending: true, otherPending: true)
+            let service = StandInAlertService()
+            try await register(relay(store, service, signedIn: signedIn))
+            XCTAssertEqual(service.lists, [nil], signedIn ?? "nobody known")
+            XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+            XCTAssertEqual(kept(store, "t-other")?.breakGlassClearPending, false)
+        }
+    }
+
+    /// A key kept with nobody recorded, as a reinstall leaves it, is taken over by the person
+    /// who signs in, but a clear waiting with it is not theirs to send.
+    func testAKeyTakenOverAtSignInEndsAWaitingClear() async throws {
+        let store = store([], pending: true)
+        let service = StandInAlertService()
+        let alerts = relay(store, service, registeredAs: nil)
+        await alerts.sessionStarted(for: "person-1")
+        XCTAssertTrue(alerts.phone.isOn)
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+        try await register(alerts)
+        XCTAssertEqual(service.lists, [nil])
+    }
+
+    /// R5-3: after a reinstall the person who signs in is recorded with the key, and no answer
+    /// is kept. A clear still waiting there, as a failed save of its end would leave it, is not
+    /// in force: the registration carries none, and ends it.
+    func testAClearWithNoAnswerKeptIsNotSentThoughThePersonIsRecorded() async throws {
+        let store = store([], pending: true)
+        let service = StandInAlertService()
+        let alerts = relay(store, service, registered: false)
+        await alerts.sessionStarted(for: "person-1")
+        XCTAssertNil(alerts.savedAnswer())
+        waitingClear(in: store)
+        try await register(alerts)
+        XCTAssertEqual(service.lists, [nil])
+        XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
+    }
+
+    // MARK: - whether this phone can change the organization's list
+
+    /// R1-3 (c): asked only where nothing would be left to watch, the organization's accounts
+    /// from Intune included, Instant alerts are on, and the service said this administrator
+    /// may change the list.
+    func testTheQuestionIsAskedOnlyWhereTheListWouldBeCleared() {
+        let service = StandInAlertService()
+        XCTAssertTrue(relay(store(["bg@contoso.com"]), service).clearsBreakGlassList(of: "t-home", leaving: []))
+        XCTAssertFalse(relay(store(["bg@contoso.com"]), service, managed: ["bg-intune@contoso.com"])
+            .clearsBreakGlassList(of: "t-home", leaving: []), "the organization's accounts from Intune are still sent")
+        XCTAssertFalse(relay(store(["bg1@contoso.com", "bg2@contoso.com"]), service)
+            .clearsBreakGlassList(of: "t-home", leaving: ["bg2@contoso.com"]))
+        XCTAssertFalse(relay(store(["bg@contoso.com"]), service, canConfigure: false).clearsBreakGlassList(of: "t-home", leaving: []))
+        XCTAssertFalse(relay(store(["bg@contoso.com"]), service, registered: false).clearsBreakGlassList(of: "t-home", leaving: []),
+                       "Instant alerts not on")
+        let signedOut = relay(store(["bg@contoso.com"]), service)
+        signedOut.setup = nil
+        XCTAssertFalse(signedOut.clearsBreakGlassList(of: "t-home", leaving: []), "no session, as in demo")
+    }
+
+    func testOnlyAnOrganizationTheServiceSaidThisAdministratorMayChangeIsAsked() {
+        let answer = RelayCoordinator.Saved(label: "Contoso", accounts: 1, canConfigure: true, tenantId: "t-home")
+        XCTAssertTrue(RelayCoordinator.changesBreakGlassList(of: "T-HOME", saved: answer, pinned: ["t-home"], isOn: true))
+        XCTAssertFalse(RelayCoordinator.changesBreakGlassList(of: "t-home", saved: answer, pinned: ["t-home"], isOn: false), "Instant alerts off")
+        XCTAssertFalse(RelayCoordinator.changesBreakGlassList(of: "t-home", saved: nil, pinned: [], isOn: true), "never registered")
+        XCTAssertFalse(RelayCoordinator.changesBreakGlassList(of: "t-home", saved: answer, pinned: [], isOn: true), "no organization pinned")
+        var reader = answer
+        reader.canConfigure = false
+        XCTAssertFalse(RelayCoordinator.changesBreakGlassList(of: "t-home", saved: reader, pinned: ["t-home"], isOn: true),
+                       "a Security Reader or Global Reader cannot change the list")
+        XCTAssertFalse(RelayCoordinator.changesBreakGlassList(of: "t-customer", saved: answer, pinned: ["t-customer", "t-home"], isOn: true),
+                       "the answer was for another organization")
+
+        // An answer kept before 2.1 names no organization: the one pinned, when there is one.
+        let older = RelayCoordinator.Saved(label: "Contoso", accounts: 1, canConfigure: true, tenantId: nil)
+        XCTAssertTrue(RelayCoordinator.changesBreakGlassList(of: "t-home", saved: older, pinned: ["t-home"], isOn: true))
+        XCTAssertFalse(RelayCoordinator.changesBreakGlassList(of: "t-home", saved: older, pinned: ["t-customer", "t-home"], isOn: true))
+    }
+
+    /// R5-2: a registration keeps the service's answer with the organization it was for, and
+    /// that is the one organization whose list this phone is asked about. On a provider's phone
+    /// with two organizations pinned, nothing else says which. The stand-in answers for the
+    /// organization it is told to, as the real service answers for the one its token names.
+    func testARegistrationKeepsItsAnswerWithTheOrganizationItWasFor() async throws {
+        let service = StandInAlertService()
+        let alerts = relay(store(["bg@contoso.com"]), service, registered: false)
+        service.answer(for: "t-other")
+        try await register(alerts)
+        XCTAssertEqual(alerts.savedAnswer()?.tenantId, "t-other")
+        service.answer(for: "t-home")
+        try await register(alerts)
+        XCTAssertEqual(alerts.phone.pinnedTenants(), ["t-home", "t-other"])
+        XCTAssertEqual(alerts.savedAnswer()?.tenantId, "t-home")
+        XCTAssertTrue(alerts.clearsBreakGlassList(of: "t-home", leaving: []))
+        XCTAssertFalse(alerts.clearsBreakGlassList(of: "t-other", leaving: []))
+    }
+
+    /// An answer kept by a build before 2.1 still reads, with no organization.
+    func testAnAnswerKeptBeforeTheOrganizationWasRecordedStillReads() throws {
+        let old = Data(#"{"label":"Contoso","accounts":2,"canConfigure":true}"#.utf8)
+        let saved = try JSONDecoder().decode(RelayCoordinator.Saved.self, from: old)
+        XCTAssertTrue(saved.canConfigure)
+        XCTAssertNil(saved.tenantId)
+    }
+}
+
+/// The background run pauses an organization in the preferences as they are stored now, not
+/// in its own copy from the start of the run (item 6's first review, R1-6).
+@MainActor
+final class AlertsRunnerPauseTests: XCTestCase {
+    func testAPauseChangesOnlyThePauseInWhatIsStoredNow() throws {
+        let store = InMemoryNotificationPreferencesStore(NotificationPreferences(tenants: [
+            TenantAlertPreferences(tenantId: "t-home", label: "contoso.com", enabled: true, kinds: [.breakGlassSignIn],
+                                   breakGlassUPNs: ["bg@contoso.com"]),
+        ]))
+        AlertsRunner.markPaused("t-home", in: store)
+        let kept = try XCTUnwrap(try store.load().tenant("t-home"))
+        XCTAssertTrue(kept.paused)
+        XCTAssertEqual(kept.breakGlassUPNs, ["bg@contoso.com"])
+        XCTAssertFalse(kept.breakGlassClearPending)
+        AlertsRunner.markPaused("t-gone", in: store)
+        XCTAssertEqual(try store.load().tenants.map(\.tenantId), ["t-home"], "an organization removed meanwhile is not added back")
     }
 }

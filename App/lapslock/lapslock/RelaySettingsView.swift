@@ -3,6 +3,7 @@ import CryptoKit
 import UserNotifications
 import RelayKit
 import ManagedConfigKit
+import NotificationsKit
 
 // Instant alerts, hosted by Kainor (HOSTED-WATCH-PLAN.md, H4). An administrator turns them
 // on, reads what they share, and the phone registers itself with Kainor's alert service:
@@ -21,17 +22,51 @@ import ManagedConfigKit
 struct InstantAlertsSetup {
     /// A Microsoft token for Alerts.Register. Interactive only when the person asked for it.
     let token: @MainActor (_ interactive: Bool) async throws -> String
-    /// The break-glass accounts set for this organization under Notifications.
-    let breakGlass: @MainActor () -> [String]
+    /// The organization this session registers as, lowercased.
+    let tenantId: String
+    /// The break-glass accounts watched in an organization when the person's own there are
+    /// `own`: theirs, and in the organization's own tenant the ones it names through Intune,
+    /// as the background check watches them.
+    let watching: @MainActor (_ tenantId: String, _ own: [String]) -> [String]
     /// Who is signed in, by the sign-in library's account identifier: recorded with the
     /// registration, so another person's session on this phone is not taken for theirs.
     let person: @MainActor () async -> String?
 }
 
+/// What the coordinator reaches outside itself. The app's are this phone's own (`live`); a
+/// test gives stand-ins, so it never calls Kainor's alert service or touches the phone's
+/// alert key, its push registration or its check-in reminder.
+struct RelayDependencies {
+    var phone: RelayPhone
+    var defaults: UserDefaults
+    /// The notification preferences: the break-glass accounts set under Notifications, with
+    /// any clear of an organization's list that waits to be sent.
+    var preferences: any NotificationPreferencesStoring
+    var send: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    /// Asks Apple for this phone's push address (true), or gives it up (false).
+    var push: @MainActor (_ on: Bool) -> Void
+    /// Sets the reminder to open the app before the service forgets the phone (true), or
+    /// removes it (false).
+    var reminder: @MainActor (_ set: Bool) -> Void
+
+    static func live() -> RelayDependencies {
+        let prefix = (Bundle.main.object(forInfoDictionaryKey: "TKAppIdentifierPrefix") as? String).flatMap { $0.isEmpty || $0.contains("$(") ? nil : $0 }
+        return RelayDependencies(
+            phone: RelayPhone(store: KeychainRelayStateStore(teamPrefix: prefix)),
+            defaults: .standard,
+            preferences: AlertsRunner.preferencesStore,
+            send: { try await URLSession.shared.data(for: $0) },
+            push: { on in
+                if on { UIApplication.shared.registerForRemoteNotifications() } else { UIApplication.shared.unregisterForRemoteNotifications() }
+            },
+            reminder: { set in RelayCoordinator.remindBeforeTheServiceForgets(set) })
+    }
+}
+
 @MainActor
 @Observable
 final class RelayCoordinator {
-    static let shared = RelayCoordinator()
+    static let shared = RelayCoordinator(.live())
 
     enum Status: Equatable {
         case off
@@ -59,16 +94,23 @@ final class RelayCoordinator {
     @ObservationIgnored private var addressConfirmed = false
     /// Why Apple's push service refused this phone, when it said.
     @ObservationIgnored private var pushRefusal: String?
+    /// How many turn-offs are under way. Turning off waits on Microsoft and on the service
+    /// while the switch still reads On, and in that time nothing clears an organization's
+    /// break-glass list: no question, and no registration carries a clear (item 6's fifth
+    /// review, R5-1 and R5-4).
+    @ObservationIgnored private var turningOff = 0
 
     static let notificationsOffMessage = "Notifications are turned off for TenantKeep on this phone, so an alert could not be shown. Allow them, then try again."
 
     let phone: RelayPhone
+    @ObservationIgnored private let dependencies: RelayDependencies
+    private var defaults: UserDefaults { dependencies.defaults }
 
     static let endpoint = URL(string: "https://kainor-watch-prod-func.azurewebsites.net/api/v1/devices")!
-    private static let stateKey = "instantAlerts.state"
+    static let stateKey = "instantAlerts.state"
     private static let checkInKey = "instantAlerts.lastCheckIn"
     /// Who turned Instant alerts on, as a digest of their account identifier.
-    private static let personKey = "instantAlerts.person"
+    static let personKey = "instantAlerts.person"
     /// The reminder to open the app before the alert service forgets the phone.
     static let reminderId = "instantAlerts.checkInReminder"
     /// Kainor's service removes a phone 30 days after its last check-in; the reminder comes five days before.
@@ -86,18 +128,20 @@ final class RelayCoordinator {
         #endif
     }
 
-    private struct Saved: Codable {
+    /// The alert service's answer to the last registration.
+    struct Saved: Codable {
         var label: String
         var accounts: Int
         var canConfigure: Bool
+        /// The organization it answered for. Nil in an answer kept before 2.1.
+        var tenantId: String?
     }
 
-    private init() {
-        let prefix = (Bundle.main.object(forInfoDictionaryKey: "TKAppIdentifierPrefix") as? String).flatMap { $0.isEmpty || $0.contains("$(") ? nil : $0 }
-        phone = RelayPhone(store: KeychainRelayStateStore(teamPrefix: prefix))
-        if phone.isOn, !phone.pinnedTenants().isEmpty,
-           let data = UserDefaults.standard.data(forKey: Self.stateKey),
-           let saved = try? JSONDecoder().decode(Saved.self, from: data) {
+    /// The app's is `shared`; a test makes its own from stand-ins.
+    init(_ dependencies: RelayDependencies) {
+        self.dependencies = dependencies
+        phone = dependencies.phone
+        if phone.isOn, !phone.pinnedTenants().isEmpty, let saved = savedAnswer() {
             status = .on(label: saved.label, accounts: saved.accounts, canConfigure: saved.canConfigure)
         }
     }
@@ -114,7 +158,7 @@ final class RelayCoordinator {
             Task { await turnOff() }
             return
         }
-        UIApplication.shared.registerForRemoteNotifications()
+        dependencies.push(true)
     }
 
     /// The organization turned Notifications off in TenantKeep (`modules.disabled`), and
@@ -155,7 +199,7 @@ final class RelayCoordinator {
             return
         }
         pushRefusal = nil
-        UIApplication.shared.registerForRemoteNotifications()
+        dependencies.push(true)
         guard let code = await pairingCode() else {
             status = .problem(pushRefusal.map(Self.refused)
                 ?? "Apple didn't give this phone a push address. Check your connection, then try again.")
@@ -175,7 +219,7 @@ final class RelayCoordinator {
             // Turning on stopped at this question, and it has now been answered: carry on.
             await turnOn()
         } else if phone.isOn, !addressConfirmed {
-            UIApplication.shared.registerForRemoteNotifications()
+            dependencies.push(true)
         }
     }
 
@@ -222,8 +266,13 @@ final class RelayCoordinator {
     /// person's, the one session that could have kept it.
     func sessionStarted(for person: String) async {
         let who = Self.digest(person)
-        guard let began = UserDefaults.standard.string(forKey: Self.personKey) else {
-            if phone.isOn { UserDefaults.standard.set(who, forKey: Self.personKey) }
+        guard let began = defaults.string(forKey: Self.personKey) else {
+            if phone.isOn {
+                defaults.set(who, forKey: Self.personKey)
+                // The key is taken as this person's, but a clear of an organization's list
+                // waiting with it cannot be shown to be theirs to send (V2.1-PLAN.md, item 6).
+                endWaitingClears()
+            }
             return
         }
         if began != who { await turnOff() }
@@ -232,11 +281,12 @@ final class RelayCoordinator {
     /// A phone checks in only when the app is opened with a session, and the service drops
     /// one it has not heard from for 30 days while the switch still says On. So every
     /// check-in moves a reminder to 25 days on (second review, R2-7). Not under an Intune
-    /// policy that stops notifications, which keeps Instant alerts off anyway.
-    private func remindBeforeTheServiceForgets() {
+    /// policy that stops notifications, which keeps Instant alerts off anyway. `set` false
+    /// only removes it, when Instant alerts are turned off.
+    static func remindBeforeTheServiceForgets(_ set: Bool) {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [Self.reminderId])
-        guard NotificationDetail.current() != .none else { return }
+        guard set, NotificationDetail.current() != .none else { return }
         let content = UNMutableNotificationContent()
         content.title = "Instant Alerts"
         content.body = "Open TenantKeep and sign in to keep Instant alerts on. Kainor's alert service removes a phone it has not heard from in 30 days."
@@ -259,7 +309,16 @@ final class RelayCoordinator {
         }
     }
 
+    /// Every route to Off comes here: the switch, sign-out, another person's session, the
+    /// organization's settings and an Intune wipe.
     func turnOff() async {
+        turningOff += 1
+        defer { turningOff -= 1 }
+        // First, before anything is waited on, so what is stored keeps no clear while the
+        // service is told below, even if the app is closed then: a clear of an
+        // organization's list goes only with the registration it was confirmed under
+        // (V2.1-PLAN.md, item 6).
+        endWaitingClears()
         if let setup, let code = try? phone.pairingCode(),
            let token = await Self.within(seconds: 8, { try? await setup.token(false) }) {
             var request = URLRequest(url: Self.endpoint)
@@ -271,15 +330,19 @@ final class RelayCoordinator {
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONEncoder().encode(["deviceToken": code.deviceToken])
-            _ = try? await URLSession.shared.data(for: request)
+            _ = try? await dependencies.send(request)
         }
         try? phone.turnOff()
         addressConfirmed = false
-        UIApplication.shared.unregisterForRemoteNotifications()
-        UserDefaults.standard.removeObject(forKey: Self.stateKey)
-        UserDefaults.standard.removeObject(forKey: Self.checkInKey)
-        UserDefaults.standard.removeObject(forKey: Self.personKey)
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [Self.reminderId])
+        dependencies.push(false)
+        defaults.removeObject(forKey: Self.stateKey)
+        defaults.removeObject(forKey: Self.checkInKey)
+        defaults.removeObject(forKey: Self.personKey)
+        // And again, for a clear that reached what is stored after the first end, however it
+        // got there: the question is not asked while turning off (`turningOff`), but the end
+        // does not rest on that alone (item 6's fourth review, R4-6).
+        endWaitingClears()
+        dependencies.reminder(false)
         status = .off
     }
 
@@ -292,7 +355,7 @@ final class RelayCoordinator {
         guard phone.isOn, let changed = try? phone.setDeviceToken(token, environment: Self.environment) else { return }
         // A new push address, or one kept under the wrong service, makes a check-in due
         // now, whenever it can next be made.
-        if changed { UserDefaults.standard.removeObject(forKey: Self.checkInKey) }
+        if changed { defaults.removeObject(forKey: Self.checkInKey) }
         addressConfirmed = true
         checkInIfDue()
     }
@@ -309,7 +372,7 @@ final class RelayCoordinator {
     }
 
     private func checkInIfDue() {
-        let last = UserDefaults.standard.object(forKey: Self.checkInKey) as? Date ?? .distantPast
+        let last = defaults.object(forKey: Self.checkInKey) as? Date ?? .distantPast
         guard planAllows, !Self.turnedOffByOrganization, !checkingIn, isRegistered, addressConfirmed, Date().timeIntervalSince(last) > 86_400,
               let setup, let code = try? phone.pairingCode() else { return }
         checkingIn = true
@@ -338,7 +401,9 @@ final class RelayCoordinator {
         return nil
     }
 
-    private func register(_ code: PairingCode, setup: InstantAlertsSetup, interactive: Bool, quiet: Bool = false) async {
+    /// One registration with Kainor's alert service: turning on, Update, and the daily
+    /// check-in. Not private, so a test can run it with stand-ins.
+    func register(_ code: PairingCode, setup: InstantAlertsSetup, interactive: Bool, quiet: Bool = false) async {
         let token: String
         do {
             token = try await setup.token(interactive)
@@ -350,11 +415,11 @@ final class RelayCoordinator {
         request.httpMethod = "POST"
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let accounts = setup.breakGlass()
-        request.httpBody = try? JSONEncoder().encode(InstantAlertsRegistration(code: code, breakGlass: accounts.isEmpty ? nil : accounts))
+        let breakGlass = await breakGlassToSend(setup, tokenIssuedIn: Self.organization(ofToken: token))
+        request.httpBody = try? JSONEncoder().encode(InstantAlertsRegistration(code: code, breakGlass: breakGlass.accounts))
         let answer: InstantAlertsAnswer
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await dependencies.send(request)
             answer = InstantAlertsAnswer.parse(status: (response as? HTTPURLResponse)?.statusCode ?? 0, body: data)
         } catch {
             if !quiet { status = .problem("Couldn't reach Kainor's alert service. Check your connection and try again.") }
@@ -362,17 +427,19 @@ final class RelayCoordinator {
         }
         switch answer {
         case .registered(let tenantId, let label, let senderKey, let count, let canConfigure):
+            // The service has the waiting clear, if this carried it: it is not sent again.
+            registrationTaken(carriedClear: breakGlass.carriesClear, answeredFor: tenantId, setup: setup)
             do {
                 try phone.pin(SenderPin(tenant: tenantId, senderKey: senderKey))
             } catch {
                 status = .problem("Couldn't save the alert service's key on this device.")
                 return
             }
-            let saved = Saved(label: label, accounts: count, canConfigure: canConfigure)
-            UserDefaults.standard.set(try? JSONEncoder().encode(saved), forKey: Self.stateKey)
-            UserDefaults.standard.set(Date(), forKey: Self.checkInKey)
-            if let who = await setup.person() { UserDefaults.standard.set(Self.digest(who), forKey: Self.personKey) }
-            remindBeforeTheServiceForgets()
+            let saved = Saved(label: label, accounts: count, canConfigure: canConfigure, tenantId: tenantId)
+            defaults.set(try? JSONEncoder().encode(saved), forKey: Self.stateKey)
+            defaults.set(Date(), forKey: Self.checkInKey)
+            if let who = await setup.person() { defaults.set(Self.digest(who), forKey: Self.personKey) }
+            dependencies.reminder(true)
             status = .on(label: label, accounts: count, canConfigure: canConfigure)
         case .needsApproval(let url):
             status = .needsApproval(url)
@@ -385,6 +452,118 @@ final class RelayCoordinator {
         case .failed(let code):
             if !quiet { status = .problem("Kainor's alert service answered \(code). Try again shortly.") }
         }
+    }
+
+    // MARK: - clearing the organization's break-glass list (V2.1-PLAN.md, item 6)
+    //
+    // Decided by Connor on 2026-11-24. The service takes no list as "keep the one you have",
+    // so a phone whose list is empty sent none and the organization's list could not be
+    // cleared from the app. Now removing the last account, on a phone whose administrator
+    // may change the list, asks first and then sends an empty list once.
+    //
+    // A confirmed clear belongs to the registration it was confirmed under, and goes only
+    // while the person who confirmed it is still the one registered (the safe rule, taken
+    // on Connor's behalf on 2026-11-24 after the change's first review). It ends unsent
+    // whenever Instant alerts are turned off, by any route (`turnOff`), and a registration
+    // made with none in force, as when they are turned on from off or after a reinstall,
+    // never sends one. While they are turning off, nothing is asked and nothing is carried
+    // (`turningOff`). A registration that sends the organization's Intune accounts in its
+    // place, once taken, ends it too.
+    //
+    // And a clear goes only with a token Microsoft issued in the organization it was
+    // confirmed in, because the service clears the list of the organization the token
+    // names. While the app switches organization, the session's setup and the token can
+    // be for different ones, and a tapped alert about another organization switches by
+    // itself at launch (item 6's fourth review, R4-1). A registration with any other
+    // token carries no clear, and the clear keeps waiting.
+
+    /// Whether leaving `own` as the person's break-glass accounts in `tenantId` would clear
+    /// that organization's list on the alert service, and so must be confirmed first: nothing
+    /// would be left to watch there, the organization's own accounts from Intune included,
+    /// and this phone's Instant alerts can change that organization's list. False without a
+    /// session, so in demo too, and while Instant alerts are turning off.
+    func clearsBreakGlassList(of tenantId: String, leaving own: [String]) -> Bool {
+        guard turningOff == 0, let setup, setup.watching(tenantId.lowercased(), own).isEmpty else { return false }
+        return Self.changesBreakGlassList(of: tenantId, saved: savedAnswer(), pinned: phone.pinnedTenants(), isOn: phone.isOn)
+    }
+
+    /// Whether this phone's Instant alerts can change `tenantId`'s break-glass list. What the
+    /// app knows is the alert service's answer to its last registration: for which
+    /// organization, and whether this administrator may change the list (`canConfigure`,
+    /// from an active Global Administrator or Security Administrator role). The service
+    /// checks again at every registration and ignores a list from anyone else.
+    static func changesBreakGlassList(of tenantId: String, saved: Saved?, pinned: [String], isOn: Bool) -> Bool {
+        let tenant = tenantId.lowercased()
+        guard isOn, let saved, saved.canConfigure, pinned.contains(tenant) else { return false }
+        // An answer kept before the organization was recorded with it: the one organization
+        // pinned, when there is only one.
+        let answeredFor = saved.tenantId?.lowercased() ?? (pinned.count == 1 ? pinned.first : nil)
+        return answeredFor == tenant
+    }
+
+    /// The alert service's answer to the last registration since Instant alerts were last
+    /// turned on. None after they are turned off, and none after a reinstall.
+    func savedAnswer() -> Saved? {
+        defaults.data(forKey: Self.stateKey).flatMap { try? JSONDecoder().decode(Saved.self, from: $0) }
+    }
+
+    /// The break-glass accounts a registration for the session's organization sends (see
+    /// `TenantAlertPreferences.breakGlassToSend`), and whether it carries that organization's
+    /// waiting clear: the empty list, or the accounts the organization names through Intune,
+    /// which replace the list in its place.
+    ///
+    /// A clear is carried only by a registration made while one is in force, by the person
+    /// recorded with it, and not while Instant alerts are turning off. Any other, as when
+    /// Instant alerts are turned on from off, after a reinstall, under someone else's
+    /// session, or while they are turning off, ends every organization's waiting clear
+    /// first and sends what is watched, or no list.
+    ///
+    /// And only when the registration's token was issued in the session's organization
+    /// (`tokenIssuedIn`). With a token for another organization, or one whose organization
+    /// cannot be read, the clear is not carried and keeps waiting.
+    private func breakGlassToSend(_ setup: InstantAlertsSetup, tokenIssuedIn: String?) async -> (accounts: [String]?, carriesClear: Bool) {
+        let who = await setup.person().map(Self.digest)
+        let inForce = turningOff == 0 && savedAnswer() != nil && who != nil && defaults.string(forKey: Self.personKey) == who
+        if !inForce { endWaitingClears() }
+        let kept = (try? dependencies.preferences.load())?.tenant(setup.tenantId)
+        let carries = inForce && kept?.breakGlassClearPending == true && tokenIssuedIn == setup.tenantId.lowercased()
+        let accounts = TenantAlertPreferences.breakGlassToSend(
+            watched: setup.watching(setup.tenantId, kept?.breakGlassUPNs ?? []), clearPending: carries)
+        return (accounts, carries)
+    }
+
+    /// The service took a registration for `tenantId`. One that carried the session's
+    /// organization's waiting clear ends it, so later check-ins go back to sending no list
+    /// while the list is empty. An answer for another organization ends nothing.
+    private func registrationTaken(carriedClear: Bool, answeredFor tenantId: String, setup: InstantAlertsSetup) {
+        guard carriedClear, tenantId.lowercased() == setup.tenantId.lowercased(),
+              var all = try? dependencies.preferences.load(),
+              all.tenant(setup.tenantId)?.breakGlassClearPending == true else { return }
+        all.breakGlassClearSent(tenantId: setup.tenantId)
+        try? dependencies.preferences.save(all)
+    }
+
+    /// The organization a Microsoft token for the alert service was issued in: its `tid`
+    /// claim, lowercased, the claim the service takes the organization from
+    /// (`watch/function/PhoneToken.cs`). Nil when it cannot be read. Read only to decide
+    /// whether a registration may carry a waiting clear; it is not checked here, kept,
+    /// logged or shown, and the service checks the token itself.
+    static func organization(ofToken token: String) -> String? {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        var payload = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while payload.count % 4 != 0 { payload.append("=") }
+        guard let data = Data(base64Encoded: payload),
+              let claims = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let tid = claims["tid"] as? String, !tid.isEmpty else { return nil }
+        return tid.lowercased()
+    }
+
+    /// Ends every organization's waiting clear, unsent.
+    private func endWaitingClears() {
+        guard var all = try? dependencies.preferences.load(), all.tenants.contains(where: \.breakGlassClearPending) else { return }
+        for tenant in all.tenants { all.breakGlassClearSent(tenantId: tenant.tenantId) }
+        try? dependencies.preferences.save(all)
     }
 
     /// A relayed alert that arrived before the phone was unlocked after a restart, opened on

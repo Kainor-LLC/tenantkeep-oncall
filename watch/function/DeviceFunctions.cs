@@ -50,6 +50,15 @@ public sealed partial class DeviceFunctions(WatchOptions options, PhoneToken tok
         return true;
     }
 
+    /// <summary>
+    /// The break-glass accounts a registration applies: what the phone sent, from an
+    /// administrator who may configure, and otherwise none, which keeps the organization's
+    /// list. So no list keeps it, and an empty one from an administrator who may configure
+    /// clears it: the app sends one once, after the organization's last account is removed
+    /// and the administrator confirms (V2.1-PLAN.md, item 6).
+    /// </summary>
+    internal static string[]? AccountsToApply(string[]? sent, PhoneCaller caller) => caller.CanConfigure ? sent : null;
+
     public sealed record RegisterBody(string DeviceToken, string Environment, string PublicKey, string[]? BreakGlass);
     public sealed record UnregisterBody(string DeviceToken);
 
@@ -91,7 +100,7 @@ public sealed partial class DeviceFunctions(WatchOptions options, PhoneToken tok
         }
 
         List<string>? ids = null;
-        if (body.BreakGlass is { } accounts && caller.CanConfigure)
+        if (AccountsToApply(body.BreakGlass, caller) is { } accounts)
         {
             try { ids = await setup.ObjectIdsAsync(caller.TenantId, accounts, ct); }
             catch (GraphException e) when (e.Status == HttpStatusCode.NotFound)

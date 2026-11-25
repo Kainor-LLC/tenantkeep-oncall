@@ -354,15 +354,16 @@ final class AppRootModel {
                     token: { interactive in
                         try await session.auth.token(scopes: [InstantAlertsScope.register], allowInteractive: interactive)
                     },
-                    breakGlass: { [weak self] in
+                    tenantId: tenantId,
+                    watching: { [weak self] tenant, own in
                         // The person's, and the organization's own from Intune, as the
                         // background check watches them.
                         let managed = ManagedConfigStore.read()
                         return TenantAlertPreferences.watchedUPNs(
-                            own: (try? AlertsRunner.preferencesStore.load())?.tenant(tenantId)?.breakGlassUPNs ?? [],
+                            own: own,
                             managed: managed.breakGlassUPNs,
                             managedTenant: managed.tenantPin ?? self?.signedInTenantId?.lowercased(),
-                            tenantId: tenantId)
+                            tenantId: tenant)
                     },
                     person: { await session.auth.currentAccount?.id })
             }

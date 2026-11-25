@@ -273,6 +273,60 @@ public class WatchTests
         Assert.False(DeviceFunctions.OverPhoneLimit(20, alreadyRegistered: true), "the daily check-in of a phone already there");
     }
 
+    // V2.1-PLAN.md, item 6: the app sends an empty list once, after an administrator who may
+    // configure removes the organization's last break-glass account and confirms. The
+    // registration's own steps: the gate, the lookup of the accounts' object IDs, the row.
+    [Fact]
+    public async Task AnEmptyListClearsTheOrganizationsListOnlyFromAnAdministratorWhoMayConfigure()
+    {
+        var admin = new PhoneCaller(Org, "o", new HashSet<string> { PhoneCaller.SecurityAdministrator });
+        var reader = new PhoneCaller(Org, "o", new HashSet<string> { PhoneCaller.SecurityReader, PhoneCaller.GlobalReader });
+        var asked = 0;
+        using var http = new HttpClient(new Answering(_ => { asked++; return Task.FromResult(Reply(200)); }));
+        var setup = new TenantSetup(new GraphReader(_ => new Granting(), http));
+        TenantRecord Watching() => new() { RowKey = Org, Label = "Contoso", BreakGlassIds = "a,b", SignInCursor = DateTimeOffset.UnixEpoch, SeenSignInIds = "s1" };
+
+        // From one who may configure: the list is cleared, and Graph is not asked anything.
+        var cleared = Watching();
+        var accounts = DeviceFunctions.AccountsToApply([], admin);
+        Assert.NotNull(accounts);
+        var ids = await setup.ObjectIdsAsync(Org, accounts!, CancellationToken.None);
+        Assert.Empty(ids);
+        Assert.Equal(0, asked);
+        Assert.True(DeviceFunctions.Apply(cleared, "Contoso", ids));
+        Assert.Equal("", cleared.BreakGlassIds);
+        Assert.Empty(cleared.BreakGlass);
+        Assert.Null(cleared.SignInCursor);
+
+        // From one who may not: nothing changes.
+        var kept = Watching();
+        var ignored = DeviceFunctions.AccountsToApply([], reader);
+        Assert.Null(ignored);
+        Assert.False(DeviceFunctions.Apply(kept, "Contoso", ignored));
+        Assert.Equal("a,b", kept.BreakGlassIds);
+        Assert.Equal(DateTimeOffset.UnixEpoch, kept.SignInCursor);
+        Assert.Equal("s1", kept.SeenSignInIds);
+
+        // No list keeps it, from either: what every phone with an empty list sends.
+        var unchanged = Watching();
+        Assert.Null(DeviceFunctions.AccountsToApply(null, admin));
+        Assert.False(DeviceFunctions.Apply(unchanged, "Contoso", DeviceFunctions.AccountsToApply(null, admin)));
+        Assert.Equal("a,b", unchanged.BreakGlassIds);
+    }
+
+    [Fact]
+    public void ARegistrationTellsAnEmptyListFromNone()
+    {
+        var token = new string('a', 64);
+        var clearing = JsonSerializer.Deserialize<DeviceFunctions.RegisterBody>(
+            $$"""{"deviceToken":"{{token}}","environment":"production","publicKey":"k","breakGlass":[]}""", JsonSerializerOptions.Web)!;
+        Assert.NotNull(clearing.BreakGlass);
+        Assert.Empty(clearing.BreakGlass!);
+        var keeping = JsonSerializer.Deserialize<DeviceFunctions.RegisterBody>(
+            $$"""{"deviceToken":"{{token}}","environment":"production","publicKey":"k"}""", JsonSerializerOptions.Web)!;
+        Assert.Null(keeping.BreakGlass);
+    }
+
     [Fact]
     public void AStateOfNoConsentWithNoTimeRecordedIsNotDeleted()
     {

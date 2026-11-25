@@ -61,4 +61,55 @@ final class NotificationPreferencesTests: XCTestCase {
         XCTAssertEqual(TenantAlertPreferences.watchedUPNs(own: [], managed: managed, managedTenant: nil, tenantId: "t-home"), [],
                        "no tenant to apply them to")
     }
+
+    // MARK: - clearing the organization's list (V2.1-PLAN.md, item 6)
+
+    /// The accounts when there are any; an empty list only once a clear was confirmed;
+    /// otherwise no list, which the alert service takes as "keep what you have".
+    func test_anEmptyListIsSentOnlyWhenAClearWasConfirmed() {
+        XCTAssertEqual(TenantAlertPreferences.breakGlassToSend(watched: ["bg@contoso.com"], clearPending: false), ["bg@contoso.com"])
+        XCTAssertEqual(TenantAlertPreferences.breakGlassToSend(watched: ["bg@contoso.com"], clearPending: true), ["bg@contoso.com"],
+                       "accounts added since the clear are sent, and replace the list")
+        XCTAssertEqual(TenantAlertPreferences.breakGlassToSend(watched: [], clearPending: true), [])
+        XCTAssertNil(TenantAlertPreferences.breakGlassToSend(watched: [], clearPending: false),
+                     "a list never filled, or a clear already sent, sends nothing and clears nothing")
+    }
+
+    /// The clear waits across launches: it is in the Keychain item, which is this JSON.
+    func test_aPendingClearIsKeptWithThePreferences() throws {
+        var tenant = TenantAlertPreferences(tenantId: "t1", label: "a", enabled: true, kinds: [.breakGlassSignIn])
+        tenant.breakGlassClearPending = true
+        let prefs = NotificationPreferences(tenants: [tenant])
+        let read = try JSONDecoder().decode(NotificationPreferences.self, from: JSONEncoder().encode(prefs))
+        XCTAssertEqual(read, prefs)
+        XCTAssertTrue(read.tenant("t1")!.breakGlassClearPending)
+    }
+
+    /// An item saved before the flag existed still reads, with nothing pending. Otherwise
+    /// `load()` would return empty preferences and every choice and account would be lost.
+    func test_preferencesSavedBeforeTheFlagStillRead() throws {
+        let old = #"{"tenants":[{"tenantId":"t1","label":"Contoso","enabled":true,"kinds":["breakGlassSignIn"],"breakGlassUPNs":["bg@contoso.com"],"paused":false}]}"#
+        let read = try JSONDecoder().decode(NotificationPreferences.self, from: Data(old.utf8))
+        let tenant = try XCTUnwrap(read.tenant("t1"))
+        XCTAssertEqual(tenant.breakGlassUPNs, ["bg@contoso.com"])
+        XCTAssertEqual(tenant.kinds, [.breakGlassSignIn])
+        XCTAssertTrue(tenant.enabled)
+        XCTAssertFalse(tenant.breakGlassClearPending)
+    }
+
+    /// Once the service has taken the empty list, that organization's clear is done, and
+    /// another organization's is left as it was.
+    func test_aSentClearEndsForItsOrganizationOnly() {
+        var prefs = NotificationPreferences(tenants: [
+            TenantAlertPreferences(tenantId: "t1", label: "a", breakGlassClearPending: true),
+            TenantAlertPreferences(tenantId: "t2", label: "b", breakGlassClearPending: true),
+        ])
+        prefs.breakGlassClearSent(tenantId: "T1")
+        XCTAssertFalse(prefs.tenant("t1")!.breakGlassClearPending)
+        XCTAssertTrue(prefs.tenant("t2")!.breakGlassClearPending)
+        XCTAssertNil(TenantAlertPreferences.breakGlassToSend(watched: [], clearPending: prefs.tenant("t1")!.breakGlassClearPending),
+                     "after that, a check-in sends no list")
+        prefs.breakGlassClearSent(tenantId: "t-none")
+        XCTAssertEqual(prefs.tenants.count, 2, "an organization with no preferences is not added")
+    }
 }

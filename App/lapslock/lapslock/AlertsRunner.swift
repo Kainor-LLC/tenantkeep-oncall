@@ -125,7 +125,7 @@ enum AlertsRunner {
                     continue
                 case .needsSignIn:
                     signedIn[tenantId] = false
-                    posted += await pause(tenant, in: &prefs)
+                    posted += await pause(tenant)
                 case .signedIn:
                     signedIn[tenantId] = true
                     if let keys {
@@ -149,7 +149,7 @@ enum AlertsRunner {
                     return posted
                 case .needsSignIn:
                     signedIn[tenant.tenantId] = false
-                    posted += await pause(tenant, in: &prefs)
+                    posted += await pause(tenant)
                     continue
                 case .signedIn:
                     signedIn[tenant.tenantId] = true
@@ -200,13 +200,22 @@ enum AlertsRunner {
     }
 
     /// Pauses a tenant until the admin next signs in with the app open, and says so once.
-    private static func pause(_ tenant: TenantAlertPreferences, in prefs: inout NotificationPreferences) async -> Int {
-        var paused = tenant
-        paused.paused = true
-        prefs.upsert(paused)
-        try? preferencesStore.save(prefs)
+    private static func pause(_ tenant: TenantAlertPreferences) async -> Int {
+        markPaused(tenant.tenantId, in: preferencesStore)
         await post(AlertCopy.needsSignIn(tenantId: tenant.tenantId, label: tenant.label))
         return 1
+    }
+
+    /// Marks one tenant paused in the preferences as they are stored now, and changes
+    /// nothing else. Not in the run's own copy, which is up to thirty seconds old: saving it
+    /// could bring back a clear of the organization's break-glass list that Instant alerts
+    /// sent in the meantime (V2.1-PLAN.md, item 6), and it holds the organization's Intune
+    /// accounts merged into the person's own.
+    static func markPaused(_ tenantId: String, in store: any NotificationPreferencesStoring) {
+        guard var stored = try? store.load(), var kept = stored.tenant(tenantId) else { return }
+        kept.paused = true
+        stored.upsert(kept)
+        try? store.save(stored)
     }
 
     /// The kinds read together, three at a time. A kind whose module was never consented in

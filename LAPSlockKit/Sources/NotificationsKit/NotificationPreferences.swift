@@ -20,16 +20,52 @@ public struct TenantAlertPreferences: Codable, Sendable, Equatable, Identifiable
     public var breakGlassUPNs: [String]
     /// Set by the run when a silent sign-in fails; cleared by the next foreground sign-in.
     public var paused: Bool
+    /// The administrator removed the organization's last break-glass account with Instant
+    /// alerts on, as one the alert service said may change its list, and confirmed that this
+    /// clears the list for the whole organization (V2.1-PLAN.md, item 6). The next
+    /// registration sends an empty list, and this is cleared once the service has taken it.
+    /// Kept here, in the item that holds the accounts, so it lasts across launches.
+    public var breakGlassClearPending: Bool
 
     public var id: String { tenantId }
 
-    public init(tenantId: String, label: String, enabled: Bool = false, kinds: Set<AlertKind> = [], breakGlassUPNs: [String] = [], paused: Bool = false) {
+    public init(tenantId: String, label: String, enabled: Bool = false, kinds: Set<AlertKind> = [], breakGlassUPNs: [String] = [], paused: Bool = false, breakGlassClearPending: Bool = false) {
         self.tenantId = tenantId.lowercased()
         self.label = label
         self.enabled = enabled
         self.kinds = kinds
         self.breakGlassUPNs = breakGlassUPNs
         self.paused = paused
+        self.breakGlassClearPending = breakGlassClearPending
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case tenantId, label, enabled, kinds, breakGlassUPNs, paused, breakGlassClearPending
+    }
+
+    /// As synthesized, except that an item saved before `breakGlassClearPending` existed
+    /// reads as having none pending. Without this it would not decode, and `load()` would
+    /// hand back empty preferences in its place.
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        tenantId = try values.decode(String.self, forKey: .tenantId)
+        label = try values.decode(String.self, forKey: .label)
+        enabled = try values.decode(Bool.self, forKey: .enabled)
+        kinds = try values.decode(Set<AlertKind>.self, forKey: .kinds)
+        breakGlassUPNs = try values.decode([String].self, forKey: .breakGlassUPNs)
+        paused = try values.decode(Bool.self, forKey: .paused)
+        breakGlassClearPending = try values.decodeIfPresent(Bool.self, forKey: .breakGlassClearPending) ?? false
+    }
+
+    /// What Instant alerts send the alert service as the organization's break-glass accounts.
+    /// The accounts watched, when there are any. An empty list when the administrator has
+    /// confirmed clearing the organization's list and it has not been sent yet: from one
+    /// who may change the list, the service clears it. Otherwise none at all, which the
+    /// service takes as "keep the list you have", so a phone whose list was never filled
+    /// clears nothing, and nor does a check-in after the empty list has been sent once.
+    public static func breakGlassToSend(watched: [String], clearPending: Bool) -> [String]? {
+        if !watched.isEmpty { return watched }
+        return clearPending ? [] : nil
     }
 
     /// The kinds the run should actually check: enabled, and break-glass only with accounts.
@@ -92,6 +128,14 @@ public struct NotificationPreferences: Codable, Sendable, Equatable {
     /// Every enabled tenant that is paused, for the Settings banner.
     public var paused: [TenantAlertPreferences] {
         tenants.filter { $0.enabled && $0.paused }
+    }
+
+    /// The alert service has taken the empty list for `tenantId`: later registrations send
+    /// no list while it stays empty, and so never clear a list another phone has set since.
+    public mutating func breakGlassClearSent(tenantId: String) {
+        guard var tenant = tenant(tenantId), tenant.breakGlassClearPending else { return }
+        tenant.breakGlassClearPending = false
+        upsert(tenant)
     }
 }
 

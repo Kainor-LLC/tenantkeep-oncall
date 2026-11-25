@@ -14,7 +14,8 @@ struct SettingsNotificationsPage: View {
         Form {
             if let notificationsStore, !notificationTenants.isEmpty {
                 NotificationsSettingsSection(
-                    model: NotificationsSettingsModel(tenants: notificationTenants, store: notificationsStore),
+                    model: NotificationsSettingsModel(tenants: notificationTenants, store: notificationsStore,
+                                                      clearsOrganizationList: clearsOrganizationList),
                     isPro: isPro,
                     isDemo: isDemo)
             }
@@ -22,5 +23,12 @@ struct SettingsNotificationsPage: View {
             RelaySettingsSection(isPro: isPro, isDemo: isDemo)
         }
         .navigationTitle("Notifications")
+    }
+
+    /// Removing the last break-glass account may clear the organization's list on Kainor's
+    /// alert service (V2.1-PLAN.md, item 6). Never in demo.
+    private var clearsOrganizationList: (@MainActor (_ tenantId: String, _ own: [String]) -> Bool)? {
+        guard !isDemo else { return nil }
+        return { tenant, own in RelayCoordinator.shared.clearsBreakGlassList(of: tenant, leaving: own) }
     }
 }
