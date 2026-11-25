@@ -105,8 +105,10 @@ public enum ApprovalDecision: String, Sendable, Equatable {
     public var title: String { self == .approve ? "Approve" : "Deny" }
 }
 
-public enum ApprovalsError: Error, Sendable, Equatable {
+public enum ApprovalsError: Error, Sendable, Equatable, SignInRenewalCarrying {
     case consentRequired
+    /// The list refused with a claims challenge: the screen offers Sign in again.
+    case signInRenewal(SignInRenewal)
     case notAuthorized
     case unavailable
     case nothingToDecide
@@ -117,7 +119,13 @@ public enum ApprovalsError: Error, Sendable, Equatable {
         case .notAuthorized:   return "Your account can't read PIM approvals here."
         case .unavailable:     return "Microsoft Entra isn't answering right now. Try again shortly."
         case .nothingToDecide: return "This request no longer needs your decision. Someone may have answered it already."
+        case .signInRenewal:   return SignInRenewal.needsRenewingLine
         }
+    }
+
+    public var signInRenewal: SignInRenewal? {
+        if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
     }
 }
 
@@ -267,6 +275,7 @@ public actor ApprovalsService: ApprovalsProviding {
         } catch let error as GraphError {
             switch error {
             case .consentRequired: return .failure(.consentRequired)
+            case .signInRenewal(let renewal): return .failure(.signInRenewal(renewal))
             case .notAuthorized:   return .failure(.notAuthorized)
             default:               return .failure(.unavailable)
             }
@@ -307,6 +316,7 @@ public actor ApprovalsService: ApprovalsProviding {
         } catch let error as GraphError {
             switch error {
             case .consentRequired: return .failure(.consentRequired)
+            case .signInRenewal(let renewal): return .failure(.signInRenewal(renewal))
             case .notAuthorized:   return .failure(.notAuthorized)
             default:               return .failure(.unavailable)
             }

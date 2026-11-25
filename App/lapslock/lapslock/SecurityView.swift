@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthKit
 import SecurityKit
 import DiagnosticsKit
 
@@ -16,6 +17,8 @@ import DiagnosticsKit
 @MainActor
 @Observable
 final class SecurityListModel {
+    /// Sign in again, for a list Microsoft refused with a claims challenge.
+    let signInAgain = SignInAgain()
     private(set) var incidents: [SecurityIncident] = [] {
         didSet {
             openHighCount = incidents.filter { $0.isOpen && $0.severity == .high }.count
@@ -136,12 +139,13 @@ final class SecurityListModel {
             more = list.more
             alertsMissing = false
             hasLoaded = true
+            signInAgain.readAnswered()
             await Self.record(.success, since: started)
         } catch {
             guard mine == generation else { return }
             alertsMissing = incidents.contains { !$0.alertsIncluded }
             lastFailureWasConsent = (error as? SecurityError) == .consentRequired
-            errorMessage = Self.describe(error)
+            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? Self.describe(error)
             await Self.record(Self.outcome(for: error), since: started)
         }
     }
@@ -178,6 +182,7 @@ final class SecurityListModel {
         guard let e = error as? SecurityError else { return .unknown }
         switch e {
         case .consentRequired:    return .consentRequired
+        case .signInRenewal:      return .claimsChallenge
         case .notAuthorized:      return .notAuthorized
         case .throttled:          return .throttled
         case .serviceUnavailable: return .serviceUnavailable
@@ -194,6 +199,8 @@ final class SecurityListModel {
         switch e {
         case .consentRequired:
             return "This organization hasn't granted TenantKeep permission to read security incidents yet."
+        case .signInRenewal:
+            return SignInRenewal.needsRenewingLine
         case .notAuthorized:
             return "Your account can't read security incidents. You'll need a role such as Security Reader, Security Operator or Global Reader, and the tenant needs a Defender plan."
         case .throttled(let retryAfter):
@@ -355,7 +362,13 @@ struct SecurityListView: View {
                     if refusal == nil { await model.load() }
                 }
             }
-            Button("Try again") { Task { await model.load() } }
+            // A claims challenge needs the sign-in renewed; Try again would send the token
+            // Microsoft refused.
+            if model.signInAgain.offer.metChallenge {
+                SignInAgainButton(signIn: model.signInAgain)
+            } else {
+                Button("Try again") { Task { await model.load() } }
+            }
         }
     }
 }

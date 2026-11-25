@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthKit
 import PrivilegedAccessKit
 
 // Just-in-time role activation.
@@ -344,11 +345,14 @@ struct PrivilegedAccessView: View {
                     switch await recheck(requestId, access) {
                     case .success(let updated):
                         s.outcome = updated
-                    case .failure:
+                        s.recheckSignIn.readAnswered()
+                        s.recheckSignInLine = nil
+                    case .failure(let error):
                         // Deliberately NOT the failure section: the activation itself did
                         // not fail, a status read did, and replacing the outcome with an
                         // error would throw away what we already know about the request.
                         s.lastCheckFailed = true
+                        s.recheckSignInLine = s.recheckSignIn.readFailed(error)
                     }
                     s.isChecking = false
                 }
@@ -361,9 +365,25 @@ struct PrivilegedAccessView: View {
             .disabled(s.isChecking)
 
             if s.lastCheckFailed {
-                Text("Couldn't reach Microsoft to check. The activation itself is unaffected.")
+                Text(s.recheckSignInLine.map { $0 + " The activation itself is unaffected." }
+                     ?? "Couldn't reach Microsoft to check. The activation itself is unaffected.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                // The status read met a claims challenge: sign in, then check once more.
+                SignInAgainButton(signIn: s.recheckSignIn) {
+                    s.isChecking = true
+                    s.lastCheckFailed = false
+                    switch await recheck(requestId, access) {
+                    case .success(let updated):
+                        s.outcome = updated
+                        s.recheckSignIn.readAnswered()
+                        s.recheckSignInLine = nil
+                    case .failure(let error):
+                        s.lastCheckFailed = true
+                        s.recheckSignInLine = s.recheckSignIn.readFailed(error)
+                    }
+                    s.isChecking = false
+                }
             }
         }
     }
@@ -398,6 +418,11 @@ struct PrivilegedAccessView: View {
                         await load()
                     }
                 }
+            }
+            // Reading what can be activated met a claims challenge: sign in, then read it
+            // once more. The activation's own challenge is answered by the service, once.
+            if problem.isSignInRenewal {
+                SignInAgainButton(signIn: s.signInAgain) { await load() }
             }
         } header: {
             Text("Couldn't Activate")
@@ -434,6 +459,7 @@ struct PrivilegedAccessView: View {
         s.failure = nil
         switch await loadEligible() {
         case .success(let access):
+            s.signInAgain.readAnswered()
             s.eligible = access
             // One option means no choice to make. Preselect it: an administrator at a
             // broken machine should not have to tap a list of one.
@@ -442,7 +468,11 @@ struct PrivilegedAccessView: View {
             s.phase = .ready
             if let only = s.selected { await loadPolicy(for: only) }
         case .failure(let error):
-            s.failure = PrivilegedFailure(error)
+            if let line = s.signInAgain.readFailed(error) {
+                s.failure = PrivilegedFailure(signInLine: line)
+            } else {
+                s.failure = PrivilegedFailure(error)
+            }
             s.phase = .ready
         }
     }
@@ -505,6 +535,12 @@ final class ActivateFormState {
     var isLoadingPolicy = false
     var isChecking = false
     var lastCheckFailed = false
+    /// Sign in again, for the eligible access read when Microsoft refused it with a claims
+    /// challenge. The button hands it the read, so nothing here holds the view.
+    let signInAgain = SignInAgain()
+    /// Sign in again, for a request's status read, and what the screen says about it.
+    let recheckSignIn = SignInAgain()
+    var recheckSignInLine: String?
     /// Set when the eligible access was first read, so a return to the column shows what
     /// was there rather than reading it again. Pull to refresh reads it again.
     var hasLoaded = false
@@ -528,6 +564,18 @@ struct PrivilegedFailure: Equatable {
     let explanation: String
     /// True when a permission prompt is the fix, so the sheet can offer one inline.
     let isConsent: Bool
+    /// True when reading what can be activated met a claims challenge, so the sheet offers
+    /// Sign in again.
+    var isSignInRenewal = false
+
+    /// Reading what can be activated met a claims challenge. `line` says whether Sign in
+    /// again is offered or was done and Microsoft still refused.
+    init(signInLine line: String) {
+        title = "Your sign-in needs renewing"
+        explanation = line
+        isConsent = false
+        isSignInRenewal = true
+    }
 
     /// Consent was requested and refused. Distinct from "not requested yet": the user has
     /// just been through a prompt, so repeating "request permission" would be a loop.
@@ -560,6 +608,10 @@ struct PrivilegedFailure: Equatable {
                 still refused, the role may not be one that can read local administrator \
                 passwords. Cloud Device Administrator is the least-privileged role that can.
                 """
+        case .signInRenewal:
+            title = "Your sign-in needs renewing"
+            explanation = SignInRenewal.needsRenewingLine
+            isSignInRenewal = true
         case .claimsChallenge:
             // The service retries once. Reaching here means re-authenticating did not
             // satisfy the requirement, which is a tenant policy matter and not something

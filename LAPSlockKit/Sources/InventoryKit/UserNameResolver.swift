@@ -78,7 +78,7 @@ public actor UserNameResolver: UserNameResolving {
                 for round in rounds {
                     try await withThrowingTaskGroup(of: [String: String].self) { group in
                         for batch in round {
-                            group.addTask { try await Self.fetch(batch, token: token, session: session, base: base) }
+                            group.addTask { try await Self.fetch(batch, token: token, session: session, base: base, auth: auth) }
                         }
                         for try await part in group { found.merge(part) { first, _ in first } }
                     }
@@ -115,7 +115,7 @@ public actor UserNameResolver: UserNameResolving {
         return result
     }
 
-    private static func fetch(_ upns: [String], token: String, session: URLSession, base: String) async throws -> [String: String] {
+    private static func fetch(_ upns: [String], token: String, session: URLSession, base: String, auth: any AuthManaging) async throws -> [String: String] {
         var comps = URLComponents(string: base)!
         comps.path = "/v1.0/users"
         comps.queryItems = [
@@ -127,7 +127,7 @@ public actor UserNameResolver: UserNameResolving {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
 
         let (data, response) = try await session.data(for: req)
-        try InventoryHTTP.validate(response)
+        try InventoryHTTP.validate(response, scopes: [Self.scope], auth: auth)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw InventoryError.decodeFailure
         }

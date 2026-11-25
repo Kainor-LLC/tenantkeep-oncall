@@ -23,6 +23,8 @@ final class EmailHuntModel {
     private(set) var errorMessage: String?
     private(set) var needsConsent = false
     private(set) var copied = false
+    /// Sign in again, for a query Microsoft refused with a claims challenge.
+    let signInAgain = SignInAgain()
 
     let hunt: EmailHunt
     private let provider: any EmailHuntingProviding
@@ -59,10 +61,11 @@ final class EmailHuntModel {
             result = try await provider.run(hunt, value: checked, window: window, allowInteractive: false)
             ranValue = checked
             ranWindow = window
+            signInAgain.readAnswered()
         } catch let error as HuntError {
             result = nil
             if error == .consentRequired, requestConsent != nil { needsConsent = true }
-            errorMessage = error.message
+            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.run() } ?? error.message
         } catch {
             result = nil
             errorMessage = HuntError.unavailable.message
@@ -186,6 +189,7 @@ struct EmailHuntDetailView: View {
                         if model.needsConsent {
                             Button("Request permission") { Task { await model.grantAndRun() } }
                         }
+                        SignInAgainButton(signIn: model.signInAgain)
                     }
                 }
 

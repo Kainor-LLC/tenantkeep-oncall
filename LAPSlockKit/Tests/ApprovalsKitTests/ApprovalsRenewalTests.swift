@@ -1,0 +1,45 @@
+import XCTest
+import AuthKit
+@testable import ApprovalsKit
+
+// Fix 2 of the session-ended fixes: the requests waiting for me, refused with a claims
+// challenge, are the renewal, not "Microsoft Entra isn't answering", which they were before.
+
+private struct ApprovalsAuth: AuthManaging {
+    var currentAccount: AdminAccount? { get async { nil } }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { "token" }
+    func signIn() async throws -> AdminAccount { throw AuthError.noAccount }
+    func signOut(account: AdminAccount) async throws {}
+}
+
+private final class ApprovalsChallengeStub: URLProtocol {
+    static let claims = #"{"access_token":{"nbf":{"essential":true,"value":"1764032400"}}}"#
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let header = "Bearer error=\"insufficient_claims\", claims=\"" + Data(Self.claims.utf8).base64EncodedString() + "\""
+        let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: ["WWW-Authenticate": header])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+final class ApprovalsRenewalTests: XCTestCase {
+    func testTheWaitingListRefusedWithAChallengeIsTheRenewal() async {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [ApprovalsChallengeStub.self]
+        let service = ApprovalsService(readingWith: GraphClient(auth: ApprovalsAuth(), session: URLSession(configuration: cfg), retryPolicy: .none))
+        do {
+            _ = try await service.pending()
+            XCTFail("expected the list to be refused")
+        } catch {
+            guard case .signInRenewal(let renewal)? = error as? ApprovalsError else {
+                return XCTFail("expected signInRenewal, got \(error)")
+            }
+            XCTAssertEqual(renewal.challenge.json, ApprovalsChallengeStub.claims)
+            XCTAssertEqual((error as? ApprovalsError)?.message, SignInRenewal.needsRenewingLine)
+        }
+    }
+}

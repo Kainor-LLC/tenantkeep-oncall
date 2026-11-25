@@ -228,12 +228,19 @@ public struct DevicePage: Sendable, Equatable {
     }
 }
 
-public enum InventoryError: Error, Sendable, Equatable {
+public enum InventoryError: Error, Sendable, Equatable, SignInRenewalCarrying {
     case notAuthorized                        // 403, lacks an Intune read role
     case consentRequired                      // 401
+    /// A read refused with a claims challenge: the screen offers Sign in again.
+    case signInRenewal(SignInRenewal)
     case throttled(retryAfter: TimeInterval?) // 429, honor Retry-After
     case serviceUnavailable(status: Int)      // 5xx
     case transport(status: Int)
     case decodeFailure
     case cancelled
+
+    public var signInRenewal: SignInRenewal? {
+        if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
+    }
 }

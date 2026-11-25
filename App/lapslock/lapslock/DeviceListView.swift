@@ -32,6 +32,8 @@ final class DeviceListModel {
     var isLoadingMore = false
     var hasMore = false
     var errorMessage: String?
+    /// Sign in again, for a list Microsoft refused with a claims challenge.
+    let signInAgain = SignInAgain()
 
     /// Where the background fill has got to. Drives every "still loading" indicator, and
     /// the search empty state reads it to avoid the lie this exists to fix, "no devices
@@ -363,6 +365,7 @@ final class DeviceListModel {
             let first = try await inventory.loadFirstPage().devices
             PerfProbe.mark("deviceFirstPage", since: firstPageStarted, "devices=" + String(first.count))
             hasMore = try await inventory.hasMore()
+            signInAgain.readAnswered()
             await Self.record(.deviceListFirstPage, .success, since: started)
             if refreshing {
                 refreshBuffer = applyNames(first).sorted(by: DeviceSearch.inNameOrder)
@@ -379,7 +382,7 @@ final class DeviceListModel {
                 if hasMore { startFill(refreshing: false) } else { fill = .complete }
             }
         } catch {
-            errorMessage = Self.describe(error)
+            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? Self.describe(error)
             await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
         }
     }
@@ -492,6 +495,7 @@ final class DeviceListModel {
         switch e {
         case .notAuthorized:      return .notAuthorized
         case .consentRequired:    return .consentRequired
+        case .signInRenewal:      return .claimsChallenge
         case .throttled:          return .throttled
         case .serviceUnavailable: return .serviceUnavailable
         case .transport:          return .transportError
@@ -511,6 +515,8 @@ final class DeviceListModel {
             return "Your account can't read device inventory. You'll need an Intune role that includes managed device read access."
         case .consentRequired:
             return "Your session expired. Sign in again to continue."
+        case .signInRenewal:
+            return SignInRenewal.needsRenewingLine
         case .throttled(let retryAfter):
             if let retryAfter {
                 return "Microsoft Graph is rate limiting this tenant. Try again in about \(Int(retryAfter)) seconds."
@@ -811,7 +817,13 @@ struct DeviceListView: View {
         } description: {
             Text(message)
         } actions: {
-            Button("Try again") { Task { await model.load() } }
+            // Try again is for a read that can work on its own when asked again. One that met
+            // a claims challenge needs the sign-in renewed first.
+            if model.signInAgain.offer.metChallenge {
+                SignInAgainButton(signIn: model.signInAgain)
+            } else {
+                Button("Try again") { Task { await model.load() } }
+            }
         }
     }
 }

@@ -98,7 +98,7 @@ public actor ActionRunner {
         let active: Set<String>
         do {
             active = try await gate.activeRoleTemplateIds()
-        } catch GraphError.consentRequired {
+        } catch let error as GraphError where error.isConsentAsBefore {
             roleCheckUnavailable = true
             return nil
         } catch {
@@ -206,6 +206,10 @@ public actor ActionRunner {
     static func failure(for error: GraphError) -> ActionFailure {
         switch error {
         case .consentRequired:                return .consentRequired
+        // A write's 401 is read by `classify`, from `sendUnvalidated`, and never arrives as
+        // this. Were one to, it would fail as it did before the case existed, and is not sent
+        // again.
+        case .signInRenewal:                  return .consentRequired
         case .notAuthorized:                  return .transport(status: 403)
         case .notFound:                       return .notFound
         case .badRequest(let code):           return .badRequest(code: code)
@@ -232,5 +236,15 @@ public actor ActionRunner {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let error = json["error"] as? [String: Any] else { return nil }
         return error["message"] as? String
+    }
+}
+
+extension GraphError {
+    /// What the write gate read as consent required before a claims challenge on a read had
+    /// an error of its own (2026-11-25): consent required itself, and a 401 carrying a
+    /// challenge. A 403 carrying one was `notAuthorized` then and is not this now. The gate
+    /// reads each the same way as before, so no write behaves differently.
+    var isConsentAsBefore: Bool {
+        self == .consentRequired || signInRenewal?.status == 401
     }
 }

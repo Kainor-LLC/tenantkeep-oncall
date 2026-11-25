@@ -58,8 +58,14 @@ public struct MacOSLapsProvider: LocalAdminCredentialProviding {
     /// `revealEnabled` is the Settings switch. Defaults to off, so anything built without
     /// it (the coordinator's default, tests) cannot reveal a Mac password by accident.
     public init(auth: AuthManaging, revealEnabled: @escaping @Sendable () -> Bool = { false }) {
+        self.init(auth: auth, revealEnabled: revealEnabled, session: GraphHTTP.makeSession())
+    }
+
+    /// For this module's tests only, which answer the requests themselves. Internal, so
+    /// nothing outside CredentialKit can hand a credential read a session of its own.
+    init(auth: AuthManaging, revealEnabled: @escaping @Sendable () -> Bool, session: URLSession) {
         self.auth = auth
-        self.session = GraphHTTP.makeSession()
+        self.session = session
         self.revealEnabled = revealEnabled
     }
 
@@ -81,7 +87,7 @@ public struct MacOSLapsProvider: LocalAdminCredentialProviding {
         let (data, response) = try await session.data(for: req)
         // Deliberately NOT swallowed: a 500 surfaces as .serviceUnavailable so the UI can
         // say "Intune isn't returning this right now" instead of showing a blank field.
-        try GraphHTTP.validate(response)
+        try GraphHTTP.validateRead(response, scopes: metadataScopes, auth: auth)
 
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw CredentialError.decodeFailure
@@ -117,7 +123,7 @@ public struct MacOSLapsProvider: LocalAdminCredentialProviding {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
 
         let (data, response) = try await session.data(for: req)
-        try GraphHTTP.validate(response)
+        try GraphHTTP.validateRead(response, scopes: revealScopes, auth: auth)
 
         // JSONSerialization on purpose: no Codable model ever holds the password.
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {

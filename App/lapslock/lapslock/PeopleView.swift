@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthKit
 import SignInTriageKit
 import DiagnosticsKit
 import UserActionsKit
@@ -47,6 +48,8 @@ final class PeopleDirectoryModel {
     /// The first page failed, so there is nothing to show but this.
     private(set) var errorMessage: String?
     private(set) var lastFailureWasConsent = false
+    /// Sign in again, for a directory Microsoft refused with a claims challenge.
+    let signInAgain = SignInAgain()
     /// True while Graph is being asked for what was typed.
     private(set) var isLookingUp = false
     /// Why the last lookup in Graph did not answer, for the screen. Nil when it answered.
@@ -156,13 +159,14 @@ final class PeopleDirectoryModel {
         case .complete, .capped:
             if refreshing { replace(with: refreshBuffer) }
             fill = outcome == .complete ? .complete : .incomplete(loaded: entries.count)
+            signInAgain.readAnswered()
             await Self.record(.success, since: started)
         case .cancelled:
             return
         case .failed(let error):
             if entries.isEmpty {
                 fill = .idle
-                errorMessage = Self.describe(error)
+                errorMessage = signInAgain.readFailed(error) { [weak self] in self?.retry() } ?? Self.describe(error)
                 lastFailureWasConsent = error == .consentRequired
             } else {
                 // What loaded stays, a refresh keeps the list it had, and search asks Graph.
@@ -291,6 +295,8 @@ final class SignInTriageModel {
     private(set) var isLoadingSignIns = false
     private(set) var signInsError: String?
     private(set) var lastFailureWasConsent = false
+    /// Sign in again, for a sign-in log Microsoft refused with a claims challenge.
+    let signInAgain = SignInAgain()
 
     var failuresOnly = false {
         didSet { if selectedUser != nil { reloadSignIns() } }
@@ -342,10 +348,11 @@ final class SignInTriageModel {
                 let events = try await provider.signIns(query)
                 guard !Task.isCancelled else { return }
                 signIns = events
+                signInAgain.readAnswered()
                 await Self.record(.success, since: started)
             } catch {
                 guard !Task.isCancelled else { return }
-                signInsError = Self.describe(error)
+                signInsError = signInAgain.readFailed(error) { [weak self] in self?.reloadSignIns() } ?? Self.describe(error)
                 lastFailureWasConsent = (error as? SignInTriageError) == .consentRequired
                 await Self.record(Self.outcome(for: error), since: started)
             }
@@ -363,6 +370,7 @@ final class SignInTriageModel {
         guard let e = error as? SignInTriageError else { return .unknown }
         switch e {
         case .consentRequired:    return .consentRequired
+        case .signInRenewal:      return .claimsChallenge
         case .notAuthorized:      return .notAuthorized
         case .throttled:          return .throttled
         case .serviceUnavailable: return .serviceUnavailable
@@ -379,6 +387,8 @@ final class SignInTriageModel {
         switch e {
         case .consentRequired:
             return "This organization hasn't granted TenantKeep permission to read the sign-in log yet."
+        case .signInRenewal:
+            return SignInRenewal.needsRenewingLine
         case .notAuthorized:
             return "Your account can't read the sign-in log, or this tenant has no Entra ID P1. Reports Reader, Security Reader or Global Reader can read it."
         case .throttled(let retryAfter):
@@ -469,6 +479,9 @@ struct PeopleView: View {
                 if let consentMessage {
                     Text(consentMessage).font(.footnote).foregroundStyle(.secondary)
                 }
+            } else if directory.signInAgain.offer.metChallenge {
+                // Try again would send the token Microsoft refused.
+                SignInAgainButton(signIn: directory.signInAgain)
             } else {
                 Button("Try again") { directory.retry() }
             }

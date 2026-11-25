@@ -69,8 +69,14 @@ enum InventoryHTTP {
         return URLSession(configuration: cfg)
     }
 
-    static func validate(_ response: URLResponse) throws {
+    /// `scopes` and `auth` are the read's: a claims challenge is `signInRenewal`, carrying
+    /// them and the claims, so the screen can offer Sign in again.
+    static func validate(_ response: URLResponse, scopes: [String], auth: any AuthManaging) throws {
         guard let http = response as? HTTPURLResponse else { throw InventoryError.transport(status: -1) }
+        if let renewal = SignInRenewal.from(http, scopes: scopes, auth: auth) {
+            GraphResponseTracer.shared.recordFailure(http)
+            throw InventoryError.signInRenewal(renewal)
+        }
         // Capture Graph's request-id before throwing. It is the first thing Microsoft support
         // asks for, and the typed errors below deliberately do not carry it, see
         // GraphResponseTracer for why this is a side channel rather than an error payload.
@@ -274,7 +280,7 @@ public actor DeviceInventoryService {
         req.setValue("odata.maxpagesize=\(pageSize)", forHTTPHeaderField: "Prefer")
 
         let (data, response) = try await session.data(for: req)
-        try InventoryHTTP.validate(response)
+        try InventoryHTTP.validate(response, scopes: Self.requiredScopes, auth: auth)
 
         guard
             let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],

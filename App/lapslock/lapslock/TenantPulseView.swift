@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthKit
 import TenantPulseKit
 import DiagnosticsKit
 
@@ -44,6 +45,20 @@ final class TenantPulseModel {
     private(set) var stale: Set<CardKind> = []
     private(set) var score: Card<SecureScoreSummary?> = .idle
     private(set) var isLoading = false
+    /// Sign in again, for cards Microsoft refused with a claims challenge. One tap is one
+    /// sign-in, then every card is read again: one sign-in renews them all where they go
+    /// through one registration, and a card still refused is offered on the next tap.
+    let signInAgain = SignInAgain()
+    /// What the screen says above the cards while a load has met a claims challenge, taken
+    /// from the offer, so it goes with the button while the cards are read again after a
+    /// sign-in rather than staying up alone until the load ends.
+    var signInLine: String? { signInAgain.offer.line }
+    /// How each card's read ended in the load running, handed to `signInAgain` when it ends.
+    @ObservationIgnored private var loadFailures: [CardKind: Error] = [:]
+    @ObservationIgnored private var loadAnswered: Set<CardKind> = []
+    /// The cards in the order a load hands them on, so the card one tap signs in for does
+    /// not depend on which read answered first.
+    private static let cardOrder: [CardKind] = [.health, .messages, .expiring, .score]
     /// How far back the Secure Score change looks. Seven days or thirty; remembered.
     var scoreWindowDays: Int {
         didSet { UserDefaults.standard.set(scoreWindowDays, forKey: Self.scoreWindowKey) }
@@ -81,27 +96,34 @@ final class TenantPulseModel {
         if !messages.isLoaded { messages = .loading }
         if !expiring.isLoaded { expiring = .loading }
         if !score.isLoaded { score = .loading }
+        loadFailures = [:]
+        loadAnswered = []
         let started = Date()
         // Each card fills as its own read finishes, so a slow Expiring card no longer
         // holds back Secure Score.
         await withTaskGroup(of: Void.self) { group in
             group.addTask { @MainActor in
-                let new = await self.card { try await self.provider.health() }
+                let new = await self.card(.health) { try await self.provider.health() }
                 self.health = self.refreshed(self.health, new, .health)
             }
             group.addTask { @MainActor in
-                let new = await self.card { try await self.provider.messages() }
+                let new = await self.card(.messages) { try await self.provider.messages() }
                 self.messages = self.refreshed(self.messages, new, .messages)
             }
             group.addTask { @MainActor in
-                let new = await self.card { ExpiryWindow.relevant(try await self.provider.expiringItems()) }
+                let new = await self.card(.expiring) { ExpiryWindow.relevant(try await self.provider.expiringItems()) }
                 self.expiring = self.refreshed(self.expiring, new, .expiring)
             }
             group.addTask { @MainActor in
-                let new = await self.card { try await self.provider.secureScore() }
+                let new = await self.card(.score) { try await self.provider.secureScore() }
                 self.score = self.refreshed(self.score, new, .score)
             }
         }
+        let outcomes: [(read: String, failure: Error?)] = Self.cardOrder.compactMap { kind in
+            if loadAnswered.contains(kind) { return (read: String(describing: kind), failure: nil) }
+            return loadFailures[kind].map { (read: String(describing: kind), failure: $0) }
+        }
+        _ = signInAgain.readsEnded(outcomes) { [weak self] in await self?.load() }
         await DiagnosticsRecorder.shared.record(
             .graphRead, hasLoadedAnything ? .success : .unknown,
             endpointTemplate: "/v1.0/admin/serviceAnnouncement",
@@ -127,10 +149,13 @@ final class TenantPulseModel {
         }
     }
 
-    private func card<T: Equatable>(_ work: @escaping () async throws -> T) async -> Card<T> {
+    private func card<T: Equatable>(_ kind: CardKind, _ work: @escaping () async throws -> T) async -> Card<T> {
         do {
-            return .loaded(try await work())
+            let value = try await work()
+            loadAnswered.insert(kind)
+            return .loaded(value)
         } catch {
+            loadFailures[kind] = error
             let typed = error as? TenantPulseError
             return .failed(message: Self.describe(error), needsConsent: typed == .consentRequired)
         }
@@ -158,6 +183,8 @@ final class TenantPulseModel {
         switch e {
         case .consentRequired:
             return "Needs a permission this organization hasn't granted yet."
+        case .signInRenewal:
+            return "Microsoft asked for your sign-in to be renewed before it answers this."
         case .notAuthorized:
             return "Your account can't read this. Global Reader covers every card; Service Support Administrator covers health and messages."
         case .throttled(let retryAfter):
@@ -207,6 +234,7 @@ struct TenantPulseView: View {
 
     var body: some View {
         List(selection: $selection) {
+            if let line = model.signInLine { signInSection(line) }
             if model.needsConsent, requestConsent != nil { consentSection }
             healthSection
             messagesSection
@@ -222,6 +250,15 @@ struct TenantPulseView: View {
         }
         .safeAreaInset(edge: .top) {
             if isDemo { DemoBanner() }
+        }
+    }
+
+    /// A card met a claims challenge. Its own section rather than a button on each card:
+    /// one sign-in answers all of them.
+    private func signInSection(_ line: String) -> some View {
+        Section {
+            Text(line).font(.footnote)
+            SignInAgainButton(signIn: model.signInAgain)
         }
     }
 

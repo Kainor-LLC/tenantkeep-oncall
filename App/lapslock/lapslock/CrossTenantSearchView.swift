@@ -115,6 +115,9 @@ struct CrossTenantSources: Sendable {
     /// Every module's own errors, in the three words a row has.
     static func classify(_ error: Error) -> Error {
         if error is CrossTenantFailure || error is CancellationError { return error }
+        // A claims challenge needs a sign-in in front of the person, which nothing here can
+        // show: the organization is marked, and the run goes on.
+        if SignInRenewal.carried(by: error) != nil { return CrossTenantFailure.needsSignIn }
         if let error = error as? AuthError {
             switch error {
             case .consentRequired, .interactionRequired, .noAccount: return CrossTenantFailure.needsSignIn

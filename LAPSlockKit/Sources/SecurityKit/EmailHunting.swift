@@ -92,9 +92,11 @@ public enum HuntParameter: Sendable, Equatable {
     }
 }
 
-public enum HuntError: Error, Sendable, Equatable {
+public enum HuntError: Error, Sendable, Equatable, SignInRenewalCarrying {
     case invalidValue(String)
     case consentRequired
+    /// The query refused with a claims challenge: the screen offers Sign in again.
+    case signInRenewal(SignInRenewal)
     case notAuthorized
     case badQuery(code: String?)
     case throttled
@@ -105,12 +107,18 @@ public enum HuntError: Error, Sendable, Equatable {
         switch self {
         case .invalidValue(let why): return why
         case .consentRequired: return "This organization hasn't granted TenantKeep permission to run hunting queries yet."
+        case .signInRenewal: return SignInRenewal.needsRenewingLine
         case .notAuthorized: return "Your account can't run advanced hunting. Security Reader or a Defender role with hunting access is needed, and the tenant needs Defender for Office 365."
         case .badQuery(let code): return "Microsoft rejected the query" + (code.map { " (" + $0 + ")" } ?? "") + ". The hunting tables may have changed."
         case .throttled: return "Advanced hunting is rate limited. Wait a minute and try again."
         case .unavailable: return "Microsoft Defender isn't answering right now. Try again shortly."
         case .decodeFailure: return "Microsoft returned something unexpected."
         }
+    }
+
+    public var signInRenewal: SignInRenewal? {
+        if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
     }
 }
 
@@ -313,6 +321,7 @@ public actor EmailHuntingService: EmailHuntingProviding {
         } catch let error as GraphError {
             switch error {
             case .consentRequired:            throw HuntError.consentRequired
+            case .signInRenewal(let renewal): throw HuntError.signInRenewal(renewal)
             case .notAuthorized:              throw HuntError.notAuthorized
             case .badRequest(let code):       throw HuntError.badQuery(code: code)
             case .throttled:                  throw HuntError.throttled

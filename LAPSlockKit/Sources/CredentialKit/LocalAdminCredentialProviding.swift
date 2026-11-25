@@ -177,8 +177,11 @@ public struct RevealedCredential {
 }
 
 /// Error taxonomy (§8). Each case maps to a distinct, actionable UI state.
-public enum CredentialError: Error, Sendable, Equatable {
+public enum CredentialError: Error, Sendable, Equatable, SignInRenewalCarrying {
     case consentRequired                      // 401, re-auth / grant scope
+    /// A read refused with a claims challenge: the screen offers Sign in again. Never the
+    /// Temporary Access Pass, a write, whose 401 stays `consentRequired`.
+    case signInRenewal(SignInRenewal)
     case notAuthorized                        // 403, signed in, lacks the directory role
     case notLapsEnabled                       // 404, no LAPS record for this device
     case throttled(retryAfter: TimeInterval?) // 429, honor Retry-After
@@ -189,6 +192,11 @@ public enum CredentialError: Error, Sendable, Equatable {
     case missingIdentifier(String)            // required id absent (§2.5 join gap)
     /// Capability is not offered on this platform. Carries the user-facing reason.
     case unsupportedOnPlatform(platform: DevicePlatform, reason: String)
+
+    public var signInRenewal: SignInRenewal? {
+        if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
+    }
 }
 
 /// The contract each platform implements. A platform gaining a capability is a change in
@@ -255,6 +263,18 @@ enum GraphHTTP {
         default:
             throw CredentialError.transport(status: http.statusCode)
         }
+    }
+
+    /// A read's answer. A claims challenge is `signInRenewal`, carrying the claims, the
+    /// read's scopes and the auth it went through, so the screen can offer Sign in again;
+    /// anything else is read as `validate` reads it. For reads only: a write keeps `validate`.
+    static func validateRead(_ response: URLResponse, scopes: [String], auth: any AuthManaging) throws {
+        if let http = response as? HTTPURLResponse,
+           let renewal = SignInRenewal.from(http, scopes: scopes, auth: auth) {
+            GraphResponseTracer.shared.recordFailure(http)
+            throw CredentialError.signInRenewal(renewal)
+        }
+        try validate(response)
     }
 
     static func date(_ any: Any?) -> Date? {

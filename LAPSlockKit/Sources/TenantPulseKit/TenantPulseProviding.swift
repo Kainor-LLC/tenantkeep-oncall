@@ -23,8 +23,10 @@ extension TenantPulseProviding {
     }
 }
 
-public enum TenantPulseError: Error, Sendable, Equatable {
+public enum TenantPulseError: Error, Sendable, Equatable, SignInRenewalCarrying {
     case consentRequired
+    /// A read refused with a claims challenge: the screen offers Sign in again.
+    case signInRenewal(SignInRenewal)
     case notAuthorized
     case throttled(retryAfter: TimeInterval?)
     case serviceUnavailable(status: Int)
@@ -35,6 +37,7 @@ public enum TenantPulseError: Error, Sendable, Equatable {
     public init(_ error: GraphError) {
         switch error {
         case .consentRequired:                self = .consentRequired
+        case .signInRenewal(let renewal):     self = .signInRenewal(renewal)
         case .notAuthorized:                  self = .notAuthorized
         case .notFound:                       self = .transport(status: 404)
         case .badRequest:                     self = .transport(status: 400)
@@ -44,6 +47,11 @@ public enum TenantPulseError: Error, Sendable, Equatable {
         case .decodeFailure:                  self = .decodeFailure
         case .cancelled:                      self = .cancelled
         }
+    }
+
+    public var signInRenewal: SignInRenewal? {
+        if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
     }
 }
 

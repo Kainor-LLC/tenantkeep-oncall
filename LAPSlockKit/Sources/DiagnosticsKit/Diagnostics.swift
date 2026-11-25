@@ -52,6 +52,9 @@ public enum DiagnosticOperation: String, Sendable, Codable, CaseIterable {
 public enum DiagnosticOutcome: String, Sendable, Codable, CaseIterable {
     case success
     case consentRequired
+    /// A read refused with a claims challenge: the sign-in needed renewing. Its own outcome
+    /// since 2026-11-25; before, it was recorded as `consentRequired`.
+    case claimsChallenge
     case notAuthorized
     case notFound
     case throttled

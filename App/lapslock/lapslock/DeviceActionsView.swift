@@ -23,6 +23,13 @@ final class DeviceActionsModel {
     private(set) var record: DeviceRecord?
     private(set) var isLoadingRecord = false
     private(set) var recordError: String?
+    /// Sign in again, for a record read Microsoft refused with a claims challenge. Reads
+    /// only: an action that meets a challenge is `.challenged`, answered once from its own tap.
+    let signInAgain = SignInAgain()
+    /// What else is read once Sign in again here has finished and the record is read again:
+    /// on the device screen, its other reads waiting on a sign-in (`DeviceDetailModel.linked`).
+    /// Nil on a person's screen.
+    @ObservationIgnored var afterSignIn: (@MainActor () async -> Void)?
     private(set) var working: DeviceActionKind?
     private(set) var note: String?
     private(set) var errorMessage: String?
@@ -66,9 +73,19 @@ final class DeviceActionsModel {
             let fetched = try await provider.record(managedDeviceId: target.managedDeviceId)
             record = fetched
             target.ownerType = fetched.managedDeviceOwnerType
+            signInAgain.readAnswered()
         } catch {
-            recordError = Self.describe(error)
+            recordError = signInAgain.readFailed(error) { [weak self] in
+                await self?.load()
+                await self?.afterSignIn?()
+            } ?? Self.describe(error)
         }
+    }
+
+    /// The record read again after Sign in again in another section of the device screen,
+    /// when it is waiting on a sign-in. Never an action.
+    func readAgainIfWaiting() async {
+        if signInAgain.offer.isOffered { await load() }
     }
 
     /// The tap. Sync runs; anything else asks first.
@@ -237,6 +254,7 @@ final class DeviceActionsModel {
         guard let e = error as? DeviceActionsError else { return "Couldn't read the management record." }
         switch e {
         case .consentRequired: return "This organization hasn't granted permission to read device management records."
+        case .signInRenewal:   return SignInRenewal.needsRenewingLine
         case .notAuthorized:   return "Your account can't read this device's management record."
         case .transport(let status): return "Microsoft Graph returned an error (\(status)) reading the record."
         case .decodeFailure:   return "Microsoft Graph returned a record the app couldn't read."
@@ -311,6 +329,7 @@ struct DeviceActionsSections: View {
                 }
             } else if let error = model.recordError {
                 Text(error).font(.footnote).foregroundStyle(.secondary)
+                SignInAgainButton(signIn: model.signInAgain)
             } else {
                 Text("Not managed by Intune.").font(.footnote).foregroundStyle(.secondary)
             }

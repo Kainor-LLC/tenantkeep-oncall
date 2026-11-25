@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthKit
 import ActionGateKit
 import GroupWritesKit
 import PlatformSecurity
@@ -26,6 +27,9 @@ final class PersonGroupsModel {
     private(set) var groups: [DirectoryGroup] = []
     private(set) var loading = true
     private(set) var loadError: String?
+    /// Sign in again, for a groups list Microsoft refused with a claims challenge. Reads
+    /// only: a change that meets a challenge is `.challenged`, answered once from its own tap.
+    let signInAgain = SignInAgain()
     private(set) var facts: [String: GroupFacts] = [:]
     /// What is typed. The directory is searched once typing pauses.
     var searchText = "" {
@@ -92,8 +96,9 @@ final class PersonGroupsModel {
         do {
             groups = try await provider.groups(of: member)
             loadError = nil
+            signInAgain.readAnswered()
         } catch {
-            loadError = "Couldn't list this person's groups."
+            loadError = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? "Couldn't list this person's groups."
         }
         lastEntry = await provider.lastLogEntry(userId: member.userId)
     }
@@ -341,6 +346,7 @@ struct PersonGroupsView: View {
                     HStack(spacing: 8) { ProgressView(); Text("Reading their groups").font(.footnote).foregroundStyle(.secondary) }
                 } else if let error = model.loadError {
                     Text(error).font(.footnote).foregroundStyle(.secondary)
+                    SignInAgainButton(signIn: model.signInAgain)
                 } else if model.groups.isEmpty {
                     Text("Not directly in any group.").font(.footnote).foregroundStyle(.secondary)
                 } else {

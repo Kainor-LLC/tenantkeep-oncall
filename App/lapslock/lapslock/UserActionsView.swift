@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthKit
 import ActionGateKit
 import UserActionsKit
 import CredentialKit
@@ -40,6 +41,9 @@ final class UserActionsModel {
     private(set) var devices: [UserDevice] = []
     private(set) var devicesError: String?
     private(set) var devicesLoaded = false
+    /// Sign in again, for a device list Microsoft refused with a claims challenge. Reads
+    /// only: an action that meets a challenge is `.challenged`, answered once from its own tap.
+    let signInAgain = SignInAgain()
     private(set) var passVisible = false
     private(set) var passSecondsLeft = 0
     private var pass: SensitiveValue?
@@ -69,8 +73,12 @@ final class UserActionsModel {
         do {
             devices = try await provider.devices(of: target)
             devicesError = nil
+            signInAgain.readAnswered()
         } catch {
-            devicesError = "Couldn't list this person's devices."
+            devicesError = signInAgain.readFailed(error) { [weak self] in
+                self?.devicesLoaded = false
+                await self?.loadDevices()
+            } ?? "Couldn't list this person's devices."
         }
     }
 
@@ -279,6 +287,9 @@ final class UserActionsModel {
         switch error {
         case .notAuthorized:                return .notAuthorized(eligible: [])
         case .consentRequired:              return .failed(.consentRequired)
+        // Issuing a pass is a write: its 401 stays `consentRequired` (`GraphHTTP.validate`)
+        // and never arrives as this. Were one to, it is logged as a 401 was, and not resent.
+        case .signInRenewal:                return .failed(.consentRequired)
         case .throttled(let retryAfter):    return .failed(.throttled(retryAfter: retryAfter))
         case .serviceUnavailable(let code): return .failed(.serviceUnavailable(status: code))
         case .transport(let status):        return .failed(.transport(status: status))
@@ -549,6 +560,7 @@ struct PersonActionsView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             } else if let error = model.devicesError {
                 Text(error).font(.footnote).foregroundStyle(.secondary)
+                SignInAgainButton(signIn: model.signInAgain)
             } else {
                 Text("No devices list this person as their primary user.")
                     .font(.footnote).foregroundStyle(.secondary)

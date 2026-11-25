@@ -47,10 +47,14 @@ public struct GraphRoleGate: RoleGateChecking {
 
     /// Runs `read` with the read-only scope, then once more with the fallback when the
     /// organization has not approved the first.
+    ///
+    /// A claims challenge is read here as it was before it had an error of its own
+    /// (2026-11-25), as consent required: the gate in front of every write does exactly
+    /// what it did. `GraphError.isConsentAsBefore` says which.
     private func withEitherScope<T>(_ read: (String) async throws -> T) async throws -> T {
         do {
             return try await read(Self.scope)
-        } catch GraphError.consentRequired {
+        } catch let error as GraphError where error.isConsentAsBefore {
             return try await read(Self.fallbackScope)
         }
     }

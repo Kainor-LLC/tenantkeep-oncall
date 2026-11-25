@@ -29,8 +29,14 @@ public struct WindowsLapsProvider: LocalAdminCredentialProviding {
     private let session: URLSession
 
     public init(auth: AuthManaging) {
+        self.init(auth: auth, session: GraphHTTP.makeSession())
+    }
+
+    /// For this module's tests only, which answer the requests themselves. Internal, so
+    /// nothing outside CredentialKit can hand a credential read a session of its own.
+    init(auth: AuthManaging, session: URLSession) {
         self.auth = auth
-        self.session = GraphHTTP.makeSession()
+        self.session = session
     }
 
     // MARK: - metadata (low privilege, safe pre-reveal)
@@ -46,7 +52,7 @@ public struct WindowsLapsProvider: LocalAdminCredentialProviding {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
         let (data, response) = try await session.data(for: req)
-        try GraphHTTP.validate(response)
+        try GraphHTTP.validateRead(response, scopes: metadataScopes, auth: auth)
 
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw CredentialError.decodeFailure
@@ -74,7 +80,7 @@ public struct WindowsLapsProvider: LocalAdminCredentialProviding {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
         let (data, response) = try await session.data(for: req)
-        try GraphHTTP.validate(response)
+        try GraphHTTP.validateRead(response, scopes: revealScopes, auth: auth)
 
         // JSONSerialization on purpose: no Codable model ever holds the password.
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {

@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthKit
 import ConditionalAccessKit
 import DiagnosticsKit
 
@@ -48,6 +49,8 @@ final class ConditionalAccessListModel {
     private(set) var errorMessage: String?
     /// True when the failure was a missing consent, so the screen can offer the prompt.
     private(set) var lastFailureWasConsent = false
+    /// Sign in again, for a list Microsoft refused with a claims challenge.
+    let signInAgain = SignInAgain()
     private(set) var names: [DirectoryReference: String] = [:]
 
     static let recentWindowDays = 7
@@ -104,12 +107,13 @@ final class ConditionalAccessListModel {
         defer { isLoading = false }
         do {
             policies = try await provider.policies()
+            signInAgain.readAnswered()
             await Self.record(.success, since: started)
             await resolveNames()
         } catch {
             let typed = error as? ConditionalAccessError
             lastFailureWasConsent = typed == .consentRequired
-            errorMessage = Self.describe(error)
+            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? Self.describe(error)
             await Self.record(Self.outcome(for: error), since: started)
         }
     }
@@ -137,6 +141,7 @@ final class ConditionalAccessListModel {
         guard let e = error as? ConditionalAccessError else { return .unknown }
         switch e {
         case .consentRequired:    return .consentRequired
+        case .signInRenewal:      return .claimsChallenge
         case .notAuthorized:      return .notAuthorized
         case .throttled:          return .throttled
         case .serviceUnavailable: return .serviceUnavailable
@@ -153,6 +158,8 @@ final class ConditionalAccessListModel {
         switch e {
         case .consentRequired:
             return "This organization hasn't granted TenantKeep permission to read Conditional Access policies yet."
+        case .signInRenewal:
+            return SignInRenewal.needsRenewingLine
         case .notAuthorized:
             return "Your account can't read Conditional Access policies. You'll need a role such as Security Reader or Global Reader."
         case .throttled(let retryAfter):
@@ -181,6 +188,8 @@ final class ConditionalAccessDetailModel {
     private(set) var isLoadingChanges = false
     private(set) var changesError: String?
     private(set) var changesNeedConsent = false
+    /// Sign in again, for an audit-log read Microsoft refused with a claims challenge.
+    let signInAgain = SignInAgain()
 
     private let provider: any ConditionalAccessProviding
 
@@ -196,11 +205,16 @@ final class ConditionalAccessDetailModel {
         defer { isLoadingChanges = false }
         do {
             changes = try await provider.changes(forPolicyId: policy.id)
+            signInAgain.readAnswered()
         } catch {
             changesNeedConsent = (error as? ConditionalAccessError) == .consentRequired
-            changesError = changesNeedConsent
-                ? "Reading the audit log needs a permission this organization hasn't granted yet."
-                : ConditionalAccessListModel.describe(error)
+            if let line = signInAgain.readFailed(error, readAgain: { [weak self] in await self?.loadChanges() }) {
+                changesError = line
+            } else {
+                changesError = changesNeedConsent
+                    ? "Reading the audit log needs a permission this organization hasn't granted yet."
+                    : ConditionalAccessListModel.describe(error)
+            }
         }
     }
 }
@@ -315,7 +329,13 @@ struct ConditionalAccessListView: View {
                     if refusal == nil { await model.load() }
                 }
             }
-            Button("Try again") { Task { await model.load() } }
+            // A claims challenge needs the sign-in renewed; Try again would send the token
+            // Microsoft refused.
+            if model.signInAgain.offer.metChallenge {
+                SignInAgainButton(signIn: model.signInAgain)
+            } else {
+                Button("Try again") { Task { await model.load() } }
+            }
         }
     }
 }
@@ -615,7 +635,11 @@ struct ConditionalAccessDetailView: View {
                         Text(consentMessage).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                Button("Try again") { Task { await model.loadChanges() } }
+                if model.signInAgain.offer.metChallenge {
+                    SignInAgainButton(signIn: model.signInAgain)
+                } else {
+                    Button("Try again") { Task { await model.loadChanges() } }
+                }
             } else {
                 Button("Who changed this") { Task { await model.loadChanges() } }
             }

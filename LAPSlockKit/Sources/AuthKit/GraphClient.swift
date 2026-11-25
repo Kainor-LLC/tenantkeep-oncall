@@ -28,11 +28,13 @@ import Foundation
 //   * The session is ephemeral: no disk cache, no cookies. Nothing the networking layer
 //     sees is written to the app container.
 //
-// Not handled yet, on purpose: a claims challenge on a read. Conditional Access can demand
-// an authentication context on Graph reads too, and it arrives as a 401 with a claims
-// parameter. Here that maps to consentRequired, which is wrong in detail and right in
-// effect, the module re-requests interactively and MSAL carries the claims. Revisit when a
-// read-only module meets one on a real tenant.
+// A claims challenge on a read is `signInRenewal`, carrying the claims, the read's scopes
+// and this client's auth, so the screen can offer Sign in again (`SignInRenewal`). Until
+// 2026-11-25 it was consentRequired, which this comment called wrong in detail and right in
+// effect. It was wrong in effect too: after a revoke the screen's Try again repeated the
+// silent read with the token Microsoft had refused (CAE-PLAN.md, section 6, finding 2). A
+// write's 401 is read by its owner (`sendUnvalidated`), and a write sent here that meets one
+// stays consentRequired, as before.
 
 public enum GraphAPIVersion: String, Sendable, Equatable, CaseIterable {
     case v1_0 = "v1.0"
@@ -109,10 +111,13 @@ public struct GraphRequest: Sendable, Equatable {
     }
 }
 
-public enum GraphError: Error, Sendable, Equatable {
-    /// 401, or no token could be acquired silently. The module re-requests with
-    /// `allowInteractive` on, once, and then stops.
+public enum GraphError: Error, Sendable, Equatable, SignInRenewalCarrying {
+    /// 401 without a claims challenge, or no token could be acquired silently. The module
+    /// re-requests with `allowInteractive` on, once, and then stops.
     case consentRequired
+    /// A read refused with a claims challenge, a 401 or 403 that carries one. The screen
+    /// offers Sign in again (`SignInRenewal`), never Try again.
+    case signInRenewal(SignInRenewal)
     /// 403. The scope is consented but the signed-in admin's role does not cover it, or a
     /// licence is missing. Graph does not say which; the module's copy has to.
     case notAuthorized
@@ -128,6 +133,11 @@ public enum GraphError: Error, Sendable, Equatable {
     case transport(status: Int)
     case decodeFailure
     case cancelled
+
+    public var signInRenewal: SignInRenewal? {
+        if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
+    }
 }
 
 /// What the app layer may learn about a call. Typed fields only, by construction.
@@ -477,7 +487,13 @@ public final class GraphClient: Sendable {
                     continue
                 }
 
-                if validate { try Self.validate(http, data: data) }
+                if validate {
+                    // A read only. A write sent here keeps reading a 401 as before.
+                    if request.isRetryable, let renewal = SignInRenewal.from(http, scopes: request.scopes, auth: auth) {
+                        throw GraphError.signInRenewal(renewal)
+                    }
+                    try Self.validate(http, data: data)
+                }
                 record(request, status: http.statusCode, started: started, retries: retries)
                 var headers: [String: String] = [:]
                 if !validate {

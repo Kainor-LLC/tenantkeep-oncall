@@ -44,6 +44,20 @@ final class DeviceDetailModel {
     /// and it would break silently, the button would just stop appearing.
     var lastFailureWasMissingRole = false
     var statusNote: String?
+    /// Sign in again, for the password and key reveals and the rotation details, whose
+    /// errors show in the credential section, when Microsoft refused one with a claims
+    /// challenge. A reveal made again after signing in starts from the meter, then the gate.
+    let credentialSignIn = SignInAgain()
+    /// Sign in again, for the BitLocker key list.
+    let keysSignIn = SignInAgain()
+    /// What the credential section says while its last read has met a claims challenge, with
+    /// Sign in again under it. Apart from `errorMessage`, so the line goes when that read is
+    /// answered, and the button is never drawn under a line about something else.
+    var credentialSignInLine: String? { credentialSignIn.offer.line }
+    /// The credential section's reads, as `credentialSignIn` names them.
+    static let metadataRead = "metadata"
+    static let passwordRead = "password"
+    static let keyRead = "key"
     /// The reveal waiting on the gate and the fetch, so only its own control says so.
     var confirming: RevealedItem = .none
     /// Every reveal stays disabled while one is in flight.
@@ -332,11 +346,47 @@ final class DeviceDetailModel {
         defer { isLoadingMetadata = false }
         do {
             metadata = try await provider.metadata(for: device.credentialTarget)
+            credentialSignIn.readAnswered(read: Self.metadataRead)
         } catch {
             // Metadata failing is not worth an alarming error: the reveal path can still
-            // work. Note it quietly.
-            statusNote = Self.metadataNote(for: error, platform: device.platform)
+            // work. Note it quietly. Except a claims challenge: the reveal would meet one
+            // too, so the section says the sign-in needs renewing and offers it
+            // (`credentialSignInLine`).
+            let challenged = credentialSignIn.readFailed(error, read: Self.metadataRead) { [weak self] in
+                await self?.loadMetadata()
+                await self?.readWaitingAgain(except: .credential)
+            } != nil
+            if !challenged {
+                statusNote = Self.metadataNote(for: error, platform: device.platform)
+            }
         }
+    }
+
+    /// The screen's three sections that offer Sign in again.
+    private enum SignInSection { case credential, keys, record }
+
+    /// The Management section's model, once the device actions have built it. Weak: the
+    /// actions container owns it.
+    @ObservationIgnored private weak var actions: DeviceActionsModel?
+
+    /// The Management section's model, linked to this screen, so a sign-in made from any of
+    /// the three sections reads the others' waiting reads again. The view builds the actions
+    /// through this.
+    func linked(_ actions: DeviceActionsModel) -> DeviceActionsModel {
+        self.actions = actions
+        actions.afterSignIn = { [weak self] in await self?.readWaitingAgain(except: .record) }
+        return actions
+    }
+
+    /// After Sign in again in one section, the other sections' reads that wait on a sign-in
+    /// are read again: one sign-in renews every read made through the registration, so their
+    /// own buttons would only send Microsoft's prompt a second time. Only the three reads the
+    /// screen makes when it opens: the rotation details, the key list and the management
+    /// record. A reveal is never made again without its own tap, and an action never.
+    private func readWaitingAgain(except section: SignInSection) async {
+        if section != .credential, credentialSignIn.offer.isWaiting(on: Self.metadataRead) { await loadMetadata() }
+        if section != .keys, keysSignIn.offer.isOffered { await loadBitLockerKeys() }
+        if section != .record, let actions { await actions.readAgainIfWaiting() }
     }
 
     // MARK: - reveal
@@ -429,6 +479,7 @@ final class DeviceDetailModel {
             }
             revealedItem = .lapsPassword
             beginVisibleWindow()
+            credentialSignIn.readAnswered(read: Self.passwordRead)
             // Charge only now. A cancelled prompt, a permission error or a network
             // failure must never cost a credit, the user pays for reveals that actually
             // produced a password, and nothing else.
@@ -438,7 +489,13 @@ final class DeviceDetailModel {
                               endpoint: revealEndpoint,
                               platform: device.platform, since: fetchStarted)
         } catch {
-            errorMessage = Self.describe(error, platform: device.platform)
+            // No charge: a claims challenge is a refusal like any other. Sign in again makes
+            // the whole reveal again, meter and gate first. Its line is `credentialSignInLine`.
+            let challenged = credentialSignIn.readFailed(error, read: Self.passwordRead) { [weak self] in
+                await self?.reveal()
+                await self?.readWaitingAgain(except: .credential)
+            } != nil
+            if !challenged { errorMessage = Self.describe(error, platform: device.platform) }
             lastFailureWasMissingRole = (error as? CredentialError).map { if case .notAuthorized = $0 { return true } else { return false } } ?? false
             await Self.record(.credentialReveal, Self.outcome(for: error),
                               endpoint: revealEndpoint,
@@ -470,9 +527,13 @@ final class DeviceDetailModel {
         do {
             bitLockerKeys = try await bitLocker.keys(forEntraDeviceId: entraDeviceId)
             bitLockerListNeedsPermission = false
+            keysSignIn.readAnswered()
         } catch {
             bitLockerListNeedsPermission = Self.bitLockerListNeedsPermission(error)
-            bitLockerListError = Self.describeBitLockerList(error)
+            bitLockerListError = keysSignIn.readFailed(error) { [weak self] in
+                await self?.loadBitLockerKeys()
+                await self?.readWaitingAgain(except: .keys)
+            } ?? Self.describeBitLockerList(error)
         }
     }
 
@@ -555,13 +616,18 @@ final class DeviceDetailModel {
             revealedKeyInfo = info
             revealedItem = .bitLockerKey(id: info.id)
             beginVisibleWindow()
+            credentialSignIn.readAnswered(read: Self.keyRead)
             remainingReveals = meter.recordReveal(deviceIdentifier: device.id, isPro: isPro)
             NotificationCenter.default.post(name: .revealMeterDidChange, object: nil)
             await Self.record(.credentialReveal, .success,
                               endpoint: "/v1.0/informationProtection/bitlocker/recoveryKeys/{id}",
                               platform: device.platform, since: started)
         } catch {
-            errorMessage = Self.describeBitLockerReveal(error)
+            let challenged = credentialSignIn.readFailed(error, read: Self.keyRead) { [weak self] in
+                await self?.revealBitLockerKey(info)
+                await self?.readWaitingAgain(except: .credential)
+            } != nil
+            if !challenged { errorMessage = Self.describeBitLockerReveal(error) }
             lastFailureWasMissingRole = (error as? CredentialError).map { if case .notAuthorized = $0 { return true } else { return false } } ?? false
             await Self.record(.credentialReveal, Self.outcome(for: error),
                               endpoint: "/v1.0/informationProtection/bitlocker/recoveryKeys/{id}",
@@ -592,6 +658,8 @@ final class DeviceDetailModel {
             return detail
         case .consentRequired:
             return graphRefusedTheSignIn
+        case .signInRenewal:
+            return SignInRenewal.needsRenewingLine
         case .throttled:
             return "Microsoft Graph is rate limiting this tenant. Try again shortly."
         case .serviceUnavailable:
@@ -790,6 +858,7 @@ final class DeviceDetailModel {
         guard let e = error as? CredentialError else { return .unknown }
         switch e {
         case .consentRequired:        return .consentRequired
+        case .signInRenewal:          return .claimsChallenge
         case .notAuthorized:          return .notAuthorized
         case .notLapsEnabled:         return .notFound
         case .throttled:              return .throttled
@@ -814,6 +883,8 @@ final class DeviceDetailModel {
         switch e {
         case .consentRequired:
             return "Your session expired. Sign in again to continue."
+        case .signInRenewal:
+            return SignInRenewal.needsRenewingLine
         case .notAuthorized:
             return "You're signed in, but your account doesn't hold a role that can read local administrator passwords. Cloud Device Administrator is the least-privileged role that can, and it can be activated just-in-time through Privileged Identity Management."
         case .notLapsEnabled:
@@ -926,7 +997,7 @@ struct DeviceDetailView: View {
             detailsSection
             if let makeActionsModel {
                 DeviceActionsContainer(
-                    make: makeActionsModel,
+                    make: { [model] in model.linked(makeActionsModel()) },
                     activate: privilegedSheet != nil && settings.privilegedActivationEnabled
                         ? { showingPrivilegedSheet = true } : nil)
             } else {
@@ -1087,6 +1158,15 @@ struct DeviceDetailView: View {
                 maskedCard
             }
 
+            // The sign-in line and its button, apart from every other error, so the button is
+            // only ever under the line that says why it is there.
+            if let line = model.credentialSignInLine {
+                Text(line)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                SignInAgainButton(signIn: model.credentialSignIn)
+            }
+
             if let error = model.errorMessage {
                 Text(error)
                     .font(.footnote)
@@ -1219,6 +1299,7 @@ struct DeviceDetailView: View {
                     bitLockerPermissionRows
                 } else if let error = model.bitLockerListError {
                     explanation(error, icon: "exclamationmark.triangle")
+                    SignInAgainButton(signIn: model.keysSignIn)
                 } else if model.bitLockerKeys.isEmpty {
                     explanation(
                         "No BitLocker recovery keys are backed up for this device. If the disk is encrypted, check that your policy escrows keys to Microsoft Entra ID.",

@@ -151,7 +151,7 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
                 url(surface.path, [URLQueryItem(name: "$expand", value: surface.expand(trimmed: trimmed))]),
                 token: token)
             let (data, response) = try await send(request)
-            let json = try decode(data, response)
+            let json = try decode(data, response, read: [surface.scope])
             return .success(surface.parse(json))
         } catch let error as PrivilegedAccessError {
             return .failure(error)
@@ -204,7 +204,7 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
                 URLQueryItem(name: "$expand", value: "rules"),
             ])
             let (data, response) = try await send(.get(url, token: token))
-            return ActivationPolicy.from(policiesResponse: try decode(data, response))
+            return ActivationPolicy.from(policiesResponse: try decode(data, response, read: [scope]))
         } catch {
             return .unknown
         }
@@ -282,7 +282,7 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         // concatenation is worth doing safely once rather than trusting that forever.
         let encoded = requestId.addingPercentEncoding(withAllowedCharacters: Self.unreserved) ?? requestId
         let (data, response) = try await send(.get(url(access.activationPath + "/" + encoded, []), token: token))
-        return ActivationRequest.outcome(from: try decode(data, response))
+        return ActivationRequest.outcome(from: try decode(data, response, read: [access.activateScope]))
     }
 
     private func post(_ prepared: ActivationRequest.Prepared, claims: String?) async throws -> ActivationOutcome {
@@ -365,11 +365,18 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
     /// otherwise be indistinguishable from an ordinary expired token. Getting that order
     /// wrong is the difference between activation working and activation reporting "not
     /// authorized" forever.
-    private func decode(_ data: Data, _ response: HTTPURLResponse) throws -> [String: Any] {
+    ///
+    /// `read` is a read's scopes. A read's challenge is `signInRenewal`, for Sign in again
+    /// through the same auth and scopes; the activation passes none and keeps
+    /// `claimsChallenge`, which it answers once itself.
+    private func decode(_ data: Data, _ response: HTTPURLResponse, read scopes: [String]? = nil) throws -> [String: Any] {
         // Before any branching: a PIM failure is exactly the kind Microsoft support has to
         // trace, and the claims-challenge path below returns early.
         if !(200...299).contains(response.statusCode) {
             GraphResponseTracer.shared.recordFailure(response)
+        }
+        if let scopes, let renewal = SignInRenewal.from(response, scopes: scopes, auth: auth) {
+            throw PrivilegedAccessError.signInRenewal(renewal)
         }
         if response.statusCode == 401 || response.statusCode == 403 {
             let header = response.value(forHTTPHeaderField: "WWW-Authenticate") ?? ""

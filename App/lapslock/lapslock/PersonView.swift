@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthKit
 import SignInTriageKit
 import UserActionsKit
 import DeviceActionsKit
@@ -232,6 +233,9 @@ struct PersonView: View {
                     if let consentMessage {
                         Text(consentMessage).font(.footnote).foregroundStyle(.secondary)
                     }
+                } else if model.signInAgain.offer.metChallenge {
+                    // Try again would send the token Microsoft refused.
+                    SignInAgainButton(signIn: model.signInAgain)
                 } else {
                     Button("Try again") { model.reloadSignIns() }
                 }

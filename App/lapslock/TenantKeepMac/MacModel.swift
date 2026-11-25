@@ -102,6 +102,13 @@ final class MacModel {
     private(set) var secureScorePercent: Int?
     private(set) var pulseError: String?
 
+    /// The three reads that can be refused with a claims challenge, each with its own offer
+    /// of Sign in again (fix 2, CAE-PLAN.md, section 6; `SignInRenewalOffer` in AuthKit).
+    enum RenewableRead: Hashable, CaseIterable { case devices, roles, pulse }
+    private(set) var signInOffers: [RenewableRead: SignInRenewalOffer] = [:]
+    /// Why the last Sign in again for a read did not finish.
+    private(set) var signInNotes: [RenewableRead: String] = [:]
+
     @ObservationIgnored private var auth: MSALAuthManager?
     @ObservationIgnored private var inventory: (any DeviceInventoryProviding)?
     @ObservationIgnored private var pulse: (any TenantPulseProviding)?
@@ -220,6 +227,9 @@ final class MacModel {
         secureScorePercent = nil
         sessionCheckedAt = nil
         sessionProblem = nil
+        // An offer of Sign in again belongs to the person it was made for.
+        signInOffers = [:]
+        signInNotes = [:]
     }
 
     func enterDemo() {
@@ -328,8 +338,9 @@ final class MacModel {
                     updateResults()
                 }
                 devicesError = nil
+                readAnswered(.devices)
             } catch {
-                devicesError = "Couldn't read the device list."
+                devicesError = readFailed(.devices, error) ?? "Couldn't read the device list."
             }
         }
         deviceLoad = load
@@ -341,15 +352,16 @@ final class MacModel {
     var privilegedAccessOff: Bool { Policy.current().privilegedAccessOff }
 
     func loadRoles() async {
-        guard !Policy.current().privilegedAccessOff else { eligible = []; rolesError = Policy.privilegedAccessOffMessage; return }
-        guard let privileged else { eligible = []; rolesError = mode == .demo ? "Demo data has no roles to activate." : nil; return }
+        guard !Policy.current().privilegedAccessOff else { eligible = []; rolesError = Policy.privilegedAccessOffMessage; readNotMade(.roles); return }
+        guard let privileged else { eligible = []; rolesError = mode == .demo ? "Demo data has no roles to activate." : nil; readNotMade(.roles); return }
         rolesLoading = true
         defer { rolesLoading = false }
         do {
             eligible = try await privileged.eligibleAccess()
             rolesError = nil
+            readAnswered(.roles)
         } catch {
-            rolesError = "Couldn't read eligible roles. Turn on role activation in the iPhone or iPad app once, in this tenant."
+            rolesError = readFailed(.roles, error) ?? "Couldn't read eligible roles. Turn on role activation in the iPhone or iPad app once, in this tenant."
         }
     }
 
@@ -415,13 +427,74 @@ final class MacModel {
             let report = try await pulse.health()
             degraded = report.degraded.map(\.service)
             pulseError = nil
+            readAnswered(.pulse)
         } catch {
-            pulseError = "Couldn't read service health. Open Tenant Pulse in the iPhone or iPad app once to grant it."
+            pulseError = readFailed(.pulse, error) ?? "Couldn't read service health. Open Tenant Pulse in the iPhone or iPad app once to grant it."
         }
         let horizon = Date().addingTimeInterval(30 * 86_400)
         expiringSoon = (try? await pulse.expiringItems())?.filter { $0.expiresAt <= horizon }.count
         if let latest = (try? await pulse.secureScore(snapshots: 1))?.latest, let current = latest.currentScore, let max = latest.maxScore, max > 0 {
             secureScorePercent = Int((current / max * 100).rounded())
+        }
+    }
+}
+
+extension MacModel {
+    /// What `read` keeps about the claims challenges it met.
+    func offer(_ read: RenewableRead) -> SignInRenewalOffer {
+        signInOffers[read] ?? SignInRenewalOffer()
+    }
+
+    /// The line to show when `error` was a claims challenge, nil when it was not.
+    fileprivate func readFailed(_ read: RenewableRead, _ error: Error) -> String? {
+        var offer = offer(read)
+        let line = offer.readFailed(error)
+        signInOffers[read] = offer
+        if !offer.isSigningIn { signInNotes[read] = nil }
+        return line
+    }
+
+    fileprivate func readAnswered(_ read: RenewableRead) {
+        var offer = offer(read)
+        offer.readAnswered()
+        signInOffers[read] = offer
+        if !offer.isSigningIn { signInNotes[read] = nil }
+    }
+
+    /// `read` was not made: the organization turned it off, or there is nothing to read it
+    /// from. Nothing it met before is offered, so no Sign in again sits under that message.
+    fileprivate func readNotMade(_ read: RenewableRead) {
+        signInOffers[read] = nil
+        signInNotes[read] = nil
+    }
+
+    /// Sign in again: one interactive request carrying the claims of the read's challenge,
+    /// through the auth that read used, then the read once more. A second challenge on it is
+    /// shown, not offered. The other reads offering Sign in again are read once more too: one
+    /// sign-in renews every read made through the registration, so their buttons would only
+    /// send Microsoft's prompt a second time. One still refused keeps its own offer.
+    func signInAgain(_ read: RenewableRead) async {
+        var offer = offer(read)
+        guard let renewal = offer.beginSigningIn() else { return }
+        signInOffers[read] = offer
+        signInNotes[read] = nil
+        let waiting = RenewableRead.allCases.filter { $0 != read && self.offer($0).isOffered }
+        var failure: Error?
+        do {
+            try await renewal.signInAgain()
+        } catch {
+            failure = error
+        }
+        var after = self.offer(read)
+        signInNotes[read] = after.finishedSigningIn(failure: failure)
+        signInOffers[read] = after
+        guard failure == nil else { return }
+        for each in [read] + waiting {
+            switch each {
+            case .devices: await loadDevices()
+            case .roles:   await loadRoles()
+            case .pulse:   await loadPulse()
+            }
         }
     }
 }

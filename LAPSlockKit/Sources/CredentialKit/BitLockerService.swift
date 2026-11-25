@@ -18,8 +18,14 @@ public struct BitLockerService: BitLockerKeyProviding {
     private let session: URLSession
 
     public init(auth: AuthManaging) {
+        self.init(auth: auth, session: GraphHTTP.makeSession())
+    }
+
+    /// For this module's tests only, which answer the requests themselves. Internal, so
+    /// nothing outside CredentialKit can hand a credential read a session of its own.
+    init(auth: AuthManaging, session: URLSession) {
         self.auth = auth
-        self.session = GraphHTTP.makeSession()
+        self.session = session
     }
 
     // MARK: - list (no key material)
@@ -41,7 +47,7 @@ public struct BitLockerService: BitLockerKeyProviding {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
         let (data, response) = try await session.data(for: req)
-        try GraphHTTP.validate(response)
+        try GraphHTTP.validateRead(response, scopes: listScopes, auth: auth)
 
         guard
             let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -89,7 +95,7 @@ public struct BitLockerService: BitLockerKeyProviding {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
         let (data, response) = try await session.data(for: req)
-        try GraphHTTP.validate(response)
+        try GraphHTTP.validateRead(response, scopes: revealScopes, auth: auth)
 
         guard
             let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],

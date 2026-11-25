@@ -19,6 +19,10 @@ import Foundation
 // input: the blob must be valid base64, must decode to a JSON OBJECT, and must be small.
 // A hostile challenge should at worst cause one unnecessary sign-in prompt, never anything
 // stranger.
+//
+// In AuthKit since 2026-11-25, moved from PrivilegedAccessKit: every read path meets a claims
+// challenge now, CredentialKit's among them, and CredentialKit may import AuthKit and nothing
+// else. What a read does with one is `SignInRenewal`.
 
 /// A decoded claims challenge, ready to hand to MSAL.
 public struct ClaimsChallenge: Sendable, Equatable {

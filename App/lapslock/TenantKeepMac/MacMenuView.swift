@@ -114,6 +114,7 @@ struct MacDevicesView: View {
                 ProgressView("Reading devices").controlSize(.small)
             } else if let error = model.devicesError {
                 Text(error).font(.caption).foregroundStyle(.orange)
+                MacSignInAgain(model: model, read: .devices)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
@@ -167,6 +168,7 @@ struct MacRolesView: View {
                 ProgressView("Reading eligible roles").controlSize(.small)
             } else if let error = model.rolesError {
                 Text(error).font(.caption).foregroundStyle(.secondary)
+                MacSignInAgain(model: model, read: .roles)
             } else if model.eligible.isEmpty {
                 Text("Nothing eligible to activate.").font(.caption).foregroundStyle(.secondary)
             }
@@ -206,6 +208,7 @@ struct MacPulseView: View {
         VStack(alignment: .leading, spacing: 8) {
             if let error = model.pulseError {
                 Text(error).font(.caption).foregroundStyle(.secondary)
+                MacSignInAgain(model: model, read: .pulse)
             } else if model.degraded.isEmpty {
                 Label("All services operational", systemImage: "checkmark.circle").foregroundStyle(.green)
             } else {
@@ -219,6 +222,30 @@ struct MacPulseView: View {
             if let score = model.secureScorePercent {
                 LabeledContent("Secure Score", value: String(score) + "%")
             }
+        }
+    }
+}
+
+/// "Sign in again", under a read Microsoft refused with a claims challenge. Nothing otherwise,
+/// and nothing once the read is still refused after signing in.
+struct MacSignInAgain: View {
+    let model: MacModel
+    let read: MacModel.RenewableRead
+
+    var body: some View {
+        let offer = model.offer(read)
+        if offer.isOffered || offer.isSigningIn {
+            Button(offer.isSigningIn ? "Signing in…" : "Sign in again") {
+                Task { await model.signInAgain(read) }
+            }
+            .disabled(offer.isSigningIn)
+            .accessibilityLabel(offer.isSigningIn ? "Signing in" : "Sign in again")
+            .accessibilityHint(offer.isSigningIn
+                               ? "Microsoft's sign-in is open. This reads again when it finishes."
+                               : "Opens Microsoft's sign-in for your account, then reads this again.")
+        }
+        if let note = model.signInNotes[read] {
+            Text(note).font(.caption).foregroundStyle(.secondary)
         }
     }
 }

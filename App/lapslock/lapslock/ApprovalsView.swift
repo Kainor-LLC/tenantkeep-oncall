@@ -22,6 +22,8 @@ final class ApprovalsModel {
     private(set) var notes: [String: String] = [:]
     private(set) var failures: [String: String] = [:]
     private(set) var decided: [PendingApproval] = []
+    /// Sign in again, for a list Microsoft refused with a claims challenge.
+    let signInAgain = SignInAgain()
 
     private let provider: any ApprovalsProviding
 
@@ -39,8 +41,9 @@ final class ApprovalsModel {
         do {
             pending = try await provider.pending()
             errorMessage = nil
+            signInAgain.readAnswered()
         } catch let error as ApprovalsError {
-            errorMessage = error.message
+            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? error.message
         } catch {
             errorMessage = ApprovalsError.unavailable.message
         }
@@ -109,6 +112,7 @@ struct ApprovalsListView: View {
                     HStack(spacing: 8) { ProgressView(); Text("Reading PIM requests").font(.footnote).foregroundStyle(.secondary) }
                 } else if let error = model.errorMessage {
                     Label(error, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
+                    SignInAgainButton(signIn: model.signInAgain)
                 } else if model.pending.isEmpty {
                     Text("Nothing is waiting for your approval.").foregroundStyle(.secondary)
                 } else {

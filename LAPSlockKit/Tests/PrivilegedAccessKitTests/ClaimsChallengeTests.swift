@@ -1,4 +1,6 @@
 import XCTest
+// The parser moved to AuthKit on 2026-11-25, so every read path can reach it.
+@testable import AuthKit
 @testable import PrivilegedAccessKit
 
 /// The claims challenge, which is the mechanism that stops this app escalating its own

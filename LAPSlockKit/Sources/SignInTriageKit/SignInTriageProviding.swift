@@ -70,8 +70,10 @@ public struct SignInQuery: Sendable, Equatable {
     }
 }
 
-public enum SignInTriageError: Error, Sendable, Equatable {
+public enum SignInTriageError: Error, Sendable, Equatable, SignInRenewalCarrying {
     case consentRequired
+    /// A read refused with a claims challenge: the screen offers Sign in again.
+    case signInRenewal(SignInRenewal)
     case notAuthorized
     /// The tenant has no Entra ID P1, which the sign-in log needs. Graph answers 403 for
     /// that too; the screen says both.
@@ -84,6 +86,7 @@ public enum SignInTriageError: Error, Sendable, Equatable {
     public init(_ error: GraphError) {
         switch error {
         case .consentRequired:                self = .consentRequired
+        case .signInRenewal(let renewal):     self = .signInRenewal(renewal)
         case .notAuthorized:                  self = .notAuthorized
         case .notFound:                       self = .transport(status: 404)
         case .badRequest:                     self = .transport(status: 400)
@@ -93,6 +96,11 @@ public enum SignInTriageError: Error, Sendable, Equatable {
         case .decodeFailure:                  self = .decodeFailure
         case .cancelled:                      self = .cancelled
         }
+    }
+
+    public var signInRenewal: SignInRenewal? {
+        if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
     }
 }
 

@@ -1434,6 +1434,7 @@ final class AppRootModel {
         let outcome: DiagnosticOutcome = {
             switch error {
             case .consentRequired: return .consentRequired
+            case .signInRenewal: return .claimsChallenge
             case .notAuthorized, .claimsChallenge: return .notAuthorized
             case .noEligibleAccess, .alreadyActive: return .notFound
             case .transport: return .transportError

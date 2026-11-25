@@ -1,4 +1,5 @@
 import Foundation
+import AuthKit
 
 // Build Spec, PIM eligibility and activation, Graph v1.0 GA.
 //
@@ -227,11 +228,17 @@ public enum ActivationOutcome: Sendable, Equatable {
     }
 }
 
-public enum PrivilegedAccessError: Error, Sendable, Equatable {
+public enum PrivilegedAccessError: Error, Sendable, Equatable, SignInRenewalCarrying {
     /// Graph requires MFA satisfied in THIS session before it will self-activate anything.
     /// The caller re-authenticates with the challenge and retries. This is the only
-    /// legitimate way to satisfy that requirement, see `ClaimsChallenge`.
+    /// legitimate way to satisfy that requirement, see `ClaimsChallenge`. The activation, a
+    /// write, only: a read that meets a challenge is `signInRenewal`.
     case claimsChallenge(ClaimsChallenge)
+    /// A read (what can be activated, a request's status) refused with a claims challenge:
+    /// the screen offers Sign in again. Before 2026-11-25 these were `claimsChallenge`, and
+    /// the screen said the sign-in did not satisfy the organization (CAE-PLAN.md, section 6,
+    /// finding 8).
+    case signInRenewal(SignInRenewal)
     /// The scope has not been consented. Expected until the user opts in.
     case consentRequired
     /// No eligible access. Not an error to apologise for, it usually means the user's
@@ -244,4 +251,9 @@ public enum PrivilegedAccessError: Error, Sendable, Equatable {
     /// Graph rejected the request or the service failed. `code` is Graph's own error
     /// identifier when it sent one, which is usually the only thing that explains a 400.
     case serviceError(status: Int, code: String?)
+
+    public var signInRenewal: SignInRenewal? {
+        if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
+    }
 }
