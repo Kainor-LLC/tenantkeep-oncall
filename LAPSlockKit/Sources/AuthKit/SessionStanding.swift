@@ -9,30 +9,99 @@ import Foundation
 // there, it asks for a fresh token with the cached one skipped, so Entra has to accept the
 // refresh token now. A session Microsoft has ended fails that at once.
 //
-// What the answer means is decided here, apart from the sign-in library, so it can be
-// tested. The codes are Microsoft's, from its error reference, read 2026-11-24:
+// What was measured (CAE-PLAN.md, section 6, step 0's first run, 2026-11-24: Connor's
+// iPhone with Microsoft Authenticator installed, on a build that declared continuous
+// access evaluation):
 //
-// - AADSTS50173: "The provided grant has expired due to it being revoked, a fresh auth
-//   token is needed. The user might have changed or reset their password."
-// - AADSTS50133 and AADSTS50132: "The session isn't valid due to password expiration or
-//   recent password change."
-// - AADSTS50057: "UserDisabled - The user account is disabled."
-// - AADSTS50034: "UserAccountNotFound". Asked of the person's own organization, the
-//   account is gone from it.
+// - After an administrator revoked the account's sessions, the forced refresh was refused
+//   with MSAL -50002, `invalid_grant`, sub-error `bad_token`. After the account was
+//   disabled, the same three. Neither time was there an `AADSTS` code in MSAL's error
+//   description, which was all this file read then, so both sessions were kept.
+// - Not measured: which codes, if any, MSAL held elsewhere in those errors. The build did
+//   not read them.
 //
-// Microsoft's pages do not say which of these a refresh gets after a revoke, a disabled
-// account or a deleted one. The measurement in CAE-PLAN.md, step 0, shows it, and this
-// list changes to match what is seen. Anything not listed changes nothing: no network,
-// throttling, multifactor authentication due again (50078), a sign-in frequency policy
-// (70043), a refresh token unused for too long (700082). The next request that needs a
-// prompt asks for one, as before.
+// Why the description had no code, from MSAL 1.9.0's source (`MSIDSilentTokenRequest.m`,
+// `MSALErrorConverter.m`): a refused refresh comes back as MSAL's own "User interaction
+// is required" error. Entra's description, with its code, is on the underlying error, and
+// Entra's `error_codes` are copied to the top under `MSALSTSErrorCodesKey`, as numbers.
+//
+// So an answer is read in this order. `from(refusal:keys:)` does the reading, here, apart
+// from the sign-in library, so it can be tested:
+//
+// 1. Every `AADSTS` code it carries: `MSALSTSErrorCodesKey` on the error and on its
+//    underlying error, and a code in either one's description.
+//    - AADSTS50057: "UserDisabled - The user account is disabled." Erased.
+//    - AADSTS50034: "UserAccountNotFound". Asked of the person's own organization, the
+//      account is gone from it. Erased.
+//    - AADSTS50173: "The provided grant has expired due to it being revoked, a fresh auth
+//      token is needed. The user might have changed or reset their password." Ended.
+//    - AADSTS50133 and AADSTS50132: "The session isn't valid due to password expiration or
+//      recent password change." Ended.
+//    - Any other code changes nothing, with `bad_token` or without: multifactor
+//      authentication due again (50078), a sign-in frequency policy (70043), a refresh
+//      token unused for too long (700082). The next request that needs a prompt asks for
+//      one, as before.
+//    The quotes are Microsoft's error reference, read 2026-11-24.
+// 2. With no code read, `invalid_grant` with the sub-error `bad_token`, which is what was
+//    measured: ended, never erased. Entra refused the refresh token outright.
+// 3. Anything else changes nothing: no network, a timeout, the broker unavailable or
+//    cancelled, throttling, an interaction or consent required that is not `bad_token`.
+//
+// Still to be measured: which codes Entra sends for a revoke, a disabled account and a
+// deleted one. The lists change to match what is seen.
+//
+// Where the check runs, and what is done with its answer. Every caller reads the answer as
+// above (fix 1 in CAE-PLAN.md, section 6). What is done with it in a background
+// launch and on the Mac belongs to later fixes, as Connor decided on 2026-11-25 (the same
+// section, "Added 2026-11-25"):
+//
+// - The phone app in front (`AppRootModel`): coming to the front, at most once every two
+//   minutes, every ten minutes while it stays there, and the restore at launch, which asks
+//   before it trusts a cached token. Ended: signed out as an expired sign-in is, the
+//   sign-in screen says why, and what the person set up stays. Disabled or removed: erased,
+//   as for an Intune wipe.
+// - The background alerts check and the watch's background launch, when the app is not in
+//   memory, restore a session the same way, so the check runs there and reads the same
+//   answer. The session is then dropped and the run goes on without it: no sentence, and
+//   nothing erased. Keeping that answer for the next time the app is in front, then showing
+//   the sentence and, for a disabled or deleted account, erasing, is fix 5's. Nothing is
+//   erased from a background launch.
+// - The Mac menu bar app runs the check at its launch, through the same restore, and reads
+//   the same answer: a session that has ended starts that launch signed out, with no
+//   sentence and nothing erased. The Mac's own check, and what it does with the answer, is
+//   fix 6's.
+// - The notification extension, the watch app and its complications never sign in. No
+//   check runs there.
+//
+// What follows the first refusal, read in MSAL 1.9.0's source and its own test. Step 0
+// agrees: after the refusal, a relaunch was still signed in on the cached token (findings
+// 1 and 5).
+//
+// - MSAL removes a refresh token Entra refused with `invalid_grant` and `bad_token`, and
+//   nothing else (`MSIDDefaultSilentTokenRequest.m`, `MSIDDefaultTokenCacheAccessor.m`).
+//   The account, its access token and its signed-in state stay, so MSAL still lists the
+//   account (`MSIDDefaultAccessorSSOIntegrationTests.m` asserts it).
+// - So only the first request to send the refused refresh token hears Entra's answer. A
+//   later check through that registration has nothing to send, gets MSAL's own "No token
+//   matching arguments found in the cache", and reads `unknown`. That holds whether the
+//   first request was an earlier check, another silent request, or a check cancelled in
+//   flight, as when the app goes to the background. A cancelled check's request still runs
+//   to the end in MSAL, and its answer is dropped.
+// - A later launch restores the ended session on the cached access token, with no prompt,
+//   while that token lasts: up to an hour and a half without the capability.
+//
+// None of that is closed here. Removing the person's accounts when the session ends is
+// fix 4's. Acting on an answer another request heard is fix 5's. A check cancelled in
+// flight is in no fix's plan yet.
 
 /// What Microsoft said when the app checked its own session.
 public enum SessionStanding: Sendable, Equatable {
     /// A fresh token came back. Nothing changes.
     case current
-    /// The session was revoked or the password changed. The session ends, as a sign-in
-    /// that has expired ends: what the person set up stays.
+    /// Microsoft ended the session: a revoke or a changed password by its code, or, with no
+    /// code, Entra refusing the refresh token (`bad_token`), which step 0 also saw after a
+    /// disable. The session ends, as a sign-in that has expired ends: what the person set
+    /// up stays.
     case ended
     /// The account is disabled. Everything the app holds is erased, as for an Intune wipe.
     case disabled
@@ -45,13 +114,72 @@ public enum SessionStanding: Sendable, Equatable {
     static let disabledCodes: Set<String> = ["AADSTS50057"]
     static let removedCodes: Set<String> = ["AADSTS50034"]
 
-    /// Reads a failed refresh by its `AADSTS` code, as `AuthFailureDetail` keeps it.
+    /// Reads a failed refresh by its `AADSTS` code alone.
     public static func from(aadCode: String?) -> SessionStanding {
-        guard let code = aadCode?.uppercased() else { return .unknown }
-        if endedCodes.contains(code) { return .ended }
-        if disabledCodes.contains(code) { return .disabled }
-        if removedCodes.contains(code) { return .removed }
+        from(aadCodes: aadCode.map { [$0] } ?? [], oauthError: nil, subError: nil)
+    }
+
+    /// Reads a refused refresh: by the `AADSTS` codes it carries, and only when none is
+    /// read, by its OAuth error and sub-error. An erase needs its code read; `bad_token`
+    /// alone never erases.
+    public static func from(aadCodes: [String], oauthError: String?, subError: String?) -> SessionStanding {
+        let read = Set(aadCodes.compactMap { AuthFailureDetail.sanitizedAADCode($0.uppercased()) })
+        if !read.isDisjoint(with: disabledCodes) { return .disabled }
+        if !read.isDisjoint(with: removedCodes) { return .removed }
+        if !read.isDisjoint(with: endedCodes) { return .ended }
+        // A code was read and it is none of those: it decides, and it means nothing here.
+        if !read.isEmpty { return .unknown }
+        if oauthError?.lowercased() == "invalid_grant", subError?.lowercased() == "bad_token" { return .ended }
         return .unknown
+    }
+
+    /// Where the sign-in library keeps each part of a refused request, by its own key
+    /// names. AuthKitMSAL passes MSAL's; AuthKit never imports MSAL.
+    public struct AnswerKeys: Sendable, Equatable {
+        /// The library's error domain. An error from any other domain reads as `unknown`.
+        public let domain: String
+        /// Entra's `error_codes`: a list of numbers.
+        public let codes: String
+        /// The error's text. Read for an `AADSTS` code by shape, and nothing else kept.
+        public let description: String
+        public let oauthError: String
+        public let subError: String
+
+        public init(domain: String, codes: String, description: String, oauthError: String, subError: String) {
+            self.domain = domain
+            self.codes = codes
+            self.description = description
+            self.oauthError = oauthError
+            self.subError = subError
+        }
+    }
+
+    /// Reads a refused refresh as the sign-in library reports it: the codes on the error
+    /// and on its underlying error, then its OAuth error and sub-error. Keeps nothing.
+    public static func from(refusal error: Error?, keys: AnswerKeys) -> SessionStanding {
+        guard let error = error as NSError?, error.domain == keys.domain else { return .unknown }
+        let info = error.userInfo
+        let underlying = (info[NSUnderlyingErrorKey] as? NSError)?.userInfo ?? [:]
+        var codes = aadCodes(fromErrorCodes: info[keys.codes]) + aadCodes(fromErrorCodes: underlying[keys.codes])
+        for text in [info[keys.description], underlying[keys.description]] {
+            if let code = AuthFailureDetail.extractAADCode(from: text as? String) { codes.append(code) }
+        }
+        return from(aadCodes: codes,
+                    oauthError: info[keys.oauthError] as? String,
+                    subError: info[keys.subError] as? String)
+    }
+
+    /// Entra's `error_codes` as MSAL keeps them, numbers such as `50173`, written as
+    /// `AADSTS50173`. Anything that is not a list of numbers or code-shaped text is dropped.
+    static func aadCodes(fromErrorCodes value: Any?) -> [String] {
+        guard let list = value as? [Any] else { return [] }
+        return list.compactMap { item in
+            if let number = item as? Int { return "AADSTS" + String(number) }
+            if let text = item as? String {
+                return text.uppercased().hasPrefix("AADSTS") ? text : "AADSTS" + text
+            }
+            return nil
+        }
     }
 
     /// Whether the session ends on this answer.

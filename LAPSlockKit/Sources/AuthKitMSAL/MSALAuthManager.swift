@@ -578,7 +578,7 @@ public actor MSALAuthManager: AuthManaging {
     /// permissions in the person's own organization, through the registration the session
     /// lives on, with the cached token skipped, so Entra has to accept the refresh token
     /// now. Never a prompt, and the token that comes back is not used. What the answer
-    /// means is `SessionStanding.from`, in AuthKit, where it is tested.
+    /// means is `SessionStanding.from(refusal:keys:)`, in AuthKit, where it is tested.
     public func checkSession() async -> SessionStanding {
         guard let account = pinnedAccount,
               let home = TenantPin(expected: account.tenantId),
@@ -594,12 +594,21 @@ public actor MSALAuthManager: AuthManaging {
             try home.validate(returnedTenantId: Self.tenantId(of: result))
             standing = .current
         } catch let failure as MSALFailure {
-            standing = SessionStanding.from(aadCode: Self.detail(from: failure.error, step: .tokenSilent).aadErrorCode)
+            standing = SessionStanding.from(refusal: failure.error, keys: Self.answerKeys)
         } catch {
             standing = .unknown
         }
         lastSessionStanding = standing
         return standing
+    }
+
+    /// Where MSAL 1.9.0 keeps each part of a refused request (`MSALError.h`). Entra's
+    /// `error_codes` are under `MSALSTSErrorCodesKey`, and its description, with the code,
+    /// on the underlying error: the top description of a refused refresh is MSAL's own.
+    private static var answerKeys: SessionStanding.AnswerKeys {
+        SessionStanding.AnswerKeys(domain: MSALErrorDomain, codes: MSALSTSErrorCodesKey,
+                                   description: MSALErrorDescriptionKey,
+                                   oauthError: MSALOAuthErrorKey, subError: MSALOAuthSubErrorKey)
     }
 
     /// Stops acting as the person and removes nothing, which is what a sign-in that has
