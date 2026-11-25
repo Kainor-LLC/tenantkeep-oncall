@@ -317,9 +317,13 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                 }
                 catch (Exception e) when (!ct.IsCancellationRequested)
                 {
-                    // The alert was never handed to the relay: no token or entitlement for it,
-                    // no sender key, or no sealing. A relay that does not answer is the 0
-                    // SendAsync returns, and does not come here.
+                    // SendAsync threw: no token for the relay, no sender key from Key Vault, a
+                    // phone's key that cannot seal the alert, or an entitlement answer not of
+                    // the shape expected. Counted as a 0, though no relay gave it. An
+                    // entitlement service that refuses or does not answer is turned into the
+                    // 0 SendAsync returns inside AlertSender, as a relay that does not answer
+                    // is, and does not come here. A second try that throws after a first try
+                    // the relay answered comes here too, for an alert handed to the relay once.
                     failures++;
                     notSent[0] = notSent.GetValueOrDefault(0) + 1;
                     outcomes.Add(0, null, device.Environment, device.LastSeen);

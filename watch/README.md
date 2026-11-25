@@ -114,9 +114,17 @@ pwsh ./watch/infra/Get-WatchRuns.ps1
 is one read of the sign-in log that got no answer within the client's 20 seconds. The reads
 are `signIns` (the break-glass sign-ins), `directoryAudits` (Conditional Access changes) and
 `incidents`. The steps are `store`, the service's own tables, and `send`, an alert that
-could not be handed to the relay at all, such as when there was no token for the relay. A
-`send` failure counts in `notSent=` and `outcomes=` as `0` too; a relay that did not answer
-counts there as `0` and is not listed in `failed=`. A `store` failure while dropping an
+could not be handed to the relay, such as when there was no token for the relay, or whose
+second try failed that way after the relay had answered the first. A `send` failure counts
+in `notSent=` and `outcomes=` as `0` too; a relay that did not answer counts there as `0`
+and is not listed in `failed=`. A status after `send`, such as `send 403`, is Key Vault's
+answer when the service asked for the alert sender's key, never the relay's: the relay's
+own answers are in `notSent=`, so a relay that refuses an alert with 403 is `notSent=403x1`
+with nothing in `failed=`. Before `RELAY_SERVICE_AUDIENCE` is set, alerts go the earlier
+way, with an entitlement from the entitlement service, and an entitlement service that
+refuses or does not answer is not listed in `failed=` either: it counts as a `0`, as a
+relay that did not answer does. Only an entitlement answer not in the shape expected is
+listed, as `send body`. A `store` failure while dropping an
 address Apple refused is a failure of its own, and the alert is still counted once, with the
 relay's answer and no `0`: a `502 BadDeviceToken` whose address could not be dropped is
 `failures=2`, `failed=store 503 x1` and `notSent=502x1`, and a `410` is `failures=1`,

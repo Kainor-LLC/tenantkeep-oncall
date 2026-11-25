@@ -471,9 +471,20 @@ public class WatchTests
 
     sealed class Refusing(Exception refusal) : Azure.Core.TokenCredential
     {
-        public override Azure.Core.AccessToken GetToken(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken) => throw refusal;
-        public override ValueTask<Azure.Core.AccessToken> GetTokenAsync(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken) =>
-            ValueTask.FromException<Azure.Core.AccessToken>(refusal);
+        /// <summary>How many times a token was asked for.</summary>
+        public int Asked { get; private set; }
+
+        public override Azure.Core.AccessToken GetToken(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken)
+        {
+            Asked++;
+            throw refusal;
+        }
+
+        public override ValueTask<Azure.Core.AccessToken> GetTokenAsync(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken)
+        {
+            Asked++;
+            return ValueTask.FromException<Azure.Core.AccessToken>(refusal);
+        }
     }
 
     [Fact]
@@ -563,6 +574,24 @@ public class WatchTests
         Assert.Equal("send body x1, send other x1, send token x1, store 409 x1, store 503 x1, store network x1, store timeout x1", line);
         Assert.DoesNotContain("1111", line);
         Assert.DoesNotContain("bbbb", line);
+    }
+
+    // Review of item 8, R3-2: the storage library's failures of one shape gave the same word
+    // whichever way Kind read them. These are of shapes that do not.
+
+    [Fact]
+    public void TheLastTrySaysWhatHappenedAndAFailureWithNoAnswerIsWhatLayUnderIt()
+    {
+        // Every try failed, each its own way, in the order tried: the last one is the kind.
+        Assert.Equal("timeout", TenantWatch.Kind(new AggregateException(
+            new Azure.RequestFailedException(503, "busy"), new TaskCanceledException("no answer in time"))));
+        Assert.Equal("503", TenantWatch.Kind(new AggregateException(
+            new TaskCanceledException("no answer in time"), new Azure.RequestFailedException(503, "busy"))));
+
+        // No status, over a request that got no answer in time: that is a timeout, not "network".
+        Assert.Equal("timeout", TenantWatch.Kind(new Azure.RequestFailedException(0, "no answer", new TaskCanceledException("no answer in time"))));
+        // No status and nothing under it is "network", as before.
+        Assert.Equal("network", TenantWatch.Kind(new Azure.RequestFailedException(0, "no answer")));
     }
 
     // A whole run, offline (second review of item 8, R2-1). The tests above prove each part on
@@ -671,11 +700,15 @@ public class WatchTests
     /// <summary>
     /// One run through <see cref="TenantWatch.RunAsync"/>, over organizations that each have a
     /// break-glass account, one phone, cursors from a minute ago, so nothing is a baseline,
-    /// and the state "ok" that the run a minute ago left.
+    /// and the state "ok" that the run a minute ago left. Each organization is read with
+    /// <paramref name="organizationCredential"/>, or one that always grants a token.
+    /// <paramref name="earlierRoute"/> sends alerts the earlier way, before
+    /// RELAY_SERVICE_AUDIENCE is set: an entitlement from the entitlement service in the body.
     /// </summary>
     static async Task RunAsync(Lines lines, string[] organizations, Func<string, HttpResponseMessage> answer, bool slow = false,
         Table? tenants = null, Table? devices = null, Exception? noRelayToken = null, string? neverAnswers = null,
-        TimeSpan? clientLimit = null, CancellationToken host = default, string? phoneKey = null)
+        TimeSpan? clientLimit = null, CancellationToken host = default, string? phoneKey = null,
+        Azure.Core.TokenCredential? organizationCredential = null, bool earlierRoute = false)
     {
         tenants ??= new Table();
         devices ??= new Table();
@@ -698,13 +731,13 @@ public class WatchTests
         var options = new WatchOptions
         {
             StorageAccount = "unused", WatchClientId = "unused", SenderKeySecretUri = "https://vault.invalid/secrets/unused",
-            RelayUrl = "https://relay.invalid/relay", EntitlementUrl = "https://entitlement.invalid/", RelayServiceAudience = "api://relay",
+            RelayUrl = "https://relay.invalid/relay", EntitlementUrl = "https://entitlement.invalid/", RelayServiceAudience = earlierRoute ? null : "api://relay",
             AlertsApiAudience = "unused",
         };
         using var http = new HttpClient(new Routing(answer, neverAnswers)) { Timeout = clientLimit ?? TimeSpan.FromSeconds(20) };
         using var senderKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
         Azure.Core.TokenCredential relay = noRelayToken is null ? new Granting() : new Refusing(noRelayToken);
-        var watch = new TenantWatch(new WatchStore(tenants, devices), new GraphReader(_ => new Granting(), http),
+        var watch = new TenantWatch(new WatchStore(tenants, devices), new GraphReader(_ => organizationCredential ?? new Granting(), http),
             new AlertSender(options, relay, http, senderKey), lines);
         await watch.RunAsync(slow, host);
     }
@@ -712,10 +745,11 @@ public class WatchTests
     /// <summary>The one line a run wrote.</summary>
     static async Task<string> LineAsync(string[] organizations, Func<string, HttpResponseMessage> answer, bool slow = false,
         Table? tenants = null, Table? devices = null, Exception? noRelayToken = null, string? neverAnswers = null, TimeSpan? clientLimit = null,
-        string? phoneKey = null)
+        string? phoneKey = null, Azure.Core.TokenCredential? organizationCredential = null, bool earlierRoute = false)
     {
         var lines = new Lines();
-        await RunAsync(lines, organizations, answer, slow, tenants, devices, noRelayToken, neverAnswers, clientLimit, phoneKey: phoneKey);
+        await RunAsync(lines, organizations, answer, slow, tenants, devices, noRelayToken, neverAnswers, clientLimit, phoneKey: phoneKey,
+            organizationCredential: organizationCredential, earlierRoute: earlierRoute);
         return Assert.Single(lines.Written);
     }
 
@@ -884,5 +918,108 @@ public class WatchTests
         var tenants = new Table { QueryFails = _ => new Azure.RequestFailedException(503, "busy") };
         await Assert.ThrowsAsync<Azure.RequestFailedException>(() => RunAsync(unlisted, [Org], _ => Reply(200), tenants: tenants));
         Assert.Empty(unlisted.Written);
+    }
+
+    // The tests and words the reviews of item 8 and its follow-ups noted, decided by Connor on
+    // 2026-11-24. Each holds a line of the run that no test held before.
+
+    /// <summary>
+    /// Review of item 8, R3-1: Entra's answer that TenantKeep Watch is not in the organization
+    /// is carried from the sign-in read to the row's state, which the nightly cleanup acts on,
+    /// and the run asks that organization nothing more.
+    /// </summary>
+    [Fact]
+    public async Task AnOrganizationEntraSaysIsNotInTheTenantIsAskedNothingMoreAndLeftAsNoConsent()
+    {
+        var tenants = new Table();
+        var gone = new Refusing(new Azure.Identity.AuthenticationFailedException("AADSTS700016: Application with identifier 'x' was not found in the directory 'y'."));
+        var asked = new List<string>();
+        var before = DateTimeOffset.UtcNow;
+        var line = await LineAsync([Org], path =>
+        {
+            asked.Add(path);
+            return Reply(200);
+        }, slow: true, tenants: tenants, organizationCredential: gone);
+
+        // One read listed, on a fifth minute that would otherwise have made three.
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=signIns notInTenant x1 skipped=none notSent=none outcomes=none", line);
+        // Entra was asked once, for the sign-in read, and Microsoft Graph never.
+        Assert.Equal(1, gone.Asked);
+        Assert.Empty(asked);
+
+        var organization = Assert.Single(tenants.Held.OfType<TenantRecord>());
+        Assert.Equal("noConsent", organization.State);
+        Assert.NotNull(organization.NoConsentSince);
+        Assert.True(organization.NoConsentSince >= before);
+        Assert.True(organization.LastRun >= before);
+    }
+
+    /// <summary>
+    /// Review of the failed drop, R1-1: the host stopping a run while it drops an address
+    /// Apple refused ends the run, as it does anywhere else in it. It is not the store's
+    /// failure, and the run writes no line.
+    /// </summary>
+    [Fact]
+    public async Task ARunEndsWithoutItsLineWhenTheHostStopsItWhileItDropsAnAddress()
+    {
+        foreach (var (status, body) in new[] { (502, BadDeviceToken), (410, Unregistered) })
+        {
+            var stopped = new Lines();
+            var drops = 0;
+            using var host = new CancellationTokenSource();
+            // The host stops during the drop, and the table's library gives up as it does then.
+            var devices = new Table
+            {
+                DeleteFails = _ =>
+                {
+                    drops++;
+                    host.Cancel();
+                    return new OperationCanceledException(host.Token);
+                },
+            };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                RunAsync(stopped, [Org], AppleRefuses(status, body), devices: devices, host: host.Token));
+            Assert.Equal(1, drops);
+            Assert.Empty(stopped.Written);
+        }
+    }
+
+    /// <summary>
+    /// Review of item 8, R3-5, as far as a test reaches: a status after "send" is never the
+    /// relay's, whose answers are in notSent=, and never the entitlement service's, which the
+    /// earlier route asks first. Key Vault's own answers, the one source of such a status, are
+    /// not reached here: the run is given its sender key.
+    /// </summary>
+    [Fact]
+    public async Task OnTheEarlierRouteTheRelaysAnswersAreInNotSentAndARefusingEntitlementServiceIsAZero()
+    {
+        const string Entitlement = "entitlement.invalid/", EarlierRelay = "relay.invalid/relay";
+        var asked = new List<string>();
+        // A fresh answer for every request, as a real service gives.
+        Func<string, HttpResponseMessage> Route(Func<HttpResponseMessage> entitlement, Func<HttpResponseMessage> relay) => path =>
+        {
+            asked.Add(path);
+            return Is(path, "signIns") ? OneSignIn() : path == Entitlement ? entitlement() : path == EarlierRelay ? relay() : Reply(200);
+        };
+
+        // The relay refuses the alert: its answer, and nothing under failed=.
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=403x1 outcomes=403 production x1; newest 403 production",
+            await LineAsync([Org], Route(() => Reply(200, """{"token":"an-entitlement"}"""), () => Reply(403, "")), earlierRoute: true));
+        Assert.Contains(EarlierRelay, asked);
+
+        // The entitlement service refuses, at the first try and the second: a 0, as a relay
+        // that does not answer is, and nothing under failed=. The relay is never asked.
+        asked.Clear();
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production",
+            await LineAsync([Org], Route(() => Reply(403, ""), () => Reply(202, "")), earlierRoute: true));
+        Assert.Equal(2, asked.Count(p => p == Entitlement));
+        Assert.DoesNotContain(EarlierRelay, asked);
+
+        // An entitlement answer not of the shape expected is the one way the entitlement
+        // service shows under send, and as "body", never a status.
+        asked.Clear();
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=send body x1 skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production",
+            await LineAsync([Org], Route(() => Reply(200, "{}"), () => Reply(202, "")), earlierRoute: true));
+        Assert.DoesNotContain(EarlierRelay, asked);
     }
 }
