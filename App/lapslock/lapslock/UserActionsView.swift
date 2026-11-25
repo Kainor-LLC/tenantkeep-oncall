@@ -78,7 +78,18 @@ final class UserActionsModel {
             devicesError = signInAgain.readFailed(error) { [weak self] in
                 self?.devicesLoaded = false
                 await self?.loadDevices()
-            } ?? "Couldn't list this person's devices."
+            } ?? Self.describeDevices(error)
+        }
+    }
+
+    /// Why this person's devices could not be listed. Intune refusing the account names the
+    /// roles that can read them, as the device list does (fix 3's first review, R1-10).
+    static func describeDevices(_ error: Error) -> String {
+        switch error as? GraphError {
+        case .notAuthorized?, .unauthorized?:
+            return "Couldn't list this person's devices. " + DeviceListModel.notAuthorizedLine
+        default:
+            return "Couldn't list this person's devices."
         }
     }
 

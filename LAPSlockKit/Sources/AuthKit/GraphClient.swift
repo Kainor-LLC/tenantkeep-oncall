@@ -112,9 +112,17 @@ public struct GraphRequest: Sendable, Equatable {
 }
 
 public enum GraphError: Error, Sendable, Equatable, SignInRenewalCarrying {
-    /// 401 without a claims challenge, or no token could be acquired silently. The module
+    /// No token could be acquired silently, or a write met a 401 through `send`. The module
     /// re-requests with `allowInteractive` on, once, and then stops.
     case consentRequired
+    /// A read Graph answered 401 Unauthorized with no claims challenge. Not a missing
+    /// permission, which fails before anything is sent, and not the session, which the
+    /// session check reads: Intune answered this for an account without an Intune role on
+    /// step 0's first run (CAE-PLAN.md, section 6, finding 6), and Graph answers it for a
+    /// token it will not take. Each module reads it as its `notAuthorized`, whose words name
+    /// the roles that can read the data. The write gate reads it as consent required, as it
+    /// read every 401 before 2026-11-25 (`GraphError.isConsentAsBefore`).
+    case unauthorized
     /// A read refused with a claims challenge, a 401 or 403 that carries one. The screen
     /// offers Sign in again (`SignInRenewal`), never Try again.
     case signInRenewal(SignInRenewal)
@@ -492,6 +500,11 @@ public final class GraphClient: Sendable {
                     if request.isRetryable, let renewal = SignInRenewal.from(http, scopes: request.scopes, auth: auth) {
                         throw GraphError.signInRenewal(renewal)
                     }
+                    // A read's 401 without a challenge: the account cannot read this, as
+                    // far as the screen can tell. A write's stays consent required.
+                    if request.isRetryable, http.statusCode == 401 {
+                        throw GraphError.unauthorized
+                    }
                     try Self.validate(http, data: data)
                 }
                 record(request, status: http.statusCode, started: started, retries: retries)
@@ -526,7 +539,9 @@ public final class GraphClient: Sendable {
             return try await auth.token(scopes: request.scopes, allowInteractive: request.allowInteractive)
         } catch let error as AuthError {
             switch error {
-            case .consentRequired, .interactionRequired, .noAccount:
+            // A refused refresh reads as it did before it had a case of its own. What these
+            // screens do when the session ended is fix 5's (CAE-PLAN.md, section 6).
+            case .consentRequired, .interactionRequired, .noAccount, .sessionEnded:
                 throw GraphError.consentRequired
             case .userCancelled, .differentAccount:
                 // A different person signed in at the prompt. Their session was discarded

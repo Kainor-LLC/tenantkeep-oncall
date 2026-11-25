@@ -54,6 +54,11 @@ final class SecurityListModel {
     private(set) var alertsMissing = false
     private(set) var errorMessage: String?
     private(set) var lastFailureWasConsent = false
+
+    /// A read failed while incidents are on screen: what the list says above them, with Try
+    /// again or Sign in again. Nil when nothing failed, and while the list is empty, where
+    /// the error state says it instead (fix 3, CAE-PLAN.md, section 6, finding 5).
+    var problemOverRows: String? { incidents.isEmpty ? nil : errorMessage }
     /// Set once the module has loaded at least once this session; the sidebar badge
     /// reads it, so the badge costs no call of its own.
     private(set) var hasLoaded = false
@@ -277,6 +282,12 @@ struct SecurityListView: View {
     private var incidentList: some View {
         List(selection: $selection) {
             Section {
+                // A refresh failed with incidents on screen: said here, above them, with what
+                // fits. It used to show nothing at all.
+                if let problem = model.problemOverRows {
+                    RowsProblemRow(message: problem, signIn: model.signInAgain,
+                                   consentRequired: model.lastFailureWasConsent, requestConsent: requestConsent) { await model.load() }
+                }
                 if model.visible.isEmpty {
                     Text(model.query.isEmpty
                          ? "No incidents match the filter."

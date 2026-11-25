@@ -181,14 +181,16 @@ final class TenantPulseServiceTests: XCTestCase {
         XCTAssertEqual(items.map(\.kind), [.appSecret, .appCertificate])
     }
 
+    /// A 401 without a claims challenge is the account since fix 3, `notAuthorized`, whose card
+    /// names the roles. It was consent required.
     func test_applicationsFailingFailsTheCard() async {
         seedExpiring()
         StubProtocol.replies["v1.0/applications"] = [.init(status: 401, body: "{}")]
         do {
             _ = try await service.expiringItems()
-            XCTFail("expected consentRequired")
+            XCTFail("expected notAuthorized")
         } catch {
-            XCTAssertEqual(error as? TenantPulseError, .consentRequired)
+            XCTAssertEqual(error as? TenantPulseError, .notAuthorized)
         }
     }
 

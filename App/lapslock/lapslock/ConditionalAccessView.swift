@@ -53,6 +53,11 @@ final class ConditionalAccessListModel {
     let signInAgain = SignInAgain()
     private(set) var names: [DirectoryReference: String] = [:]
 
+    /// A read failed while policies are on screen: what the list says above them, with Try
+    /// again or Sign in again. Nil when nothing failed, and while the list is empty, where
+    /// the error state says it instead (fix 3, CAE-PLAN.md, section 6, finding 5).
+    var problemOverRows: String? { policies.isEmpty ? nil : errorMessage }
+
     static let recentWindowDays = 7
 
     private let provider: any ConditionalAccessProviding
@@ -210,13 +215,22 @@ final class ConditionalAccessDetailModel {
             changesNeedConsent = (error as? ConditionalAccessError) == .consentRequired
             if let line = signInAgain.readFailed(error, readAgain: { [weak self] in await self?.loadChanges() }) {
                 changesError = line
+            } else if changesNeedConsent {
+                changesError = "Reading the audit log needs a permission this organization hasn't granted yet."
+            } else if (error as? ConditionalAccessError) == .notAuthorized {
+                // The policies were read: it is the audit log the account cannot read. Since
+                // fix 3 a plain 401 lands here as well as a 403, and it said the account
+                // could not read policies (fix 3's first review, R1-10).
+                changesError = Self.auditLogNotAuthorizedLine
             } else {
-                changesError = changesNeedConsent
-                    ? "Reading the audit log needs a permission this organization hasn't granted yet."
-                    : ConditionalAccessListModel.describe(error)
+                changesError = ConditionalAccessListModel.describe(error)
             }
         }
     }
+
+    /// What the audit trail says when the account cannot read the audit log: the roles that
+    /// can (verify against Microsoft's page for `directoryAudits`).
+    static let auditLogNotAuthorizedLine = "Your account can't read the audit log, so who changed this policy can't be shown. Reports Reader, Security Reader or Global Reader can read it."
 }
 
 // MARK: - list column
@@ -273,6 +287,12 @@ struct ConditionalAccessListView: View {
     private var policyList: some View {
         List(selection: $selection) {
             Section {
+                // A refresh failed with policies on screen: said here, above them, with what
+                // fits. It used to show nothing at all.
+                if let problem = model.problemOverRows {
+                    RowsProblemRow(message: problem, signIn: model.signInAgain,
+                                   consentRequired: model.lastFailureWasConsent, requestConsent: requestConsent) { await model.load() }
+                }
                 ForEach(model.visible) { policy in
                     NavigationLink(value: policy.id) {
                         ConditionalAccessRow(policy: policy)

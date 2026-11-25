@@ -127,13 +127,15 @@ final class ConditionalAccessServiceTests: XCTestCase {
         XCTAssertEqual(auth.calls.first?.interactive, false)
     }
 
-    func test_a401BecomesConsentRequired() async {
+    /// Since fix 3 a 401 without a claims challenge is the account, `notAuthorized`, whose
+    /// words name the roles. It was consent required.
+    func test_a401WithoutAChallengeBecomesNotAuthorized() async {
         StubProtocol.replies = ["conditionalAccess/policies": [.init(status: 401, body: "{}")]]
         do {
             _ = try await service.policies()
-            XCTFail("expected consentRequired")
+            XCTFail("expected notAuthorized")
         } catch {
-            XCTAssertEqual(error as? ConditionalAccessError, .consentRequired)
+            XCTAssertEqual(error as? ConditionalAccessError, .notAuthorized)
         }
     }
 
@@ -313,12 +315,13 @@ final class ConditionalAccessServiceTests: XCTestCase {
     }
 
     func test_changesMapAuditErrors() async {
+        // A 401 without a claims challenge: the account, since fix 3.
         StubProtocol.replies = ["directoryAudits": [.init(status: 401, body: "{}")]]
         do {
             _ = try await service.changes(forPolicyId: policyId)
-            XCTFail("expected consentRequired")
+            XCTFail("expected notAuthorized")
         } catch {
-            XCTAssertEqual(error as? ConditionalAccessError, .consentRequired)
+            XCTAssertEqual(error as? ConditionalAccessError, .notAuthorized)
         }
     }
 }

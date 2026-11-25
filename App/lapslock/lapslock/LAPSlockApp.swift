@@ -740,6 +740,7 @@ final class AppRootModel {
         switch error {
         case .noAccount:           return .missingIdentifier
         case .interactionRequired: return .notAuthorized
+        case .sessionEnded:        return .notAuthorized
         case .consentRequired:     return .consentRequired
         case .userCancelled:       return .userCancelled
         case .tenantMismatch:      return .tenantMismatch
@@ -1419,6 +1420,22 @@ final class AppRootModel {
         }
     }
 
+    /// Sign in again, after a Privileged Access read met a refused refresh: one interactive
+    /// request for that read's scopes, through the session's own auth, so the same
+    /// registration, person and organization (fix 3, CAE-PLAN.md, section 6). The token is
+    /// not used here; the read that follows asks for one silently. Returns why it did not
+    /// finish, nil when it did. On a phone with Microsoft Authenticator the sign-in may hand
+    /// back the ended session (finding 3); asking for credentials then is fix 5's.
+    func signInAgainForPrivilegedAccess(_ scopes: [String]) async -> String? {
+        guard let session = liveSession else { return SignInRenewal.describe(signInFailure: AuthError.noAccount) }
+        do {
+            _ = try await session.pinnedAuth.token(scopes: scopes, allowInteractive: true)
+            return nil
+        } catch {
+            return SignInRenewal.describe(signInFailure: error)
+        }
+    }
+
     /// A failed activation reaches the support report, for the same reason a failed tenant
     /// switch does: the tenant policy that refused it is not reproducible here, so the
     /// Microsoft error code is the only thing that explains it.
@@ -1436,6 +1453,9 @@ final class AppRootModel {
             case .consentRequired: return .consentRequired
             case .signInRenewal: return .claimsChallenge
             case .notAuthorized, .claimsChallenge: return .notAuthorized
+            // Fix 3: a refused refresh, and a sign-in that did not finish, by what it was.
+            case .sessionEnded: return .notAuthorized
+            case .signInDidNotFinish(let why): return Self.outcome(for: why)
             case .noEligibleAccess, .alreadyActive: return .notFound
             case .transport: return .transportError
             case .decodeFailure: return .decodeFailure
@@ -1904,6 +1924,7 @@ struct AppRootView: View {
             recheck: { requestId, access in
                 await root.recheckPrivilegedRequest(requestId, for: access)
             },
+            signInAgain: { await root.signInAgainForPrivilegedAccess($0) },
             isEmbedded: embedded
         )
     }

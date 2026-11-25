@@ -1002,6 +1002,68 @@ final class SignInAgainOnEveryScreenTests: XCTestCase {
         assertOfferedAfresh(model.signInAgain)
     }
 
+    /// Privileged Access, what can be activated: its read and its hand-off to Sign in again
+    /// lived in the view, where no test reached them (fix 2's last review, R4-1). They are
+    /// the form's now, run here as the view runs them.
+    func testPrivilegedAccessEligibilityOffersSignInAgainAndLoadsAfterIt() async {
+        let state = ActivateFormState()
+        let reads = privilegedReads()
+        await state.load(reads, defaultJustification: "On-call work")
+        assertOffered(state.failure?.explanation, state.signInAgain)
+        XCTAssertTrue(state.failure?.isSignInRenewal ?? false)
+        XCTAssertFalse(state.failure?.isConsent ?? true, "a challenge is not a missing permission")
+
+        await state.signInAgain.signIn()
+        assertSignedInOnceAndReadAgain(state.failure?.explanation, state.signInAgain, scopes: [PrivilegedAccessGraph.roleReadScope])
+        XCTAssertEqual(state.eligible.map(\.id), [privilegedRole.id])
+
+        revoke.again()
+        await state.load(reads, defaultJustification: "On-call work")
+        assertOfferedAfresh(state.signInAgain)
+    }
+
+    /// Privileged Access, Check again: the request's status read, likewise (R4-2). The outcome
+    /// already known stays while the read is refused.
+    func testPrivilegedAccessCheckAgainOffersSignInAgainAndChecksAfterIt() async {
+        let state = ActivateFormState()
+        state.selected = privilegedRole
+        state.outcome = .pendingApproval(requestId: "r1")
+        let reads = privilegedReads()
+        await state.recheck("r1", for: privilegedRole, reads)
+        assertOffered(state.recheckSignInLine, state.recheckSignIn)
+        XCTAssertTrue(state.lastCheckFailed)
+        XCTAssertEqual(state.outcome, .pendingApproval(requestId: "r1"))
+
+        await state.recheckSignIn.signIn()
+        assertSignedInOnceAndReadAgain(state.recheckSignInLine, state.recheckSignIn, scopes: [privilegedRole.activateScope])
+        XCTAssertEqual(state.outcome, .activated(until: nil))
+        XCTAssertFalse(state.lastCheckFailed)
+
+        revoke.again()
+        await state.recheck("r1", for: privilegedRole, reads)
+        assertOfferedAfresh(state.recheckSignIn)
+    }
+
+    private let privilegedRole = EligibleAccess(
+        id: "s1", kind: .directoryRole(roleDefinitionId: "7698a772-787b-4ac8-901f-60d6b08affd2", directoryScopeId: "/"),
+        displayName: "Cloud Device Administrator", eligibilityEndsAt: nil)
+
+    /// What the view hands the form, refused after a revoke for the read's own scopes.
+    private func privilegedReads() -> ActivateFormReads {
+        let revoke = revoke!
+        let role = privilegedRole
+        return ActivateFormReads(
+            eligible: {
+                if let renewal = revoke.read([PrivilegedAccessGraph.roleReadScope]) { return .failure(.signInRenewal(renewal)) }
+                return .success([role])
+            },
+            policy: { _ in .unknown },
+            recheck: { _, access in
+                if let renewal = revoke.read([access.activateScope]) { return .failure(.signInRenewal(renewal)) }
+                return .success(.activated(until: nil))
+            })
+    }
+
     /// The device list is read once for the sheet. Its read again works only because it
     /// clears that first. There is no later revoke: the sheet does not read it again.
     func testAPersonsDevicesOfferSignInAgainAndLoadAfterIt() async {

@@ -312,8 +312,15 @@ final class MacModel {
             _ = try await auth.token(scopes: DeviceInventoryService.requiredScopes, allowInteractive: false)
             sessionCheckedAt = Date()
             sessionProblem = nil
+        } catch AuthError.sessionEnded {
+            // Microsoft refused the refresh (fix 3). What the Mac does about it is fix 6's.
+            sessionProblem = SessionStanding.endedSentence
+        } catch AuthError.interactionRequired {
+            sessionProblem = "Microsoft needs you to sign in again before this Mac can read anything."
         } catch {
-            sessionProblem = "Your session needs a sign-in again."
+            // Not the session: no network, or Microsoft not answering. It said the session
+            // needed a sign-in again for these too.
+            sessionProblem = "TenantKeep couldn't check your sign-in with Microsoft. Check your connection."
         }
     }
 

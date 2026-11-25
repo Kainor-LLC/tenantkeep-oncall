@@ -35,6 +35,43 @@ final class DeviceListModel {
     /// Sign in again, for a list Microsoft refused with a claims challenge.
     let signInAgain = SignInAgain()
 
+    /// Which read `errorMessage` is about, so Try again repeats that one: the first page or
+    /// a refresh, a page loaded by hand, or the background fill.
+    enum FailedRead: Equatable { case firstPage, nextPage, fill }
+    private(set) var failedRead: FailedRead = .firstPage
+
+    /// A read failed while devices are on screen: what the list says above them, with Try
+    /// again or Sign in again. Nil when nothing failed, and while the list is empty, where
+    /// the error state says it instead (fix 3, CAE-PLAN.md, section 6, finding 5).
+    var problemOverRows: String? { devices.isEmpty ? nil : errorMessage }
+
+    /// Where the list says `problemOverRows`: above the devices, or at the end of the list
+    /// in place of Load more.
+    enum ProblemPlace: Equatable { case aboveRows, atTheEnd }
+
+    /// Only a page asked for by hand at the end of the list is answered there, where it was
+    /// asked. A refresh and the background fill are said above the devices, where the person
+    /// is: before fix 3's first review (R1-2) a failed fill or a refresh's failed later page
+    /// was said under every device, where nobody would see it.
+    var problemPlace: ProblemPlace? {
+        guard problemOverRows != nil else { return nil }
+        let endRowShown = hasMore && query.isEmpty && !isFilling
+        return failedRead == .nextPage && endRowShown ? .atTheEnd : .aboveRows
+    }
+
+    /// What the end of the list says while a failure is said above the devices, in place of
+    /// Load more: that row asks for a page by itself as it comes on screen, and nothing is
+    /// asked again by itself after a failure. Nil when the end of the list is not shown, or
+    /// says something else.
+    var endOfListNote: String? {
+        guard problemPlace == .aboveRows, hasMore, query.isEmpty, !isFilling else { return nil }
+        if failedRead == .fill {
+            let loaded = devices.count == 1 ? "1 device" : String(devices.count) + " devices"
+            return "Loading stopped at " + loaded + ". The top of the list says why."
+        }
+        return "The refresh didn't finish, so this is the list from before it. The top of the list says why."
+    }
+
     /// Where the background fill has got to. Drives every "still loading" indicator, and
     /// the search empty state reads it to avoid the lie this exists to fix, "no devices
     /// match" while half the tenant has not arrived yet.
@@ -382,9 +419,28 @@ final class DeviceListModel {
                 if hasMore { startFill(refreshing: false) } else { fill = .complete }
             }
         } catch {
+            failedRead = .firstPage
             errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? Self.describe(error)
             await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
         }
+    }
+
+    /// Try again, for whichever read failed. The devices on screen stay meanwhile.
+    func tryAgain() async {
+        switch failedRead {
+        case .firstPage: await load()
+        case .nextPage:  await loadMore()
+        case .fill:      await resumeFill()
+        }
+    }
+
+    /// The background fill stopped on a failure: it starts again from where it stopped,
+    /// with what is loaded kept, and returns when it stops again.
+    func resumeFill() async {
+        guard hasMore, !isFilling, !isLoadingMore else { return }
+        errorMessage = nil
+        startFill(refreshing: false)
+        await fillTask?.value
     }
 
     /// Pages the rest of the tenant in the background so search covers all of it.
@@ -428,15 +484,26 @@ final class DeviceListModel {
             switch outcome {
             case .complete:
                 fill = .complete
+                if failedRead != .firstPage { signInAgain.readAnswered() }
             case .capped:
                 fill = .incomplete(loaded: devices.count)
+                if failedRead != .firstPage { signInAgain.readAnswered() }
             case .cancelled:
                 return
             case .failed(let error):
-                // Not surfaced as the list's error: the first page is on screen and usable,
-                // and the manual load-more row remains. Recorded, because a fill that keeps
-                // failing on one tenant is worth seeing in a diagnostics report.
+                // Said above the devices on screen, which stay, with Try again or Sign in
+                // again (fix 3, CAE-PLAN.md, section 6, finding 5). It was not said at all,
+                // so after a revoke with the list open nobody met Sign in again. Recorded,
+                // because a fill that keeps failing on one tenant is worth seeing in a
+                // diagnostics report.
                 fill = .incomplete(loaded: devices.count)
+                // A refresh's later page is the refresh failing: Try again and Sign in again
+                // read the tenant again from the first page. Carrying on its walk into the
+                // list from before it would mix the two (fix 3's first review, R1-12).
+                failedRead = refreshing ? .firstPage : .fill
+                errorMessage = signInAgain.readFailed(error) { [weak self] in
+                    if refreshing { await self?.load() } else { await self?.resumeFill() }
+                } ?? Self.describe(error)
                 if !refreshing {
                     await Self.record(.deviceListNextPage, Self.outcome(for: error), since: Date())
                 }
@@ -455,6 +522,9 @@ final class DeviceListModel {
         guard hasMore, !isLoadingMore, !isFilling else { return }
         isLoadingMore = true
         defer { isLoadingMore = false }
+        // Asking again: a later page's failure goes while this one is out. A failed refresh
+        // stays, as this page does not answer it.
+        if failedRead != .firstPage { errorMessage = nil }
         let started = Date()
         do {
             let page = try await inventory.loadNextPage()
@@ -462,9 +532,14 @@ final class DeviceListModel {
             hasMore = try await inventory.hasMore()
             // A manual page after the fill stopped keeps the indicator honest.
             fill = hasMore ? .incomplete(loaded: devices.count) : .complete
+            // A page answered, and a later page's challenge with it. A failed refresh's is
+            // left: this page does not answer it.
+            if failedRead != .firstPage { signInAgain.readAnswered() }
             await Self.record(.deviceListNextPage, .success, since: started)
         } catch {
-            errorMessage = Self.describe(error)
+            // A claims challenge offers Sign in again, as the first page does (fix 3).
+            failedRead = .nextPage
+            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.loadMore() } ?? Self.describe(error)
             await Self.record(.deviceListNextPage, Self.outcome(for: error), since: started)
         }
     }
@@ -504,6 +579,9 @@ final class DeviceListModel {
         }
     }
 
+    /// What the list says when Intune refuses the account: the roles that can read it.
+    static let notAuthorizedLine = "Your account can't read Intune's managed devices. It needs an Intune role that can, such as Read Only Operator or Help Desk Operator, or Intune Administrator or Global Reader in Entra ID, and an Intune licence unless your organization lets unlicensed administrators in."
+
     /// Error copy that says what happened and what to do (§8). No apologies, no
     /// error codes in the user's face.
     static func describe(_ error: Error) -> String {
@@ -512,9 +590,14 @@ final class DeviceListModel {
         }
         switch e {
         case .notAuthorized:
-            return "Your account can't read device inventory. You'll need an Intune role that includes managed device read access."
+            // A 401 or 403 without a claims challenge (fix 3). Intune answered a 401 to an
+            // account with no Intune role on step 0's first run, and the list said the
+            // session had expired. Which of the two Intune sends for no role, no licence or
+            // both is not yet known (verify).
+            return notAuthorizedLine
         case .consentRequired:
-            return "Your session expired. Sign in again to continue."
+            // Nobody signed in. Until 2026-11-25 a 401 too, worded as an expired session.
+            return "You're signed out, so the device list can't load."
         case .signInRenewal:
             return SignInRenewal.needsRenewingLine
         case .throttled(let retryAfter):
@@ -615,6 +698,13 @@ struct DeviceListView: View {
 
     private var deviceList: some View {
         List(selection: $selection) {
+            // A refresh, a page or the background fill failed with devices on screen: said
+            // here, above them, with what fits, unless it was a page asked for by hand at the
+            // end of the list, which is answered there. It used to show nothing at all.
+            if let problem = model.problemOverRows, model.problemPlace == .aboveRows {
+                RowsProblemRow(message: problem, signIn: model.signInAgain) { await model.tryAgain() }
+            }
+
             // Scrolls away with the content rather than pinning to the top. Present on
             // arrival so nobody is surprised at a broken machine, absent once you are
             // working, because this audience is unusually allergic to being sold to.
@@ -727,6 +817,17 @@ struct DeviceListView: View {
                 Spacer()
             }
             .padding(.vertical, 8)
+        } else if model.problemPlace == .atTheEnd, let problem = model.problemOverRows {
+            // Not asked again by itself on appearing: Try again or Sign in again is a tap.
+            RowsProblemRow(message: problem, signIn: model.signInAgain) { await model.tryAgain() }
+        } else if let note = model.endOfListNote {
+            // The failure is said above the devices. No Load more here, which would ask for
+            // a page by itself as it came on screen.
+            Text(note)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
         } else {
             HStack {
                 Spacer()
@@ -742,8 +843,9 @@ struct DeviceListView: View {
             }
             .padding(.vertical, 8)
             .task {
-                // Auto-page when this row appears. Only reached once the fill has stopped
-                // short, at the cap or on an error, so scrolling still continues past it.
+                // Auto-page when this row appears. Only reached with pages left and no failure
+                // to say (the fill stopped at the cap, or a page by hand answered), so
+                // scrolling still continues past it. After a failure nothing asks by itself.
                 await model.loadMore()
             }
         }

@@ -193,11 +193,15 @@ public enum SessionStanding: Sendable, Equatable {
     /// Whether the app erases what it holds, as for an Intune wipe.
     public var erases: Bool { self == .disabled || self == .removed }
 
-    /// What the sign-in screen says afterwards.
+    /// What the sign-in screen says afterwards. For `.ended`, true of everything read as
+    /// ended: a revoke and a changed password by their codes, and Entra refusing the refresh
+    /// token with no code, which step 0 measured after a revoke and after a disable alike
+    /// (CAE-PLAN.md, section 6, findings 1 and 7). So it names those as what may have
+    /// happened, and asserts none of them.
     public var sentence: String? {
         switch self {
         case .ended:
-            return "Microsoft ended this sign-in: its sessions were revoked or its password changed. Sign in again to carry on."
+            return Self.endedSentence
         case .disabled:
             return "Microsoft says this account is disabled. TenantKeep removed everything it held for it."
         case .removed:
@@ -206,6 +210,10 @@ public enum SessionStanding: Sendable, Equatable {
             return nil
         }
     }
+
+    /// The ended sentence, also what a screen says when its own read met a refused refresh
+    /// (`AuthError.sessionEnded`).
+    public static let endedSentence = "Microsoft ended your sign-in. An administrator may have revoked your sessions or blocked your account, or your password may have changed. Sign in again, or ask an administrator if Microsoft refuses."
 }
 
 /// When the app asks.

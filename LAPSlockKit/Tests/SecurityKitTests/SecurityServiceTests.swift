@@ -151,10 +151,13 @@ final class SecurityServiceTests: XCTestCase {
         XCTAssertTrue(StubProtocol.requests.isEmpty)
     }
 
-    func test_a401BecomesConsentRequiredAndA403NotAuthorized() async {
+    /// Since fix 3 a 401 without a claims challenge is the account, as a 403 is: the screen
+    /// names the roles. It was consent required, a permission prompt for an account that had
+    /// consented.
+    func test_a401WithoutAChallengeAndA403AreNotAuthorized() async {
         StubProtocol.replies = ["security/incidents": [.init(status: 401, body: "{}"), .init(status: 403, body: "{}")]]
-        do { _ = try await service.incidents(); XCTFail("expected consentRequired") }
-        catch { XCTAssertEqual(error as? SecurityError, .consentRequired) }
+        do { _ = try await service.incidents(); XCTFail("expected notAuthorized") }
+        catch { XCTAssertEqual(error as? SecurityError, .notAuthorized) }
         do { _ = try await service.incidents(); XCTFail("expected notAuthorized") }
         catch { XCTAssertEqual(error as? SecurityError, .notAuthorized) }
     }

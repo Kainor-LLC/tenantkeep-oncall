@@ -80,6 +80,14 @@ public enum AuthError: Error, Sendable, Equatable {
     case noAccount                   // nobody signed in
     case interactionRequired         // silent failed; caller must allow interactive
     case consentRequired             // scope not yet consented (incremental consent, §4)
+    /// A silent request Microsoft refused because it has ended the session: Entra refused the
+    /// refresh token, read by the session check's rules (`SessionStanding.from(refusal:keys:)`
+    /// read ended, disabled or removed). A screen may say the session ended. Nothing acts on
+    /// it here: the session check ends the session on its own answer, and acting on an
+    /// answer another request heard is fix 5's (CAE-PLAN.md, section 6). With
+    /// `allowInteractive`, the sign-in library asks interactively instead, as it did for
+    /// `interactionRequired`.
+    case sessionEnded
     case userCancelled
     case tenantMismatch              // token tenant != expected account tenant (§3.3 guard)
     case differentAccount            // an interactive sign-in came back as somebody else; their session was discarded

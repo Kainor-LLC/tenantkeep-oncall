@@ -34,6 +34,20 @@ public struct ClaimsChallenge: Sendable, Equatable {
         self.json = json
     }
 
+    /// Whether the claims ask for an authentication context or level in the access token,
+    /// `acrs` or `acr`: what a policy for privileged access asks for, PIM's own requirement
+    /// included. A challenge without either asks for something else, most often a token
+    /// issued after a given time (`nbf`), which is what Microsoft asks for after an account's
+    /// sessions are revoked. Read only to choose the words a screen shows; what is sent is
+    /// `json`, unchanged.
+    public var asksForAuthenticationContext: Bool {
+        guard let data = json.data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let accessToken = object["access_token"] as? [String: Any]
+        else { return false }
+        return accessToken["acrs"] != nil || accessToken["acr"] != nil
+    }
+
     /// Largest challenge we will accept. Real ones are a couple of hundred bytes; the cap is
     /// here so a hostile response cannot hand MSAL something enormous.
     static let maxDecodedBytes = 4096

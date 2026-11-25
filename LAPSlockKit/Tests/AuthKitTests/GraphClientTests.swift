@@ -206,9 +206,19 @@ final class GraphClientTests: XCTestCase {
 
     // MARK: status mapping
 
-    func test_401IsConsentRequired() async {
+    /// Fix 3: a read's 401 without a claims challenge is `unauthorized`, which each module
+    /// reads as its role line. It was consent required, a permission prompt for an account
+    /// that had already consented.
+    func test_aRead401IsUnauthorized() async {
         StubProtocol.replies = ["policies": [.init(status: 401, body: "{}")]]
-        await assertThrows(.consentRequired) { try await client.send(policies()) }
+        await assertThrows(.unauthorized) { try await client.send(policies()) }
+    }
+
+    /// A write's 401 through `send` stays consent required, as before fix 3.
+    func test_aWrite401IsConsentRequiredAsBefore() async {
+        StubProtocol.replies = ["policies": [.init(status: 401, body: "{}")]]
+        let write = GraphRequest(method: .patch, path: "/identity/conditionalAccess/policies", scopes: ["Policy.Read.All"])
+        await assertThrows(.consentRequired) { try await client.send(write) }
     }
 
     func test_403IsNotAuthorized() async {
@@ -451,6 +461,13 @@ final class GraphClientTests: XCTestCase {
     }
 
     // MARK: auth
+
+    /// A refused refresh has a case of its own in AuthKit since fix 3, and the modules on this
+    /// client read it as before: consent required, sent nowhere.
+    func test_aRefusedRefreshReadsAsBefore() async {
+        auth.failures = ["Policy.Read.All": .sessionEnded]
+        await assertThrows(.consentRequired) { try await client.send(policies()) }
+    }
 
     func test_aConsentFailureFromAuthNeverReachesTheNetwork() async {
         auth.failures = ["Policy.Read.All": .consentRequired]

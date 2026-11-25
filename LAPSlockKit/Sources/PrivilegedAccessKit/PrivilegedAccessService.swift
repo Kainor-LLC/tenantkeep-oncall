@@ -77,7 +77,12 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         let groups = await groupsResult
 
         switch (roles, groups) {
-        case (.failure(let error), .failure):
+        case (.failure(let error), .failure(let other)):
+            // The two read at once, and only the first to send a refused refresh token hears
+            // Microsoft refuse it: MSAL drops the token, and the other then finds none. The
+            // ended session is what happened, whichever surface heard it.
+            if case .sessionEnded = error { throw error }
+            if case .sessionEnded = other { throw other }
             throw error
         default:
             let combined = ActivationRequest.combined(
@@ -164,6 +169,10 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
             switch error {
             case .consentRequired, .interactionRequired:
                 return .failure(.consentRequired)
+            // Microsoft refused the refresh: the session ended. Not a missing permission,
+            // which is what this said until 2026-11-25 (fix 3).
+            case .sessionEnded:
+                return .failure(.sessionEnded(scopes: [surface.scope]))
             default:
                 return .failure(.notAuthorized)
             }
@@ -257,11 +266,17 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         let upfrontClaims = current.authenticationContextClaim.map(Self.claimsRequest(forAcrs:)) ?? nil
 
         do {
-            return try await post(prepared, claims: upfrontClaims)
-        } catch PrivilegedAccessError.claimsChallenge(let challenge) {
-            // Once, and only once. A second challenge means re-authentication did not
-            // satisfy it, and retrying would loop behind a prompt the user cannot escape.
-            return try await post(prepared, claims: challenge.json)
+            do {
+                return try await post(prepared, claims: upfrontClaims)
+            } catch PrivilegedAccessError.claimsChallenge(let challenge) {
+                // Once, and only once. A second challenge means re-authentication did not
+                // satisfy it, and retrying would loop behind a prompt the user cannot escape.
+                return try await post(prepared, claims: challenge.json)
+            }
+        } catch let error as AuthError {
+            // The sign-in for either request did not finish, so that request was not sent.
+            // The screen says why rather than "Couldn't reach Microsoft" (fix 3).
+            throw PrivilegedAccessError.signInDidNotFinish(error)
         }
     }
 
@@ -276,7 +291,14 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
     /// prompt is not an acceptable answer to "has it finished yet?", the token is seconds
     /// old in the case this exists for.
     public func status(ofRequest requestId: String, for access: EligibleAccess) async throws -> ActivationOutcome {
-        let token = try await auth.token(scopes: [access.activateScope], allowInteractive: false)
+        let token: String
+        do {
+            token = try await auth.token(scopes: [access.activateScope], allowInteractive: false)
+        } catch AuthError.sessionEnded {
+            // Microsoft refused the refresh: the screen says the session ended (fix 3).
+            // Every other token failure goes on as it was.
+            throw PrivilegedAccessError.sessionEnded(scopes: [access.activateScope])
+        }
         // Percent-encoded against the RFC 3986 unreserved set, so a GUID's hyphens survive
         // intact. The id comes from Graph and is always a GUID, but building a URL path by
         // concatenation is worth doing safely once rather than trusting that forever.

@@ -239,6 +239,15 @@ public enum PrivilegedAccessError: Error, Sendable, Equatable, SignInRenewalCarr
     /// the screen said the sign-in did not satisfy the organization (CAE-PLAN.md, section 6,
     /// finding 8).
     case signInRenewal(SignInRenewal)
+    /// A read's silent token request met a refused refresh (`AuthError.sessionEnded`):
+    /// Microsoft has ended the session. `scopes` are the read's, for Sign in again. Before
+    /// 2026-11-25 this was `consentRequired`, "Permission not granted yet" (fix 3,
+    /// CAE-PLAN.md, section 6, finding 8).
+    case sessionEnded(scopes: [String])
+    /// The sign-in the activation needed did not finish, with why: the first request's
+    /// prompt, or the one retry's after a claims challenge. Nothing more is sent. Before
+    /// 2026-11-25 the screen called it "Couldn't reach Microsoft".
+    case signInDidNotFinish(AuthError)
     /// The scope has not been consented. Expected until the user opts in.
     case consentRequired
     /// No eligible access. Not an error to apologise for, it usually means the user's

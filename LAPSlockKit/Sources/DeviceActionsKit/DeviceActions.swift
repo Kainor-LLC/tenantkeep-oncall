@@ -361,6 +361,8 @@ public enum DeviceActionsError: Error, Sendable, Equatable, SignInRenewalCarryin
         case .consentRequired:                 self = .consentRequired
         case .signInRenewal(let renewal):      self = .signInRenewal(renewal)
         case .notAuthorized:                   self = .notAuthorized
+        // A read's 401 without a claims challenge: the account cannot read this.
+        case .unauthorized:                    self = .notAuthorized
         case .notFound:                        self = .transport(status: 404)
         case .badRequest:                      self = .transport(status: 400)
         case .throttled:                       self = .transport(status: 429)

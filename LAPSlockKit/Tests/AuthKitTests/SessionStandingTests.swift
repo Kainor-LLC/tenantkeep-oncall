@@ -56,6 +56,25 @@ final class SessionStandingTests: XCTestCase {
         XCTAssertNil(SessionStanding.unknown.sentence)
     }
 
+    /// Fix 3: the ended sentence is true for every answer read as ended. Since fix 1, Entra
+    /// refusing the refresh token with no code is ended, and step 0 measured exactly that
+    /// after a disable as well as after a revoke, so the sentence names a blocked account
+    /// beside a revoke and a changed password, and says none of them happened. It said
+    /// only "its sessions were revoked or its password changed".
+    func testTheEndedSentenceIsTrueForADisabledAccountAsWellAsARevoke() throws {
+        let measuredAfterADisable = SessionStanding.from(aadCodes: [], oauthError: "invalid_grant", subError: "bad_token")
+        XCTAssertEqual(measuredAfterADisable, .ended)
+        let sentence = try XCTUnwrap(measuredAfterADisable.sentence)
+        XCTAssertEqual(sentence, SessionStanding.endedSentence)
+        XCTAssertTrue(sentence.contains("blocked your account"), sentence)
+        XCTAssertTrue(sentence.contains("revoked your sessions"), sentence)
+        XCTAssertTrue(sentence.contains("password may have changed"), sentence)
+        XCTAssertTrue(sentence.contains("may have"), "it names what may have happened, and asserts none of it: " + sentence)
+        for code in ["AADSTS50173", "AADSTS50133", "AADSTS50132"] {
+            XCTAssertEqual(SessionStanding.from(aadCode: code).sentence, sentence, code)
+        }
+    }
+
     // MARK: - a refused refresh, as MSAL 1.9.0 hands it back
 
     /// MSAL 1.9.0's domain and key names, as `MSALError.m` defines them. The manager passes

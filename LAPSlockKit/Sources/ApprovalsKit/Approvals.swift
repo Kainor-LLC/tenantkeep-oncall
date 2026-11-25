@@ -276,7 +276,7 @@ public actor ApprovalsService: ApprovalsProviding {
             switch error {
             case .consentRequired: return .failure(.consentRequired)
             case .signInRenewal(let renewal): return .failure(.signInRenewal(renewal))
-            case .notAuthorized:   return .failure(.notAuthorized)
+            case .notAuthorized, .unauthorized: return .failure(.notAuthorized)
             default:               return .failure(.unavailable)
             }
         } catch {
@@ -317,7 +317,7 @@ public actor ApprovalsService: ApprovalsProviding {
             switch error {
             case .consentRequired: return .failure(.consentRequired)
             case .signInRenewal(let renewal): return .failure(.signInRenewal(renewal))
-            case .notAuthorized:   return .failure(.notAuthorized)
+            case .notAuthorized, .unauthorized: return .failure(.notAuthorized)
             default:               return .failure(.unavailable)
             }
         } catch {

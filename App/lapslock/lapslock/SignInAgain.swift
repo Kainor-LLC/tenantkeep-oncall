@@ -67,6 +67,91 @@ final class SignInAgain {
     }
 }
 
+/// What a failed read's line offers beside it, for a list that already shows rows. The
+/// choice a first load's error state makes, as a value a test can read.
+enum ReadProblemOffer: Equatable {
+    /// A claims challenge: Try again would send the token Microsoft refused.
+    case signInAgain
+    /// A permission not granted, or a sign-in only Microsoft's own screen can give: Try
+    /// again repeats the silent read, which fails the same way every time. The permission
+    /// request is interactive, and works (fix 3's first review, R1-3).
+    case requestPermission
+    /// Anything else, which asking again can fix.
+    case tryAgain
+
+    /// The offer after the read `signIn` keeps failed. `consentRequired` is the model's
+    /// `lastFailureWasConsent`; `canRequestPermission` is whether the screen was given a
+    /// permission request (demo mode has none).
+    @MainActor
+    static func after(_ signIn: SignInAgain, consentRequired: Bool, canRequestPermission: Bool) -> ReadProblemOffer {
+        if signIn.offer.metChallenge { return .signInAgain }
+        if consentRequired && canRequestPermission { return .requestPermission }
+        return .tryAgain
+    }
+}
+
+/// A read failed while the list already shows rows: the line it failed with and what fits, as
+/// a first load's error state offers them (`ReadProblemOffer`), above the rows, which stay
+/// (fix 3, CAE-PLAN.md, section 6, finding 5). Before 2026-11-25 these screens drew their
+/// error only for an empty list, so a refresh that failed with rows on screen showed nothing
+/// at all.
+struct RowsProblemRow: View {
+    let message: String
+    let signIn: SignInAgain
+    /// The model's `lastFailureWasConsent`, for a screen whose first load offers the
+    /// permission request.
+    var consentRequired = false
+    /// The screen's permission request. Nil where it has none.
+    var requestConsent: (() async -> String?)? = nil
+    let tryAgain: @MainActor () async -> Void
+
+    /// Why the permission request did not finish.
+    @State private var consentRefusal: String?
+
+    private var offer: ReadProblemOffer {
+        ReadProblemOffer.after(signIn, consentRequired: consentRequired, canRequestPermission: requestConsent != nil)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label {
+                Text(message)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle")
+                    .accessibilityHidden(true)
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            switch offer {
+            case .signInAgain:
+                SignInAgainButton(signIn: signIn)
+                    .font(.footnote.weight(.medium))
+            case .requestPermission:
+                if let requestConsent {
+                    ConsentRequestButton(request: requestConsent) { refusal in
+                        consentRefusal = refusal
+                        if refusal == nil { await tryAgain() }
+                    }
+                    .font(.footnote.weight(.medium))
+                    .accessibilityHint("Opens Microsoft's sign-in to ask for the permission, then loads this again.")
+                }
+                if let consentRefusal {
+                    Text(consentRefusal)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            case .tryAgain:
+                Button("Try again") { Task { await tryAgain() } }
+                    .font(.footnote.weight(.medium))
+                    .accessibilityHint("Asks Microsoft again. What is on screen stays until it answers.")
+            }
+        }
+        .padding(.vertical, 4)
+        .listRowSeparator(.hidden)
+        .selectionDisabled()
+    }
+}
+
 /// "Sign in again", where a screen would otherwise offer Try again. Nothing while the read has
 /// not met a claims challenge, and nothing once it is still refused after signing in.
 struct SignInAgainButton: View {

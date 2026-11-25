@@ -31,7 +31,9 @@ struct CrossTenantSources: Sendable {
         do {
             _ = try await scoped.token(scopes: DeviceInventoryService.requiredScopes, allowInteractive: false)
         } catch {
-            throw CrossTenantFailure.needsSignIn
+            // Sign in needed only where the sign-in said so (`classify`): a lost connection
+            // said it too until fix 3's first review (R1-6).
+            throw Self.classify(error)
         }
         let graph = GraphClient(auth: scoped, session: session)
         return CrossTenantSources(
@@ -120,7 +122,7 @@ struct CrossTenantSources: Sendable {
         if SignInRenewal.carried(by: error) != nil { return CrossTenantFailure.needsSignIn }
         if let error = error as? AuthError {
             switch error {
-            case .consentRequired, .interactionRequired, .noAccount: return CrossTenantFailure.needsSignIn
+            case .consentRequired, .interactionRequired, .noAccount, .sessionEnded: return CrossTenantFailure.needsSignIn
             default: return CrossTenantFailure.unavailable("Couldn't get a sign-in for this organization.")
             }
         }

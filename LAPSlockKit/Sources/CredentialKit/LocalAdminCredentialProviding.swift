@@ -178,7 +178,7 @@ public struct RevealedCredential {
 
 /// Error taxonomy (§8). Each case maps to a distinct, actionable UI state.
 public enum CredentialError: Error, Sendable, Equatable, SignInRenewalCarrying {
-    case consentRequired                      // 401, re-auth / grant scope
+    case consentRequired                      // a write's 401 (the Temporary Access Pass); a read's is notAuthorized
     /// A read refused with a claims challenge: the screen offers Sign in again. Never the
     /// Temporary Access Pass, a write, whose 401 stays `consentRequired`.
     case signInRenewal(SignInRenewal)
@@ -266,13 +266,20 @@ enum GraphHTTP {
     }
 
     /// A read's answer. A claims challenge is `signInRenewal`, carrying the claims, the
-    /// read's scopes and the auth it went through, so the screen can offer Sign in again;
-    /// anything else is read as `validate` reads it. For reads only: a write keeps `validate`.
+    /// read's scopes and the auth it went through, so the screen can offer Sign in again. A
+    /// 401 without one is `notAuthorized`, as a 403 is: the screen names the roles that can
+    /// read it, where it used to say the session had expired (fix 3, CAE-PLAN.md, section
+    /// 6). Anything else is read as `validate` reads it. For reads only: a write keeps
+    /// `validate`, and its 401 stays `consentRequired`.
     static func validateRead(_ response: URLResponse, scopes: [String], auth: any AuthManaging) throws {
         if let http = response as? HTTPURLResponse,
            let renewal = SignInRenewal.from(http, scopes: scopes, auth: auth) {
             GraphResponseTracer.shared.recordFailure(http)
             throw CredentialError.signInRenewal(renewal)
+        }
+        if let http = response as? HTTPURLResponse, http.statusCode == 401 {
+            GraphResponseTracer.shared.recordFailure(http)
+            throw CredentialError.notAuthorized
         }
         try validate(response)
     }

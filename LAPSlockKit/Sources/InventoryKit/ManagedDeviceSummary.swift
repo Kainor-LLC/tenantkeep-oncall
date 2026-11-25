@@ -229,8 +229,10 @@ public struct DevicePage: Sendable, Equatable {
 }
 
 public enum InventoryError: Error, Sendable, Equatable, SignInRenewalCarrying {
-    case notAuthorized                        // 403, lacks an Intune read role
-    case consentRequired                      // 401
+    case notAuthorized                        // 401 or 403 without a claims challenge: no Intune read role
+    /// Nobody is signed in. Until 2026-11-25 a 401 as well, which the list called an
+    /// expired session.
+    case consentRequired
     /// A read refused with a claims challenge: the screen offers Sign in again.
     case signInRenewal(SignInRenewal)
     case throttled(retryAfter: TimeInterval?) // 429, honor Retry-After

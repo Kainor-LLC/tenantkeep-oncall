@@ -42,6 +42,10 @@ struct PrivilegedAccessView: View {
     /// Re-reads a request PIM already created, for the "Check again" button. Optional so a
     /// preview or a caller that cannot re-check simply does not offer one.
     var recheck: ((String, EligibleAccess) async -> Result<ActivationOutcome, PrivilegedAccessError>)?
+    /// Sign in again after Microsoft ended the session a read met: one interactive request
+    /// for those scopes, returning why it did not finish, nil when it did. Nil where nobody
+    /// can sign in, which then offers nothing.
+    var signInAgain: (([String]) async -> String?)?
     /// True when this is a column of the module shell rather than a sheet. A column has no
     /// Cancel or Done, the shell's navigation bar is already there, and a nested
     /// NavigationStack inside a collapsed split view is the one thing SwiftUI refuses.
@@ -60,6 +64,15 @@ struct PrivilegedAccessView: View {
         var copy = self
         copy.state = state
         return copy
+    }
+
+    /// The reads the form makes, handed to it so it holds the work and a test can run it.
+    private var reads: ActivateFormReads {
+        ActivateFormReads(eligible: loadEligible, policy: policy, recheck: recheck)
+    }
+
+    private func load() async {
+        await s.load(reads, defaultJustification: defaultJustification)
     }
 
     var body: some View {
@@ -118,7 +131,7 @@ struct PrivilegedAccessView: View {
             ForEach(s.eligible) { access in
                 Button {
                     s.selected = access
-                    Task { await loadPolicy(for: access) }
+                    Task { await s.loadPolicy(for: access, using: policy) }
                 } label: {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -337,25 +350,9 @@ struct PrivilegedAccessView: View {
     /// avoid offering it: an active grant has nothing to check and a refusal will never change.
     @ViewBuilder
     private func checkAgainButton(_ requestId: String?) -> some View {
-        if let requestId, let recheck, let access = s.selected {
+        if let requestId, recheck != nil, let access = s.selected {
             Button {
-                Task {
-                    s.isChecking = true
-                    s.lastCheckFailed = false
-                    switch await recheck(requestId, access) {
-                    case .success(let updated):
-                        s.outcome = updated
-                        s.recheckSignIn.readAnswered()
-                        s.recheckSignInLine = nil
-                    case .failure(let error):
-                        // Deliberately NOT the failure section: the activation itself did
-                        // not fail, a status read did, and replacing the outcome with an
-                        // error would throw away what we already know about the request.
-                        s.lastCheckFailed = true
-                        s.recheckSignInLine = s.recheckSignIn.readFailed(error)
-                    }
-                    s.isChecking = false
-                }
+                Task { await s.recheck(requestId, for: access, reads) }
             } label: {
                 HStack {
                     if s.isChecking { ProgressView().padding(.trailing, 6) }
@@ -370,20 +367,35 @@ struct PrivilegedAccessView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 // The status read met a claims challenge: sign in, then check once more.
-                SignInAgainButton(signIn: s.recheckSignIn) {
-                    s.isChecking = true
-                    s.lastCheckFailed = false
-                    switch await recheck(requestId, access) {
-                    case .success(let updated):
-                        s.outcome = updated
-                        s.recheckSignIn.readAnswered()
-                        s.recheckSignInLine = nil
-                    case .failure(let error):
-                        s.lastCheckFailed = true
-                        s.recheckSignInLine = s.recheckSignIn.readFailed(error)
-                    }
-                    s.isChecking = false
+                SignInAgainButton(signIn: s.recheckSignIn)
+                // Microsoft ended the session: sign in again, then check once more.
+                if let scopes = s.recheckEndedScopes {
+                    endedSignInButton(scopes) { await s.recheck(requestId, for: access, reads) }
                 }
+            }
+        }
+    }
+
+    /// Sign in again, after Microsoft ended the session a read met: one interactive request
+    /// for that read's scopes, then the read once more. Nothing where nobody can sign in.
+    @ViewBuilder
+    private func endedSignInButton(_ scopes: [String], then read: @escaping @MainActor () async -> Void) -> some View {
+        if let signInAgain {
+            Button {
+                Task { await s.signInAfterEnd(scopes, using: signInAgain, then: read) }
+            } label: {
+                HStack {
+                    if s.isSigningInAfterEnd { ProgressView().padding(.trailing, 6) }
+                    Text(s.isSigningInAfterEnd ? "Signing in…" : "Sign in again")
+                }
+            }
+            .disabled(s.isSigningInAfterEnd)
+            .accessibilityLabel(s.isSigningInAfterEnd ? "Signing in" : "Sign in again")
+            .accessibilityHint(s.isSigningInAfterEnd
+                               ? "Microsoft's sign-in is open. This reads again when it finishes."
+                               : "Opens Microsoft's sign-in for your account, then reads this again.")
+            if let note = s.signInAfterEndNote {
+                Text(note).font(.footnote).foregroundStyle(.secondary)
             }
         }
     }
@@ -422,7 +434,12 @@ struct PrivilegedAccessView: View {
             // Reading what can be activated met a claims challenge: sign in, then read it
             // once more. The activation's own challenge is answered by the service, once.
             if problem.isSignInRenewal {
-                SignInAgainButton(signIn: s.signInAgain) { await load() }
+                SignInAgainButton(signIn: s.signInAgain)
+            }
+            // Reading what can be activated met a refused refresh: Microsoft ended the
+            // session. Sign in again, then read it once more.
+            if let scopes = problem.endedScopes {
+                endedSignInButton(scopes) { await load() }
             }
         } header: {
             Text("Couldn't Activate")
@@ -430,52 +447,6 @@ struct PrivilegedAccessView: View {
     }
 
     // MARK: - actions
-
-    /// Reads the policy for the chosen access and clamps the duration into it.
-    ///
-    /// Clamping matters as much as the picker: a duration chosen before the policy arrived
-    /// could exceed it, and the request would be refused with a 400 that names no reason.
-    private func loadPolicy(for access: EligibleAccess) async {
-        s.isLoadingPolicy = true
-        s.activePolicy = .unknown
-        let read = await policy(access)
-        // Another role was tapped while this one loaded. Its policy is the one that counts,
-        // and its load clears the flag: a ticket rule or duration from this role must not
-        // be applied to that one, or Activate enabled before its rules are known.
-        guard s.selected?.id == access.id else { return }
-        s.activePolicy = read
-        let allowed = read.offeredDurations.map(\.iso)
-        if !allowed.contains(s.duration) {
-            s.duration = allowed.first ?? ActivationRequest.defaultDuration
-        }
-        // A tenant that requires a ticket should not offer an Activate button that fails, so
-        // the requirement is reflected in the field's own validation below.
-        s.isLoadingPolicy = false
-    }
-
-    private func load() async {
-        s.hasLoaded = true
-        s.phase = .loading
-        s.failure = nil
-        switch await loadEligible() {
-        case .success(let access):
-            s.signInAgain.readAnswered()
-            s.eligible = access
-            // One option means no choice to make. Preselect it: an administrator at a
-            // broken machine should not have to tap a list of one.
-            s.selected = access.count == 1 ? access.first : nil
-            s.justification = defaultJustification
-            s.phase = .ready
-            if let only = s.selected { await loadPolicy(for: only) }
-        case .failure(let error):
-            if let line = s.signInAgain.readFailed(error) {
-                s.failure = PrivilegedFailure(signInLine: line)
-            } else {
-                s.failure = PrivilegedFailure(error)
-            }
-            s.phase = .ready
-        }
-    }
 
     private var defaultJustification: String {
         if let deviceName, !deviceName.isEmpty {
@@ -541,13 +512,153 @@ final class ActivateFormState {
     /// Sign in again, for a request's status read, and what the screen says about it.
     let recheckSignIn = SignInAgain()
     var recheckSignInLine: String?
+    /// The status read met a refused refresh: its scopes, for Sign in again.
+    private(set) var recheckEndedScopes: [String]?
+    /// Sign in again after Microsoft ended the session is with Microsoft, and why the last
+    /// one did not finish.
+    private(set) var isSigningInAfterEnd = false
+    private(set) var signInAfterEndNote: String?
     /// Set when the eligible access was first read, so a return to the column shows what
     /// was there rather than reading it again. Pull to refresh reads it again.
     var hasLoaded = false
+
+    // MARK: - the reads, here so a test can run them (fix 2's last review, R4-1 and R4-2)
+
+    /// Reads what can be activated. A claims challenge offers Sign in again, which reads
+    /// it once more; a refused refresh says the session ended and offers to sign in again.
+    func load(_ reads: ActivateFormReads, defaultJustification: String) async {
+        hasLoaded = true
+        phase = .loading
+        failure = nil
+        signInAfterEndNote = nil
+        switch await reads.eligible() {
+        case .success(let access):
+            signInAgain.readAnswered()
+            eligible = access
+            // One option means no choice to make. Preselect it: an administrator at a
+            // broken machine should not have to tap a list of one.
+            selected = access.count == 1 ? access.first : nil
+            justification = defaultJustification
+            phase = .ready
+            if let only = selected { await loadPolicy(for: only, using: reads.policy) }
+        case .failure(let error):
+            if let line = signInAgain.readFailed(error, readAgain: { [weak self] in
+                await self?.load(reads, defaultJustification: defaultJustification)
+            }) {
+                failure = PrivilegedFailure(signInLine: line)
+            } else {
+                failure = PrivilegedFailure(error)
+            }
+            phase = .ready
+        }
+    }
+
+    /// Reads the policy for the chosen access and clamps the duration into it.
+    ///
+    /// Clamping matters as much as the picker: a duration chosen before the policy arrived
+    /// could exceed it, and the request would be refused with a 400 that names no reason.
+    func loadPolicy(for access: EligibleAccess, using policy: (EligibleAccess) async -> ActivationPolicy) async {
+        isLoadingPolicy = true
+        activePolicy = .unknown
+        let read = await policy(access)
+        // Another role was tapped while this one loaded. Its policy is the one that counts,
+        // and its load clears the flag: a ticket rule or duration from this role must not
+        // be applied to that one, or Activate enabled before its rules are known.
+        guard selected?.id == access.id else { return }
+        activePolicy = read
+        let allowed = read.offeredDurations.map(\.iso)
+        if !allowed.contains(duration) {
+            duration = allowed.first ?? ActivationRequest.defaultDuration
+        }
+        // A tenant that requires a ticket should not offer an Activate button that fails, so
+        // the requirement is reflected in the field's own validation.
+        isLoadingPolicy = false
+    }
+
+    /// Check again: re-reads a request PIM already created. A failure is deliberately NOT
+    /// the failure section: the activation itself did not fail, a status read did, and
+    /// replacing the outcome with an error would throw away what is known about the request.
+    func recheck(_ requestId: String, for access: EligibleAccess, _ reads: ActivateFormReads) async {
+        guard let recheck = reads.recheck else { return }
+        isChecking = true
+        lastCheckFailed = false
+        recheckEndedScopes = nil
+        signInAfterEndNote = nil
+        switch await recheck(requestId, access) {
+        case .success(let updated):
+            outcome = updated
+            recheckSignIn.readAnswered()
+            recheckSignInLine = nil
+        case .failure(let error):
+            lastCheckFailed = true
+            recheckSignInLine = recheckSignIn.readFailed(error, readAgain: { [weak self] in
+                await self?.recheck(requestId, for: access, reads)
+            })
+            if recheckSignInLine == nil, case .sessionEnded(let scopes) = error {
+                recheckSignInLine = SessionStanding.endedSentence
+                recheckEndedScopes = scopes
+            }
+        }
+        isChecking = false
+    }
+
+    /// Sign in again after Microsoft ended the session a read met: one interactive request
+    /// for `scopes`, then `read` once more. A sign-in that did not finish says why and reads
+    /// nothing; a second tap while one is with Microsoft asks nothing.
+    func signInAfterEnd(_ scopes: [String], using signIn: ([String]) async -> String?,
+                        then read: @MainActor () async -> Void) async {
+        guard !isSigningInAfterEnd else { return }
+        isSigningInAfterEnd = true
+        signInAfterEndNote = nil
+        let note = await signIn(scopes)
+        isSigningInAfterEnd = false
+        if let note {
+            signInAfterEndNote = note
+            return
+        }
+        await read()
+    }
+}
+
+/// What the Activate form reads with: the view's closures, handed to the form so it holds
+/// the work and a test can run it.
+struct ActivateFormReads {
+    let eligible: () async -> Result<[EligibleAccess], PrivilegedAccessError>
+    let policy: (EligibleAccess) async -> ActivationPolicy
+    var recheck: ((String, EligibleAccess) async -> Result<ActivationOutcome, PrivilegedAccessError>)?
 }
 
 /// A failure in the user's terms, with what to do about it.
 struct PrivilegedFailure: Equatable {
+
+    /// Activate's one retry: TenantKeep asked Microsoft for a new sign-in with the claims, the
+    /// request came back finished, the activation was sent once more, and Microsoft asked
+    /// again, naming no policy. Not fix 2's `stillRefusedLine`, which says the person signed
+    /// in again: on step 0's run D the broker answered with no sign-in sheet at all, so as far
+    /// as the person could tell nobody signed in (fix 3's first review, R1-11).
+    static let activationStillRefusedLine = "TenantKeep asked Microsoft for a new sign-in and sent the activation once more, and Microsoft still asked for one, so TenantKeep stopped. Nothing was activated. Sign out and sign in again, or ask an administrator."
+
+    /// Why the sign-in Activate needed did not finish. Each says nothing was activated.
+    static func activationSignIn(_ error: AuthError) -> String {
+        switch error {
+        case .userCancelled:
+            return "The Microsoft sign-in was closed before it finished, so nothing was activated."
+        case .differentAccount:
+            return "Microsoft signed in a different account, so TenantKeep did not use it and removed it from this device. Nothing was activated."
+        case .tenantMismatch:
+            return "Microsoft answered for a different organization than the one you are working in, so TenantKeep did not use it. Nothing was activated."
+        case .consentRequired:
+            return "Microsoft stopped the sign-in: it said this organization hasn't given TenantKeep permission to activate roles. Nothing was activated. An Entra administrator can approve it."
+        case .interactionRequired:
+            return "TenantKeep couldn't show Microsoft's sign-in, so nothing was activated."
+        case .sessionEnded:
+            return SessionStanding.endedSentence + " Nothing was activated."
+        case .noAccount:
+            return "You're signed out, so nothing was activated."
+        case .underlying:
+            return "Microsoft stopped the sign-in with an error, so nothing was activated. That happens when an account is blocked from signing in, and when the connection drops. A diagnostics report from Settings carries Microsoft's error details."
+        }
+    }
 
     /// Appends Microsoft's own error code on its own line.
     ///
@@ -567,6 +678,9 @@ struct PrivilegedFailure: Equatable {
     /// True when reading what can be activated met a claims challenge, so the sheet offers
     /// Sign in again.
     var isSignInRenewal = false
+    /// The read's scopes when it met a refused refresh, so the sheet says the session ended
+    /// and offers to sign in again for them. Nil otherwise.
+    var endedScopes: [String]?
 
     /// Reading what can be activated met a claims challenge. `line` says whether Sign in
     /// again is offered or was done and Microsoft still refused.
@@ -612,10 +726,22 @@ struct PrivilegedFailure: Equatable {
             title = "Your sign-in needs renewing"
             explanation = SignInRenewal.needsRenewingLine
             isSignInRenewal = true
-        case .claimsChallenge:
-            // The service retries once. Reaching here means re-authenticating did not
-            // satisfy the requirement, which is a tenant policy matter and not something
-            // trying again will fix.
+        case .sessionEnded(let scopes):
+            // A read's refresh was refused: the session ended. Not a missing permission,
+            // which is what this said until fix 3 (CAE-PLAN.md, section 6, finding 8).
+            title = "Microsoft ended your sign-in"
+            explanation = SessionStanding.endedSentence
+            endedScopes = scopes
+        case .signInDidNotFinish(let why):
+            // The sign-in Activate needed did not finish, so the request it was for was not
+            // sent. It was "Couldn't reach Microsoft" until fix 3.
+            title = "The sign-in didn't finish"
+            explanation = Self.activationSignIn(why)
+        case .claimsChallenge(let challenge) where challenge.asksForAuthenticationContext:
+            // The service retries once, after a sign-in that finished. Reaching here means
+            // the new sign-in still did not satisfy the authentication context the policy
+            // asks for, which is a tenant policy matter and not something trying again will
+            // fix.
             title = "Identity verification didn't satisfy your organization"
             explanation = """
                 Microsoft requires you to verify your identity in this session before \
@@ -624,6 +750,14 @@ struct PrivilegedFailure: Equatable {
                 for example one demanding a compliant device or a stronger authentication \
                 method than the one you used.
                 """
+        case .claimsChallenge:
+            // After the one retry's sign-in finished, Microsoft asked again for a new
+            // sign-in and named no policy: most often a token newer than a revoke, which a
+            // sign-in handed back from before the revoke cannot give (CAE-PLAN.md, section
+            // 6, findings 3 and 9). Not a Conditional Access refusal, which is what this
+            // said until fix 3. Nothing is sent again.
+            title = "Microsoft still asked for a new sign-in"
+            explanation = Self.activationStillRefusedLine
         case .notAuthorized:
             title = "Microsoft refused the request"
             explanation = "The most likely reason is that these permissions have not been approved for your organization. They need an Entra administrator, and an Intune Administrator cannot grant them. A diagnostics report from Settings carries the Microsoft error code, which says exactly which."

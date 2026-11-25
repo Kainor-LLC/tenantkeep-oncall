@@ -653,7 +653,7 @@ final class DeviceDetailModel {
         guard let e = error as? CredentialError else { return "Couldn't load BitLocker recovery keys." }
         switch e {
         case .notAuthorized:
-            return "Your account can't read BitLocker recovery keys. Cloud Device Administrator, Helpdesk Administrator, Security Reader, or Global Reader can."
+            return bitLockerNotAuthorized
         case .missingIdentifier(let detail):
             return detail
         case .consentRequired:
@@ -678,6 +678,10 @@ final class DeviceDetailModel {
             return bitLockerNotAllowed
         case .userCancelled:
             return "The Microsoft prompt was closed, so the recovery keys weren't loaded."
+        case .sessionEnded:
+            // Microsoft refused the refresh: the one case where a line here says the
+            // session ended (fix 3).
+            return SessionStanding.endedSentence
         case .noAccount:
             return "You're signed out, so the recovery keys can't load. Sign in again to see them."
         case .tenantMismatch:
@@ -741,12 +745,72 @@ final class DeviceDetailModel {
         }
     }
 
-    /// A failed key reveal's line: the shared copy, except a Graph 401, which the shared
-    /// copy calls an expired session.
+    /// A failed key reveal's line, about a recovery key. Until fix 3 every line but a Graph
+    /// 401's came from the password's copy and spoke of a password, its sign-in failures
+    /// included (CAE-PLAN.md, section 6). The reveal itself is unchanged: meter, gate, Graph,
+    /// charge, and no charge for any failure here.
     static func describeBitLockerReveal(_ error: Error) -> String {
-        if case .consentRequired? = error as? CredentialError { return graphRefusedTheSignIn }
-        return describe(error)
+        if let auth = error as? AuthError { return describeKeyRevealSignIn(auth) }
+        guard let e = error as? CredentialError else {
+            return "Something went wrong retrieving the recovery key. Try again."
+        }
+        switch e {
+        case .consentRequired:
+            return graphRefusedTheSignIn
+        case .signInRenewal:
+            return SignInRenewal.needsRenewingLine
+        case .notAuthorized:
+            // A 401 or 403 without a claims challenge: the list's words.
+            return bitLockerNotAuthorized
+        case .notLapsEnabled:
+            return "Microsoft has no recovery key by that ID for this device any more. Open the device again to read its keys."
+        case .throttled(let retryAfter):
+            if let retryAfter {
+                return "Microsoft Graph is rate limiting this tenant. Try again in about \(Int(retryAfter)) seconds."
+            }
+            return "Microsoft Graph is rate limiting this tenant. Wait a moment and try again."
+        case .serviceUnavailable:
+            return "Microsoft isn't responding right now. This is on their side. Try again shortly."
+        case .transport(let status):
+            return "The request failed (HTTP \(status)). Check your connection and try again."
+        case .emptyCredentialSet:
+            return "Microsoft returned this recovery key without the key itself. Try again, and report it if it keeps happening."
+        case .decodeFailure:
+            return "Microsoft Graph returned a recovery key in a format TenantKeep couldn't read. Please report this."
+        case .missingIdentifier(let detail):
+            return detail
+        case .unsupportedOnPlatform(_, let reason):
+            return reason
+        }
     }
+
+    /// The key reveal asks for its token with a prompt allowed, the first time for its
+    /// permission, so these come from the sign-in before any request reaches Graph. Each says
+    /// what happened to the key: none was shown and nothing was charged.
+    private static func describeKeyRevealSignIn(_ error: AuthError) -> String {
+        switch error {
+        case .userCancelled:
+            return "The Microsoft prompt was closed, so the recovery key wasn't shown."
+        case .consentRequired:
+            return "Microsoft didn't grant TenantKeep permission to read recovery keys in this organization, so the key wasn't shown. An administrator may need to approve it."
+        case .interactionRequired:
+            return "TenantKeep couldn't show Microsoft's sign-in for the recovery key, so the key wasn't shown. Try again."
+        case .sessionEnded:
+            return SessionStanding.endedSentence
+        case .noAccount:
+            return "You're signed out, so the recovery key can't be shown."
+        case .tenantMismatch:
+            return "Microsoft answered for a different organization than this one, so TenantKeep didn't use the answer."
+        case .differentAccount:
+            return "Microsoft signed in a different account, so TenantKeep did not use it and removed it from this device. The recovery key wasn't shown."
+        case .underlying:
+            return "Microsoft stopped the sign-in for the recovery key with an error, so the key wasn't shown. A diagnostics report from Settings carries Microsoft's error details."
+        }
+    }
+
+    /// The account cannot read BitLocker recovery keys: a 401 or 403 without a claims
+    /// challenge, on the list or a reveal.
+    static let bitLockerNotAuthorized = "Your account can't read BitLocker recovery keys. Cloud Device Administrator, Helpdesk Administrator, Security Reader, or Global Reader can."
 
     // MARK: - session lifecycle
 
@@ -882,10 +946,14 @@ final class DeviceDetailModel {
         if platform == .macOS, let mac = describeMac(e) { return mac }
         switch e {
         case .consentRequired:
-            return "Your session expired. Sign in again to continue."
+            // A Graph 401 without a claims challenge, until fix 3 made a read's 401
+            // `notAuthorized`. Not "your session expired", which is the session check's to
+            // say (CAE-PLAN.md, section 6).
+            return graphRefusedTheSignIn
         case .signInRenewal:
             return SignInRenewal.needsRenewingLine
         case .notAuthorized:
+            // A 401 or 403 without a claims challenge.
             return "You're signed in, but your account doesn't hold a role that can read local administrator passwords. Cloud Device Administrator is the least-privileged role that can, and it can be activated just-in-time through Privileged Identity Management."
         case .notLapsEnabled:
             return "No LAPS password is stored for this device. Check that a Windows LAPS policy targets it and that the device has checked in since the policy applied."

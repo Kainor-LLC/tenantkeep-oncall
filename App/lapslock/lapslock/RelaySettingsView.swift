@@ -1,5 +1,6 @@
 import SwiftUI
 import CryptoKit
+import AuthKit
 import UserNotifications
 import RelayKit
 import ManagedConfigKit
@@ -401,6 +402,22 @@ final class RelayCoordinator {
         return nil
     }
 
+    /// Why Microsoft gave no token to register this phone. Sign in again only where Microsoft
+    /// said a sign-in is needed: it was offered for every failure, a lost connection included
+    /// (fix 3, CAE-PLAN.md, section 6).
+    static func tokenProblem(_ error: Error) -> String {
+        switch error as? AuthError {
+        case .sessionEnded?:
+            return SessionStanding.endedSentence
+        case .interactionRequired?:
+            return "Microsoft needs you to sign in again before it gives permission to register this phone."
+        case .userCancelled?:
+            return "The Microsoft sign-in was closed, so this phone wasn't registered."
+        default:
+            return "Couldn't get permission from Microsoft to register this phone. Try again."
+        }
+    }
+
     /// One registration with Kainor's alert service: turning on, Update, and the daily
     /// check-in. Not private, so a test can run it with stand-ins.
     func register(_ code: PairingCode, setup: InstantAlertsSetup, interactive: Bool, quiet: Bool = false) async {
@@ -408,7 +425,7 @@ final class RelayCoordinator {
         do {
             token = try await setup.token(interactive)
         } catch {
-            if !quiet { status = .problem("Couldn't get permission from Microsoft to register this phone. Try again, or sign in again.") }
+            if !quiet { status = .problem(Self.tokenProblem(error)) }
             return
         }
         var request = URLRequest(url: Self.endpoint)
@@ -599,6 +616,7 @@ final class RelayCoordinator {
 
 #if DEBUG
 import CryptoKit
+import AuthKit
 import UserNotifications
 
 extension RelayCoordinator {

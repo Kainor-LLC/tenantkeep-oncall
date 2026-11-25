@@ -46,10 +46,13 @@ final class SignInRenewalReadTests: XCTestCase {
         }
     }
 
-    func testAReadWithoutAChallengeIsReadAsBefore() {
+    /// Fix 3: a read's 401 without a challenge is the account, as a 403 is, and no longer
+    /// `consentRequired`, which the password section called an expired session.
+    func testAReadWithoutAChallengeIsNotAuthorizedFor401And403() {
         let scopes = [LapsCredentialScopes.bitLockerKeysBasic]
         XCTAssertThrowsError(try GraphHTTP.validateRead(answer(401, challenged: false), scopes: scopes, auth: ReadAuth())) { error in
-            XCTAssertEqual(error as? CredentialError, .consentRequired)
+            XCTAssertEqual(error as? CredentialError, .notAuthorized)
+            XCTAssertNil(SignInRenewal.carried(by: error))
         }
         XCTAssertThrowsError(try GraphHTTP.validateRead(answer(403, challenged: false), scopes: scopes, auth: ReadAuth())) { error in
             XCTAssertEqual(error as? CredentialError, .notAuthorized)
@@ -63,6 +66,10 @@ final class SignInRenewalReadTests: XCTestCase {
         XCTAssertThrowsError(try GraphHTTP.validate(answer(401))) { error in
             XCTAssertEqual(error as? CredentialError, .consentRequired)
             XCTAssertNil(SignInRenewal.carried(by: error))
+        }
+        // And a write's 401 without one, also as before: fix 3 changes reads only.
+        XCTAssertThrowsError(try GraphHTTP.validate(answer(401, challenged: false))) { error in
+            XCTAssertEqual(error as? CredentialError, .consentRequired)
         }
     }
 }
@@ -152,5 +159,82 @@ final class CredentialReadRenewalTests: XCTestCase {
     func testBitLockerKeyReveal() async {
         let service = BitLockerService(auth: ReadAuth(), session: ChallengingGraph.session())
         await expectRenewal(for: service.revealScopes) { try await service.reveal(keyId: "k1", info: key) }
+    }
+}
+
+/// Microsoft Graph, stood in for: every request is refused with a plain 401, no claims
+/// challenge, and each one sent is counted.
+private final class Plain401Graph: URLProtocol {
+    nonisolated(unsafe) static var sent = 0
+    static let lock = NSLock()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.lock.withLock { Self.sent += 1 }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil,
+                                       headerFields: ["WWW-Authenticate": "Bearer error=\"invalid_token\""])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+
+    static func reset() { lock.withLock { sent = 0 } }
+    static var sentCount: Int { lock.withLock { sent } }
+    static func session() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [Plain401Graph.self]
+        return URLSession(configuration: cfg)
+    }
+}
+
+/// Fix 3 (CAE-PLAN.md, section 6, finding 6): each credential read that Graph refuses with a
+/// 401 and no claims challenge is `notAuthorized`, so the device screen names the roles that
+/// can read it. It was `consentRequired`, which the password section called an expired
+/// session. Sent once.
+final class CredentialReadPlain401Tests: XCTestCase {
+
+    private let windows = DeviceCredentialTarget(platform: .windows, entraDeviceId: "e1", managedDeviceId: "m1")
+    private let mac = DeviceCredentialTarget(platform: .macOS, entraDeviceId: nil, managedDeviceId: "m2")
+    private let key = BitLockerKeyInfo(id: "k1", volumeType: .operatingSystemVolume, createdDateTime: nil, deviceId: "e1")
+
+    override func setUp() { super.setUp(); Plain401Graph.reset() }
+    override func tearDown() { Plain401Graph.reset(); super.tearDown() }
+
+    private func expectNotAuthorized<T>(file: StaticString = #filePath, line: UInt = #line,
+                                        _ read: () async throws -> T) async {
+        do {
+            _ = try await read()
+            XCTFail("the read was answered", file: file, line: line)
+        } catch {
+            XCTAssertEqual(error as? CredentialError, .notAuthorized, file: file, line: line)
+        }
+        XCTAssertEqual(Plain401Graph.sentCount, 1, file: file, line: line)
+    }
+
+    func testWindowsRotationDetails() async {
+        let provider = WindowsLapsProvider(auth: ReadAuth(), session: Plain401Graph.session())
+        await expectNotAuthorized { try await provider.metadata(for: windows) }
+    }
+
+    func testWindowsPasswordReveal() async {
+        let provider = WindowsLapsProvider(auth: ReadAuth(), session: Plain401Graph.session())
+        await expectNotAuthorized { try await provider.reveal(for: windows) }
+    }
+
+    func testMacPasswordReveal() async {
+        let provider = MacOSLapsProvider(auth: ReadAuth(), revealEnabled: { true }, session: Plain401Graph.session())
+        await expectNotAuthorized { try await provider.reveal(for: mac) }
+    }
+
+    func testBitLockerKeyList() async {
+        let service = BitLockerService(auth: ReadAuth(), session: Plain401Graph.session())
+        await expectNotAuthorized { try await service.keys(forEntraDeviceId: "e1") }
+    }
+
+    func testBitLockerKeyReveal() async {
+        let service = BitLockerService(auth: ReadAuth(), session: Plain401Graph.session())
+        await expectNotAuthorized { try await service.reveal(keyId: "k1", info: key) }
     }
 }

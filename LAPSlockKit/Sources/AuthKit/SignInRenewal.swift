@@ -106,10 +106,27 @@ public struct SignInRenewal: Sendable, Equatable, CustomStringConvertible, Custo
             return "You're signed out. Sign in to carry on."
         case .interactionRequired?:
             return "TenantKeep can't show Microsoft's sign-in here. Open TenantKeep On-Call and sign in again there."
-        default:
-            return "Microsoft didn't finish the sign-in, so nothing was loaded. Check your connection and try again, or sign out and sign in again."
+        case .consentRequired?:
+            return consentRefusedLine
+        case .sessionEnded?:
+            return SessionStanding.endedSentence
+        case .underlying?:
+            return stoppedWithAnErrorLine
+        case nil:
+            return "Microsoft didn't finish the sign-in, so nothing was loaded. Check your connection and try again."
         }
     }
+
+    /// Microsoft ended the sign-in saying a permission is missing.
+    public static let consentRefusedLine = "Microsoft stopped the sign-in: it said this organization hasn't given TenantKeep a permission it needs, so nothing was loaded. An administrator can approve it."
+
+    /// Microsoft ended the sign-in with an error the sign-in library does not name. A
+    /// disabled account most likely ends this way (fix 2's first review), and so can a lost
+    /// connection, so the line names both and asserts neither. The Mac menu bar app shows it
+    /// too, and has no Settings and no diagnostics report, so it points at neither (fix 3's
+    /// first review, R1-4). On the phone the diagnostics report holds what Microsoft said,
+    /// allowlisted (`AuthFailureDetail`).
+    public static let stoppedWithAnErrorLine = "Microsoft stopped the sign-in with an error, so nothing was loaded. That happens when an account is blocked from signing in, and when the connection drops. Check your connection, or ask an administrator whether your account can sign in."
 }
 
 /// An error that can be a read's claims challenge. Each module's error type conforms, so a

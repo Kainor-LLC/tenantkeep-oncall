@@ -122,3 +122,49 @@ final class SignInRenewalInventoryTests: XCTestCase {
         }
     }
 }
+
+/// Fix 3 (CAE-PLAN.md, section 6, finding 6): with a clean session, Intune refused the device
+/// list for an account with no Intune role, and the list said the session had expired. A 401
+/// without a claims challenge is the account, as a 403 is: `notAuthorized`, whose words name
+/// an Intune role. It was `consentRequired`. These run the inventory's own requests.
+final class Plain401InventoryTests: XCTestCase {
+
+    private let plain401 = ChallengeStub.Reply(status: 401, body: "{}", headers: ["WWW-Authenticate": "Bearer error=\"invalid_token\""])
+
+    override func setUp() { super.setUp(); ChallengeStub.reset() }
+    override func tearDown() { ChallengeStub.reset(); super.tearDown() }
+
+    func testTheFirstPagesPlain401IsNotAuthorized() async {
+        let inventory = DeviceInventoryService(auth: InventoryAuth(), session: ChallengeStub.session())
+        ChallengeStub.replies = [plain401]
+        do {
+            _ = try await inventory.loadFirstPage()
+            XCTFail("expected the list to be refused")
+        } catch {
+            XCTAssertEqual(error as? InventoryError, .notAuthorized)
+            XCTAssertNil(SignInRenewal.carried(by: error))
+        }
+        XCTAssertEqual(ChallengeStub.sent, 1)
+    }
+
+    func testANextPagesPlain401IsNotAuthorizedAndTheFillStopsWithoutAskingAgain() async throws {
+        let inventory = DeviceInventoryService(auth: InventoryAuth(), pageSize: 1, fillPageSize: 1, session: ChallengeStub.session())
+        let first = #"{"value":[{"id":"m1","deviceName":"A"}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$skiptoken=x"}"#
+        ChallengeStub.replies = [.init(status: 200, body: first), plain401]
+        _ = try await inventory.loadFirstPage()
+        let outcome = await InventoryFill.run(inventory, sleep: { _ in XCTFail("a refusal is not waited out") }) { _, _ in }
+        XCTAssertEqual(outcome, .failed(.notAuthorized))
+        XCTAssertEqual(ChallengeStub.sent, 2)
+    }
+
+    func testA403IsNotAuthorizedAsBefore() async {
+        let inventory = DeviceInventoryService(auth: InventoryAuth(), session: ChallengeStub.session())
+        ChallengeStub.replies = [.init(status: 403, body: "{}")]
+        do {
+            _ = try await inventory.loadFirstPage()
+            XCTFail("expected the list to be refused")
+        } catch {
+            XCTAssertEqual(error as? InventoryError, .notAuthorized)
+        }
+    }
+}

@@ -153,11 +153,13 @@ final class SignInRenewalClientTests: XCTestCase {
         XCTAssertEqual(found?.status, 403)
     }
 
-    /// What a 401 or 403 without a claims challenge says is fix 3's, and unchanged here.
-    func testA401Or403WithoutAChallengeIsWhatItWas() async {
+    /// A 401 or 403 without a claims challenge is not a renewal. Since fix 3 a read's 401 is
+    /// `unauthorized`, read by each module as its role line; it was consent required.
+    func testA401Or403WithoutAChallengeIsNotARenewal() async {
         RenewalStub.replies = [.init(status: 401, headers: ["WWW-Authenticate": "Bearer error=\"invalid_token\""])]
         do { _ = try await client.send(read); XCTFail("expected a refusal") } catch {
-            XCTAssertEqual(error as? GraphError, .consentRequired)
+            XCTAssertEqual(error as? GraphError, .unauthorized)
+            XCTAssertNil(SignInRenewal.carried(by: error))
         }
         RenewalStub.replies = [.init(status: 403)]
         do { _ = try await client.send(read); XCTFail("expected a refusal") } catch {
@@ -403,10 +405,41 @@ final class SignInRenewalOfferTests: XCTestCase {
         XCTAssertFalse(offer.isWaiting(on: "metadata"), "not while the sign-in is open")
     }
 
+    /// Fix 3, from fix 2's first review: a sign-in Microsoft stopped with consent required or
+    /// an error it does not name said "Check your connection and try again", and a disabled
+    /// account's sign-in most likely ends as one of the two. Each now says what happened.
+    func testASignInMicrosoftStoppedSaysWhatHappened() {
+        let consent = SignInRenewal.describe(signInFailure: AuthError.consentRequired)
+        XCTAssertEqual(consent, SignInRenewal.consentRefusedLine)
+        XCTAssertTrue(consent.contains("permission"), consent)
+        let stopped = SignInRenewal.describe(signInFailure: AuthError.underlying("MSAL error -50000"))
+        XCTAssertEqual(stopped, SignInRenewal.stoppedWithAnErrorLine)
+        XCTAssertTrue(stopped.contains("blocked from signing in"), stopped)
+        for line in [consent, stopped] {
+            XCTAssertFalse(line.contains("Check your connection and try again"), line)
+            XCTAssertTrue(line.contains("nothing was loaded"), line)
+        }
+        XCTAssertEqual(SignInRenewal.describe(signInFailure: AuthError.sessionEnded), SessionStanding.endedSentence)
+    }
+
+    /// The Mac menu bar app shows `describe(signInFailure:)` under its own Sign in again, and
+    /// has no Settings and no diagnostics report. No line may point at either (fix 3's first
+    /// review, R1-4).
+    func testNoSignInFailureLinePointsAtSomethingTheMacDoesNotHave() {
+        let failures: [Error] = [AuthError.userCancelled, AuthError.differentAccount, AuthError.tenantMismatch,
+                                 AuthError.noAccount, AuthError.interactionRequired, AuthError.consentRequired,
+                                 AuthError.sessionEnded, AuthError.underlying("MSAL error -50000"), GraphError.transport(status: -1)]
+        for failure in failures {
+            let line = SignInRenewal.describe(signInFailure: failure)
+            XCTAssertFalse(line.contains("Settings"), "\(failure): " + line)
+            XCTAssertFalse(line.lowercased().contains("diagnostics"), "\(failure): " + line)
+        }
+    }
+
     func testTheWordsFollowTheRules() {
         let failures: [Error] = [AuthError.userCancelled, AuthError.differentAccount, AuthError.tenantMismatch,
                                  AuthError.noAccount, AuthError.interactionRequired, AuthError.consentRequired,
-                                 AuthError.underlying("x"), GraphError.transport(status: -1)]
+                                 AuthError.sessionEnded, AuthError.underlying("x"), GraphError.transport(status: -1)]
         let lines = [SignInRenewal.needsRenewingLine, SignInRenewal.stillRefusedLine]
             + failures.map { SignInRenewal.describe(signInFailure: $0) }
         for line in lines {

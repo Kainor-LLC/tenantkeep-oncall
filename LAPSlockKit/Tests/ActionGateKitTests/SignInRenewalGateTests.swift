@@ -34,26 +34,28 @@ private final class NamingAuth: AuthManaging, @unchecked Sendable {
 private final class ScopeStub: URLProtocol {
     nonisolated(unsafe) static var refused = ""
     nonisolated(unsafe) static var status = 401
+    /// False: the refusal carries no claims challenge, a plain 401 or 403.
+    nonisolated(unsafe) static var challenges = true
     nonisolated(unsafe) static var sent = 0
     static let lock = NSLock()
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let (refuse, status): (Bool, Int) = Self.lock.withLock {
+        let (refuse, status, challenges): (Bool, Int, Bool) = Self.lock.withLock {
             Self.sent += 1
             let bearer = request.value(forHTTPHeaderField: "Authorization") ?? ""
-            return (!Self.refused.isEmpty && bearer.hasSuffix("-" + Self.refused), Self.status)
+            return (!Self.refused.isEmpty && bearer.hasSuffix("-" + Self.refused), Self.status, Self.challenges)
         }
         let body = refuse ? "{}" : #"{"value":[{"roleDefinitionId":"3A2C62DB-5318-420D-8D74-23AFFEE5D9D5","assignmentType":"Activated"}]}"#
         let response = HTTPURLResponse(url: request.url!, statusCode: refuse ? status : 200, httpVersion: "HTTP/1.1",
-                                       headerFields: refuse ? challengeHeader : nil)!
+                                       headerFields: refuse && challenges ? challengeHeader : nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
-    static func reset(refusing scope: String = "", status: Int = 401) {
-        lock.withLock { refused = scope; self.status = status; sent = 0 }
+    static func reset(refusing scope: String = "", status: Int = 401, challenged: Bool = true) {
+        lock.withLock { refused = scope; self.status = status; challenges = challenged; sent = 0 }
     }
     static func session() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
@@ -144,6 +146,28 @@ final class SignInRenewalGateTests: XCTestCase {
         _ = await second.run(restart())
         _ = await second.run(restart())
         XCTAssertEqual(refusedLike.calls, 2, "checked again, as for any other failure")
+    }
+
+    /// Fix 3: a read's 401 without a challenge is `unauthorized` now, not consent required.
+    /// The role check in front of every write still takes the fallback for it, as it did for
+    /// every 401.
+    func testTheRoleChecksFallbackIsTakenForAPlain401AsBefore() async throws {
+        ScopeStub.reset(refusing: GraphRoleGate.scope, status: 401, challenged: false)
+        let auth = NamingAuth()
+        let roles = try await gate(auth).activeRoleTemplateIds()
+        XCTAssertEqual(roles, [intuneAdmin])
+        XCTAssertEqual(auth.calls.map(\.scopes), [[GraphRoleGate.scope], [GraphRoleGate.fallbackScope]])
+    }
+
+    /// And the runner stops checking roles after one, as it did after consent required.
+    func testTheRunnerReadsAPlain401RoleCheckAsItDidBefore() async {
+        ScopeStub.reset()
+        let gate = ThrowingGate(GraphError.unauthorized)
+        let runner = runner(gate)
+        _ = await runner.run(restart())
+        _ = await runner.run(restart())
+        XCTAssertEqual(gate.calls, 1, "not checked again, as for consent required")
+        XCTAssertEqual(ActionRunner.failure(for: .unauthorized), .consentRequired, "a write's 401 fails as before")
     }
 
     /// A write that meets a claims challenge is handed back as `.challenged`, sent once, and

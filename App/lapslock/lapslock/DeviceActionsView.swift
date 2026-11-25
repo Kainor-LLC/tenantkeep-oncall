@@ -250,12 +250,17 @@ final class DeviceActionsModel {
         }
     }
 
+    /// The account cannot read the record: the roles that can.
+    static let notAuthorizedLine = "Your account can't read this device's management record. It needs an Intune role that can read managed devices, such as Read Only Operator or Help Desk Operator, or Intune Administrator or Global Reader in Entra ID."
+
     static func describe(_ error: Error) -> String {
         guard let e = error as? DeviceActionsError else { return "Couldn't read the management record." }
         switch e {
         case .consentRequired: return "This organization hasn't granted permission to read device management records."
         case .signInRenewal:   return SignInRenewal.needsRenewingLine
-        case .notAuthorized:   return "Your account can't read this device's management record."
+        // A 401 or 403 without a claims challenge, which Intune answered an account with no
+        // Intune role on step 0's first run (fix 3, CAE-PLAN.md, section 6, finding 6).
+        case .notAuthorized:   return notAuthorizedLine
         case .transport(let status): return "Microsoft Graph returned an error (\(status)) reading the record."
         case .decodeFailure:   return "Microsoft Graph returned a record the app couldn't read."
         case .cancelled:       return "Cancelled."

@@ -210,6 +210,8 @@ public actor ActionRunner {
         // this. Were one to, it would fail as it did before the case existed, and is not sent
         // again.
         case .signInRenewal:                  return .consentRequired
+        // A read's 401 with no challenge, as every 401 failed before it had a case of its own.
+        case .unauthorized:                   return .consentRequired
         case .notAuthorized:                  return .transport(status: 403)
         case .notFound:                       return .notFound
         case .badRequest(let code):           return .badRequest(code: code)
@@ -241,10 +243,11 @@ public actor ActionRunner {
 
 extension GraphError {
     /// What the write gate read as consent required before a claims challenge on a read had
-    /// an error of its own (2026-11-25): consent required itself, and a 401 carrying a
-    /// challenge. A 403 carrying one was `notAuthorized` then and is not this now. The gate
-    /// reads each the same way as before, so no write behaves differently.
+    /// an error of its own (2026-11-25): consent required itself, a 401 carrying a
+    /// challenge, and a read's 401 without one (`unauthorized`, fix 3). A 403 carrying one
+    /// was `notAuthorized` then and is not this now. The gate reads each the same way as
+    /// before, so no write behaves differently.
     var isConsentAsBefore: Bool {
-        self == .consentRequired || signInRenewal?.status == 401
+        self == .consentRequired || self == .unauthorized || signInRenewal?.status == 401
     }
 }

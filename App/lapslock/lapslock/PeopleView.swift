@@ -45,7 +45,8 @@ final class PeopleDirectoryModel {
         case incomplete(loaded: Int)
     }
     private(set) var fill: FillState = .idle
-    /// The first page failed, so there is nothing to show but this.
+    /// Why the last read of the directory failed: the first page, with nothing to show but
+    /// this, or a later page or a refresh, said above the people already on screen.
     private(set) var errorMessage: String?
     private(set) var lastFailureWasConsent = false
     /// Sign in again, for a directory Microsoft refused with a claims challenge.
@@ -54,6 +55,37 @@ final class PeopleDirectoryModel {
     private(set) var isLookingUp = false
     /// Why the last lookup in Graph did not answer, for the screen. Nil when it answered.
     private(set) var lookupProblem: String?
+    /// Sign in again, for a lookup Microsoft refused with a claims challenge.
+    let lookupSignIn = SignInAgain()
+
+    /// A read failed while people are on screen: what the list says above them, with Try
+    /// again or Sign in again. Nil when nothing failed, and while the list is empty, where
+    /// the error state says it instead (fix 3, CAE-PLAN.md, section 6, finding 5).
+    var problemOverRows: String? { entries.isEmpty ? nil : errorMessage }
+
+    /// What the list says about what was typed, beside whoever matches.
+    enum SearchNote: Equatable {
+        /// Graph is being asked, and nobody loaded matches.
+        case asking
+        /// Graph was asked and did not answer: the line, with Sign in again or Search again.
+        case lookupFailed(String)
+        /// Nobody loaded matches, and Graph has nobody either.
+        case nobodyLoadedOrInGraph
+        /// Everyone is loaded, and nobody matches.
+        case nobody
+    }
+
+    /// The note for the search, or nil when there is none. A lookup that failed is said
+    /// whether or not anyone loaded matches: the lookup runs either way, and before fix 3's
+    /// first review (R1-1) its line and its button were drawn only when nobody matched, so a
+    /// refused lookup with matching people on screen said nothing.
+    var searchNote: SearchNote? {
+        guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        if let lookupProblem { return .lookupFailed(lookupProblem) }
+        guard visible.isEmpty else { return nil }
+        if isLookingUp { return .asking }
+        return isPartial ? .nobodyLoadedOrInGraph : .nobody
+    }
 
     private let provider: any SignInTriageProviding
     @ObservationIgnored private var byId: [String: DirectoryEntry] = [:]
@@ -101,6 +133,12 @@ final class PeopleDirectoryModel {
     /// After the first read failed: consent granted, or the network back.
     func retry() {
         start(refreshing: false)
+    }
+
+    /// Try again, with people on screen: the directory read again, as a pull to refresh
+    /// reads it, with the list kept until the new one is complete.
+    func tryAgain() async {
+        await refresh()
     }
 
     /// Pull to refresh. Returns when the new list has replaced the old one, so the spinner
@@ -170,7 +208,12 @@ final class PeopleDirectoryModel {
                 lastFailureWasConsent = error == .consentRequired
             } else {
                 // What loaded stays, a refresh keeps the list it had, and search asks Graph.
+                // Said above the list, with Try again or Sign in again (fix 3, CAE-PLAN.md,
+                // section 6, finding 5): it was not said at all, so after a revoke with the
+                // directory open nobody met Sign in again.
                 fill = .incomplete(loaded: entries.count)
+                errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.tryAgain() } ?? Self.describe(error)
+                lastFailureWasConsent = error == .consentRequired
             }
             await Self.record(SignInTriageModel.outcome(for: error), since: started)
         }
@@ -248,19 +291,38 @@ final class PeopleDirectoryModel {
         let provider = provider
         lookupTask = Task { [weak self] in
             let found: [DirectoryUser]?
-            do { found = try await provider.searchUsers(prefix: query) } catch { found = nil }
+            var failure: Error?
+            do { found = try await provider.searchUsers(prefix: query) } catch { found = nil; failure = error }
             guard !Task.isCancelled, let self, self.appliedQuery == query else { return }
             self.isLookingUp = false
             guard let found else {
-                // Not "nobody": Graph did not answer, most often because it is throttling
-                // this tenant. Before the second review (R2-28, 2026-11-24) the screen said
-                // Microsoft Graph had no one. The same search may ask again.
+                // Not "nobody": Graph did not answer. Before the second review (R2-28,
+                // 2026-11-24) the screen said Microsoft Graph had no one. Since fix 3 it says
+                // why, and a claims challenge offers Sign in again; it said only that Graph
+                // did not answer. The same search may ask again.
                 self.lookedUpQuery = nil
-                self.lookupProblem = "Microsoft Graph didn't answer the search just now, so people not loaded yet may be missing. Search again in a moment."
+                self.lookupProblem = self.lookupSignIn.readFailed(failure ?? SignInTriageError.cancelled) { [weak self] in
+                    self?.searchAgain()
+                } ?? Self.describeLookup(failure)
                 return
             }
+            self.lookupSignIn.readAnswered()
             self.add(found.map(DirectoryEntry.init))
         }
+    }
+
+    /// Search again, for a lookup that did not answer: Graph is asked once more for what is
+    /// typed now.
+    func searchAgain() {
+        lookedUpQuery = nil
+        lookupProblem = nil
+        lookUp(appliedQuery)
+    }
+
+    /// Why a lookup did not answer, and what that means for the results on screen.
+    static func describeLookup(_ error: Error?) -> String {
+        let why = (error as? SignInTriageError).map(describe) ?? "Microsoft Graph didn't answer the search."
+        return why + " People not loaded yet may be missing from these results."
     }
 
     // MARK: - diagnostics and copy
@@ -443,16 +505,23 @@ struct PeopleView: View {
     private var list: some View {
         ScrollViewReader { proxy in
             List(selection: $selection) {
+                // A refresh or a later page failed with people on screen: said here, above
+                // them, with what fits. It used to show nothing at all.
+                if let problem = directory.problemOverRows {
+                    RowsProblemRow(message: problem, signIn: directory.signInAgain,
+                                   consentRequired: directory.lastFailureWasConsent, requestConsent: requestConsent) { await directory.tryAgain() }
+                }
                 PeopleNote(directory: directory)
+                // Above the people who match, so a lookup that failed is seen beside them.
+                if let note = directory.searchNote {
+                    PeopleSearchNote(directory: directory, note: note)
+                }
                 ForEach(directory.visible) { entry in
                     // A value link: the shell owns the selection and builds the person's page
                     // from it, beside the list on iPad and pushed over it on iPhone.
                     NavigationLink(value: entry.id) {
                         PersonRow(entry: entry)
                     }
-                }
-                if directory.visible.isEmpty, !directory.query.trimmingCharacters(in: .whitespaces).isEmpty {
-                    PeopleNoMatch(directory: directory)
                 }
             }
             .listStyle(.plain)
@@ -533,20 +602,35 @@ private struct PeopleNote: View {
     }
 }
 
-/// Nobody in the list matches what was typed.
-private struct PeopleNoMatch: View {
+/// What the list says about the search: Graph being asked, a lookup that failed, or nobody
+/// matching. Which one is the model's `searchNote`.
+private struct PeopleSearchNote: View {
     let directory: PeopleDirectoryModel
+    let note: PeopleDirectoryModel.SearchNote
 
     var body: some View {
         Group {
-            if directory.isLookingUp {
+            switch note {
+            case .asking:
                 HStack(spacing: 8) { ProgressView(); Text("Asking Microsoft Graph").font(.footnote).foregroundStyle(.secondary) }
-            } else if let problem = directory.lookupProblem {
-                Text(problem).font(.footnote).foregroundStyle(.secondary)
-            } else if directory.isPartial {
+            case .lookupFailed(let problem):
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(problem).font(.footnote).foregroundStyle(.secondary)
+                    // What fits, as a first load offers it: Sign in again for a claims
+                    // challenge, which searching again would only send to be refused again.
+                    if directory.lookupSignIn.offer.metChallenge {
+                        SignInAgainButton(signIn: directory.lookupSignIn)
+                            .font(.footnote.weight(.medium))
+                    } else {
+                        Button("Search again") { directory.searchAgain() }
+                            .font(.footnote.weight(.medium))
+                            .accessibilityHint("Asks Microsoft Graph again for people whose name or sign-in address starts with what you typed.")
+                    }
+                }
+            case .nobodyLoadedOrInGraph:
                 Text("Nobody loaded matches \"\(typed)\", and Microsoft Graph has no one whose name or sign-in address starts with it.")
                     .font(.footnote).foregroundStyle(.secondary)
-            } else {
+            case .nobody:
                 Text("Nobody matches \"\(typed)\".").foregroundStyle(.secondary)
             }
         }

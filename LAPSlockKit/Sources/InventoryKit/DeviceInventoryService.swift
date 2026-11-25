@@ -85,8 +85,11 @@ enum InventoryHTTP {
         }
         switch http.statusCode {
         case 200...299: return
-        case 401: throw InventoryError.consentRequired
-        case 403: throw InventoryError.notAuthorized
+        // Without a claims challenge, a 401 is the account, not the session. On step 0's
+        // first run Intune answered 401 to an account with no Intune role, and the list said
+        // the session had expired (CAE-PLAN.md, section 6, finding 6). Whether Intune
+        // answers 401 or 403 for no role, no licence or both is not yet known (verify).
+        case 401, 403: throw InventoryError.notAuthorized
         case 429:
             let retry = http.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
             throw InventoryError.throttled(retryAfter: retry)

@@ -322,7 +322,7 @@ public actor EmailHuntingService: EmailHuntingProviding {
             switch error {
             case .consentRequired:            throw HuntError.consentRequired
             case .signInRenewal(let renewal): throw HuntError.signInRenewal(renewal)
-            case .notAuthorized:              throw HuntError.notAuthorized
+            case .notAuthorized, .unauthorized: throw HuntError.notAuthorized
             case .badRequest(let code):       throw HuntError.badQuery(code: code)
             case .throttled:                  throw HuntError.throttled
             case .decodeFailure:              throw HuntError.decodeFailure

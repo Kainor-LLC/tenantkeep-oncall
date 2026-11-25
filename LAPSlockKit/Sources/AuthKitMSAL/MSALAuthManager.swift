@@ -507,6 +507,14 @@ public actor MSALAuthManager: AuthManaging {
             return try await body()
         } catch let failure as MSALFailure {
             lastFailure = Self.detail(from: failure.error, step: step)
+            // A silent request whose refresh token Entra refused, read by the session check's
+            // own rules: the session has ended, and the screen that asked can say so. Read
+            // only, nothing acted on (fix 3, CAE-PLAN.md, section 6). An interactive request
+            // is never read this way.
+            if step == .tokenSilent,
+               SessionStanding.from(refusal: failure.error, keys: Self.answerKeys).endsTheSession {
+                throw AuthError.sessionEnded
+            }
             throw Self.map(failure.error)
         }
     }
@@ -538,8 +546,10 @@ public actor MSALAuthManager: AuthManaging {
             return result.accessToken
         } catch let error as AuthError {
             switch error {
-            case .interactionRequired, .consentRequired:
-                guard allowInteractive else { throw AuthError.interactionRequired }
+            case .interactionRequired, .consentRequired, .sessionEnded:
+                // A refused refresh stays what it is when no prompt may be shown, so the
+                // screen can say the session ended. With a prompt allowed it asks, as before.
+                guard allowInteractive else { throw error == .sessionEnded ? error : AuthError.interactionRequired }
                 return try await interactiveToken(app, scopes: scopes, account: account, pin: pin, claims: nil)
             default:
                 throw error

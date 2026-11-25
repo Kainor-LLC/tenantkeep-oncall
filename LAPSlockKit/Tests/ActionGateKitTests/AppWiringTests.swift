@@ -478,9 +478,11 @@ final class AppWiringTests: XCTestCase {
 
     func testALookupThatFailedOrWasCutOffIsNotTakenAsAnAnswer() throws {
         let people = try appSource("PeopleView.swift")
-        XCTAssertTrue(people.contains("do { found = try await provider.searchUsers(prefix: query) } catch { found = nil }"))
+        XCTAssertTrue(people.contains("do { found = try await provider.searchUsers(prefix: query) } catch { found = nil; failure = error }"))
         XCTAssertFalse(people.contains("(try? await provider.searchUsers(prefix: query)) ?? []"), "a failure is not nobody")
-        XCTAssertTrue(people.contains("} else if let problem = directory.lookupProblem {"))
+        // Drawn from the model's `searchNote` since fix 3's first review (R1-1), which the app
+        // tests run (`PeopleRowsProblemTests`).
+        XCTAssertTrue(people.contains("case .lookupFailed(let problem):"))
         for (name, source) in [("PeopleView.swift", people), ("DeviceListView.swift", try appSource("DeviceListView.swift"))] {
             let refilter = body(of: "private func refilter() {", in: source)
             let reset = try XCTUnwrap(refilter.range(of: "if isLookingUp { lookedUpQuery = nil }"), name)
