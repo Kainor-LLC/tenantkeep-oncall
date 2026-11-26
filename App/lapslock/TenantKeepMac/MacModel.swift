@@ -328,6 +328,10 @@ final class MacModel {
         } catch AuthError.sessionEnded {
             // Microsoft refused the refresh (fix 3). What the Mac does about it is fix 6's.
             sessionProblem = SessionStanding.endedSentence
+        } catch AuthError.noAccount {
+            // The sign-in manager ended the session when Microsoft refused a refresh, at this
+            // check or an earlier request (fix 5a), and acts as nobody now. The same words.
+            sessionProblem = SessionStanding.endedSentence
         } catch AuthError.interactionRequired {
             sessionProblem = "Microsoft needs you to sign in again before this Mac can read anything."
         } catch {

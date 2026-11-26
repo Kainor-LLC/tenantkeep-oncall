@@ -178,4 +178,20 @@ public enum AlertCopy {
             timeSensitive: false,
             threadIdentifier: tenantId + ".signin")
     }
+
+    /// The one line posted when the check has not reached Microsoft for a tenant for
+    /// several runs in a row (`AlertSchedule.unreachedRunsBeforeNotice`). Nothing is paused
+    /// and no sign-in is asked for: the next run tries again.
+    public static func cannotReach(tenantId: String, label: String) -> PlannedAlert {
+        PlannedAlert(
+            tenantId: tenantId,
+            tenantLabel: label,
+            kind: nil,
+            count: 0,
+            title: "Couldn't reach Microsoft",
+            body: label + ": TenantKeep couldn't reach Microsoft for its last few checks of this organization. It keeps trying, and checks again on its own.",
+            moduleId: nil,
+            timeSensitive: false,
+            threadIdentifier: tenantId + ".unreached")
+    }
 }

@@ -171,6 +171,14 @@ enum Entitlements {
     )
 }
 
+/// A notification observer that is removed when its owner goes, as a window's root model
+/// does when an iPad window closes.
+final class ObserverToken {
+    private let token: any NSObjectProtocol
+    init(_ token: any NSObjectProtocol) { self.token = token }
+    deinit { NotificationCenter.default.removeObserver(token) }
+}
+
 @MainActor
 @Observable
 final class AppRootModel {
@@ -605,10 +613,11 @@ final class AppRootModel {
 
         guard auth == nil else { return }
         do {
-            let made = try MSALAuthManager(config: .vendorDefault)
+            let made = try MSALAuthManager(config: .vendorDefault, sessionEnds: sessionEnds)
             auth = made
-            SessionAuth.shared.auth = made
-            connectAppProtection(to: made)
+            SessionAuth.shared.addWindow(made)
+            connectAppProtection()
+            observeSessionEnds()
         } catch {
             signInError = "TenantKeep couldn't start its sign-in system. Reinstalling the app usually fixes this."
         }
@@ -630,8 +639,15 @@ final class AppRootModel {
             if let standing = await auth.lastSessionStanding, standing.endsTheSession {
                 await act(on: standing, for: nil)
             }
+            // Or said so while the app was not in front: to the background check, the
+            // watch's background launch, or a request cancelled in flight, which ended the
+            // session there and kept the answer. Acted on now, once (fix 5a).
+            await actOnRecordedEnd(for: nil)
             return
         }
+        // The same, for a launch that still found the person to restore: the session ends
+        // before any screen loads, and an erase follows for a disabled or deleted account.
+        if await actOnRecordedEnd(for: account) { return }
         // The restore asked Microsoft just now.
         lastSessionCheck = Date()
         if let refusal = await refuseIfOutsidePin(account, auth: auth) {
@@ -644,7 +660,7 @@ final class AppRootModel {
         await auth.setCombinedWrites(
             WriteRoutes.startingRoute(for: tenant, beforeTheSplit: readsThroughOriginalRegistration), inTenant: tenant)
         liveSession = LiveSession(auth: auth, tenantId: tenant)
-        mode = .live(account)
+        beginShowing(account)
         AlertsRunner.unpauseAll()
         recomputeEntitlement()
         Task { await settleAllWriteRoutes() }
@@ -663,6 +679,12 @@ final class AppRootModel {
     }
 
     func signIn() async {
+        // Microsoft's end of a session, kept by a request while the app was not in front
+        // and not yet acted on: acted on first, since the person tapping Sign in is the app
+        // in front, so the sign-in screen says why and a disabled or deleted account is
+        // erased before anyone signs in (this fix's first review, R1-6). The next tap signs
+        // in.
+        if await actOnRecordedEnd(for: nil) { return }
         guard let auth else { return }
         isSigningIn = true
         signInError = nil
@@ -681,7 +703,7 @@ final class AppRootModel {
             updateWaiting = nil
             customersWaitingToMove = []
             liveSession = LiveSession(auth: auth, tenantId: tenant)
-            mode = .live(account)
+            beginShowing(account)
             AlertsRunner.unpauseAll()
             recomputeEntitlement()
             Task { await settleAllWriteRoutes() }
@@ -812,6 +834,69 @@ final class AppRootModel {
     @ObservationIgnored private var sessionCheck: Task<Void, Never>?
     @ObservationIgnored private var lastSessionCheck: Date?
 
+    /// Where Microsoft's end of a session is kept, by whichever request heard it: in front,
+    /// at the restore, in the background check or the watch's background launch, or a
+    /// request cancelled in flight (`SessionEndRecord`, fix 5a). The app acts on it once,
+    /// the next time it is in front.
+    let sessionEnds: SessionEndRecord
+    /// The process's one ledger, which every sign-in manager ends its sessions in, and
+    /// whose count says which session this window is showing.
+    let ledger: SharedSessionLedger
+    @ObservationIgnored private var sessionEndObserver: ObserverToken?
+    /// The session this window began showing, by the ledger's count: a window can then tell
+    /// Microsoft's end of it, heard by any manager in the process, from a sign-out elsewhere.
+    @ObservationIgnored private(set) var showingSession = 0
+    /// Whether this window has said why Microsoft ended the session, since it last began
+    /// showing one: so a window that did not act on the end says why once (R3-2), and none
+    /// says it twice.
+    @ObservationIgnored private var saidWhy = false
+
+    #if DEBUG
+    /// The app's own tests stand in for the erase here, so a test never erases the copy of
+    /// the app on the simulator it runs in; the window's session still ends, as it does
+    /// after a real erase. Nil everywhere else; not in a release build.
+    @ObservationIgnored var eraseStandIn: (@MainActor () async -> Bool)?
+    /// And for whether the app is in front, which a test host always is.
+    @ObservationIgnored var inFrontStandIn: (@MainActor () -> Bool)?
+    #endif
+
+    init(sessionEnds: SessionEndRecord = .standard, ledger: SharedSessionLedger = .process) {
+        self.sessionEnds = sessionEnds
+        self.ledger = ledger
+    }
+
+    /// The person signed in, while the app is live.
+    private var liveAccount: AdminAccount? {
+        if case .live(let account) = mode { return account }
+        return nil
+    }
+
+    /// Whether the app is in front. Nothing is acted on, and nothing erased, from the
+    /// background: a background check or the watch's background launch keeps what it heard
+    /// for the next time the app is in front.
+    private var isInFront: Bool {
+        #if DEBUG
+        if let inFrontStandIn { return inFrontStandIn() }
+        #endif
+        return UIApplication.shared.applicationState != .background
+    }
+
+    /// This window shows a live session for `account`, from this point in the process.
+    /// Someone is signed in again, so an end taken earlier is no longer why a window is
+    /// signed out (R3-2).
+    func beginShowing(_ account: AdminAccount) {
+        showingSession = ledger.ended
+        sessionEnds.sessionBegan()
+        saidWhy = false
+        mode = .live(account)
+    }
+
+    /// The sign-in screen says why: Microsoft's answer.
+    private func sayWhy(_ standing: SessionStanding) {
+        signInError = standing.sentence
+        saidWhy = true
+    }
+
     /// The app came to the front, or a session began. Microsoft is asked whether the
     /// session still stands, unless it was asked in the last two minutes, and again every
     /// ten minutes until the app goes to the background. The rules and Microsoft's codes
@@ -819,6 +904,9 @@ final class AppRootModel {
     func cameToFront() {
         sessionCheck?.cancel()
         sessionCheck = Task { [weak self] in
+            // Microsoft's end, heard while the app was not in front, is acted on first, once,
+            // and then there is no session left to check (fix 5a).
+            if await self?.actOnRecordedEnd(for: self?.liveAccount) == true { return }
             await self?.checkSession(unlessWithin: SessionCheck.foregroundGap)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(SessionCheck.interval))
@@ -857,7 +945,21 @@ final class AppRootModel {
     /// so it has no sign-in to ask through until the person taps Update on its screen. A
     /// disabled or deleted account is erased, as for an Intune wipe.
     private func act(on standing: SessionStanding, for account: AdminAccount?) async {
-        guard standing.endsTheSession else { return }
+        // Never with the app in the background: nothing is erased from a background launch.
+        // Never in the demo, which shows no one's session and is left as it is.
+        guard standing.endsTheSession, isInFront, mode != .demo else { return }
+        // Once in the process, whichever request heard it and whichever window or check
+        // gets here first (fix 5a). What the record holds can be the stronger answer, a
+        // disabled account another request heard.
+        guard let standing = sessionEnds.claim() else {
+            // Another window has taken it to act on. If this one was showing the session
+            // that ended, it ends with it (this fix's first review, R1-5). Signed out then,
+            // or already, restoring or newly opened, it says why too, and erases nothing
+            // (R3-2).
+            if case .live = mode, await auth?.currentAccount == nil { endSession(forgetting: false) }
+            if case .signedOut = mode { sayWhy(sessionEnds.takenInProcess ?? standing) }
+            return
+        }
         if standing.erases {
             // Before the tokens go, as at sign-out. It needs a token the account may no
             // longer get, and gives up on its own after ten seconds.
@@ -868,6 +970,64 @@ final class AppRootModel {
             endSession(forgetting: false)
         }
         signInError = standing.sentence
+        saidWhy = true
+        // Marked acted on only now, once the erase has returned (R1-2): a process that ends
+        // part way, as when iOS discards the app during the erase, leaves the answer
+        // waiting, and the next launch in front erases again. An erase that returns
+        // incomplete is marked all the same and not repeated, because repeating it would
+        // erase the sign-in that follows at every launch; what it could not remove is what
+        // `eraseForOrganization` reports as incomplete.
+        sessionEnds.actedOn(standing)
+    }
+
+    /// Acts on Microsoft's end of a session, kept by whichever request heard it, when there
+    /// is one waiting and the app is in front, out of the demo: the sentence, and the erase
+    /// for a disabled or deleted account (`act`). True when there was one to act on.
+    ///
+    /// When another window or the check has acted on it already in this process, and
+    /// nobody has signed in since, a window that is signed out and has not said why says
+    /// it all the same, once, with nothing erased again, and false says there was nothing
+    /// to act on, so a tap on Sign in goes on to sign in (this fix's third review, R3-2).
+    @discardableResult
+    func actOnRecordedEnd(for account: AdminAccount?) async -> Bool {
+        guard isInFront, mode != .demo else { return false }
+        guard let standing = sessionEnds.pending else {
+            if case .signedOut = mode, !saidWhy, signInError == nil, let taken = sessionEnds.takenInProcess {
+                sayWhy(taken)
+            }
+            return false
+        }
+        await act(on: standing, for: account)
+        return true
+    }
+
+    /// Hears every session that ends in the process, whichever sign-in manager ended it:
+    /// this window's, another iPad window's, the background check's or the watch's. The
+    /// observer goes with the window.
+    func observeSessionEnds() {
+        guard sessionEndObserver == nil else { return }
+        sessionEndObserver = ObserverToken(NotificationCenter.default.addObserver(
+            forName: SharedSessionLedger.endedNotification, object: ledger, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in await self?.sessionEndedInProcess() }
+        })
+    }
+
+    /// A session ended somewhere in the process, and this window's sign-in manager no
+    /// longer acts as anyone, so this window's session has ended too (fix 4's last review,
+    /// R4-5). When Microsoft ended the session this window was showing, it is acted on, once
+    /// in the process and only in front, and the window says why wherever it was acted on
+    /// (R1-5). A sign-out or an erase elsewhere ends it with nothing said. The demo and a
+    /// signed-out window are left as they are.
+    func sessionEndedInProcess() async {
+        guard case .live = mode, await auth?.currentAccount == nil else { return }
+        let microsofts = sessionEnds.answer(endingSession: showingSession)
+        if let microsofts { await act(on: microsofts, for: liveAccount) }
+        // In the background, or acted on elsewhere: this window's session ends here.
+        if case .live = mode {
+            endSession(forgetting: false)
+            if let microsofts { sayWhy(microsofts) }
+        }
     }
 
     // MARK: - Intune App Protection
@@ -875,16 +1035,17 @@ final class AppRootModel {
     /// Gives Microsoft's SDK the one thing it asks the app for: a token for the Mobile
     /// Application Management service. Silently, for the person signed in, in their own
     /// organization, through the App Protection registration. Anything else is "none",
-    /// and the SDK then enrols nobody.
-    private func connectAppProtection(to auth: MSALAuthManager) {
+    /// and the SDK then enrols nobody. Asked of whichever window's sign-in manager acts as
+    /// that person now, not of the window prepared last, which may be signed out while
+    /// another is signed in (this fix's third review, R3-1).
+    private func connectAppProtection() {
         AppProtection.shared.tokenSource = { objectId, resource in
             guard let scopes = AppRegistration.appManagementScopes(forResource: resource),
-                  let account = await auth.currentAccount,
-                  account.objectId?.caseInsensitiveCompare(objectId) == .orderedSame,
-                  let token = try? await auth.silentToken(scopes: scopes, tenantId: account.tenantId)
+                  let signedIn = await SessionAuth.shared.windowSignedIn(as: objectId),
+                  let token = try? await signedIn.manager.silentToken(scopes: scopes, tenantId: signedIn.account.tenantId)
             else { return nil }
-            return AppProtectionToken(
-                accessToken: token, username: account.username, objectId: objectId, tenantId: account.tenantId)
+            return AppProtectionToken(accessToken: token, username: signedIn.account.username,
+                                      objectId: objectId, tenantId: signedIn.account.tenantId)
         }
         AppProtection.shared.wipe = { [weak self] _ in
             await self?.eraseForOrganization() ?? false
@@ -896,13 +1057,22 @@ final class AppRootModel {
     /// More than sign-out. Sign-out keeps what belongs to the install: the reveal count, the
     /// licence record, the list of customer organizations, notification choices, the shift
     /// log. This keeps none of it: all six Keychain items, the alert key, every file the
-    /// app wrote and every setting. Microsoft's SDK removes its own state and ends the
-    /// enrolment itself, so it is not asked to here.
+    /// app wrote and every setting but one, the record that Microsoft ended a session
+    /// (`SessionEndRecord`), which names nobody and which the sign-in after an ended session
+    /// is to read (fix 5b). Microsoft's SDK removes its own state and ends the enrolment
+    /// itself, so it is not asked to here.
     ///
     /// Nothing waits on a person. The one network call tells Kainor's alert service this
     /// phone has left, while a token can still say so, and gives up after eight seconds.
     /// Returns whether every store confirmed it.
     func eraseForOrganization() async -> Bool {
+        #if DEBUG
+        if let eraseStandIn {
+            let complete = await eraseStandIn()
+            endSession()
+            return complete
+        }
+        #endif
         var complete = true
         // Instant alerts first: unregistering needs the sign-in that goes next.
         await RelayCoordinator.shared.turnOff()

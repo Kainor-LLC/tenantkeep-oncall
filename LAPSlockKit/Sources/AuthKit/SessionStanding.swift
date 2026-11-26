@@ -50,10 +50,34 @@ import Foundation
 // Still to be measured: which codes Entra sends for a revoke, a disabled account and a
 // deleted one. The lists change to match what is seen.
 //
+// These rules are for the person's own organization. A customer organization's refusal,
+// about the person's guest account there, is read as `ended` at most, and only when MSAL
+// has deleted the refresh token (`from(customerRefusal:keys:)`, decided by Connor on
+// 2026-11-26). MSAL keeps one refresh token per registration for every organization and
+// deletes it on `invalid_grant` with `bad_token` whichever organization was asked and
+// whatever code came with it (`MSIDDefaultSilentTokenRequest.m`; the token is found by
+// account, environment and client, never tenant, in `MSIDDefaultTokenCacheAccessor.m`), so
+// such an answer has ended the person's own sign-in in fact: the session ends with the
+// sentence, and what the person set up stays. That holds for a customer's disabled or
+// removed code carrying `bad_token` too (Connor's second decision of 2026-11-26): ended,
+// never erased. A customer's refusal without `bad_token` leaves the refresh token in place,
+// ends nothing and erases nothing, whatever its code; the request fails as one that needs a
+// sign-in in that organization. Microsoft's error reference gives AADSTS50057 for an
+// account disabled in the directory that refuses it, AADSTS50034 for an account that
+// directory does not hold, and AADSTS50020 for an account from another organization that
+// is not a guest there (verify: read from the reference, not measured, and a guest disabled
+// or removed in a customer's directory may get any of the three, with `bad_token` or not).
+//
+// The two readings differ on one shape. In the person's own organization a code decides
+// before `bad_token` does, so `bad_token` with a code that means nothing here (70043, a
+// sign-in frequency policy) reads `unknown`, although MSAL has deleted the refresh token
+// on it. From a customer the same answer reads `ended`. The home rule is fix 1's, as
+// decided; the customer rule is Connor's of 2026-11-26.
+//
 // Where the check runs, and what is done with its answer. Every caller reads the answer as
-// above (fix 1 in CAE-PLAN.md, section 6). What is done with it in a background
-// launch and on the Mac belongs to later fixes, as Connor decided on 2026-11-25 (the same
-// section, "Added 2026-11-25"):
+// above (fix 1 in CAE-PLAN.md, section 6). What is done with it, wherever it is heard, is
+// fix 5a's (`SessionEnds.swift`), as Connor decided on 2026-11-25 (the same section,
+// "Added 2026-11-25"), except on the Mac, which is fix 6's:
 //
 // - The phone app in front (`AppRootModel`): coming to the front, at most once every two
 //   minutes, every ten minutes while it stays there, and the restore at launch, which asks
@@ -62,16 +86,18 @@ import Foundation
 //   what the person set up stays. Disabled or removed: erased, as for an Intune wipe.
 // - The background alerts check and the watch's background launch, when the app is not in
 //   memory, restore a session the same way, so the check runs there and reads the same
-//   answer. The session is then dropped, its sign-in removed from every registration
-//   (`AccountSweep.sessionEnded`), and the run goes on without it: no sentence, and nothing
-//   erased. Keeping that answer for the next time the app is in front, then showing
-//   the sentence and, for a disabled or deleted account, erasing, is fix 5's. Nothing is
-//   erased from a background launch.
+//   answer. The session ends there and then, its sign-in removed from every registration,
+//   and the answer is kept (`SessionEndRecord`). The next time the app is in front it acts
+//   on it once: the sentence and, for a disabled or deleted account, the erase. Nothing is
+//   erased from a background launch itself.
 // - The Mac menu bar app runs the check at its launch, through the same restore, and reads
 //   the same answer: a session that has ended starts that launch signed out, its sign-in
 //   removed from every registration, with no sentence and nothing erased. No Sign in is
-//   offered until that restore has finished. The Mac's own check, and what it does with the
-//   answer, is fix 6's.
+//   offered until that restore has finished. While it runs, its sign-in manager ends the
+//   session at any silent request Microsoft refuses, as the phone's does (`SilentRequest`),
+//   and from the menu's next check its line says the session ended; the answer is kept,
+//   nothing on the Mac acts on it, and nothing is erased. The Mac's own check, and what it
+//   does with the answer, is fix 6's.
 // - The notification extension, the watch app and its complications never sign in. No
 //   check runs there.
 //
@@ -87,18 +113,24 @@ import Foundation
 //   later check through that registration has nothing to send, gets MSAL's own "No token
 //   matching arguments found in the cache", and reads `unknown`. That holds whether the
 //   first request was an earlier check, another silent request, or a check cancelled in
-//   flight, as when the app goes to the background. A cancelled check's request still runs
-//   to the end in MSAL, and its answer is dropped.
+//   flight, as when the app goes to the background: a cancelled check's request still runs
+//   to the end in MSAL.
 // - Left alone, a later launch restores the ended session on the cached access token,
 //   with no prompt, while that token lasts: up to an hour and a half without the
 //   capability.
 //
-// Fix 4 closes the last of those when the check hears the refusal: the person's sign-in
-// is removed from every registration (`AccountSweep.sessionEnded`), so no launch restores
-// it. When another request hears it, nothing acts on it and a later launch still restores
-// on the cached token: acting on an answer another request heard is fix 5's. So is a check
-// cancelled in flight, which loses Microsoft's answer the same way (CAE-PLAN.md, section 6,
-// "Added 2026-11-25").
+// Fixes 4 and 5a close all three. Whichever silent request hears the refusal first, the
+// session check, a module's read, the background check's, the watch's, waited for or
+// cancelled in flight, goes through `SilentRequest` (`SessionEnds.swift`), which reads it
+// by these rules where it was asked (`SessionEndRecord.hear`); the session ends there and
+// then, the person's sign-in removed from every registration (`AccountSweep.sessionEnded`,
+// fix 4), so no launch restores it, and the answer is kept for the app to act on in front
+// (fix 5a). A cancelled request's late answer is read when it comes, so it is not lost. A
+// customer organization's answer ends the session whenever MSAL deleted the shared refresh
+// token, whatever its code, and never erases. Every sign-in manager in the process, each
+// iPad window's included, shares one ledger (`SharedSessionLedger`) and acts as nobody
+// once any of them ends a session (`SignedInPerson`), so a session ended by one has ended
+// for all of them.
 
 /// What Microsoft said when the app checked its own session.
 public enum SessionStanding: Sendable, Equatable {
@@ -173,6 +205,23 @@ public enum SessionStanding: Sendable, Equatable {
         return from(aadCodes: codes,
                     oauthError: info[keys.oauthError] as? String,
                     subError: info[keys.subError] as? String)
+    }
+
+    /// A refusal heard through a request to a customer organization, about the person's
+    /// guest account there: `ended` at most, and only when the sign-in library has deleted
+    /// the refresh token. It keeps one refresh token per registration for every
+    /// organization, and deletes it when Entra refuses it with `invalid_grant` and
+    /// `bad_token`, whichever organization was asked and whatever code came with it, so the
+    /// person's own sign-in has then ended in fact. So any customer refusal of that shape
+    /// reads `ended`, whatever codes it carries, a disabled or removed one included; it is
+    /// never `disabled` or `removed`, so it never erases. A customer's refusal without it
+    /// leaves the refresh token in place, and ends nothing and erases nothing, whatever its
+    /// code (Connor, 2026-11-26, both decisions).
+    public static func from(customerRefusal error: Error?, keys: AnswerKeys) -> SessionStanding {
+        guard let error = error as NSError?, error.domain == keys.domain,
+              (error.userInfo[keys.oauthError] as? String)?.lowercased() == "invalid_grant",
+              (error.userInfo[keys.subError] as? String)?.lowercased() == "bad_token" else { return .unknown }
+        return .ended
     }
 
     /// Entra's `error_codes` as MSAL keeps them, numbers such as `50173`, written as

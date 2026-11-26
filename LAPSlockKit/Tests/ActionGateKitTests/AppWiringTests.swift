@@ -436,6 +436,75 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(body(of: "private func endSession(forgetting: Bool = true) {", in: app).contains("sessionCheck?.cancel()"))
     }
 
+    /// Fix 5a. Text, not proof: what acting on a kept end does, in front, in the background,
+    /// in several windows and at a sign-in, is run by the app's own tests
+    /// (SessionEndedAnywhereTests). These are the call sites no test reaches, because they
+    /// need the real sign-in manager: the restore at launch acts on an end kept while the app
+    /// was not in front, whether or not anyone could be restored, before any screen loads;
+    /// the window's manager keeps answers where the window reads them; every window hears
+    /// every end in the process; a live session is shown from the ledger's count; and "in
+    /// front" outside the tests is the app's own state.
+    func testAnEndKeptAnywhereIsActedOnAtTheLaunchRestore() throws {
+        let app = try appSource("LAPSlockApp.swift")
+        let restore = body(of: "func restoreSession() async {", in: app)
+        let nobody = try XCTUnwrap(restore.range(of: "await actOnRecordedEnd(for: nil)\n            return\n        }"))
+        let someone = try XCTUnwrap(restore.range(of: "if await actOnRecordedEnd(for: account) { return }"))
+        let live = try XCTUnwrap(restore.range(of: "liveSession = LiveSession("))
+        XCTAssertLessThan(nobody.lowerBound, someone.lowerBound)
+        XCTAssertLessThan(someone.lowerBound, live.lowerBound, "before any screen loads")
+        XCTAssertTrue(restore.contains("beginShowing(account)"))
+        XCTAssertTrue(body(of: "func signIn() async {", in: app).contains("beginShowing(account)"))
+        let prepare = body(of: "func prepare() {", in: app)
+        XCTAssertTrue(prepare.contains("observeSessionEnds()"))
+        XCTAssertTrue(prepare.contains("MSALAuthManager(config: .vendorDefault, sessionEnds: sessionEnds)"))
+        XCTAssertTrue(body(of: "private var isInFront: Bool {", in: app)
+            .contains("return UIApplication.shared.applicationState != .background"))
+        // The background check and the watch's background launch keep the end in the same
+        // place the app reads it.
+        XCTAssertTrue(try appSource("AlertsRunner.swift").contains("static var sessionEnds = SessionEndRecord.standard"))
+    }
+
+    /// Fix 5a, this fix's second review, R2-3. Text, not proof: what the background check
+    /// does with a restore that found nobody is run by the app's AlertsRunnerProbeTests
+    /// through `run(restore:)`. This is the glue that feeds it and needs the real sign-in
+    /// manager: a fresh restore that finds nobody hands on the manager's `restoreProblem`,
+    /// read as a probe's answer is; one that finds someone hands on the manager.
+    func testTheBackgroundCheckIsToldWhyNobodyWasRestored() throws {
+        let runner = try appSource("AlertsRunner.swift")
+        XCTAssertTrue(runner.contains("restore: () async -> Restored = { await SessionAuth.shared.restoredForCheck() }"))
+        let restoring = body(of: "nonisolated private func restoring() async -> (manager: MSALAuthManager?, problem: AuthError?) {", in: runner)
+        XCTAssertTrue(restoring.contains("guard await manager.restoreSession() != nil else { return (nil, await manager.restoreProblem) }"))
+        let forCheck = body(of: "nonisolated func restoredForCheck() async -> AlertsRunner.Restored {", in: runner)
+        XCTAssertTrue(forCheck.contains("let (manager, problem) = await restoring()"))
+        XCTAssertTrue(forCheck.contains("if let manager { return .restored(manager) }"))
+        XCTAssertTrue(forCheck.contains("return .nobody(problem.map { AlertsRunner.probeOutcome(for: $0) })"))
+    }
+
+    /// Fix 5a, this fix's third review, R3-1. Text, not proof: which manager is asked is run
+    /// by the app's SessionAuthChoiceTests (`SessionAuth.forCheck`, `SessionAuth.signedIn`).
+    /// These are the lines that feed it and need real sign-in managers: every window adds
+    /// its own, held weakly; the background check chooses among them and the one restored
+    /// earlier; Intune's token source asks the window signed in as the person it names, and
+    /// holds no window's manager itself.
+    func testTheCheckAndIntuneAskAWindowThatIsSignedIn() throws {
+        let runner = try appSource("AlertsRunner.swift")
+        XCTAssertTrue(runner.contains("weak var manager: MSALAuthManager?"))
+        let restoring = body(of: "nonisolated private func restoring() async -> (manager: MSALAuthManager?, problem: AuthError?) {", in: runner)
+        XCTAssertTrue(restoring.contains("let (windows, earlier) = await MainActor.run(body: { (self.windowManagers, self.restored) })"))
+        XCTAssertTrue(restoring.contains("return await Self.forCheck(windows: windows, earlier: earlier) {"))
+        let windowSignedIn = body(of: "nonisolated func windowSignedIn(as objectId: String) async -> (manager: MSALAuthManager, account: AdminAccount)? {", in: runner)
+        XCTAssertTrue(windowSignedIn.contains("return await Self.signedIn(among: windows, as: objectId)"))
+
+        let app = try appSource("LAPSlockApp.swift")
+        let prepare = body(of: "func prepare() {", in: app)
+        XCTAssertTrue(prepare.contains("SessionAuth.shared.addWindow(made)"))
+        XCTAssertTrue(prepare.contains("connectAppProtection()"))
+        let connect = body(of: "private func connectAppProtection() {", in: app)
+        XCTAssertTrue(connect.contains("let signedIn = await SessionAuth.shared.windowSignedIn(as: objectId),"))
+        XCTAssertTrue(connect.contains("try? await signedIn.manager.silentToken(scopes: scopes, tenantId: signedIn.account.tenantId)"))
+        XCTAssertFalse(connect.contains("await auth."), "no window's manager is held by the token source")
+    }
+
     // MARK: - Instant alerts at sign-out (second review, R2-9, R2-17, R2-18)
 
     func testInstantAlertsEndWithTheSessionThatTurnedThemOn() throws {

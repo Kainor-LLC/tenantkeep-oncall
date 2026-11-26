@@ -19,8 +19,11 @@ import RelayKit
 // through an auth adapter that cannot prompt and cannot move the foreground's operating
 // tenant; each enabled kind read with the module that owns it and reduced to opaque keys;
 // the planner decides what is new; one local notification per tenant per kind. A tenant
-// whose silent sign-in fails gets one "sign in again" line and is paused until the admin
-// next signs in with the app open. Nothing is retried in a loop.
+// whose silent sign-in Microsoft refuses, because it ended the session or a sign-in is
+// really needed, gets one "sign in again" line and is paused until the admin next signs in
+// with the app open. A lost connection or a timeout only waits for the next run, and after
+// several runs in a row that could not reach Microsoft one line says so (fix 5a). Nothing
+// is retried in a loop.
 
 enum AlertsRunner {
 
@@ -33,6 +36,8 @@ enum AlertsRunner {
     static var lastSeen: any LastSeenStoring = defaultsStore
     /// When each tenant and kind was last read, and where the last run stopped.
     static var checkLog: any AlertCheckLogging = defaultsStore
+    /// Microsoft's end of a session, kept by whichever request heard it (fix 5a).
+    static var sessionEnds = SessionEndRecord.standard
 
     // MARK: - scheduling
 
@@ -60,16 +65,25 @@ enum AlertsRunner {
     /// tenant started after `AlertSchedule.budget`. Kinds that change about once a day are
     /// read about that often. Nothing waits to retry: a throttled read is next run's.
     @discardableResult
-    static func run(auth suppliedAuth: (any AuthManaging)? = nil) async -> Int {
+    static func run(auth suppliedAuth: (any AuthManaging)? = nil,
+                    restore: () async -> Restored = { await SessionAuth.shared.restoredForCheck() }) async -> Int {
         defer { scheduleIfNeeded() }
         let deadline = Date().addingTimeInterval(AlertSchedule.budget)
         let managed = ManagedConfigStore.read()
         guard !managed.isDisabled("notifications") else { return 0 }
         // The digest needs no organization and no sign-in, so it runs when nothing else does.
         guard var prefs = try? preferencesStore.load(), prefs.anythingToCheck else { return await DigestAlerts.check() }
-        let resolved: (any AuthManaging)?
-        if let suppliedAuth { resolved = suppliedAuth } else { resolved = await SessionAuth.shared.restoredAuth() }
-        guard let auth = resolved else { return await DigestAlerts.check() }
+        let auth: any AuthManaging
+        if let suppliedAuth {
+            auth = suppliedAuth
+        } else {
+            switch await restore() {
+            case .restored(let restored):
+                auth = restored
+            case .nobody(let why):
+                return await nobodyToCheckAs(why, in: prefs, managed: managed) + (await DigestAlerts.check())
+            }
+        }
 
         // The organization's break-glass accounts apply to its own tenant: the pinned one,
         // or the signed-in account's home tenant when nothing is pinned.
@@ -126,8 +140,12 @@ enum AlertsRunner {
                 case .needsSignIn:
                     signedIn[tenantId] = false
                     posted += await pause(tenant)
+                case .unreachable:
+                    signedIn[tenantId] = false
+                    posted += await unreached(tenant)
                 case .signedIn:
                     signedIn[tenantId] = true
+                    reached(tenant)
                     if let keys {
                         posted += await plan(tenant, [AlertObservation(kind: .breakGlassSignIn, keys: keys)])
                     }
@@ -151,8 +169,13 @@ enum AlertsRunner {
                     signedIn[tenant.tenantId] = false
                     posted += await pause(tenant)
                     continue
+                case .unreachable:
+                    signedIn[tenant.tenantId] = false
+                    posted += await unreached(tenant)
+                    continue
                 case .signedIn:
                     signedIn[tenant.tenantId] = true
+                    reached(tenant)
                 }
             }
             guard signedIn[tenant.tenantId] == true else { continue }
@@ -183,27 +206,86 @@ enum AlertsRunner {
         return posted
     }
 
-    enum Probe: Sendable, Equatable { case signedIn, needsSignIn, cancelled }
+    enum Probe: Sendable, Equatable { case signedIn, needsSignIn, unreachable, cancelled }
 
-    /// A scope consented at sign-in, asked for silently. If even this fails, the tenant
-    /// needs a foreground sign-in, and asking for every kind would fail the same way. A run
-    /// cut short by iOS is not a failed sign-in.
+    /// What the run found to check as: someone, or nobody and why.
+    enum Restored {
+        case restored(any AuthManaging)
+        /// Nobody. Why, read as a probe's answer is (`probeOutcome`): Microsoft ended the
+        /// session or asks for a sign-in, or it could not be reached at the restore. Nil
+        /// when nobody is signed in or the restore was cut short.
+        case nobody(Probe?)
+    }
+
+    /// Nobody to check as: every organization checked is told why, as a probe's answer
+    /// tells it (fix 5a; this fix's first review, R1-4). When Microsoft ended the session,
+    /// at this run's restore or kept from an earlier launch, or asks for a sign-in, each
+    /// pauses and says so once; paused, it is not checked again. When Microsoft could not
+    /// be reached, each counts the run, and says so after several in a row. With nobody
+    /// signed in and no end kept, nothing is said.
+    private static func nobodyToCheckAs(_ why: Probe?, in prefs: NotificationPreferences, managed: ManagedConfiguration) async -> Int {
+        let reason = sessionEnds.pending != nil ? .needsSignIn : why
+        var posted = 0
+        for tenant in prefs.tenants where !tenant.activeKinds.isEmpty
+            && (managed.tenantPin == nil || tenant.tenantId == managed.tenantPin) {
+            switch reason {
+            case .needsSignIn?: posted += await pause(tenant)
+            case .unreachable?: posted += await unreached(tenant)
+            case .signedIn?, .cancelled?, nil: break
+            }
+        }
+        return posted
+    }
+
+    /// A scope consented at sign-in, asked for silently. If even this fails, asking for
+    /// every kind would fail the same way. A run cut short by iOS is not a failed sign-in.
     private static func probe(_ tenant: TenantAlertPreferences, auth: any AuthManaging) async -> Probe {
         let scoped = TenantScopedAuth(base: auth, tenantId: tenant.tenantId)
         do {
             _ = try await scoped.token(scopes: ["DeviceManagementManagedDevices.Read.All"], allowInteractive: false)
             return .signedIn
         } catch {
-            if error is CancellationError || Task.isCancelled { return .cancelled }
+            if Task.isCancelled { return .cancelled }
+            return probeOutcome(for: error)
+        }
+    }
+
+    /// What a failed probe means. A sign-in is needed only when Microsoft said so: it ended
+    /// the session, it asks for a sign-in or a consent, or nobody is signed in, the words
+    /// the search across organizations reads as "sign in needed". Anything else, a lost
+    /// connection, a timeout, Microsoft not answering, waits for the next run (fix 5a). Until
+    /// then every failure paused the organization and asked for a sign-in.
+    static func probeOutcome(for error: Error) -> Probe {
+        if error is CancellationError { return .cancelled }
+        switch error as? AuthError {
+        case .sessionEnded?, .interactionRequired?, .consentRequired?, .noAccount?:
             return .needsSignIn
+        default:
+            return .unreachable
         }
     }
 
     /// Pauses a tenant until the admin next signs in with the app open, and says so once.
     private static func pause(_ tenant: TenantAlertPreferences) async -> Int {
         markPaused(tenant.tenantId, in: preferencesStore)
+        checkLog.setUnreachedRuns(0, tenantId: tenant.tenantId)
         await post(AlertCopy.needsSignIn(tenantId: tenant.tenantId, label: tenant.label))
         return 1
+    }
+
+    /// A run that could not reach Microsoft for a tenant. Nothing pauses; after
+    /// `AlertSchedule.unreachedRunsBeforeNotice` such runs in a row, one line says so.
+    private static func unreached(_ tenant: TenantAlertPreferences) async -> Int {
+        let (count, notice) = AlertSchedule.unreached(after: checkLog.unreachedRuns(tenantId: tenant.tenantId))
+        checkLog.setUnreachedRuns(count, tenantId: tenant.tenantId)
+        guard notice else { return 0 }
+        await post(AlertCopy.cannotReach(tenantId: tenant.tenantId, label: tenant.label))
+        return 1
+    }
+
+    /// The probe got through: the count of runs that could not starts again.
+    private static func reached(_ tenant: TenantAlertPreferences) {
+        if checkLog.unreachedRuns(tenantId: tenant.tenantId) != 0 { checkLog.setUnreachedRuns(0, tenantId: tenant.tenantId) }
     }
 
     /// Marks one tenant paused in the preferences as they are stored now, and changes
@@ -395,31 +477,94 @@ struct AlertSources {
     }
 }
 
-/// The one auth manager the app built, for the background run to reuse. When iOS launches
-/// the app only to run the check, there is none yet, and the run restores one silently.
+/// The auth managers the app built, for the background run and Intune's token source to
+/// reuse. When iOS launches the app only to run the check, there is none yet, and the run
+/// restores one silently.
 @MainActor
 final class SessionAuth {
     static let shared = SessionAuth()
-    weak var auth: MSALAuthManager?
+    /// Each window's sign-in manager, held weakly: every iPad window builds its own. Until
+    /// this fix's third review (R3-1) one was kept, the manager of the window prepared last,
+    /// and used whether or not that window was signed in.
+    private var windows: [WindowManager] = []
     private var restored: MSALAuthManager?
 
-    nonisolated func restoredAuth() async -> (any AuthManaging)? {
-        await restoredManager()
+    private struct WindowManager {
+        weak var manager: MSALAuthManager?
+    }
+
+    /// A window has built its sign-in manager.
+    func addWindow(_ manager: MSALAuthManager) {
+        windows.removeAll { $0.manager == nil }
+        windows.append(WindowManager(manager: manager))
+    }
+
+    private var windowManagers: [MSALAuthManager] {
+        windows.compactMap(\.manager)
+    }
+
+    /// For the background check: the manager, or why nobody could be restored, so the run
+    /// can say so (fix 5a; this fix's first review, R1-4).
+    nonisolated func restoredForCheck() async -> AlertsRunner.Restored {
+        let (manager, problem) = await restoring()
+        if let manager { return .restored(manager) }
+        return .nobody(problem.map { AlertsRunner.probeOutcome(for: $0) })
     }
 
     /// The manager itself, for a caller that builds a whole live session on it.
     nonisolated func restoredManager() async -> MSALAuthManager? {
-        if let existing = await MainActor.run(body: { self.auth ?? self.restored }) {
-            return existing
-        }
-        return await restoreFresh()
+        await restoring().manager
     }
 
-    nonisolated private func restoreFresh() async -> MSALAuthManager? {
-        guard let manager = try? MSALAuthManager(config: .vendorDefault),
-              await manager.restoreSession() != nil else { return nil }
-        await MainActor.run { self.restored = manager }
-        return manager
+    /// For Intune's token source: the window's sign-in manager that acts as the person
+    /// Intune asks for, whichever window that is (R3-1).
+    nonisolated func windowSignedIn(as objectId: String) async -> (manager: MSALAuthManager, account: AdminAccount)? {
+        let windows = await MainActor.run(body: { self.windowManagers })
+        return await Self.signedIn(among: windows, as: objectId)
+    }
+
+    nonisolated private func restoring() async -> (manager: MSALAuthManager?, problem: AuthError?) {
+        let (windows, earlier) = await MainActor.run(body: { (self.windowManagers, self.restored) })
+        return await Self.forCheck(windows: windows, earlier: earlier) {
+            guard let manager = try? MSALAuthManager(config: .vendorDefault) else { return (nil, nil) }
+            guard await manager.restoreSession() != nil else { return (nil, await manager.restoreProblem) }
+            await MainActor.run { self.restored = manager }
+            return (manager, nil)
+        }
+    }
+
+    /// Which sign-in manager the background check uses, apart from the sign-in library so
+    /// a test runs it (R3-1).
+    ///
+    /// The first that acts as someone now, a window's before one restored earlier. Once any
+    /// manager in the process ends a session, a sign-out in a window or Microsoft's end,
+    /// every one acts as nobody until its own window signs in or restores again (fix 5a), so
+    /// one window can be signed out while another is signed in again. With nobody acting as
+    /// anyone, `restore` restores afresh, which finds a sign-in made since in a window that
+    /// has gone, in the caches every manager shares, and says why it found nobody when
+    /// Microsoft was asked. When it finds nobody cached at all, a window's manager is used,
+    /// as before this fix: every probe then finds nobody signed in and asks for a sign-in.
+    nonisolated static func forCheck<M: AuthManaging>(
+        windows: [M], earlier: M?, restore: @Sendable () async -> (M?, AuthError?)
+    ) async -> (manager: M?, problem: AuthError?) {
+        if let found = await signedIn(among: windows + [earlier].compactMap({ $0 })) { return (found.manager, nil) }
+        let (fresh, problem) = await restore()
+        if let fresh { return (fresh, nil) }
+        if problem == nil, let window = windows.first { return (window, nil) }
+        return (nil, problem)
+    }
+
+    /// The first of `managers` that acts as someone now, and who: as `objectId`, when one
+    /// is named. A manager whose session has ended acts as nobody.
+    nonisolated static func signedIn<M: AuthManaging>(
+        among managers: [M], as objectId: String? = nil
+    ) async -> (manager: M, account: AdminAccount)? {
+        for manager in managers {
+            guard let account = await manager.currentAccount else { continue }
+            if let objectId, account.objectId?.caseInsensitiveCompare(objectId) != .orderedSame { continue }
+            return (manager, account)
+        }
+        return nil
     }
 }
 

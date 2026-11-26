@@ -116,11 +116,20 @@ final class AppProtection {
         URLCache.shared.removeAllCachedResponses()
         for defaults in [UserDefaults.standard, UserDefaults(suiteName: group)].compactMap({ $0 }) {
             let domain = defaults === UserDefaults.standard ? (Bundle.main.bundleIdentifier ?? "") : group
-            for key in (defaults.persistentDomain(forName: domain) ?? [:]).keys where !Self.isMicrosofts(key) {
-                defaults.removeObject(forKey: key)
-            }
+            eraseSettings(in: defaults, domain: domain)
         }
         return complete
+    }
+
+    /// Every setting in one place but Microsoft's SDK's and one of the app's: the record that
+    /// Microsoft ended a session (`SessionEndRecord`), which names nobody. An erase that
+    /// follows a disabled account must not forget why the session ended (fix 5a), which the
+    /// sign-in after it is to read (fix 5b).
+    nonisolated static func eraseSettings(in defaults: UserDefaults, domain: String) {
+        for key in (defaults.persistentDomain(forName: domain) ?? [:]).keys
+        where !Self.isMicrosofts(key) && !SessionEndRecord.outlastsAnErase(key) {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     /// Whether a file or folder is the app's to delete. Not Microsoft's SDK's own folders,

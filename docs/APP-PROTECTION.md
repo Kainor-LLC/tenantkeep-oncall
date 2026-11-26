@@ -93,8 +93,10 @@ token for that one service and for nothing else.
 - **A selective wipe.** When Intune orders your data off the device, the app removes more
   than sign-out does: every sign-in, the reveal count, the licence record, the list of
   customer organizations, notification choices and break-glass accounts, the Instant alerts
-  key, the shift log, saved searches, its files and its settings. It tells Kainor's alert
-  service the phone has left first, and shows no Microsoft sign-out page.
+  key, the shift log, saved searches, its files and its settings, all but one: a note that
+  Microsoft ended a sign-in on this phone, if it did, which names no person and no
+  organization. It tells Kainor's alert service the phone has left first, and shows no
+  Microsoft sign-out page.
 
 Settings, General shows whether a policy is applied and what it is doing to notifications
 and the watch.

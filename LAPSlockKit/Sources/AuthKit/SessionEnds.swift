@@ -1,0 +1,445 @@
+import Foundation
+
+// A session Microsoft has ended, acted on wherever Microsoft says so. Fix 5a of the
+// session-ended fixes (CAE-PLAN.md, section 6, decided by Connor on 2026-11-24, 25 and 26).
+//
+// Only the first request to send a refresh token Entra refuses hears why: MSAL deletes that
+// refresh token, and every later request gets MSAL's own "No token matching arguments found
+// in the cache", which means nothing (`SessionStanding`). So whichever request hears it
+// first, the session check or any other silent request, in front or from a background
+// launch, waited for or cancelled in flight, reads the answer by the session check's rules
+// (`SilentRequest`) and keeps it here. The sign-in manager that heard it ends the session
+// there and then, as the session check does. The next time the app is in front it acts on
+// what is kept, once: the sign-in screen says why and, for a disabled or deleted account,
+// everything is erased, as for an Intune wipe. Nothing is erased from a background launch
+// itself.
+//
+// No MSAL here, so every rule and the order of every step is run by a test. The sign-in
+// manager hands in the request itself, the organization it asked, and its own two steps:
+// whether an answer may be used, and ending the session.
+
+/// What is kept when Microsoft ends a session, wherever it was first heard.
+///
+/// Kept in the app's own settings (`UserDefaults`), not the Keychain: it is not a seventh
+/// Keychain item, and it holds nothing that needs one. Two values and nothing else: which
+/// answer came back (ended, disabled or removed) and whether the app has acted on it. No
+/// account, no organization, no name and no time. It survives a relaunch, and an erase
+/// leaves it (`outlastsAnErase`): an erase that follows a disabled account must not forget
+/// that Microsoft ended the session, which the sign-in after it is to read (fix 5b).
+///
+/// One for the process (`standard`), shared by every sign-in manager and every window. Three
+/// things are held in memory and never kept: that a window has taken the answer to act on,
+/// so two windows do not both act; which answer was taken, until someone signs in again, so
+/// a window that did not take it can still say why; and which session of the process it
+/// ended, so each window can tell Microsoft's end of its session from a sign-out.
+public final class SessionEndRecord: @unchecked Sendable {
+    private let defaults: UserDefaults?
+
+    static let answerKey = "sessionEnd.answer"
+    static let actedOnKey = "sessionEnd.actedOn"
+
+    private let lock = NSLock()
+    /// In this process only: the answer waiting has been taken to act on.
+    private var taken = false
+    /// In this process only: the session, by the process ledger's count, that the answer
+    /// last heard here ended.
+    private var heardFor: Int?
+    /// In this process only: the answer last taken to act on, until someone is signed in
+    /// again (`sessionBegan`).
+    private var takenHere: SessionStanding?
+
+    public init(defaults: UserDefaults?) {
+        self.defaults = defaults
+    }
+
+    public static let standard = SessionEndRecord(defaults: .standard)
+
+    /// The answer kept, acted on or not: what the sign-in after an ended session is to read
+    /// (fix 5b). Nothing reads it yet.
+    public var last: SessionStanding? {
+        lock.withLock { stored }
+    }
+
+    /// The answer kept and not yet marked acted on: what a launch, in front or not, finds
+    /// waiting. It stays waiting while a window acts on it, until `actedOn`.
+    public var pending: SessionStanding? {
+        lock.withLock { waiting }
+    }
+
+    /// Keeps an answer that ends the session, to be acted on. An erase waiting to be acted
+    /// on is never lowered to an ended session, nor replaced; an ended one waiting becomes
+    /// an erase when the stronger answer comes, and can be taken to act on again. Anything
+    /// that does not end the session is not kept. `session` is the process ledger's count
+    /// for the session the answer ended, when it was heard in this process. Returns
+    /// whether what is kept changed.
+    @discardableResult
+    public func keep(_ standing: SessionStanding, endingSession session: Int? = nil) -> Bool {
+        guard standing.endsTheSession, let name = Self.name(of: standing), let defaults else { return false }
+        return lock.withLock {
+            if let session { heardFor = session }
+            if let waiting, waiting.erases || waiting == standing { return false }
+            defaults.set(name, forKey: Self.answerKey)
+            defaults.set(false, forKey: Self.actedOnKey)
+            taken = false
+            return true
+        }
+    }
+
+    /// The answer to act on, once in this process: two windows, or a window and a check,
+    /// cannot both take it. Nil when none is waiting or it is taken already. Nothing is
+    /// marked here: what is kept still says it is waiting, so a process that ends before
+    /// the action has finished leaves it for the next launch (this fix's first review,
+    /// R1-2). `actedOn` marks it once the action has run.
+    public func claim() -> SessionStanding? {
+        lock.withLock {
+            guard let waiting, !taken else { return nil }
+            taken = true
+            takenHere = waiting
+            return waiting
+        }
+    }
+
+    /// The answer a window or the check took to act on in this process, acted on or still
+    /// being acted on, while nobody has signed in since: why nobody is signed in now. A
+    /// window that is signed out, restoring or newly opened when another has taken it says
+    /// why from this, and erases nothing (this fix's third review, R3-2). Never kept: a
+    /// relaunch reads what is kept instead. Not `last`, which says nothing about whether
+    /// anyone has signed in since.
+    public var takenInProcess: SessionStanding? {
+        lock.withLock { takenHere }
+    }
+
+    /// Someone is signed in again in this process: an answer taken before is no longer why
+    /// nobody is.
+    public func sessionBegan() {
+        lock.withLock { takenHere = nil }
+    }
+
+    /// The answer taken has been acted on: marked, so no later launch acts on it again.
+    /// A stronger answer kept while it was acted on is not marked, and stays waiting.
+    public func actedOn(_ standing: SessionStanding) {
+        lock.withLock {
+            guard let defaults, stored == standing else { return }
+            defaults.set(true, forKey: Self.actedOnKey)
+        }
+    }
+
+    /// The answer Microsoft gave for `session`, the process ledger's count, if one was heard
+    /// in this process: acted on or not. A window whose session has ended reads it to tell
+    /// Microsoft's end from a sign-out or an erase elsewhere (this fix's first review, R1-5).
+    public func answer(endingSession session: Int) -> SessionStanding? {
+        lock.withLock { heardFor == session ? stored : nil }
+    }
+
+    /// Whether a setting is this record's: the one thing an erase leaves.
+    public static func outlastsAnErase(_ key: String) -> Bool {
+        key == answerKey || key == actedOnKey
+    }
+
+    /// A refused silent request, any request, read by the session check's rules and kept
+    /// when it ends the session.
+    ///
+    /// Read only in the session going on: an answer to a request from a session that has
+    /// ended since, by a sign-out or an earlier end, is that session's, and is not kept.
+    /// The person's own organization (`home`) is read by `SessionStanding.from(refusal:keys:)`.
+    /// A customer organization's, about a guest account there, by
+    /// `SessionStanding.from(customerRefusal:keys:)`: ended whenever the sign-in library has
+    /// deleted the one refresh token every organization shares, whatever code came with it,
+    /// and never disabled or removed, so it never erases (Connor, 2026-11-26).
+    ///
+    /// Returns what the answer means for the person's own session.
+    @discardableResult
+    public func hear(_ refusal: Error?, keys: SessionStanding.AnswerKeys, askedIn tenant: String?, home: String?,
+                     ask: SessionLedger.Ask, ledger: SharedSessionLedger) -> SessionStanding {
+        guard ledger.isCurrent(ask), let tenant, let home else { return .unknown }
+        let standing = tenant.lowercased() == home.lowercased()
+            ? SessionStanding.from(refusal: refusal, keys: keys)
+            : SessionStanding.from(customerRefusal: refusal, keys: keys)
+        if standing.endsTheSession { keep(standing, endingSession: ask.session) }
+        return standing
+    }
+
+    private var stored: SessionStanding? {
+        Self.standing(named: defaults?.string(forKey: Self.answerKey))
+    }
+
+    private var waiting: SessionStanding? {
+        guard let stored, defaults?.bool(forKey: Self.actedOnKey) != true else { return nil }
+        return stored
+    }
+
+    private static func name(of standing: SessionStanding) -> String? {
+        switch standing {
+        case .ended:    return "ended"
+        case .disabled: return "disabled"
+        case .removed:  return "removed"
+        case .current, .unknown: return nil
+        }
+    }
+
+    private static func standing(named name: String?) -> SessionStanding? {
+        switch name {
+        case "ended":    return .ended
+        case "disabled": return .disabled
+        case "removed":  return .removed
+        default:         return nil
+        }
+    }
+}
+
+/// One `SessionLedger` for every sign-in manager in the process: the app's, one for each
+/// iPad window, and the one the background check or the watch's background launch restores.
+/// They share the sign-in library's caches, so an answer that comes back after any of them
+/// ended the session is late for all of them, and a session that ended in one has ended in
+/// every one (fix 4's last review, R4-5). Each ending is announced, so a window still
+/// showing that session can stop.
+public final class SharedSessionLedger: @unchecked Sendable {
+    /// The process's one ledger. A test makes its own.
+    public static let process = SharedSessionLedger()
+
+    /// Posted, with the ledger as its object, each time a session ends: a sign-out, the
+    /// session Microsoft ended, an erase.
+    public static let endedNotification = Notification.Name("tenantkeep.sessionEnded")
+
+    private let lock = NSLock()
+    private var ledger = SessionLedger()
+
+    public init() {}
+
+    /// How many sessions have ended in the process.
+    public var ended: Int { lock.withLock { ledger.ended } }
+
+    public func ask(through registration: AppRegistration?, interactive: Bool) -> SessionLedger.Ask {
+        lock.withLock { ledger.ask(through: registration, interactive: interactive) }
+    }
+
+    public func answered(_ ask: SessionLedger.Ask, by person: String) -> (LateAnswer, [SessionLedger.Removal]) {
+        lock.withLock { ledger.answered(ask, by: person) }
+    }
+
+    public func unanswered(_ ask: SessionLedger.Ask) -> [SessionLedger.Removal] {
+        lock.withLock { ledger.unanswered(ask) }
+    }
+
+    public func removed(_ person: String, from registration: AppRegistration) {
+        lock.withLock { ledger.removed(person, from: registration) }
+    }
+
+    public func endSession() {
+        lock.withLock { ledger.endSession() }
+        NotificationCenter.default.post(name: Self.endedNotification, object: self)
+    }
+
+    /// Whether `ask` was made in the session going on: no session has ended since.
+    public func isCurrent(_ ask: SessionLedger.Ask) -> Bool {
+        lock.withLock { ask.session == ledger.ended }
+    }
+}
+
+/// The person one sign-in manager acts as, for as long as the session it signed in or
+/// restored is the one going on in the process. Once any manager in the process ends a
+/// session (a sign-out in another iPad window, Microsoft's end heard by the background
+/// check), this one acts as nobody too, and every request it is asked for finds nobody
+/// signed in (fix 4's last review, R4-5).
+public struct SignedInPerson: Sendable {
+    private var person: AdminAccount?
+    private var session = 0
+
+    public init() {}
+
+    /// Who the manager acts as now.
+    public func current(in ledger: SharedSessionLedger) -> AdminAccount? {
+        session == ledger.ended ? person : nil
+    }
+
+    /// The manager acts as `account` from now on, in the session going on.
+    public mutating func set(_ account: AdminAccount?, in ledger: SharedSessionLedger) {
+        person = account
+        session = ledger.ended
+    }
+}
+
+/// One silent token request to the sign-in library, from asking to reading the answer,
+/// wherever the answer comes back: to a caller still waiting, or after the caller was
+/// cancelled (this fix's first review, R1-1). The sign-in manager hands in the request
+/// itself and two steps of its own; the reading and its order are here.
+///
+/// Every answer is read, waited for or not, because only the first request to send a
+/// refresh token Entra refuses hears why. A token is settled against the session it was
+/// asked in (`LateAnswer`, by the manager's `use`). A refusal is read by the session check's
+/// rules where it was asked (`SessionEndRecord.hear`); an answer that ends the person's
+/// session is kept, and the session is ended there and then (`endSession`), as the session
+/// check ends it. Nothing is erased here, in front or in a background launch.
+public struct SilentRequest: Sendable {
+    public let ledger: SharedSessionLedger
+    public let record: SessionEndRecord
+    public let keys: SessionStanding.AnswerKeys
+
+    public init(ledger: SharedSessionLedger, record: SessionEndRecord, keys: SessionStanding.AnswerKeys) {
+        self.ledger = ledger
+        self.record = record
+        self.keys = keys
+    }
+
+    /// Where one request was asked: the ledger's ask, the organization asked, and the
+    /// person's own organization when it was asked.
+    public struct Asked: Sendable {
+        public let ask: SessionLedger.Ask
+        public let tenant: String?
+        public let home: String?
+
+        public init(ask: SessionLedger.Ask, tenant: String?, home: String?) {
+            self.ask = ask
+            self.tenant = tenant
+            self.home = home
+        }
+    }
+
+    /// A refused request, as its caller gets it: the library's own error, and what it
+    /// meant for the person's own session, read where it was asked.
+    public struct Refused: Error {
+        public let error: Error?
+        public let standing: SessionStanding
+    }
+
+    /// Sends one request and reads its answer on `owner`, the sign-in manager.
+    ///
+    /// - `request` asks the library, and calls back once with what it answered: a token,
+    ///   or an error.
+    /// - `use` says whether a token may be used, with whatever removals that calls for done.
+    /// - `endSession` ends the person's session: Microsoft has ended it.
+    ///
+    /// Waited for, the caller gets the token, `AuthError.noAccount` for a token not to be
+    /// used, or `Refused`. Cancelled first, the caller gets `CancellationError` at once and
+    /// whatever was waiting on it stops; the answer is still read on `owner` when it comes,
+    /// exactly as it would have been, and only nobody gets it (fix 1's second review, R2-2).
+    public func send<Owner: Actor, Value>(
+        _ asked: Asked,
+        on owner: isolated Owner,
+        request: (@escaping @Sendable (Value?, Error?) -> Void) -> Void,
+        use: @escaping @Sendable (isolated Owner, Value, SessionLedger.Ask) -> Bool,
+        endSession: @escaping @Sendable (isolated Owner) -> Void
+    ) async throws -> Value {
+        let once = SilentResume<Answer<Value>>()
+        let answer = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Answer<Value>, Error>) in
+                guard once.begin(cont) else { return }
+                request { value, error in
+                    let answer = Answer(value: value, error: error)
+                    // Nobody waiting: the caller was cancelled while the library asked, as
+                    // the session check is when the app goes to the background. Read on the
+                    // owner all the same: a refusal here is the only one anyone will hear.
+                    if !once.finish(.success(answer)) {
+                        Task { _ = await self.read(answer, asked, on: owner, use: use, endSession: endSession) }
+                    }
+                }
+            }
+        } onCancel: {
+            once.cancel()
+        }
+        return try read(answer, asked, on: owner, use: use, endSession: endSession).get()
+    }
+
+    /// What one answer is, read on the owner, waited for or not.
+    func read<Owner: Actor, Value>(
+        _ answer: Answer<Value>,
+        _ asked: Asked,
+        on owner: isolated Owner,
+        use: (isolated Owner, Value, SessionLedger.Ask) -> Bool,
+        endSession: (isolated Owner) -> Void
+    ) -> Result<Value, Error> {
+        switch answer {
+        case .token(let value):
+            return use(owner, value, asked.ask) ? .success(value) : .failure(AuthError.noAccount)
+        case .refused(let error):
+            let standing = record.hear(error, keys: keys, askedIn: asked.tenant, home: asked.home,
+                                       ask: asked.ask, ledger: ledger)
+            if standing.endsTheSession { endSession(owner) }
+            return .failure(Refused(error: error, standing: standing))
+        }
+    }
+
+    enum Answer<Value> {
+        case token(Value)
+        case refused(Error?)
+
+        init(value: Value?, error: Error?) {
+            if let value { self = .token(value) } else { self = .refused(error) }
+        }
+    }
+}
+
+/// What a token request that may show a sign-in does when its silent attempt failed
+/// (this fix's first review, R1-7).
+public enum PromptAfterSilent: Equatable {
+    case prompt
+    case fail(AuthError)
+
+    /// Never a prompt for a session Microsoft ended, which has been ended where it was
+    /// heard, nor for one that ended while this request was out: another request's refusal,
+    /// a sign-out. Nobody is signed in to ask a prompt for. A request made after the end
+    /// finds nobody signed in, and so does this one. Otherwise as before: an interaction or
+    /// consent required asks, when a prompt may be shown.
+    public static func after(_ error: AuthError, allowInteractive: Bool, sessionStands: Bool) -> PromptAfterSilent {
+        switch error {
+        case .sessionEnded:
+            return .fail(.sessionEnded)
+        case .interactionRequired, .consentRequired:
+            guard allowInteractive else { return .fail(.interactionRequired) }
+            guard sessionStands else { return .fail(.noAccount) }
+            return .prompt
+        default:
+            return .fail(error)
+        }
+    }
+}
+
+/// Resumes a request that answers through a callback exactly once, whichever comes first:
+/// the answer or the caller's cancellation. Moved here from the sign-in manager so a test
+/// runs it (fix 5a).
+///
+/// A caller cancelled in flight gets `CancellationError` at once, and whatever was waiting
+/// on it stops. The answer still comes later: `finish` then says nobody was waiting, and the
+/// caller of `finish` still has the answer to read (`SilentRequest`).
+public final class SilentResume<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Error>?
+    private var cancelled = false
+
+    public init() {}
+
+    /// Holds the continuation, unless the caller was cancelled before anything was asked:
+    /// then it is resumed with the cancellation here, and false says not to ask at all.
+    public func begin(_ continuation: CheckedContinuation<Value, Error>) -> Bool {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return false
+        }
+        self.continuation = continuation
+        lock.unlock()
+        return true
+    }
+
+    /// False when nobody was waiting any more: the caller was cancelled first. The answer,
+    /// a success or a failure, is then the caller of `finish`'s to deal with.
+    @discardableResult
+    public func finish(_ result: Result<Value, Error>) -> Bool {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(with: result)
+        return pending != nil
+    }
+
+    public func cancel() {
+        lock.lock()
+        cancelled = true
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(throwing: CancellationError())
+    }
+}

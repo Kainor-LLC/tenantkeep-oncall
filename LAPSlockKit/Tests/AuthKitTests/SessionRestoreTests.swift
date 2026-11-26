@@ -217,9 +217,12 @@ final class SessionRestoreTests: XCTestCase {
         let silentAsked = try XCTUnwrap(silent.range(of: "let ask = ledger.ask(through: registration(of: app), interactive: false)"))
         let sent = try XCTUnwrap(silent.range(of: "app.acquireTokenSilent(with: params)"))
         XCTAssertLessThan(silentAsked.lowerBound, sent.lowerBound)
-        XCTAssertTrue(silent.contains("if !once.finish(.success(result)) {"))
-        XCTAssertTrue(silent.contains("Task { await self.settle(result, asked: ask) }"))
-        XCTAssertTrue(silent.contains("guard settle(result, asked: ask) == .use else { throw AuthError.noAccount }"))
+        // A silent answer, waited for or arriving after the caller was cancelled, is settled
+        // by `SilentRequest` in AuthKit (fix 5a), through the manager's `settle`, and a token
+        // not to be used is `noAccount`. That sequence is run in SessionEndedAnywhereTests
+        // (testATokenWaitedForIsUsedOnlyWhenTheLedgerSaysSo, testACancelledRequestsLateTokenIsSettled).
+        XCTAssertTrue(silent.contains("return try await silentRequests.send("))
+        XCTAssertTrue(silent.contains("me.settle(result, asked: ask) == .use"))
         let settle = try function("private func settle(_ result: MSALResult, asked ask: SessionLedger.Ask) -> LateAnswer {", in: source)
         XCTAssertTrue(settle.contains("let (answer, removals) = ledger.answered(ask, by: result.account.identifier ?? \"\")"))
         XCTAssertTrue(settle.contains("remove(removals)"))

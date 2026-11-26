@@ -68,14 +68,34 @@ public actor MSALAuthManager: AuthManaging {
     /// keychain cache and nothing else: an account one client signed in is invisible to
     /// the others (verified on a phone), so each registration's first token is interactive.
     private var applications: [AppRegistration: MSALPublicClientApplication] = [:]
-    private var pinnedAccount: AdminAccount?
 
-    /// The sessions this manager has ended (sign-out, Microsoft's end, an erase), the
-    /// sign-ins open now, and who the session going on has signed in through each
-    /// registration. Every request is asked and answered through it, so an answer that
-    /// comes back after the session it was made for has ended is told apart, and removed
-    /// unless the session going on has signed in there (`LateAnswer`).
-    private var ledger = SessionLedger()
+    /// The person this manager acts as, while the session it signed in or restored is the
+    /// one going on in the process. Once any manager here ends a session (a sign-out in
+    /// another iPad window, Microsoft's end heard by the background check), this one stops
+    /// acting as them too: every request then finds nobody signed in (fix 5a, R4-5).
+    private var pinnedAccount: AdminAccount? {
+        get { signedIn.current(in: ledger) }
+        set { signedIn.set(newValue, in: ledger) }
+    }
+    private var signedIn = SignedInPerson()
+
+    /// The sessions ended in the process (sign-out, Microsoft's end, an erase), by any
+    /// sign-in manager, the sign-ins open now, and who the session going on has signed in
+    /// through each registration. Every request is asked and answered through it, so an
+    /// answer that comes back after the session it was made for has ended is told apart,
+    /// and removed unless the session going on has signed in there (`LateAnswer`). One for
+    /// the whole process, not one per manager: the managers share the caches (R4-5).
+    private let ledger = SharedSessionLedger.process
+
+    /// Where Microsoft's end of a session is kept, whichever request heard it, for the app
+    /// to act on the next time it is in front (`SessionEndRecord`, fix 5a).
+    private let sessionEnds: SessionEndRecord
+
+    /// How every silent request is sent and its answer read, waited for or not
+    /// (`SilentRequest`, in AuthKit, where a test runs it).
+    private var silentRequests: SilentRequest {
+        SilentRequest(ledger: ledger, record: sessionEnds, keys: Self.answerKeys)
+    }
 
     /// True when this install signed in before the split and the person's own organization
     /// has not moved to the read registration: the session itself lives on the original
@@ -131,9 +151,11 @@ public actor MSALAuthManager: AuthManaging {
         return active.expected != home.lowercased()
     }
 
-    public init(config: AuthConfiguration, readRoutes: ReadRouteStore = .standard) throws {
+    public init(config: AuthConfiguration, readRoutes: ReadRouteStore = .standard,
+                sessionEnds: SessionEndRecord = .standard) throws {
         self.config = config
         self.readRoutes = readRoutes
+        self.sessionEnds = sessionEnds
 
         #if DEBUG
         _ = Self.debugLoggingInstalled
@@ -322,6 +344,7 @@ public actor MSALAuthManager: AuthManaging {
         // What this restore finds out, and nothing from an earlier check: a restore that
         // asks nobody (no session cached) must not be read as Microsoft's answer.
         lastSessionStanding = nil
+        restoreProblem = nil
         // `SessionRestore` holds the decision and its reasons. In short: an install from
         // before the split has its session on the original registration and none on the
         // read one, and carries on reading through the original until the person signs
@@ -361,9 +384,10 @@ public actor MSALAuthManager: AuthManaging {
         // Microsoft is asked first whether the session still stands, with the cached token
         // skipped. A session it has ended must not come back on a token cached before the
         // end, which lasts up to an hour and a half. With no answer (no network) the cached
-        // token decides, as before. CAE-PLAN.md, decisions 2 and 3.
+        // token decides, as before. CAE-PLAN.md, decisions 2 and 3. The session has been
+        // ended where the answer was heard (`SilentRequest`), so it is not ended twice.
         if await checkSession().endsTheSession {
-            dropSession()
+            restoreProblem = .sessionEnded
             return nil
         }
 
@@ -371,12 +395,19 @@ public actor MSALAuthManager: AuthManaging {
             _ = try await token(scopes: Self.baseScopes, allowInteractive: false)
             return account
         } catch {
+            restoreProblem = error as? AuthError
             pinnedAccount = nil
             activeTenant = nil
             sessionOnOriginal = false
             return nil
         }
     }
+
+    /// Why the last restore found nobody to restore, when Microsoft was asked: the session
+    /// ended, a sign-in needed, or a request that did not get through. Nil when nobody was
+    /// signed in, or the restore was cut short. The background check reads it to say why
+    /// it cannot check (fix 5a; this fix's first review, R1-4).
+    public private(set) var restoreProblem: AuthError?
 
     /// What is still waiting to move to the read registration, for the organization
     /// being worked in: everything, this customer, or nothing.
@@ -475,7 +506,10 @@ public actor MSALAuthManager: AuthManaging {
             try pin.validate(returnedTenantId: Self.tenantId(of: result))   // §3.3 guard
             return ProbeAnswer(probe: .token)
         } catch let failure as MSALFailure {
-            return ProbeAnswer(probe: Self.routeProbe(from: failure.error), error: Self.map(failure.error),
+            // An answer that ended the session has been read and acted on where it was
+            // heard (`SilentRequest`), and says so, as `recording` does (fix 5a).
+            let error = failure.standing.endsTheSession ? AuthError.sessionEnded : Self.map(failure.error)
+            return ProbeAnswer(probe: Self.routeProbe(from: failure.error), error: error,
                                detail: Self.detail(from: failure.error, step: .tokenSilent))
         } catch let error as AuthError {
             return ProbeAnswer(probe: .failed, error: error)
@@ -507,6 +541,15 @@ public actor MSALAuthManager: AuthManaging {
         case .original:
             return
         case .ask(let registration):
+            // Never a prompt for a session that ended while the probes were out: one of them
+            // heard Microsoft end it, or it ended elsewhere. Nobody is signed in to ask for
+            // (fix 5a; this fix's second review, R2-2). The rule is `PromptAfterSilent`'s.
+            let heard: AuthError = [read, original].contains { $0?.error == .sessionEnded }
+                ? .sessionEnded : .interactionRequired
+            if case .fail(let failure) = PromptAfterSilent.after(heard, allowInteractive: true,
+                                                                 sessionStands: pinnedAccount?.id == account.id) {
+                throw failure
+            }
             if registration == .read { askedRead.insert(pin.expected) }
             _ = try await interactiveToken(try application(for: registration), scopes: Self.baseScopes,
                                            account: account, pin: pin, claims: nil)
@@ -545,11 +588,12 @@ public actor MSALAuthManager: AuthManaging {
         } catch let failure as MSALFailure {
             lastFailure = Self.detail(from: failure.error, step: step)
             // A silent request whose refresh token Entra refused, read by the session check's
-            // own rules: the session has ended, and the screen that asked can say so. Read
-            // only, nothing acted on (fix 3, CAE-PLAN.md, section 6). An interactive request
-            // is never read this way.
-            if step == .tokenSilent,
-               SessionStanding.from(refusal: failure.error, keys: Self.answerKeys).endsTheSession {
+            // own rules where it was asked (`SilentRequest`): the session has ended and has
+            // been ended, whichever request heard it first (fix 5a), and the screen that
+            // asked can say so (fix 3). A customer organization's refusal ends it only when
+            // MSAL deleted the refresh token every organization shares, and otherwise says
+            // only that it refused. An interactive request is never read this way.
+            if step == .tokenSilent, failure.standing.endsTheSession {
                 throw AuthError.sessionEnded
             }
             throw Self.map(failure.error)
@@ -582,14 +626,15 @@ public actor MSALAuthManager: AuthManaging {
             try pin.validate(returnedTenantId: Self.tenantId(of: result))   // §3.3 guard
             return result.accessToken
         } catch let error as AuthError {
-            switch error {
-            case .interactionRequired, .consentRequired, .sessionEnded:
-                // A refused refresh stays what it is when no prompt may be shown, so the
-                // screen can say the session ended. With a prompt allowed it asks, as before.
-                guard allowInteractive else { throw error == .sessionEnded ? error : AuthError.interactionRequired }
+            // Never a prompt for a session Microsoft ended, nor for one that ended while this
+            // request was out, by another request's refusal or a sign-out: nobody is signed
+            // in to ask for (fix 5a). The rule is `PromptAfterSilent`'s, in AuthKit.
+            switch PromptAfterSilent.after(error, allowInteractive: allowInteractive,
+                                           sessionStands: pinnedAccount?.id == account.id) {
+            case .prompt:
                 return try await interactiveToken(app, scopes: scopes, account: account, pin: pin, claims: nil)
-            default:
-                throw error
+            case .fail(let failure):
+                throw failure
             }
         }
     }
@@ -625,7 +670,9 @@ public actor MSALAuthManager: AuthManaging {
     /// permissions in the person's own organization, through the registration the session
     /// lives on, with the cached token skipped, so Entra has to accept the refresh token
     /// now. Never a prompt, and the token that comes back is not used. What the answer
-    /// means is `SessionStanding.from(refusal:keys:)`, in AuthKit, where it is tested.
+    /// means is `SessionStanding.from(refusal:keys:)`, in AuthKit, where it is tested, read
+    /// where the request was asked, as every silent request's is (`SilentRequest`): an
+    /// answer for a session that has ended since is that session's, and reads `unknown`.
     public func checkSession() async -> SessionStanding {
         guard let account = pinnedAccount,
               let home = TenantPin(expected: account.tenantId),
@@ -641,7 +688,7 @@ public actor MSALAuthManager: AuthManaging {
             try home.validate(returnedTenantId: Self.tenantId(of: result))
             standing = .current
         } catch let failure as MSALFailure {
-            standing = SessionStanding.from(refusal: failure.error, keys: Self.answerKeys)
+            standing = failure.standing
         } catch {
             standing = .unknown
         }
@@ -950,36 +997,35 @@ public actor MSALAuthManager: AuthManaging {
     /// Cancellable: a cancelled caller gets `CancellationError` at once instead of waiting
     /// for MSAL's own network timeout, so the cross-tenant run's budget and the background
     /// check's deadline hold while a token refresh hangs on a weak connection. MSAL's
-    /// answer, if it comes later, is dropped; the token it fetched stays in MSAL's cache,
-    /// unless the session it was asked for has ended by then.
+    /// answer, if it comes later, is still read: a token it fetched stays in MSAL's cache,
+    /// unless the session it was asked for has ended by then, and a refusal is read as any
+    /// other is, because MSAL has just deleted a refresh token it refused and no later
+    /// request can hear why (fix 5a, fix 1's second review, R2-2).
     ///
     /// Sign-out stops waiting on two callers that can still be asking for a token, Instant
     /// alerts after eight seconds and the Intune SDK after ten, and a refresh that lands
     /// after the sign-out would put the person back in that registration's cache. So an
     /// answer that comes back after its session ended, waited for or not, is settled by
     /// `LateAnswer`.
+    ///
+    /// The sequence, and the reading of every answer, are `SilentRequest`'s, in AuthKit,
+    /// where a test runs them. This hands it the request, the organization asked (from the
+    /// authority every caller sets: only the person's own can erase), and its own two steps.
     private func acquireSilent(_ app: MSALPublicClientApplication, _ params: MSALSilentTokenParameters) async throws -> MSALResult {
         let ask = ledger.ask(through: registration(of: app), interactive: false)
-        let once = SilentResume()
-        let result: MSALResult = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { cont in
-                guard once.begin(cont) else { return }
-                app.acquireTokenSilent(with: params) { result, error in
-                    if let result {
-                        // Nobody waiting: settled on the actor, where the ledger is.
-                        if !once.finish(.success(result)) {
-                            Task { await self.settle(result, asked: ask) }
-                        }
-                    } else {
-                        once.finish(.failure(MSALFailure(error: error)))
-                    }
-                }
-            }
-        } onCancel: {
-            once.cancel()
+        let asked = SilentRequest.Asked(ask: ask, tenant: params.authority?.url.lastPathComponent,
+                                        home: pinnedAccount?.tenantId)
+        do {
+            return try await silentRequests.send(
+                asked, on: self,
+                request: { done in app.acquireTokenSilent(with: params) { result, error in done(result, error) } },
+                use: { (me: isolated MSALAuthManager, result: MSALResult, ask: SessionLedger.Ask) in
+                    me.settle(result, asked: ask) == .use
+                },
+                endSession: { (me: isolated MSALAuthManager) in me.dropSession() })
+        } catch let refused as SilentRequest.Refused {
+            throw MSALFailure(error: refused.error, standing: refused.standing)
         }
-        guard settle(result, asked: ask) == .use else { throw AuthError.noAccount }
-        return result
     }
 
     // MARK: - debug logging
@@ -1111,6 +1157,9 @@ public actor MSALAuthManager: AuthManaging {
 /// reduced and mapped. Private so a raw error cannot escape this file.
 private struct MSALFailure: Error {
     let error: Error?
+    /// For a silent request, what the refusal meant for the person's own session, read
+    /// where it was asked (`SilentRequest`).
+    var standing: SessionStanding = .unknown
 }
 
 // MARK: - main-actor UI access
@@ -1170,47 +1219,3 @@ private enum MainActorUI {
 }
 
 #endif // os(iOS) || os(macOS)
-
-#if os(iOS) || os(macOS)
-/// Resumes a silent token request exactly once, whichever comes first: MSAL's answer or the
-/// caller's cancellation.
-final class SilentResume: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<MSALResult, Error>?
-    private var cancelled = false
-
-    /// Holds the continuation, unless the caller was cancelled before MSAL was asked: then
-    /// it is resumed with the cancellation here, and false says not to ask MSAL at all.
-    func begin(_ continuation: CheckedContinuation<MSALResult, Error>) -> Bool {
-        lock.lock()
-        if cancelled {
-            lock.unlock()
-            continuation.resume(throwing: CancellationError())
-            return false
-        }
-        self.continuation = continuation
-        lock.unlock()
-        return true
-    }
-
-    /// False when nobody was waiting any more: the caller was cancelled first.
-    @discardableResult
-    func finish(_ result: Result<MSALResult, Error>) -> Bool {
-        lock.lock()
-        let pending = continuation
-        continuation = nil
-        lock.unlock()
-        pending?.resume(with: result)
-        return pending != nil
-    }
-
-    func cancel() {
-        lock.lock()
-        cancelled = true
-        let pending = continuation
-        continuation = nil
-        lock.unlock()
-        pending?.resume(throwing: CancellationError())
-    }
-}
-#endif

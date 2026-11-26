@@ -114,7 +114,9 @@ final class SessionStandingTests: XCTestCase {
     }
 
     /// What step 0 measured after a revoke and after a disable (CAE-PLAN.md, section 6,
-    /// findings 1 and 7): -50002, `invalid_grant`, `bad_token`, no code anywhere.
+    /// findings 1 and 7): -50002, `invalid_grant`, `bad_token`, and no code in MSAL's top
+    /// description, which was all that build read. Whether MSAL held a code elsewhere in
+    /// those errors was not measured; with none read, this is the answer.
     func testBadTokenWithNoCodeEndsTheSessionAndErasesNothing() {
         let measured = refused(subError: "bad_token")
         XCTAssertEqual(standing(measured), .ended)
@@ -317,7 +319,9 @@ final class SessionStandingTests: XCTestCase {
         XCTAssertTrue(check.contains("acquireSilent("))
         XCTAssertFalse(check.contains("acquireInteractive"))
         XCTAssertFalse(check.contains("interactiveToken"))
-        XCTAssertTrue(check.contains("SessionStanding.from(refusal: failure.error, keys: Self.answerKeys)"))
+        // Read by `SessionStanding.from(refusal:keys:)` where the request was asked, as every
+        // silent request is since fix 5a (`SilentRequest`, run in SessionEndedAnywhereTests).
+        XCTAssertTrue(check.contains("standing = failure.standing"))
     }
 
     /// Text, not proof: the keys the manager passes are MSAL's own constants. What the

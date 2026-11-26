@@ -37,6 +37,21 @@ public enum AlertSchedule {
         guard let lastId, let index = tenants.firstIndex(where: { $0.tenantId == lastId.lowercased() }) else { return tenants }
         return Array(tenants[(index + 1)...] + tenants[...index])
     }
+
+    /// How many runs in a row may fail to reach Microsoft for a tenant before one line says
+    /// so. A lost connection or a timeout pauses nothing and asks for no sign-in (fix 5a), so
+    /// without this a break-glass monitor that cannot reach Microsoft would stop without a
+    /// word. iOS runs the check about every fifteen minutes or more, so three is most of an
+    /// hour at the soonest.
+    public static let unreachedRunsBeforeNotice = 3
+
+    /// One more run that could not reach Microsoft, after `previous` in a row: the count to
+    /// keep, and whether this run is the one that says so. Said once for each stretch: the
+    /// count starts again only when a run gets through.
+    public static func unreached(after previous: Int) -> (count: Int, notice: Bool) {
+        let count = max(0, previous) + 1
+        return (count, count == unreachedRunsBeforeNotice)
+    }
 }
 
 /// When each tenant and kind was last read, and where the last run stopped.
@@ -49,6 +64,9 @@ public protocol AlertCheckLogging: Sendable {
     /// The tenant the last run finished with, for the next run to start after.
     var lastTenant: String? { get }
     func setLastTenant(_ tenantId: String?)
+    /// How many runs in a row could not reach Microsoft for this tenant (`AlertSchedule.unreached`).
+    func unreachedRuns(tenantId: String) -> Int
+    func setUnreachedRuns(_ count: Int, tenantId: String)
 }
 
 extension UserDefaultsLastSeenStore: AlertCheckLogging {
@@ -61,6 +79,10 @@ extension UserDefaultsLastSeenStore: AlertCheckLogging {
     }
 
     private static let lastTenantKey = "notifications.lastTenant"
+
+    private func unreachedKey(_ tenantId: String) -> String {
+        "notifications.unreached." + tenantId.lowercased()
+    }
 
     public func lastChecked(tenantId: String, kind: AlertKind) -> Date? {
         defaults.object(forKey: checkedKey(tenantId, kind)) as? Date
@@ -84,12 +106,21 @@ extension UserDefaultsLastSeenStore: AlertCheckLogging {
         defaults.set(tenantId?.lowercased(), forKey: Self.lastTenantKey)
     }
 
+    public func unreachedRuns(tenantId: String) -> Int {
+        defaults.integer(forKey: unreachedKey(tenantId))
+    }
+
+    public func setUnreachedRuns(_ count: Int, tenantId: String) {
+        if count <= 0 { defaults.removeObject(forKey: unreachedKey(tenantId)) } else { defaults.set(count, forKey: unreachedKey(tenantId)) }
+    }
+
     /// The schedule's timestamps for one tenant, cleared with its last-seen keys.
     func clearChecks(tenantId: String) {
         for kind in AlertKind.allCases {
             defaults.removeObject(forKey: checkedKey(tenantId, kind))
         }
         defaults.removeObject(forKey: finishedKey(tenantId))
+        defaults.removeObject(forKey: unreachedKey(tenantId))
         if lastTenant == tenantId.lowercased() { setLastTenant(nil) }
     }
 }
