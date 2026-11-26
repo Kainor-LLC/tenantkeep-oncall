@@ -29,6 +29,14 @@ import CryptoKit
 // forgotten customer leaves it. (Until the second review, R2-1 on 2026-11-24, every sign-in
 // cleared it, so a sign-in the session needed, under a sign-in frequency policy or after a
 // revoke, sent the waiting customers through a registration they had not approved.)
+//
+// Microsoft ending the session keeps the list, and removes the person's sign-in from the
+// original registration with the rest of it (CAE-PLAN.md, section 1). Once they have signed
+// in again, the tap that enters a waiting customer asks them to sign in to the original
+// registration for it, as the 2026-11-23 decision has a waiting customer read through it
+// until it approves the read one (Connor, 2026-11-25). Nothing is asked silently through a
+// registration the person has no sign-in on, and no launch restores through the original
+// on an install that has moved (`SessionRestore`).
 
 /// What the screens say is waiting.
 public enum ReadUpdate: Sendable, Equatable {
@@ -42,8 +50,7 @@ public enum ReadUpdate: Sendable, Equatable {
 /// What one silent request for a token, through one registration in one organization, came to.
 public enum RouteProbe: Sendable, Equatable {
     case token
-    /// Entra's definite answer that the organization has not approved the registration,
-    /// or, for the original registration, that this person has no session on it.
+    /// Entra's definite answer that the organization has not approved the registration.
     case notApproved
     /// The registration may be approved, but the person has to answer a prompt first.
     case needsPrompt
@@ -102,6 +109,27 @@ public enum ReadRoutes {
         default:
             return .fail
         }
+    }
+
+    /// Entering a waiting customer, from the tap that enters it: the read registration is
+    /// asked first, always, and the original only when the read one gave no token. Each is
+    /// asked silently through `probe`, and only where `hasSession` says the person has a
+    /// sign-in. A registration they have none on is not asked at all, and answers
+    /// `.needsPrompt`, so the tap can ask them to sign in there: on the original, that is
+    /// the person who began the list, whose sign-in there went when Microsoft ended their
+    /// session (Connor, 2026-11-25).
+    ///
+    /// `isolation` keeps the probes on the caller's actor.
+    public static func enter(
+        hasSession: (AppRegistration) -> Bool,
+        probe: (AppRegistration) async -> RouteProbe,
+        askedReadBefore: Bool,
+        isolation: isolated (any Actor)? = #isolation
+    ) async -> Step {
+        let read = hasSession(.read) ? await probe(.read) : .needsPrompt
+        if read == .token { return .read }
+        let original = hasSession(.actions) ? await probe(.actions) : .needsPrompt
+        return settle(read: read, original: original, askedReadBefore: askedReadBefore)
     }
 }
 
@@ -173,6 +201,26 @@ public struct ReadRouteStore: @unchecked Sendable {
         defaults?.removeObject(forKey: Self.homeKey)
         defaults?.removeObject(forKey: Self.waitingKey)
         defaults?.removeObject(forKey: Self.personKey)
+    }
+
+    // MARK: - whether this install has moved
+
+    /// Set the first time the read registration holds anyone on this install, and never
+    /// cleared by `clear()`: not by a sign-out, not by Microsoft ending the session, not by
+    /// another person signing in. Nothing about anyone, only that this install signs in
+    /// through the read registration now. An erase removes it with every other setting.
+    private static let movedKey = "readRoute.moved"
+
+    /// Whether this install has had a session on the read registration. Once it has, no
+    /// session is restored through the original registration, which holds every write,
+    /// whatever the read registration's cache holds (`SessionRestore`).
+    public var hasMoved: Bool {
+        defaults?.bool(forKey: Self.movedKey) ?? false
+    }
+
+    public func recordMove() {
+        guard defaults?.bool(forKey: Self.movedKey) != true else { return }
+        defaults?.set(true, forKey: Self.movedKey)
     }
 
     static func digest(_ person: String) -> String {

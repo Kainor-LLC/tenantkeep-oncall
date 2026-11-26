@@ -70,6 +70,13 @@ public actor MSALAuthManager: AuthManaging {
     private var applications: [AppRegistration: MSALPublicClientApplication] = [:]
     private var pinnedAccount: AdminAccount?
 
+    /// The sessions this manager has ended (sign-out, Microsoft's end, an erase), the
+    /// sign-ins open now, and who the session going on has signed in through each
+    /// registration. Every request is asked and answered through it, so an answer that
+    /// comes back after the session it was made for has ended is told apart, and removed
+    /// unless the session going on has signed in there (`LateAnswer`).
+    private var ledger = SessionLedger()
+
     /// True when this install signed in before the split and the person's own organization
     /// has not moved to the read registration: the session itself lives on the original
     /// registration, and every organization's reads go through it, as they always did,
@@ -251,23 +258,47 @@ public actor MSALAuthManager: AuthManaging {
         // A new account starts in its own tenant. Carrying a previous session's customer
         // tenant across a sign-in would be both confusing and wrong.
         self.activeTenant = nil
+        // This install signs in through the read registration from now on, whatever is
+        // removed later (`SessionRestore`).
+        readRoutes.recordMove()
         // Nor does anyone else's session on another registration survive it.
-        removeAccounts(except: account.id, keepingPrimary: false)
+        sweep(.othersThan(account.id))
         return account
     }
 
-    /// Removes cached accounts from the registrations: everyone but `identifier`, or with
-    /// `identifier` nil, everyone. The primary registration is skipped when the caller
-    /// signs it out itself, with Microsoft's own sign-out.
-    private func removeAccounts(except identifier: String?, keepingPrimary: Bool) {
-        for registration in AppRegistration.allCases {
-            if keepingPrimary, registration == primaryRegistration { continue }
-            guard let app = try? application(for: registration),
-                  let accounts = try? app.allAccounts() else { continue }
-            for other in accounts where identifier == nil || other.identifier != identifier {
-                try? app.remove(other)
-            }
+    /// Removes whoever `reason` names from every registration's cache, the original
+    /// registration first and the read one last. The order and who goes are
+    /// `AccountSweep`'s, in AuthKit, where they are tested. Sign-out, the session ending and
+    /// the erase run their own sequences there (`signOut`, `dropSession`, `forgetEveryone`).
+    @discardableResult
+    private func sweep(_ reason: AccountSweep.Reason) -> Set<AppRegistration> {
+        AccountSweep.run(reason,
+                         people: { cachedPeople(on: $0) },
+                         remove: { removeCached($0, from: $1) })
+    }
+
+    /// Who a registration's cache holds, by MSAL's account identifier: the accounts MSAL
+    /// still counts as signed in there.
+    private func cachedPeople(on registration: AppRegistration) -> [String] {
+        guard let app = try? application(for: registration), let accounts = try? app.allAccounts() else { return [] }
+        return accounts.map { $0.identifier ?? "" }
+    }
+
+    /// MSAL's removal: the account's tokens for that registration, and its record there of
+    /// being signed in, so the registration no longer lists it.
+    private func removeCached(_ person: String, from registration: AppRegistration) {
+        ledger.removed(person, from: registration)
+        guard let app = try? application(for: registration), let accounts = try? app.allAccounts() else { return }
+        for account in accounts where (account.identifier ?? "") == person {
+            try? app.remove(account)
         }
+    }
+
+    /// Whether `account` has a sign-in on `registration`: the only registrations a request
+    /// is made through silently.
+    private func hasSession(_ account: AdminAccount, on registration: AppRegistration) -> Bool {
+        guard let app = try? application(for: registration) else { return false }
+        return (try? app.account(forIdentifier: account.id)) != nil
     }
 
     /// Restores a previous session without prompting, or returns nil.
@@ -296,24 +327,21 @@ public actor MSALAuthManager: AuthManaging {
         // read one, and carries on reading through the original until the person signs
         // into the read registration once (`moveReadsToReadRegistration`). Any other
         // install restores through the read registration or not at all, and a cache that
-        // holds more than one person is emptied instead of guessed at.
-        switch SessionRestore.plan(readAccounts: cachedAccounts(.read), originalAccounts: cachedAccounts(.actions)) {
+        // holds more than one person is emptied instead of guessed at. So is an install
+        // that has moved with nobody left on the read registration: a removal that failed
+        // on the original registration does not make it one that never moved.
+        switch SessionRestore.atLaunch(people: { cachedPeople(on: $0) }, routes: readRoutes) {
         case .through(let registration):
             guard let account = await restore(through: registration) else { return nil }
             // Nobody else's session stays cached beside the one restored.
-            removeAccounts(except: account.id, keepingPrimary: false)
+            sweep(.othersThan(account.id))
             return account
         case .clearThenSignIn:
-            removeAccounts(except: nil, keepingPrimary: false)
+            sweep(.unclearCache)
             return nil
         case .signIn:
             return nil
         }
-    }
-
-    private func cachedAccounts(_ registration: AppRegistration) -> Int {
-        guard let app = try? application(for: registration), let accounts = try? app.allAccounts() else { return 0 }
-        return accounts.count
     }
 
     private func restore(through registration: AppRegistration) async -> AdminAccount? {
@@ -384,6 +412,7 @@ public actor MSALAuthManager: AuthManaging {
 
         if sessionOnOriginal {
             _ = try await interactiveToken(read, scopes: Self.baseScopes, account: account, pin: home, claims: nil)
+            readRoutes.recordMove()
             var waiting = Set(customers.compactMap { TenantPin(expected: $0)?.expected })
             // The customer on screen was reading through the original a moment ago,
             // saved or not, and what is on screen must not stop.
@@ -435,10 +464,9 @@ public actor MSALAuthManager: AuthManaging {
             return ProbeAnswer(probe: .failed, error: .underlying("no client for the registration"))
         }
         guard let msalAccount = try? app.account(forIdentifier: account.id) else {
-            // No session on this registration. For the original that settles it: a person
-            // with no session there does not acquire one to read through. For the read
-            // registration it means asking.
-            return ProbeAnswer(probe: registration == .actions ? .notApproved : .needsPrompt, error: .interactionRequired)
+            // No session on this registration, so nothing to ask silently: it means asking
+            // the person, from a tap (`ReadRoutes.enter`).
+            return ProbeAnswer(probe: .needsPrompt, error: .interactionRequired)
         }
         do {
             let silent = MSALSilentTokenParameters(scopes: Self.baseScopes, account: msalAccount)
@@ -456,15 +484,24 @@ public actor MSALAuthManager: AuthManaging {
         }
     }
 
-    /// For a customer that has not moved, before it is entered: finds out whether it can
-    /// move now, and otherwise proves the original registration still answers there.
-    /// The read registration first, always. Throws with nothing changed.
+    /// For a customer that has not moved, before it is entered, from the tap that enters
+    /// it: finds out whether it can move now, and otherwise proves the original
+    /// registration still answers there, or asks the person to sign in to one of them. The
+    /// read registration first, always, and the order and the rules are `ReadRoutes.enter`'s,
+    /// in AuthKit, where a test runs them. Throws with nothing changed.
     private func settleReadRoute(for pin: TenantPin, account: AdminAccount) async throws {
-        let read = await probe(.read, pin: pin, account: account)
-        if read.probe == .token { return markMoved(pin.expected) }
-        let original = await probe(.actions, pin: pin, account: account)
+        var answers: [AppRegistration: ProbeAnswer] = [:]
+        let step = await ReadRoutes.enter(
+            hasSession: { hasSession(account, on: $0) },
+            probe: { registration in
+                let answer = await probe(registration, pin: pin, account: account)
+                answers[registration] = answer
+                return answer.probe
+            },
+            askedReadBefore: askedRead.contains(pin.expected))
+        let read = answers[.read], original = answers[.actions]
 
-        switch ReadRoutes.settle(read: read.probe, original: original.probe, askedReadBefore: askedRead.contains(pin.expected)) {
+        switch step {
         case .read:
             markMoved(pin.expected)
         case .original:
@@ -475,11 +512,11 @@ public actor MSALAuthManager: AuthManaging {
                                            account: account, pin: pin, claims: nil)
             if registration == .read { markMoved(pin.expected) }
         case .notApproved:
-            lastFailure = read.detail
+            lastFailure = read?.detail
             throw AuthError.consentRequired
         case .fail:
-            lastFailure = read.detail ?? original.detail
-            throw read.error ?? original.error ?? AuthError.underlying("no answer from Microsoft")
+            lastFailure = read?.detail ?? original?.detail
+            throw read?.error ?? original?.error ?? AuthError.underlying("no answer from Microsoft")
         }
     }
 
@@ -621,35 +658,48 @@ public actor MSALAuthManager: AuthManaging {
                                    oauthError: MSALOAuthErrorKey, subError: MSALOAuthSubErrorKey)
     }
 
-    /// Stops acting as the person and removes nothing, which is what a sign-in that has
-    /// expired leaves behind: the next sign-in by the same person picks up where they
-    /// were. For Microsoft's own end of a session. Sign-out is `signOut`, and an erase is
-    /// `forgetEveryone`.
+    /// Microsoft's own end of a session (CAE-PLAN.md, section 1): the person's sign-in is
+    /// removed from every registration, so no launch restores it on a token cached before
+    /// the end, and this object stops acting as them. Nothing else is removed: the
+    /// customers waiting to move, and everything the app keeps outside the sign-in, stay
+    /// for the person's next sign-in. Nobody else's sign-in is touched. Sign-out is
+    /// `signOut`, and an erase is `forgetEveryone`. The order is `AccountSweep.sessionEnded`'s.
     public func dropSession() {
-        pinnedAccount = nil
-        activeTenant = nil
-        sessionOnOriginal = false
-        combinedWrites = [:]
-        askedRead = []
-        probedRead = []
+        AccountSweep.sessionEnded(
+            person: pinnedAccount?.id,
+            people: { cachedPeople(on: $0) },
+            remove: { removeCached($0, from: $1) },
+            end: {
+                ledger.endSession()
+                pinnedAccount = nil
+                activeTenant = nil
+                sessionOnOriginal = false
+                combinedWrites = [:]
+                askedRead = []
+                probedRead = []
+            })
     }
 
+    /// Removes every account from every registration, not only this person's: anyone 1.0
+    /// or a removal that failed left cached goes too (Connor, 2026-11-25). The order is
+    /// `AccountSweep.signOut`'s: every registration but the primary one first, then
+    /// Microsoft's sign-out there, then every registration again and the session cleared,
+    /// even when Microsoft's sign-out throws, so a failure there cannot leave a live
+    /// session behind a sign-in screen.
     public func signOut(account: AdminAccount) async throws {
-        // Whatever happens below, this object stops acting as the person, and no
-        // registration keeps anybody cached: not the person signing out, and not anyone
-        // 1.0 left cached beside them, whom the next launch would otherwise restore. Both
-        // run even when Microsoft's sign-out throws, so a failure there cannot leave a
-        // live session behind a sign-in screen. (Deferred blocks run last declared first:
-        // the caches are emptied, then the session is cleared.)
-        defer { if pinnedAccount?.id == account.id { clearSession() } }
-        defer { removeAccounts(except: nil, keepingPrimary: false) }
+        let primary = primaryRegistration
+        try await AccountSweep.signOut(
+            primary: primary,
+            people: { cachedPeople(on: $0) },
+            remove: { removeCached($0, from: $1) },
+            atMicrosoft: { try await signOutAtMicrosoft(account, through: primary) },
+            end: { if pinnedAccount?.id == account.id { clearSession() } })
+    }
 
-        // Every other registration first. Local removal only: the primary registration's
-        // sign-out below is the one that talks to Microsoft.
-        removeAccounts(except: nil, keepingPrimary: true)
-
-        // Nothing cached for this account is indistinguishable from "already signed out".
-        let app = try application(for: primaryRegistration)
+    /// Microsoft's own sign-out, through the registration the session lives on. Nothing
+    /// cached there for this account is indistinguishable from "already signed out".
+    private func signOutAtMicrosoft(_ account: AdminAccount, through registration: AppRegistration) async throws {
+        let app = try application(for: registration)
         guard let msalAccount = try? app.account(forIdentifier: account.id) else { return }
         let webParams = try await MainActorUI.webviewParameters()
         let params = MSALSignoutParameters(webviewParameters: webParams)
@@ -658,21 +708,28 @@ public actor MSALAuthManager: AuthManaging {
 
     /// Removes every cached sign-in on every registration and stops acting as anyone,
     /// without Microsoft's sign-out page. For an organization's order to remove its data
-    /// from the app, which must not wait on a person or on a network.
-    public func forgetEveryone() {
-        removeAccounts(except: nil, keepingPrimary: false)
-        emptyCacheGroup()
-        clearSession()
+    /// from the app, which must not wait on a person or on a network. The order is
+    /// `AccountSweep.erase`'s. Returns false when anything of anyone may be left: a
+    /// registration still lists someone, or the Keychain group could not be emptied.
+    @discardableResult
+    public func forgetEveryone() -> Bool {
+        AccountSweep.erase(
+            people: { cachedPeople(on: $0) },
+            remove: { removeCached($0, from: $1) },
+            emptyGroup: { emptyCacheGroup() },
+            end: { clearSession() })
     }
 
-    /// Deletes everything left in the Keychain group the sign-in cache has to itself.
+    /// Deletes everything left in the Keychain group the sign-in cache has to itself, and
+    /// says whether that took: true when the group holds nothing now, as far as the
+    /// Keychain says.
     ///
     /// MSAL's own removal takes the tokens and leaves its record of who was signed in: a
     /// name and a sign-in address, no credential. Seen on a phone after an organization's
     /// wipe, 2026-11-24. Nothing of the person is to stay, so the group is emptied. Nothing
     /// else lives there: the app's other items and Microsoft's Intune App SDK's are in
     /// other groups.
-    private func emptyCacheGroup() {
+    private func emptyCacheGroup() -> Bool {
         let own = "." + (Bundle.main.bundleIdentifier ?? "com.kainor.lapslock")
         let everything: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -680,19 +737,25 @@ public actor MSALAuthManager: AuthManaging {
             kSecReturnAttributes as String: true
         ]
         var found: CFTypeRef?
-        guard SecItemCopyMatching(everything as CFDictionary, &found) == errSecSuccess,
-              let items = found as? [[String: Any]] else { return }
+        let listed = SecItemCopyMatching(everything as CFDictionary, &found)
+        // Nothing in the Keychain at all is a group with nothing in it.
+        if listed == errSecItemNotFound { return true }
+        guard listed == errSecSuccess, let items = found as? [[String: Any]] else { return false }
         // The group's full name carries the team's prefix, which is read off an item in it.
         let groups = Set(items.compactMap { $0[kSecAttrAccessGroup as String] as? String }.filter { $0.hasSuffix(own) })
+        var emptied = true
         for group in groups {
-            SecItemDelete([
+            let deleted = SecItemDelete([
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrAccessGroup as String: group
             ] as CFDictionary)
+            if deleted != errSecSuccess && deleted != errSecItemNotFound { emptied = false }
         }
+        return emptied
     }
 
     private func clearSession() {
+        ledger.endSession()
         pinnedAccount = nil
         activeTenant = nil
         sessionOnOriginal = false
@@ -726,9 +789,13 @@ public actor MSALAuthManager: AuthManaging {
         let result = try await recording(.tokenInteractive) { try await acquireInteractive(app, params) }
         guard result.account.identifier == account.id else {
             // The other person's session must not stay cached: a later launch could
-            // restore it. If the one removal fails, the sweep still takes it.
+            // restore it. If the one removal fails, the sweep still takes it. Nor do they
+            // count as signed in there for an answer that comes back late.
             try? app.remove(result.account)
-            removeAccounts(except: account.id, keepingPrimary: false)
+            if let registration = registration(of: app) {
+                ledger.removed(result.account.identifier ?? "", from: registration)
+            }
+            sweep(.othersThan(account.id))
             throw AuthError.differentAccount
         }
         try pin.validate(returnedTenantId: Self.tenantId(of: result))
@@ -820,15 +887,47 @@ public actor MSALAuthManager: AuthManaging {
     /// Interactive acquisition. Dispatched to the main thread because MSAL touches UIKit
     /// inside this call, not only while building the parameters. See the concurrency note
     /// at the top of the file before changing this.
+    ///
+    /// A sign-in can stay open for as long as the person likes, on the Mac above all, and
+    /// the session it was asked for can end meanwhile: a sign-out from the menu, Microsoft's
+    /// end, an erase. MSAL saves what comes back before it answers, so that is removed
+    /// again here and the request fails (`LateAnswer`). While it is open, a late answer on
+    /// the same registration waits for it, since it may be saving the next session there.
     private func acquireInteractive(_ app: MSALPublicClientApplication, _ params: MSALInteractiveTokenParameters) async throws -> MSALResult {
-        return try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.main.async {
-                app.acquireToken(with: params) { result, error in
-                    if let result { cont.resume(returning: result) }
-                    else { cont.resume(throwing: MSALFailure(error: error)) }
+        let ask = ledger.ask(through: registration(of: app), interactive: true)
+        let result: MSALResult
+        do {
+            result = try await withCheckedThrowingContinuation { cont in
+                DispatchQueue.main.async {
+                    app.acquireToken(with: params) { result, error in
+                        if let result { cont.resume(returning: result) }
+                        else { cont.resume(throwing: MSALFailure(error: error)) }
+                    }
                 }
             }
+        } catch {
+            remove(ledger.unanswered(ask))
+            throw error
         }
+        guard settle(result, asked: ask) == .use else { throw AuthError.noAccount }
+        return result
+    }
+
+    private func registration(of app: MSALPublicClientApplication) -> AppRegistration? {
+        applications.first(where: { $0.value === app })?.key
+    }
+
+    /// What an answer is to the session going on, from the ledger, with the removals that
+    /// calls for done: MSAL saved the answer to the cache before it answered.
+    @discardableResult
+    private func settle(_ result: MSALResult, asked ask: SessionLedger.Ask) -> LateAnswer {
+        let (answer, removals) = ledger.answered(ask, by: result.account.identifier ?? "")
+        remove(removals)
+        return answer
+    }
+
+    private func remove(_ removals: [SessionLedger.Removal]) {
+        for removal in removals { removeCached(removal.person, from: removal.registration) }
     }
 
     /// Sign-out can present a web view, so it gets the same treatment as acquireToken.
@@ -851,20 +950,36 @@ public actor MSALAuthManager: AuthManaging {
     /// Cancellable: a cancelled caller gets `CancellationError` at once instead of waiting
     /// for MSAL's own network timeout, so the cross-tenant run's budget and the background
     /// check's deadline hold while a token refresh hangs on a weak connection. MSAL's
-    /// answer, if it comes later, is dropped; the token it fetched stays in MSAL's cache.
+    /// answer, if it comes later, is dropped; the token it fetched stays in MSAL's cache,
+    /// unless the session it was asked for has ended by then.
+    ///
+    /// Sign-out stops waiting on two callers that can still be asking for a token, Instant
+    /// alerts after eight seconds and the Intune SDK after ten, and a refresh that lands
+    /// after the sign-out would put the person back in that registration's cache. So an
+    /// answer that comes back after its session ended, waited for or not, is settled by
+    /// `LateAnswer`.
     private func acquireSilent(_ app: MSALPublicClientApplication, _ params: MSALSilentTokenParameters) async throws -> MSALResult {
+        let ask = ledger.ask(through: registration(of: app), interactive: false)
         let once = SilentResume()
-        return try await withTaskCancellationHandler {
+        let result: MSALResult = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 guard once.begin(cont) else { return }
                 app.acquireTokenSilent(with: params) { result, error in
-                    if let result { once.finish(.success(result)) }
-                    else { once.finish(.failure(MSALFailure(error: error))) }
+                    if let result {
+                        // Nobody waiting: settled on the actor, where the ledger is.
+                        if !once.finish(.success(result)) {
+                            Task { await self.settle(result, asked: ask) }
+                        }
+                    } else {
+                        once.finish(.failure(MSALFailure(error: error)))
+                    }
                 }
             }
         } onCancel: {
             once.cancel()
         }
+        guard settle(result, asked: ask) == .use else { throw AuthError.noAccount }
+        return result
     }
 
     // MARK: - debug logging
@@ -1078,12 +1193,15 @@ final class SilentResume: @unchecked Sendable {
         return true
     }
 
-    func finish(_ result: Result<MSALResult, Error>) {
+    /// False when nobody was waiting any more: the caller was cancelled first.
+    @discardableResult
+    func finish(_ result: Result<MSALResult, Error>) -> Bool {
         lock.lock()
         let pending = continuation
         continuation = nil
         lock.unlock()
         pending?.resume(with: result)
+        return pending != nil
     }
 
     func cancel() {

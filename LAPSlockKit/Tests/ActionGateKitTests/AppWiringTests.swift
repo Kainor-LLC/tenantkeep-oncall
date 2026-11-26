@@ -295,6 +295,9 @@ final class AppWiringTests: XCTestCase {
         let alerts = try XCTUnwrap(erase.range(of: "await RelayCoordinator.shared.turnOff()"))
         let signIns = try XCTUnwrap(erase.range(of: "await auth?.forgetEveryone()"))
         XCTAssertLessThan(alerts.lowerBound, signIns.lowerBound, "unregistering needs the sign-in that goes next")
+        // An erase that left a sign-in restorable, or the sign-in cache's Keychain group
+        // not emptied, does not tell Intune it is complete.
+        XCTAssertTrue(erase.contains("if await auth?.forgetEveryone() != true { complete = false }"))
         for store in ["RevealMeters.live.resetLedger()", "Entitlements.live.remove()", "try TenantStores.live.clear()",
                       "try AlertsRunner.preferencesStore.clear()", "await FileShiftLog.shared.clearAll()",
                       "savedSearches.clear()", "AppProtection.eraseFilesAndSettings()", "endSession()"] {
@@ -323,9 +326,10 @@ final class AppWiringTests: XCTestCase {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let msal = try String(contentsOf: root.appendingPathComponent("LAPSlockKit/Sources/AuthKitMSAL/MSALAuthManager.swift"), encoding: .utf8)
-        let forget = body(of: "public func forgetEveryone() {", in: msal)
-        let removed = try XCTUnwrap(forget.range(of: "removeAccounts(except: nil, keepingPrimary: false)"))
-        let emptied = try XCTUnwrap(forget.range(of: "emptyCacheGroup()"))
+        // The order, and the answer, are AccountSweep.erase's, which AuthKitTests run.
+        let forget = body(of: "public func forgetEveryone() -> Bool {", in: msal)
+        let removed = try XCTUnwrap(forget.range(of: "AccountSweep.erase("))
+        let emptied = try XCTUnwrap(forget.range(of: "emptyGroup: { emptyCacheGroup() },"))
         XCTAssertLessThan(removed.lowerBound, emptied.lowerBound)
         XCTAssertTrue(msal.contains("pcaConfig.cacheConfig.keychainSharingGroup = Bundle.main.bundleIdentifier ?? \"com.kainor.lapslock\""))
         XCTAssertTrue(msal.contains("let own = \".\" + (Bundle.main.bundleIdentifier ?? \"com.kainor.lapslock\")"))
@@ -536,6 +540,27 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(body(of: "func loadRoles() async {", in: mac).contains("guard !Policy.current().privilegedAccessOff else {"))
         let view = try String(contentsOf: root.appendingPathComponent("App/lapslock/TenantKeepMac/MacMenuView.swift"), encoding: .utf8)
         XCTAssertTrue(view.contains("let shown = Tab.allCases.filter { $0 != .roles || !model.privilegedAccessOff }"))
+    }
+
+    /// The Mac offers no Sign in until its launch restore has finished, as the iPhone shows
+    /// no sign-in screen then. A sign-in begun while the restore was asking Microsoft was
+    /// removed again when the restore found the session ended (fix 4's third review, R3-1).
+    /// This reads the text only: no test runs the Mac app's model.
+    func testTheMacOffersNoSignInWhileItRestores() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let mac = try String(contentsOf: root.appendingPathComponent("App/lapslock/TenantKeepMac/MacModel.swift"), encoding: .utf8)
+        let initializer = body(of: "init(demo: Bool = false) {", in: mac)
+        let marked = try XCTUnwrap(initializer.range(of: "restoring = true"))
+        let started = try XCTUnwrap(initializer.range(of: "Task { await start() }"))
+        XCTAssertLessThan(marked.lowerBound, started.lowerBound, "no moment before the restore starts offers Sign in")
+        XCTAssertTrue(firstStatement(of: "private func start() async {", in: mac).contains("defer { restoring = false }"))
+        XCTAssertTrue(firstStatement(of: "func signIn() async {", in: mac).contains("guard !restoring else { return }"))
+        let view = try String(contentsOf: root.appendingPathComponent("App/lapslock/TenantKeepMac/MacMenuView.swift"), encoding: .utf8)
+        let restoringShown = try XCTUnwrap(view.range(of: "if model.restoring {"))
+        let offered = try XCTUnwrap(view.range(of: "Button(model.busy ? \"Signing in…\" : \"Sign in\")"))
+        XCTAssertLessThan(restoringShown.lowerBound, offered.lowerBound)
+        XCTAssertEqual(view.components(separatedBy: "await model.signIn()").count - 1, 1, "one Sign in, and it is behind the restore")
     }
 
     /// The scripted reveal for screenshots opens a credential, so it runs on demo data only.

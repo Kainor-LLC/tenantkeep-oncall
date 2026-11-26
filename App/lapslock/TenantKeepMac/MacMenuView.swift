@@ -76,13 +76,22 @@ struct MacMenuView: View {
             Text("TenantKeep On-Call").font(.headline)
             switch model.mode {
             case .signedOut:
-                Text("Sign in with your work account. The same account and the same rules as on your iPhone.")
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Button(model.busy ? "Signing in…" : "Sign in") { Task { await model.signIn() } }
-                        .disabled(model.busy)
-                        .keyboardShortcut(.defaultAction)
-                    Button("Try the demo") { model.enterDemo() }
+                if model.restoring {
+                    // No Sign in while the last session is being restored (`MacModel.restoring`).
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Restoring your session…").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                } else {
+                    Text("Sign in with your work account. The same account and the same rules as on your iPhone.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button(model.busy ? "Signing in…" : "Sign in") { Task { await model.signIn() } }
+                            .disabled(model.busy)
+                            .keyboardShortcut(.defaultAction)
+                        Button("Try the demo") { model.enterDemo() }
+                    }
                 }
             case .demo, .live:
                 if let account = model.account {

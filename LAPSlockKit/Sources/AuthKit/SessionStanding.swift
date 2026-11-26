@@ -57,19 +57,21 @@ import Foundation
 //
 // - The phone app in front (`AppRootModel`): coming to the front, at most once every two
 //   minutes, every ten minutes while it stays there, and the restore at launch, which asks
-//   before it trusts a cached token. Ended: signed out as an expired sign-in is, the
-//   sign-in screen says why, and what the person set up stays. Disabled or removed: erased,
-//   as for an Intune wipe.
+//   before it trusts a cached token. Ended: the person's sign-in is removed from every
+//   registration (`AccountSweep.sessionEnded`, fix 4), the sign-in screen says why, and
+//   what the person set up stays. Disabled or removed: erased, as for an Intune wipe.
 // - The background alerts check and the watch's background launch, when the app is not in
 //   memory, restore a session the same way, so the check runs there and reads the same
-//   answer. The session is then dropped and the run goes on without it: no sentence, and
-//   nothing erased. Keeping that answer for the next time the app is in front, then showing
+//   answer. The session is then dropped, its sign-in removed from every registration
+//   (`AccountSweep.sessionEnded`), and the run goes on without it: no sentence, and nothing
+//   erased. Keeping that answer for the next time the app is in front, then showing
 //   the sentence and, for a disabled or deleted account, erasing, is fix 5's. Nothing is
 //   erased from a background launch.
 // - The Mac menu bar app runs the check at its launch, through the same restore, and reads
-//   the same answer: a session that has ended starts that launch signed out, with no
-//   sentence and nothing erased. The Mac's own check, and what it does with the answer, is
-//   fix 6's.
+//   the same answer: a session that has ended starts that launch signed out, its sign-in
+//   removed from every registration, with no sentence and nothing erased. No Sign in is
+//   offered until that restore has finished. The Mac's own check, and what it does with the
+//   answer, is fix 6's.
 // - The notification extension, the watch app and its complications never sign in. No
 //   check runs there.
 //
@@ -87,12 +89,16 @@ import Foundation
 //   first request was an earlier check, another silent request, or a check cancelled in
 //   flight, as when the app goes to the background. A cancelled check's request still runs
 //   to the end in MSAL, and its answer is dropped.
-// - A later launch restores the ended session on the cached access token, with no prompt,
-//   while that token lasts: up to an hour and a half without the capability.
+// - Left alone, a later launch restores the ended session on the cached access token,
+//   with no prompt, while that token lasts: up to an hour and a half without the
+//   capability.
 //
-// None of that is closed here. Removing the person's accounts when the session ends is
-// fix 4's. Acting on an answer another request heard is fix 5's. A check cancelled in
-// flight is in no fix's plan yet.
+// Fix 4 closes the last of those when the check hears the refusal: the person's sign-in
+// is removed from every registration (`AccountSweep.sessionEnded`), so no launch restores
+// it. When another request hears it, nothing acts on it and a later launch still restores
+// on the cached token: acting on an answer another request heard is fix 5's. So is a check
+// cancelled in flight, which loses Microsoft's answer the same way (CAE-PLAN.md, section 6,
+// "Added 2026-11-25").
 
 /// What Microsoft said when the app checked its own session.
 public enum SessionStanding: Sendable, Equatable {

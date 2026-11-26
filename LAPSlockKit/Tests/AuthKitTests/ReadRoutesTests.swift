@@ -205,14 +205,16 @@ final class ReadRoutesTests: XCTestCase {
     }
 
     /// A waiting customer is tried on the read registration before the original, and the
-    /// original is only where it already was.
+    /// original is only where it already was. The order is `ReadRoutes.enter`'s, which
+    /// SignOutClearsEveryRegistrationTests runs; this holds that entering a customer uses it.
     func testAWaitingCustomerIsTriedOnTheReadRegistrationFirst() throws {
         let source = try managerSource()
         let settle = try function("private func settleReadRoute(for pin: TenantPin, account: AdminAccount) async throws {", in: source)
-        let read = try XCTUnwrap(settle.range(of: "await probe(.read, pin: pin, account: account)"))
-        let original = try XCTUnwrap(settle.range(of: "await probe(.actions, pin: pin, account: account)"))
-        XCTAssertLessThan(read.lowerBound, original.lowerBound)
-        XCTAssertTrue(settle.contains("ReadRoutes.settle("))
+        XCTAssertTrue(settle.contains("let step = await ReadRoutes.enter("))
+        XCTAssertTrue(settle.contains("hasSession: { hasSession(account, on: $0) },"))
+        XCTAssertTrue(settle.contains("let answer = await probe(registration, pin: pin, account: account)"))
+        XCTAssertTrue(settle.contains("askedReadBefore: askedRead.contains(pin.expected))"))
+        XCTAssertFalse(settle.contains("ReadRoutes.settle("), "the two probes are asked in one place")
 
         // Only a customer on the list is settled this way. Everyone else switches as before.
         let switching = try function("public func setActiveTenant(_ tenantId: String?) async throws {", in: source)
@@ -221,13 +223,18 @@ final class ReadRoutesTests: XCTestCase {
     }
 
     /// While the session itself lives on the original registration the list is not
-    /// consulted, and a person with no session on the original does not get one to read through.
+    /// consulted. A registration the person has no session on is not asked silently: the
+    /// tap that enters the customer asks them to sign in there (Connor, 2026-11-25, after
+    /// the session ending started removing the original registration's sign-in), and a
+    /// probe never shows a prompt.
     func testTheListMeansNothingBeforeTheOwnOrganizationHasMoved() throws {
         let source = try managerSource()
         let waits = try function("private func waits(_ tenant: String) -> Bool {", in: source)
         XCTAssertTrue(waits.contains("guard !sessionOnOriginal,"))
         let probe = try function("private func probe(_ registration: AppRegistration, pin: TenantPin, account: AdminAccount) async -> ProbeAnswer {", in: source)
-        XCTAssertTrue(probe.contains("registration == .actions ? .notApproved : .needsPrompt"))
+        let noSession = try XCTUnwrap(probe.range(of: "return ProbeAnswer(probe: .needsPrompt, error: .interactionRequired)"))
+        let asked = try XCTUnwrap(probe.range(of: "try await acquireSilent(app, silent)"))
+        XCTAssertLessThan(noSession.lowerBound, asked.lowerBound, "no session, no request")
         XCTAssertFalse(probe.contains("acquireInteractive"), "a probe never shows a prompt")
     }
 

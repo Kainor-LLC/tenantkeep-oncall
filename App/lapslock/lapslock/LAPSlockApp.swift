@@ -849,10 +849,13 @@ final class AppRootModel {
     }
 
     /// What the app does with Microsoft's answer (CAE-PLAN.md, decision 2). A revoke or a
-    /// changed password ends the session the way an expired sign-in does: the screens go
-    /// back to the sign-in screen and nothing on disk is removed, so the same person
-    /// signing in again finds Instant alerts, their customers and their searches as they
-    /// were. A disabled or deleted account is erased, as for an Intune wipe.
+    /// changed password ends the session: the person's sign-in is removed from every
+    /// registration, so no launch restores it (fix 4), and the screens go back to the
+    /// sign-in screen. Nothing else is removed, so the same person signing in again finds
+    /// their customers, the customers waiting to move, their notification choices and their
+    /// searches as they were. Instant alerts stays on, but its daily check-in asks silently,
+    /// so it has no sign-in to ask through until the person taps Update on its screen. A
+    /// disabled or deleted account is erased, as for an Intune wipe.
     private func act(on standing: SessionStanding, for account: AdminAccount?) async {
         guard standing.endsTheSession else { return }
         if standing.erases {
@@ -903,8 +906,10 @@ final class AppRootModel {
         var complete = true
         // Instant alerts first: unregistering needs the sign-in that goes next.
         await RelayCoordinator.shared.turnOff()
-        // Every sign-in on every registration, with no Microsoft page.
-        await auth?.forgetEveryone()
+        // Every sign-in on every registration, with no Microsoft page. Not complete while
+        // any registration still lists someone or the sign-in cache's Keychain group could
+        // not be emptied, nor with no sign-in system to empty it.
+        if await auth?.forgetEveryone() != true { complete = false }
         // The rest of the Keychain: the reveal count, the licence record, the customer
         // organizations, and the notification choices with the break-glass accounts.
         RevealMeters.live.resetLedger()

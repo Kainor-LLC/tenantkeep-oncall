@@ -344,17 +344,22 @@ final class SessionStandingTests: XCTestCase {
         let restore = try function("public func restoreSession() async -> AdminAccount? {", in: try managerSource())
         XCTAssertTrue(restore.contains("lastSessionStanding = nil"))
         let cleared = try XCTUnwrap(restore.range(of: "lastSessionStanding = nil"))
-        let plan = try XCTUnwrap(restore.range(of: "SessionRestore.plan("))
+        let plan = try XCTUnwrap(restore.range(of: "SessionRestore.atLaunch("))
         XCTAssertLessThan(cleared.lowerBound, plan.lowerBound)
     }
 
-    /// Ending the session for Microsoft removes nothing: that is what keeps the waiting
-    /// customers and the person's set-up for their next sign-in.
-    func testDroppingTheSessionRemovesNothing() throws {
+    /// Ending the session for Microsoft removes the person's sign-in from every
+    /// registration (CAE-PLAN.md, section 1; fix 4) and nothing else: the waiting customers
+    /// and the person's set-up stay for their next sign-in. What `AccountSweep.sessionEnded`
+    /// removes is run in SignOutClearsEveryRegistrationTests; this holds that the session
+    /// ending calls it, for the person signed in.
+    func testDroppingTheSessionRemovesThePersonsSignInAndNothingElse() throws {
         let drop = try function("public func dropSession() {", in: try managerSource())
-        XCTAssertFalse(drop.contains("removeAccounts"))
+        XCTAssertTrue(drop.contains("AccountSweep.sessionEnded("))
+        XCTAssertTrue(drop.contains("person: pinnedAccount?.id,"))
         XCTAssertFalse(drop.contains("readRoutes"))
         XCTAssertFalse(drop.contains("forgetReadRoutes"))
+        XCTAssertFalse(drop.contains("clearSession"))
         XCTAssertFalse(drop.contains("emptyCacheGroup"))
         XCTAssertTrue(drop.contains("pinnedAccount = nil"))
     }

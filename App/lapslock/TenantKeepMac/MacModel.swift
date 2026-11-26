@@ -16,6 +16,11 @@ final class MacModel {
     private(set) var sessionCheckedAt: Date?
     private(set) var sessionProblem: String?
     private(set) var busy = false
+    /// True from launch until `start()` has finished restoring the last session. No Sign in
+    /// is offered meanwhile, as on the iPhone: a sign-in begun while the restore is still
+    /// asking Microsoft was removed again when the restore found that session ended, and
+    /// one that finished first was removed by it (fix 4's third review, R3-1).
+    private(set) var restoring = false
     var message: String?
     /// The organization turned this app off on its Macs. Nothing is signed in or read.
     private(set) var turnedOffByOrganization = false
@@ -149,10 +154,16 @@ final class MacModel {
 
     /// `demo` is for previews; the app itself starts signed out or restores a session.
     init(demo: Bool = false) {
-        if demo { enterDemo() } else { Task { await start() } }
+        if demo {
+            enterDemo()
+        } else {
+            restoring = true
+            Task { await start() }
+        }
     }
 
     private func start() async {
+        defer { restoring = false }
         #if DEBUG
         if CommandLine.arguments.contains("-LAPSlockDemo") { enterDemo(); return }
         #endif
@@ -199,6 +210,8 @@ final class MacModel {
     }
 
     func signIn() async {
+        // Not while the launch restore is asking Microsoft (`restoring`).
+        guard !restoring else { return }
         let policy = Policy.current()
         guard !policy.disabled else { turnedOffByOrganization = true; return }
         guard let auth = auth ?? (try? MSALAuthManager(config: Self.authConfiguration)) else { return }

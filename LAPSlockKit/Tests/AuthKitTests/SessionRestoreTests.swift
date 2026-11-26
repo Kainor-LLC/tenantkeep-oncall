@@ -3,44 +3,77 @@ import Foundation
 @testable import AuthKit
 
 /// What a launch restores, and what a sign-out leaves behind. The sign-in manager itself
-/// only exists on iOS and cannot run here, so the decision it follows is a pure function
-/// tested directly, and two of the manager's shapes are held by reading its source.
+/// needs MSAL and cannot run here, so the decision it follows is a pure function tested
+/// directly, and the manager's shapes are held by reading its source.
 final class SessionRestoreTests: XCTestCase {
 
     // MARK: - the decision
 
     func testAnInstallOnTheReadRegistrationRestoresThroughItAndNothingElse() {
-        XCTAssertEqual(SessionRestore.plan(readAccounts: 1, originalAccounts: 0), .through(.read))
-        // The person is still cached on the original registration after finishing the
-        // update. That must not make it a fallback: its tokens carry every write.
-        XCTAssertEqual(SessionRestore.plan(readAccounts: 1, originalAccounts: 1), .through(.read))
-        XCTAssertEqual(SessionRestore.plan(readAccounts: 1, originalAccounts: 3), .through(.read))
+        for moved in [false, true] {
+            XCTAssertEqual(SessionRestore.plan(readAccounts: 1, originalAccounts: 0, movedToRead: moved), .through(.read))
+            // The person is still cached on the original registration after finishing the
+            // update. That must not make it a fallback: its tokens carry every write.
+            XCTAssertEqual(SessionRestore.plan(readAccounts: 1, originalAccounts: 1, movedToRead: moved), .through(.read))
+            XCTAssertEqual(SessionRestore.plan(readAccounts: 1, originalAccounts: 3, movedToRead: moved), .through(.read))
+        }
     }
 
     func testOnlyAnInstallThatNeverMovedReadsThroughTheOriginal() {
-        XCTAssertEqual(SessionRestore.plan(readAccounts: 0, originalAccounts: 1), .through(.actions))
+        XCTAssertEqual(SessionRestore.plan(readAccounts: 0, originalAccounts: 1, movedToRead: false), .through(.actions))
+    }
+
+    /// An install that has moved, with nobody on the read registration and the original
+    /// still holding someone: a removal that did not take, or a refresh token MSAL removed.
+    /// It is emptied and starts with a sign-in on the read registration (fix 4).
+    func testAnInstallThatHasMovedNeverFallsBackToTheOriginal() {
+        for original in 1...3 {
+            XCTAssertEqual(SessionRestore.plan(readAccounts: 0, originalAccounts: original, movedToRead: true), .clearThenSignIn)
+        }
+        XCTAssertEqual(SessionRestore.plan(readAccounts: 0, originalAccounts: 0, movedToRead: true), .signIn)
     }
 
     func testNothingCachedMeansTheSignInScreen() {
-        XCTAssertEqual(SessionRestore.plan(readAccounts: 0, originalAccounts: 0), .signIn)
+        XCTAssertEqual(SessionRestore.plan(readAccounts: 0, originalAccounts: 0, movedToRead: false), .signIn)
     }
 
     /// 1.0 had no same-account check, so its cache can hold an administrator beside the
     /// technician. Picking one could sign the phone in as the wrong person.
     func testMoreThanOnePersonInACacheIsNeverRestored() {
-        XCTAssertEqual(SessionRestore.plan(readAccounts: 2, originalAccounts: 0), .clearThenSignIn)
-        XCTAssertEqual(SessionRestore.plan(readAccounts: 2, originalAccounts: 1), .clearThenSignIn)
-        XCTAssertEqual(SessionRestore.plan(readAccounts: 0, originalAccounts: 2), .clearThenSignIn)
+        for moved in [false, true] {
+            XCTAssertEqual(SessionRestore.plan(readAccounts: 2, originalAccounts: 0, movedToRead: moved), .clearThenSignIn)
+            XCTAssertEqual(SessionRestore.plan(readAccounts: 2, originalAccounts: 1, movedToRead: moved), .clearThenSignIn)
+            XCTAssertEqual(SessionRestore.plan(readAccounts: 0, originalAccounts: 2, movedToRead: moved), .clearThenSignIn)
+        }
     }
 
     func testNoPlanFallsBackFromTheReadRegistrationToAWriteOne() {
-        for read in 1...3 {
-            for original in 0...3 {
-                if case .through(let registration) = SessionRestore.plan(readAccounts: read, originalAccounts: original) {
-                    XCTAssertEqual(registration, .read)
+        for moved in [false, true] {
+            for read in 0...3 {
+                for original in 0...3 {
+                    if case .through(let registration) = SessionRestore.plan(readAccounts: read, originalAccounts: original, movedToRead: moved) {
+                        if read > 0 || moved { XCTAssertEqual(registration, .read, "read \(read), original \(original), moved \(moved)") }
+                    }
                 }
             }
         }
+    }
+
+    /// A launch that finds the read registration holding anyone records the move before
+    /// deciding, so the record is there whatever is removed after.
+    func testALaunchRecordsTheMoveWhenTheReadRegistrationHoldsAnyone() throws {
+        let name = "SessionRestoreTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        let routes = ReadRouteStore(defaults: defaults)
+        var held: [AppRegistration: [String]] = [.actions: ["jane"]]
+        XCTAssertEqual(SessionRestore.atLaunch(people: { held[$0] ?? [] }, routes: routes), .through(.actions))
+        XCTAssertFalse(routes.hasMoved, "an install that never moved is not recorded as moved")
+        held[.read] = ["jane", "sam"]
+        XCTAssertEqual(SessionRestore.atLaunch(people: { held[$0] ?? [] }, routes: routes), .clearThenSignIn)
+        XCTAssertTrue(routes.hasMoved)
+        held[.read] = []
+        XCTAssertEqual(SessionRestore.atLaunch(people: { held[$0] ?? [] }, routes: routes), .clearThenSignIn)
     }
 
     // MARK: - the manager follows it
@@ -62,25 +95,142 @@ final class SessionRestoreTests: XCTestCase {
     func testRestoreFollowsThePlanWithNoSecondAttempt() throws {
         let source = try managerSource()
         let restore = try function("public func restoreSession() async -> AdminAccount? {", in: source)
-        XCTAssertTrue(restore.contains("SessionRestore.plan("))
+        XCTAssertTrue(restore.contains("SessionRestore.atLaunch(people: { cachedPeople(on: $0) }, routes: readRoutes)"))
         XCTAssertEqual(restore.components(separatedBy: "await restore(through:").count - 1, 1, "restore is attempted through more than one registration")
         XCTAssertFalse(restore.contains("restore(through: .actions)"), "the original registration is named as a fallback again")
         // Whoever else is cached goes when a session is restored, and everyone goes when
-        // the cache held more than one person.
-        XCTAssertTrue(restore.contains("removeAccounts(except: account.id, keepingPrimary: false)"))
-        XCTAssertTrue(restore.contains("removeAccounts(except: nil, keepingPrimary: false)"))
+        // the cache cannot be restored from.
+        XCTAssertTrue(restore.contains("sweep(.othersThan(account.id))"))
+        XCTAssertTrue(restore.contains("sweep(.unclearCache)"))
     }
 
-    /// Sign-out empties every registration and clears the session even when Microsoft's
-    /// own sign-out throws: both are deferred, ahead of anything that can throw.
+    // Text, not proof, from here on: that the manager calls AuthKit's endings and ledger,
+    // and with what. What each ending removes, in what order, what the ledger decides and
+    // what a launch then restores, is run in SignOutClearsEveryRegistrationTests. No test
+    // reaches MSAL itself: who `allAccounts()` lists, what `remove` takes, the Keychain
+    // calls in `emptyCacheGroup`, and that each closure below does what its name says.
+
+    /// Sign-out runs `AccountSweep.signOut`: everyone from every registration, Microsoft's
+    /// sign-out through the registration the session lives on, and the session cleared at
+    /// the end, even when Microsoft's sign-out throws.
     func testSignOutLeavesNobodyCachedEvenWhenItThrows() throws {
         let source = try managerSource()
         let signOut = try function("public func signOut(account: AdminAccount) async throws {", in: source)
-        let sweep = try XCTUnwrap(signOut.range(of: "defer { removeAccounts(except: nil, keepingPrimary: false) }"))
-        let clear = try XCTUnwrap(signOut.range(of: "defer { if pinnedAccount?.id == account.id { clearSession() } }"))
-        let firstThrow = try XCTUnwrap(signOut.range(of: "try "))
-        XCTAssertLessThan(sweep.lowerBound, firstThrow.lowerBound)
-        XCTAssertLessThan(clear.lowerBound, firstThrow.lowerBound)
+        let primary = try XCTUnwrap(signOut.range(of: "let primary = primaryRegistration"))
+        let sequence = try XCTUnwrap(signOut.range(of: "try await AccountSweep.signOut("))
+        XCTAssertLessThan(primary.lowerBound, sequence.lowerBound)
+        XCTAssertEqual(signOut.components(separatedBy: "try ").count - 1, 2, "only the sequence, and Microsoft's sign-out inside it")
+        for hand in ["primary: primary,", "people: { cachedPeople(on: $0) },", "remove: { removeCached($0, from: $1) },",
+                     "atMicrosoft: { try await signOutAtMicrosoft(account, through: primary) },",
+                     "end: { if pinnedAccount?.id == account.id { clearSession() } })"] {
+            XCTAssertTrue(signOut.contains(hand), hand)
+        }
+        let microsoft = try function("private func signOutAtMicrosoft(_ account: AdminAccount, through registration: AppRegistration) async throws {", in: source)
+        XCTAssertTrue(microsoft.contains("let app = try application(for: registration)"))
+        XCTAssertTrue(microsoft.contains("try await performSignout(app, msalAccount, params)"))
+    }
+
+    /// Microsoft ending the session runs `AccountSweep.sessionEnded` for the person signed
+    /// in, read before anything is cleared, and touches nothing the plan says stays
+    /// (CAE-PLAN.md, section 1).
+    func testTheSessionEndingSweepsThePersonAndOnlyThem() throws {
+        let drop = try function("public func dropSession() {", in: try managerSource())
+        let sequence = try XCTUnwrap(drop.range(of: "AccountSweep.sessionEnded("))
+        let person = try XCTUnwrap(drop.range(of: "person: pinnedAccount?.id,"))
+        let end = try XCTUnwrap(drop.range(of: "end: {"))
+        let ended = try XCTUnwrap(drop.range(of: "ledger.endSession()"))
+        let cleared = try XCTUnwrap(drop.range(of: "pinnedAccount = nil"))
+        XCTAssertLessThan(sequence.lowerBound, person.lowerBound)
+        XCTAssertLessThan(person.lowerBound, end.lowerBound)
+        XCTAssertLessThan(end.lowerBound, ended.lowerBound, "the ledger moves on in the end step, after the sweep")
+        XCTAssertLessThan(end.lowerBound, cleared.lowerBound, "the person is read before they are cleared")
+        XCTAssertEqual(drop.components(separatedBy: "pinnedAccount").count - 1, 2, "read once for the sweep, cleared once")
+        for wider in ["sweep(", ".erase", ".unclearCache", ".othersThan(", "forgetEveryone", "emptyCacheGroup", "clearSession"] {
+            XCTAssertFalse(drop.contains(wider), wider)
+        }
+    }
+
+    /// The erase runs `AccountSweep.erase`: everyone from every registration, then the
+    /// Keychain group, and its answer is whether that is complete.
+    func testTheEraseSweepsEveryoneBeforeEmptyingTheGroup() throws {
+        let source = try managerSource()
+        let forget = try function("public func forgetEveryone() -> Bool {", in: source)
+        XCTAssertTrue(forget.contains("AccountSweep.erase("))
+        for hand in ["people: { cachedPeople(on: $0) },", "remove: { removeCached($0, from: $1) },",
+                     "emptyGroup: { emptyCacheGroup() },", "end: { clearSession() })"] {
+            XCTAssertTrue(forget.contains(hand), hand)
+        }
+        let group = try function("private func emptyCacheGroup() -> Bool {", in: source)
+        XCTAssertTrue(group.contains("if listed == errSecItemNotFound { return true }"))
+        XCTAssertTrue(group.contains("guard listed == errSecSuccess, let items = found as? [[String: Any]] else { return false }"))
+        XCTAssertTrue(group.contains("if deleted != errSecSuccess && deleted != errSecItemNotFound { emptied = false }"))
+        XCTAssertTrue(group.contains("return emptied"))
+    }
+
+    /// The manager's two hands into MSAL's caches: who a registration lists, and MSAL's
+    /// removal. Every sweep goes through `AccountSweep`, and each ending is one of its own.
+    func testEverySweepGoesThroughAccountSweep() throws {
+        let source = try managerSource()
+        let sweep = try function("private func sweep(_ reason: AccountSweep.Reason) -> Set<AppRegistration> {", in: source)
+        XCTAssertTrue(sweep.contains("AccountSweep.run(reason,"))
+        XCTAssertTrue(sweep.contains("people: { cachedPeople(on: $0) }"))
+        XCTAssertTrue(sweep.contains("remove: { removeCached($0, from: $1) }"))
+        let remove = try function("private func removeCached(_ person: String, from registration: AppRegistration) {", in: source)
+        XCTAssertTrue(remove.contains("ledger.removed(person, from: registration)"))
+        XCTAssertTrue(remove.contains("for account in accounts where (account.identifier ?? \"\") == person {"))
+        XCTAssertTrue(remove.contains("try? app.remove(account)"))
+        let listed = try function("private func cachedPeople(on registration: AppRegistration) -> [String] {", in: source)
+        XCTAssertTrue(listed.contains("return accounts.map { $0.identifier ?? \"\" }"))
+        // MSAL's removal is called in two places only: taking someone out of a cache, and
+        // someone else answering a prompt, whom the sweep then takes everywhere.
+        XCTAssertEqual(source.components(separatedBy: "app.remove(").count - 1, 2)
+        for ending in ["AccountSweep.signOut(", "AccountSweep.sessionEnded(", "AccountSweep.erase("] {
+            XCTAssertEqual(source.components(separatedBy: ending).count - 1, 1, ending)
+        }
+    }
+
+    /// A sign-in records the move, and so does finishing the update.
+    func testASignInOnTheReadRegistrationRecordsTheMove() throws {
+        let source = try managerSource()
+        let signIn = try function("public func signIn() async throws -> AdminAccount {", in: source)
+        let signed = try XCTUnwrap(signIn.range(of: "let account = try Self.account(from: result)"))
+        let recorded = try XCTUnwrap(signIn.range(of: "readRoutes.recordMove()"))
+        XCTAssertLessThan(signed.lowerBound, recorded.lowerBound, "recorded once the sign-in has come back")
+        XCTAssertTrue(signIn.contains("sweep(.othersThan(account.id))"))
+        let move = try function("public func moveReadsToReadRegistration(customers: [String] = []) async throws {", in: source)
+        let moved = try XCTUnwrap(move.range(of: "interactiveToken(read, scopes: Self.baseScopes, account: account, pin: home, claims: nil)"))
+        let then = try XCTUnwrap(move.range(of: "readRoutes.recordMove()"))
+        XCTAssertLessThan(moved.lowerBound, then.lowerBound)
+    }
+
+    /// Every request MSAL answers, interactive or silent, waited for or not, is asked and
+    /// answered through the ledger, which every ending moves on.
+    func testEveryAnswerIsSettledAgainstTheSessionItWasAskedFor() throws {
+        let source = try managerSource()
+        let interactive = try function("private func acquireInteractive(_ app: MSALPublicClientApplication, _ params: MSALInteractiveTokenParameters) async throws -> MSALResult {", in: source)
+        let asked = try XCTUnwrap(interactive.range(of: "let ask = ledger.ask(through: registration(of: app), interactive: true)"))
+        let shown = try XCTUnwrap(interactive.range(of: "app.acquireToken(with: params)"))
+        XCTAssertLessThan(asked.lowerBound, shown.lowerBound)
+        XCTAssertTrue(interactive.contains("remove(ledger.unanswered(ask))"), "a sign-in that fails settles what it held back")
+        XCTAssertTrue(interactive.contains("guard settle(result, asked: ask) == .use else { throw AuthError.noAccount }"))
+        let silent = try function("private func acquireSilent(_ app: MSALPublicClientApplication, _ params: MSALSilentTokenParameters) async throws -> MSALResult {", in: source)
+        let silentAsked = try XCTUnwrap(silent.range(of: "let ask = ledger.ask(through: registration(of: app), interactive: false)"))
+        let sent = try XCTUnwrap(silent.range(of: "app.acquireTokenSilent(with: params)"))
+        XCTAssertLessThan(silentAsked.lowerBound, sent.lowerBound)
+        XCTAssertTrue(silent.contains("if !once.finish(.success(result)) {"))
+        XCTAssertTrue(silent.contains("Task { await self.settle(result, asked: ask) }"))
+        XCTAssertTrue(silent.contains("guard settle(result, asked: ask) == .use else { throw AuthError.noAccount }"))
+        let settle = try function("private func settle(_ result: MSALResult, asked ask: SessionLedger.Ask) -> LateAnswer {", in: source)
+        XCTAssertTrue(settle.contains("let (answer, removals) = ledger.answered(ask, by: result.account.identifier ?? \"\")"))
+        XCTAssertTrue(settle.contains("remove(removals)"))
+        XCTAssertTrue(try function("private func remove(_ removals: [SessionLedger.Removal]) {", in: source)
+            .contains("removeCached(removal.person, from: removal.registration)"))
+        XCTAssertTrue(try function("private func clearSession() {", in: source).contains("ledger.endSession()"))
+        // Every MSAL request goes through the two wrappers, and the ledger moves on only
+        // where a session ends: Microsoft's end, and the session cleared.
+        XCTAssertEqual(source.components(separatedBy: "app.acquireToken(with:").count - 1, 1)
+        XCTAssertEqual(source.components(separatedBy: "app.acquireTokenSilent(with:").count - 1, 1)
+        XCTAssertEqual(source.components(separatedBy: "ledger.endSession()").count - 1, 2)
     }
 
     /// When someone else answers a prompt, their session is swept from every registration,
@@ -89,6 +239,7 @@ final class SessionRestoreTests: XCTestCase {
         let source = try managerSource()
         let guardStart = try XCTUnwrap(source.range(of: "guard result.account.identifier == account.id else {"))
         let thrown = try XCTUnwrap(source.range(of: "throw AuthError.differentAccount", range: guardStart.upperBound..<source.endIndex))
-        XCTAssertTrue(source[guardStart.upperBound..<thrown.lowerBound].contains("removeAccounts(except: account.id, keepingPrimary: false)"))
+        XCTAssertTrue(source[guardStart.upperBound..<thrown.lowerBound].contains("sweep(.othersThan(account.id))"))
+        XCTAssertTrue(source[guardStart.upperBound..<thrown.lowerBound].contains("ledger.removed(result.account.identifier ?? \"\", from: registration)"))
     }
 }
