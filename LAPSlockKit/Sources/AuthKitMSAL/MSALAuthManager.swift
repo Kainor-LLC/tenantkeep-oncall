@@ -1048,6 +1048,7 @@ public actor MSALAuthManager: AuthManaging {
     /// the same registration waits for it, since it may be saving the next session there.
     private func acquireInteractive(_ app: MSALPublicClientApplication, _ params: MSALInteractiveTokenParameters) async throws -> MSALResult {
         let ask = ledger.ask(through: registration(of: app), interactive: true)
+        let endHeld: (isolated MSALAuthManager, String?) -> Void = { (me: isolated MSALAuthManager, person: String?) in me.dropSession(person: person) }
         let result: MSALResult
         do {
             result = try await withCheckedThrowingContinuation { cont in
@@ -1060,9 +1061,16 @@ public actor MSALAuthManager: AuthManaging {
             }
         } catch {
             remove(ledger.unanswered(ask))
+            silentRequests.signInClosed(on: self, endSession: endHeld)
             throw error
         }
-        guard settle(result, asked: ask) == .use else { throw AuthError.noAccount }
+        // An end heard while this sign-in was open, for someone no window shows, is decided
+        // by whose answer this is: theirs, it is carried out first and this answer is late;
+        // anyone else's, this sign-in becomes the session (`SilentRequest`, Q4).
+        silentRequests.signInAnswering(ask, by: result.account.identifier ?? "", on: self, endSession: endHeld)
+        let settled = settle(result, asked: ask)
+        silentRequests.signInClosed(on: self, endSession: endHeld)
+        guard settled == .use else { throw AuthError.noAccount }
         return result
     }
 

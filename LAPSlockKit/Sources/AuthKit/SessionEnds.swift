@@ -16,7 +16,9 @@ import Foundation
 //
 // No MSAL here, so every rule and the order of every step is run by a test. The sign-in
 // manager hands in the request itself, the organization it asked, and its own three steps:
-// whether an answer may be used, ending the session, and removing one person (fix 9).
+// whether an answer may be used, ending the session, and removing one person (fix 9). It
+// also tells `SilentRequest` when a sign-in answers and when it has come back, so an end
+// heard while someone else's sign-in is open waits for it (Q4).
 
 /// What an interactive sign-in asks Microsoft for (fix 5b of the session-ended fixes,
 /// CAE-PLAN.md, section 6).
@@ -57,6 +59,13 @@ public enum SignInPrompt: Sendable, Equatable {
 /// so two windows do not both act; which answer was taken, until someone signs in again, so
 /// a window that did not take it can still say why; and which session of the process it
 /// ended, so each window can tell Microsoft's end of its session from a sign-out.
+///
+/// An end that waits for a sign-in someone may have open (`hold`, Q4) is kept at once, in
+/// the same two values, so a process that ends while it waits leaves it for the next launch
+/// as any other end. This process does not see it until it is carried out: every read here
+/// finds what was kept before it, so a return from Authenticator acts on nothing and the open
+/// sign-in asks as it would have. Once someone else's sign-in becomes the session, what was
+/// kept before it is put back (`withdrawHeld`).
 public final class SessionEndRecord: @unchecked Sendable {
     private let defaults: UserDefaults?
 
@@ -72,6 +81,16 @@ public final class SessionEndRecord: @unchecked Sendable {
     /// In this process only: the answer last taken to act on, until someone is signed in
     /// again (`sessionBegan`).
     private var takenHere: SessionStanding?
+    /// In this process only: an end kept while it waits for an open sign-in, what was kept
+    /// before it, and the session it ends by the ledger's count (Q4).
+    private var held: Held?
+
+    private struct Held {
+        var before: BeforeSignIn
+        let session: Int
+        let ledger: SharedSessionLedger
+        var changed: Bool
+    }
 
     public init(defaults: UserDefaults?) {
         self.defaults = defaults
@@ -119,11 +138,9 @@ public final class SessionEndRecord: @unchecked Sendable {
     @discardableResult
     public func signedIn(askedFor prompt: SignInPrompt) -> BeforeSignIn {
         lock.withLock {
-            let before = BeforeSignIn(answer: defaults?.string(forKey: Self.answerKey),
-                                      actedOn: defaults?.object(forKey: Self.actedOnKey) as? Bool)
-            guard prompt == .credentials, let defaults, stored != nil else { return before }
-            defaults.removeObject(forKey: Self.answerKey)
-            defaults.set(true, forKey: Self.actedOnKey)
+            let before = values
+            guard prompt == .credentials, defaults != nil, stored != nil else { return before }
+            set(BeforeSignIn(answer: nil, actedOn: true))
             return before
         }
     }
@@ -140,10 +157,7 @@ public final class SessionEndRecord: @unchecked Sendable {
     /// is kept as it found it, so a restore the organization refuses can put it back after
     /// its sign-out (`signInRefused`, Q3).
     public func restored() -> BeforeSignIn {
-        lock.withLock {
-            BeforeSignIn(answer: defaults?.string(forKey: Self.answerKey),
-                         actedOn: defaults?.object(forKey: Self.actedOnKey) as? Bool)
-        }
+        lock.withLock { values }
     }
 
     /// The sign-in that left `before` succeeded, or the session restored at launch that left
@@ -160,17 +174,8 @@ public final class SessionEndRecord: @unchecked Sendable {
 
     private func putBack(_ before: BeforeSignIn?) {
         lock.withLock {
-            guard let before, let defaults, stored == nil else { return }
-            if let answer = before.answer {
-                defaults.set(answer, forKey: Self.answerKey)
-            } else {
-                defaults.removeObject(forKey: Self.answerKey)
-            }
-            if let actedOn = before.actedOn {
-                defaults.set(actedOn, forKey: Self.actedOnKey)
-            } else {
-                defaults.removeObject(forKey: Self.actedOnKey)
-            }
+            guard let before, defaults != nil, stored == nil else { return }
+            set(before)
         }
     }
 
@@ -179,14 +184,14 @@ public final class SessionEndRecord: @unchecked Sendable {
     /// stays: a sign-out is not a sign-in, and the next one still asks.
     public func signedOut() {
         lock.withLock {
-            guard let defaults, stored == nil else { return }
-            defaults.removeObject(forKey: Self.actedOnKey)
+            guard defaults != nil, stored == nil else { return }
+            set(BeforeSignIn(answer: values.answer, actedOn: nil))
         }
     }
 
     /// No answer kept, and the second value set: what `signedIn(askedFor:)` leaves.
     private var beganAfterAnEnd: Bool {
-        stored == nil && defaults?.bool(forKey: Self.actedOnKey) == true
+        stored == nil && values.actedOn == true
     }
 
     /// The answer kept and not yet marked acted on: what a launch, in front or not, finds
@@ -205,13 +210,71 @@ public final class SessionEndRecord: @unchecked Sendable {
     public func keep(_ standing: SessionStanding, endingSession session: Int? = nil) -> Bool {
         guard standing.endsTheSession, let name = Self.name(of: standing), let defaults else { return false }
         return lock.withLock {
+            // An end held here is kept with this one: nobody else's sign-in became the session.
+            let shown = carryOutHeld()
             if let session { heardFor = session }
-            if let waiting, waiting.erases || waiting == standing { return false }
+            if let waiting, waiting.erases || waiting == standing { return shown }
             defaults.set(name, forKey: Self.answerKey)
             defaults.set(false, forKey: Self.actedOnKey)
             taken = false
             return true
         }
+    }
+
+    /// Keeps an end that waits for a sign-in open in the process, which may be someone
+    /// else's (`SharedSessionLedger.hold`, Q4). Written as `keep` writes it, so a process that
+    /// ends while it waits leaves it for the next launch: waiting to be acted on, and asking
+    /// for credentials at the next sign-in. Unseen in this process until it is carried out
+    /// (`keep`, or a session ending in `ledger`, which carries it out with that session) or
+    /// withdrawn (`withdrawHeld`). `session` is the ledger's count for the session it ends.
+    func hold(_ standing: SessionStanding, endingSession session: Int, in ledger: SharedSessionLedger) {
+        guard standing.endsTheSession, let name = Self.name(of: standing), let defaults else { return }
+        lock.withLock {
+            let earlier = heldNow()
+            let before = earlier?.before ?? values
+            var changed = earlier?.changed ?? false
+            let waitingNow = Self.waiting(answer: defaults.string(forKey: Self.answerKey),
+                                          actedOn: defaults.object(forKey: Self.actedOnKey) as? Bool)
+            if !(waitingNow.map { $0.erases || $0 == standing } ?? false) {
+                defaults.set(name, forKey: Self.answerKey)
+                defaults.set(false, forKey: Self.actedOnKey)
+                changed = true
+            }
+            held = Held(before: before, session: session, ledger: ledger, changed: changed)
+        }
+    }
+
+    /// Someone else's sign-in became the session while an end was held for a person no
+    /// window showed (Q4): what was kept before the hold is put back, so nothing says
+    /// Microsoft ended anything, asks for credentials or erases. An end already carried out,
+    /// or held for a session that has ended since, stays kept.
+    func withdrawHeld() {
+        lock.withLock {
+            guard let now = heldNow() else { return }
+            held = nil
+            set(now.before)
+        }
+    }
+
+    /// The end held, while it still waits: no session has ended in its ledger since it was
+    /// held. Once one has, it is carried out with that session, as an end heard then would
+    /// have been kept. Called with the lock held.
+    private func heldNow() -> Held? {
+        guard let now = held else { return nil }
+        if now.ledger.ended == now.session { return now }
+        carryOutHeld()
+        return nil
+    }
+
+    /// The end held is seen from now on, as any end kept. True when what is seen changed.
+    /// Called with the lock held.
+    @discardableResult
+    private func carryOutHeld() -> Bool {
+        guard let now = held else { return false }
+        held = nil
+        heardFor = now.session
+        if now.changed { taken = false }
+        return now.changed
     }
 
     /// The answer to act on, once in this process: two windows, or a window and a check,
@@ -248,8 +311,8 @@ public final class SessionEndRecord: @unchecked Sendable {
     /// A stronger answer kept while it was acted on is not marked, and stays waiting.
     public func actedOn(_ standing: SessionStanding) {
         lock.withLock {
-            guard let defaults, stored == standing else { return }
-            defaults.set(true, forKey: Self.actedOnKey)
+            guard defaults != nil, stored == standing else { return }
+            set(BeforeSignIn(answer: values.answer, actedOn: true))
         }
     }
 
@@ -295,12 +358,46 @@ public final class SessionEndRecord: @unchecked Sendable {
             : SessionStanding.from(customerRefusal: refusal, keys: keys)
     }
 
+    /// The two values as this process sees them: while an end is held, what was kept
+    /// before it (Q4).
+    private var values: BeforeSignIn {
+        if let now = heldNow() { return now.before }
+        return BeforeSignIn(answer: defaults?.string(forKey: Self.answerKey),
+                            actedOn: defaults?.object(forKey: Self.actedOnKey) as? Bool)
+    }
+
+    /// Sets the two values as this process sees them: while an end is held, what is put
+    /// back if it is withdrawn, and the end stays kept as it is (Q4). Called with the lock
+    /// held.
+    private func set(_ new: BeforeSignIn) {
+        if heldNow() != nil {
+            held?.before = new
+            return
+        }
+        guard let defaults else { return }
+        if let answer = new.answer {
+            defaults.set(answer, forKey: Self.answerKey)
+        } else {
+            defaults.removeObject(forKey: Self.answerKey)
+        }
+        if let actedOn = new.actedOn {
+            defaults.set(actedOn, forKey: Self.actedOnKey)
+        } else {
+            defaults.removeObject(forKey: Self.actedOnKey)
+        }
+    }
+
     private var stored: SessionStanding? {
-        Self.standing(named: defaults?.string(forKey: Self.answerKey))
+        Self.standing(named: values.answer)
     }
 
     private var waiting: SessionStanding? {
-        guard let stored, defaults?.bool(forKey: Self.actedOnKey) != true else { return nil }
+        let seen = values
+        return Self.waiting(answer: seen.answer, actedOn: seen.actedOn)
+    }
+
+    private static func waiting(answer: String?, actedOn: Bool?) -> SessionStanding? {
+        guard let stored = standing(named: answer), actedOn != true else { return nil }
         return stored
     }
 
@@ -341,6 +438,12 @@ public final class SharedSessionLedger: @unchecked Sendable {
     private var ledger = SessionLedger()
     private var signInFinished: Date?
     private var sessionFor: String?
+    /// Who each manager acts as in the session going on, by the manager's own mark
+    /// (`SignedInPerson`): emptied when the session ends (Q4).
+    private var holding: [UUID: String] = [:]
+    /// Ends heard while a sign-in is open and nobody acts as the person they are about,
+    /// waiting for that sign-in to finish (Q4).
+    private var heldEnds: [HeldEnd] = []
 
     public init() {}
 
@@ -354,14 +457,70 @@ public final class SharedSessionLedger: @unchecked Sendable {
     /// nobody, and the restore says who (fix 9).
     public var person: String? { lock.withLock { sessionFor } }
 
-    /// A manager acts as `person` from now on (`SignedInPerson.set`): the session going on
-    /// is theirs. Returns the count of the session it is theirs in, read with it. A manager
-    /// that lets go of its person without ending a session (a restore cut short) says
-    /// nothing here: another window may still be showing that person's session.
-    public func began(for person: String) -> Int {
+    /// A manager, `holder`, acts as `person` from now on (`SignedInPerson.set`): the session
+    /// going on is theirs. Returns the count of the session it is theirs in, read with it. A
+    /// manager that lets go of its person without ending a session (a restore cut short)
+    /// leaves whose session it is as it is (`letGo`): another window may still be showing
+    /// that person's session.
+    public func began(for person: String, holder: UUID) -> Int {
         lock.withLock {
             sessionFor = person
+            holding[holder] = person
             return ledger.ended
+        }
+    }
+
+    /// The manager `holder` acts as nobody now, without ending a session (a restore cut
+    /// short). Whose session it is stays as it was; only this manager no longer shows it (Q4).
+    public func letGo(_ holder: UUID) {
+        lock.withLock { _ = holding.removeValue(forKey: holder) }
+    }
+
+    /// An end Microsoft gave for `person`, in the session `session` by the ledger's count,
+    /// waiting for the sign-in open when it was heard (Q4).
+    public struct HeldEnd: Sendable, Equatable {
+        public let person: String
+        public let standing: SessionStanding
+        public let session: Int
+    }
+
+    /// Whether an end for `person` waits instead of ending the session now: a sign-in is
+    /// open in the process, which may be someone else's, and no manager acts as `person` in
+    /// the session going on, so no window shows their session. A restore for A cut short,
+    /// B's sign-in open, A's late refusal: held, and B's sign-in decides (`endsDue`). True
+    /// when it is held (Q4).
+    func hold(_ standing: SessionStanding, for person: String, session: Int) -> Bool {
+        lock.withLock {
+            guard standing.endsTheSession, session == ledger.ended, ledger.newestOpenSignIn != nil,
+                  !holding.values.contains(person) else { return false }
+            heldEnds.append(HeldEnd(person: person, standing: standing, session: session))
+            return true
+        }
+    }
+
+    /// The held ends to carry out now, taken from the ledger, and whether those held were
+    /// dropped instead. `answeredBy` is the person a sign-in answered for, before its answer
+    /// is settled. When a held end is for them, every end is carried out first, so their
+    /// answer is late as it always was; when none is, and the sign-in was asked in the
+    /// session going on, their sign-in becomes the session and every end is dropped (the
+    /// people they were about are removed already), and the record withdraws them. Nil once
+    /// a sign-in has come back, answered or not, and been settled: every end is carried out
+    /// when no sign-in is open any more. An end held for a session that has ended since is
+    /// neither: the record kept it with that session (Q4).
+    func endsDue(answeredBy person: String?, asked ask: SessionLedger.Ask?) -> (due: [HeldEnd], dropped: Bool) {
+        lock.withLock {
+            heldEnds.removeAll { $0.session != ledger.ended }
+            guard !heldEnds.isEmpty else { return ([], false) }
+            if let person, let ask {
+                guard ask.interactive, ask.session == ledger.ended else { return ([], false) }
+                let theirs = heldEnds.contains { $0.person == person }
+                let due = theirs ? heldEnds : []
+                heldEnds = []
+                return (due, !theirs)
+            }
+            guard ledger.newestOpenSignIn == nil else { return ([], false) }
+            defer { heldEnds = [] }
+            return (heldEnds, false)
         }
     }
 
@@ -410,6 +569,10 @@ public final class SharedSessionLedger: @unchecked Sendable {
         lock.withLock {
             ledger.endSession()
             sessionFor = nil
+            holding = [:]
+            // An end held for the session that ended is that session's: the record has it
+            // kept already, and carries it out with this end (`SessionEndRecord.hold`, Q4).
+            heldEnds = []
         }
         NotificationCenter.default.post(name: Self.endedNotification, object: self)
     }
@@ -428,6 +591,8 @@ public final class SharedSessionLedger: @unchecked Sendable {
 public struct SignedInPerson: Sendable {
     private var person: AdminAccount?
     private var session = 0
+    /// This manager's mark in the ledger, for who acts as whom (Q4).
+    private let holder = UUID()
 
     public init() {}
 
@@ -447,12 +612,14 @@ public struct SignedInPerson: Sendable {
 
     /// The manager acts as `account` from now on, in the session going on, and the ledger
     /// records the session as theirs. Nil lets go of the person and leaves the ledger's
-    /// record as it is: letting go is not the session ending (fix 9).
+    /// record of whose session it is as it is: letting go is not the session ending (fix 9).
+    /// The ledger then knows this manager shows nobody's session (Q4).
     public mutating func set(_ account: AdminAccount?, in ledger: SharedSessionLedger) {
         person = account
         if let account {
-            session = ledger.began(for: account.id)
+            session = ledger.began(for: account.id, holder: holder)
         } else {
+            ledger.letGo(holder)
             session = ledger.ended
         }
     }
@@ -520,7 +687,10 @@ public struct SilentRequest: Sendable {
     ///   else: for a refusal that would end the session of someone whose session is not the
     ///   one going on (fix 9). A restore for A cut short, then B signs in, then A's refusal
     ///   lands: A goes, and B's session, windows and next sign-in are untouched. Nothing is
-    ///   kept, so nothing says Microsoft ended it, asks for credentials or erases.
+    ///   kept, so nothing says Microsoft ended it, asks for credentials or erases. It also
+    ///   removes the person when B has not signed in yet but B's sign-in is open and no
+    ///   window shows A's session: the end then waits for that sign-in (`signInAnswering`,
+    ///   `signInClosed`, Q4).
     ///
     /// Waited for, the caller gets the token, `AuthError.noAccount` for a token not to be
     /// used, or `Refused`. Cancelled first, the caller gets `CancellationError` at once and
@@ -578,11 +748,58 @@ public struct SilentRequest: Sendable {
             if standing.endsTheSession, let person = asked.person { removePerson(owner, person) }
             return .failure(Refused(error: error, standing: .unknown))
         case .refused(let error):
-            let standing = record.hear(error, keys: keys, askedIn: asked.tenant, home: asked.home,
-                                       ask: asked.ask, ledger: ledger)
-            if standing.endsTheSession { endSession(owner, asked.person) }
+            let standing = SessionEndRecord.reading(error, keys: keys, askedIn: asked.tenant, home: asked.home,
+                                                    ask: asked.ask, ledger: ledger)
+            // Kept first, unseen here, so a sign-in that drops the end once the ledger holds
+            // it always finds it to withdraw; an end that is not held is kept below as any
+            // other, which carries this out (Q4).
+            if asked.person != nil { record.hold(standing, endingSession: asked.ask.session, in: ledger) }
+            if let person = asked.person, ledger.hold(standing, for: person, session: asked.ask.session) {
+                // Nobody shows the person's session and a sign-in is open, which may be
+                // someone else's: they are removed now, and the end waits for that sign-in
+                // (`signInAnswering`, `signInClosed`). Kept for the next launch, and unseen
+                // here until then, so nothing is announced or acted on yet (Q4).
+                removePerson(owner, person)
+                return .failure(Refused(error: error, standing: .unknown))
+            }
+            if standing.endsTheSession {
+                record.keep(standing, endingSession: asked.ask.session)
+                endSession(owner, asked.person)
+            }
             return .failure(Refused(error: error, standing: standing))
         }
+    }
+
+    /// A sign-in asked as `ask` answered for `person`, and its answer is about to be
+    /// settled. When an end is held for that person, it is carried out first, as though it
+    /// had not waited: kept, and the session ended, so the answer is late and removed again,
+    /// as it always was. When the answer is someone else's, in the session going on, their
+    /// sign-in becomes the session: whatever was held is dropped, and the people it was
+    /// about are removed already, and what the record kept for them is withdrawn. A restore
+    /// for A cut short, B's sign-in open, A's late refusal, then B's answer: B is signed in,
+    /// and nothing says Microsoft ended anything, asks for credentials or erases (Q4).
+    public func signInAnswering<Owner: Actor>(
+        _ ask: SessionLedger.Ask, by person: String, on owner: isolated Owner,
+        endSession: (isolated Owner, String?) -> Void
+    ) {
+        let decided = ledger.endsDue(answeredBy: person, asked: ask)
+        if decided.dropped { record.withdrawHeld() }
+        carryOut(decided.due, on: owner, endSession: endSession)
+    }
+
+    /// A sign-in came back, answered or not, and the ledger has settled or closed it. When
+    /// no sign-in is open any more, an end still held is carried out: the sign-in was
+    /// cancelled, failed or came too late, so nobody else's session began, and the end is
+    /// what it would have been without the wait (Q4).
+    public func signInClosed<Owner: Actor>(on owner: isolated Owner, endSession: (isolated Owner, String?) -> Void) {
+        carryOut(ledger.endsDue(answeredBy: nil, asked: nil).due, on: owner, endSession: endSession)
+    }
+
+    private func carryOut<Owner: Actor>(_ ends: [SharedSessionLedger.HeldEnd], on owner: isolated Owner,
+                                        endSession: (isolated Owner, String?) -> Void) {
+        guard let first = ends.first else { return }
+        for end in ends { record.keep(end.standing, endingSession: end.session) }
+        endSession(owner, first.person)
     }
 
     enum Answer<Value> {

@@ -445,6 +445,8 @@ final class SignInAfterAnEndTests: XCTestCase {
         var removed: [String] = []
         init(actingAs: String?) { self.actingAs = actingAs }
         func letGo() { actingAs = nil }
+        /// Runs `body` on this actor, as the sign-in manager runs its own steps (Q4).
+        func run<T: Sendable>(_ body: @Sendable (isolated Owner) -> T) -> T { body(self) }
     }
 
     private final class Held: @unchecked Sendable {
@@ -669,6 +671,267 @@ final class SignInAfterAnEndTests: XCTestCase {
         ledger.endSession()
         XCTAssertNil(ledger.person)
         XCTAssertTrue(ledger.isFor(personA))
+    }
+
+    // MARK: - another person's open sign-in survives a late refusal (Q4)
+
+    /// What a sign-in manager does when its sign-in answers for `person`: the held end is
+    /// decided, the ledger settles the answer, and what is still held is decided again, in
+    /// the order `MSALAuthManager.acquireInteractive` runs them. Returns the ledger's answer.
+    private func signInAnswers(_ ask: SessionLedger.Ask, for person: String, on owner: Owner,
+                               through requests: SilentRequest) async -> LateAnswer {
+        let ledger = requests.ledger
+        return await owner.run { me in
+            requests.signInAnswering(ask, by: person, on: me, endSession: { (me: isolated Owner, whose: String?) in
+                me.endedFor.append(whose)
+                ledger.endSession()
+            })
+            let answer = ledger.answered(ask, by: person).0
+            requests.signInClosed(on: me, endSession: { (me: isolated Owner, whose: String?) in
+                me.endedFor.append(whose)
+                ledger.endSession()
+            })
+            return answer
+        }
+    }
+
+    /// The same for a sign-in that came back with no answer: cancelled or failed.
+    private func signInComesBackEmpty(_ ask: SessionLedger.Ask, on owner: Owner, through requests: SilentRequest) async {
+        let ledger = requests.ledger
+        await owner.run { me in
+            _ = ledger.unanswered(ask)
+            requests.signInClosed(on: me, endSession: { (me: isolated Owner, whose: String?) in
+                me.endedFor.append(whose)
+                ledger.endSession()
+            })
+        }
+    }
+
+    /// SESSION-HANDOFF.md 2026-11-28 item 3: a restore for A cut short, B's sign-in open
+    /// from the sign-in screen, then A's late refusal lands, then B's sign-in answers. A is
+    /// removed from every registration at once; B's sign-in completes and becomes the
+    /// session: nothing is ended or announced, nothing kept, so no sentence, no credentials
+    /// asked next time and no erase. Before this, A's refusal ended the session and B's
+    /// answer came back late, was removed again and the sign-in failed.
+    func testAnOpenSignInBySomeoneElseSurvivesALateRefusal() async throws {
+        for refusal in [refused(subError: "bad_token"), refused(codes: [50057]), refused(codes: [50034])] {
+            let (kept, _, name) = record()
+            let ledger = SharedSessionLedger()
+            let requests = SilentRequest(ledger: ledger, record: kept, keys: msal)
+            let owner = Owner(actingAs: personA)
+            var restoring = SignedInPerson()
+            var window = SignedInPerson()
+            let announced = expectation(forNotification: SharedSessionLedger.endedNotification, object: ledger)
+            announced.isInverted = true
+            var signIn: SessionLedger.Ask?
+
+            try await restoreCutShort(for: &restoring, on: owner, through: requests, refusal: refusal) {
+                signIn = ledger.ask(through: .read, interactive: true)   // B taps Sign in
+            }
+            let ask = try XCTUnwrap(signIn)
+            let removed = await owner.removed
+            XCTAssertEqual(removed, [personA], "A, from every registration, at once")
+            XCTAssertEqual(ledger.ended, 0, "nothing ends while B's sign-in is open")
+            XCTAssertNil(kept.last)
+
+            let answer = await signInAnswers(ask, for: personB, on: owner, through: requests)
+            XCTAssertEqual(answer, .use, "B's sign-in is kept")
+            window.set(account(personB), in: ledger)
+            await fulfillment(of: [announced], timeout: 0.2)
+
+            let endedFor = await owner.endedFor
+            XCTAssertEqual(endedFor, [], "no session is ended")
+            XCTAssertEqual(ledger.ended, 0)
+            XCTAssertEqual(window.current(in: ledger)?.id, personB, "B's session is the one going on")
+            XCTAssertEqual(ledger.person, personB)
+            XCTAssertNil(kept.pending, "nothing to act on: no sentence, no erase")
+            XCTAssertNil(kept.last)
+            XCTAssertEqual(kept.promptAtSignIn, .usual, "B's next sign-in asks as usual")
+            XCTAssertEqual(kept.prompt(registrationHoldsThePerson: false), .usual)
+            let relaunch = SessionEndRecord(defaults: UserDefaults(suiteName: name))
+            XCTAssertNil(relaunch.last, "what was kept while it waited is withdrawn, for the next launch too")
+            XCTAssertEqual(prompts(relaunch), [.usual, .usual])
+
+            // Nothing is left waiting to end B's session later.
+            await signInComesBackEmpty(ledger.ask(through: .actions, interactive: true), on: owner, through: requests)
+            let endedLater = await owner.endedFor
+            XCTAssertEqual(endedLater, [])
+            XCTAssertEqual(ledger.ended, 0)
+        }
+    }
+
+    /// The same, when the sign-in left open is A's own: the end is carried out before A's
+    /// answer is settled, so it is late and removed, as it always was, and the next
+    /// sign-in asks for credentials.
+    func testAnOpenSignInByTheSamePersonEndsAsBefore() async throws {
+        let (kept, _, _) = record()
+        let ledger = SharedSessionLedger()
+        let requests = SilentRequest(ledger: ledger, record: kept, keys: msal)
+        let owner = Owner(actingAs: personA)
+        var restoring = SignedInPerson()
+        var signIn: SessionLedger.Ask?
+
+        try await restoreCutShort(for: &restoring, on: owner, through: requests, refusal: refused(subError: "bad_token")) {
+            signIn = ledger.ask(through: .read, interactive: true)
+        }
+        let ask = try XCTUnwrap(signIn)
+        let announced = expectation(forNotification: SharedSessionLedger.endedNotification, object: ledger)
+        let answer = await signInAnswers(ask, for: personA, on: owner, through: requests)
+        await fulfillment(of: [announced], timeout: 2)
+
+        XCTAssertEqual(answer, .remove, "A's answer is late and removed")
+        let endedFor = await owner.endedFor
+        XCTAssertEqual(endedFor, [personA])
+        XCTAssertEqual(ledger.ended, 1)
+        XCTAssertEqual(kept.pending, .ended)
+        XCTAssertEqual(kept.answer(endingSession: 0), .ended, "the sign-in screen says Microsoft ended it")
+        XCTAssertEqual(kept.promptAtSignIn, .credentials)
+    }
+
+    /// The same, when the sign-in left open is cancelled: nobody else's session began, so
+    /// the end is carried out once it comes back, as it would have been without the wait.
+    /// The stronger answer heard is the one kept.
+    func testACancelledSignInCarriesOutTheEndHeldForIt() async throws {
+        let (kept, _, _) = record()
+        let ledger = SharedSessionLedger()
+        let requests = SilentRequest(ledger: ledger, record: kept, keys: msal)
+        let owner = Owner(actingAs: personA)
+        var restoring = SignedInPerson()
+        var signIn: SessionLedger.Ask?
+
+        try await restoreCutShort(for: &restoring, on: owner, through: requests, refusal: refused(codes: [50057])) {
+            signIn = ledger.ask(through: .read, interactive: true)
+        }
+        let ask = try XCTUnwrap(signIn)
+        XCTAssertEqual(ledger.ended, 0)
+        let announced = expectation(forNotification: SharedSessionLedger.endedNotification, object: ledger)
+        await signInComesBackEmpty(ask, on: owner, through: requests)
+        await fulfillment(of: [announced], timeout: 2)
+
+        let endedFor = await owner.endedFor
+        XCTAssertEqual(endedFor, [personA])
+        XCTAssertEqual(ledger.ended, 1)
+        XCTAssertEqual(kept.pending, .disabled, "a disabled account is still erased at the next launch in front")
+        XCTAssertEqual(kept.promptAtSignIn, .credentials)
+    }
+
+    /// A window that still shows A's session acts at once, sign-in open elsewhere or not:
+    /// fix 5a's rule that every window showing the person's session acts stands, and only a
+    /// session nobody shows waits.
+    func testALateRefusalForASessionAWindowShowsEndsItAtOnce() async throws {
+        let (kept, _, _) = record()
+        let ledger = SharedSessionLedger()
+        let requests = SilentRequest(ledger: ledger, record: kept, keys: msal)
+        let owner = Owner(actingAs: personA)
+        var restoring = SignedInPerson()
+        var window = SignedInPerson()
+        let announced = expectation(forNotification: SharedSessionLedger.endedNotification, object: ledger)
+
+        try await restoreCutShort(for: &restoring, on: owner, through: requests, refusal: refused(subError: "bad_token")) {
+            window.set(account(personA), in: ledger)                    // A is shown in a window
+            _ = ledger.ask(through: .read, interactive: true)         // a sign-in open in another
+        }
+        await fulfillment(of: [announced], timeout: 2)
+
+        let endedFor = await owner.endedFor
+        let removed = await owner.removed
+        XCTAssertEqual(endedFor, [personA])
+        XCTAssertEqual(removed, [])
+        XCTAssertNil(window.current(in: ledger))
+        XCTAssertEqual(kept.pending, .ended)
+    }
+
+    /// An end held for a session that ends meanwhile (a sign-out, an erase) is that
+    /// session's: nobody else's sign-in became the session, so it is kept, as it was when
+    /// it was kept the moment it was heard, and nothing more is ended for it afterwards
+    /// (Q4's first review, R1-1).
+    func testAnEndHeldForASessionThatEndsMeanwhileIsKeptWithIt() async throws {
+        let (kept, _, _) = record()
+        let ledger = SharedSessionLedger()
+        let requests = SilentRequest(ledger: ledger, record: kept, keys: msal)
+        let owner = Owner(actingAs: personA)
+        var restoring = SignedInPerson()
+        var signIn: SessionLedger.Ask?
+
+        try await restoreCutShort(for: &restoring, on: owner, through: requests, refusal: refused(subError: "bad_token")) {
+            signIn = ledger.ask(through: .read, interactive: true)
+        }
+        XCTAssertNil(kept.pending)
+        ledger.endSession()                                              // a sign-out elsewhere
+        await signInComesBackEmpty(try XCTUnwrap(signIn), on: owner, through: requests)
+
+        let endedFor = await owner.endedFor
+        XCTAssertEqual(endedFor, [], "the session had ended already")
+        XCTAssertEqual(ledger.ended, 1)
+        XCTAssertEqual(kept.last, .ended)
+        XCTAssertEqual(kept.pending, .ended)
+        XCTAssertEqual(kept.answer(endingSession: 0), .ended, "the sign-in screen says Microsoft ended it")
+        XCTAssertEqual(kept.promptAtSignIn, .credentials)
+    }
+
+    /// Q4's first review, R1-1: the process ends while an end is held, before the open
+    /// sign-in has come back (force-quit, iOS ending the app while the person is in
+    /// Authenticator, the Mac app quit with the sign-in window open). The next launch finds
+    /// the end as it would have found it before the wait: waiting to be acted on (the
+    /// sentence, and the erase for a disabled or deleted account), and the next sign-in
+    /// asking for credentials. In the process that holds it, nothing reads it yet, so a
+    /// return from Authenticator acts on nothing.
+    func testAnEndHeldWhenTheProcessEndsIsActedOnAtTheNextLaunch() async throws {
+        let cases: [(NSError, SessionStanding)] = [(refused(subError: "bad_token"), .ended),
+                                                   (refused(codes: [50057]), .disabled),
+                                                   (refused(codes: [50034]), .removed)]
+        for (refusal, standing) in cases {
+            let (kept, _, name) = record()
+            let ledger = SharedSessionLedger()
+            let requests = SilentRequest(ledger: ledger, record: kept, keys: msal)
+            let owner = Owner(actingAs: personA)
+            var restoring = SignedInPerson()
+
+            try await restoreCutShort(for: &restoring, on: owner, through: requests, refusal: refusal) {
+                _ = ledger.ask(through: .read, interactive: true)        // a sign-in opens, never closes
+            }
+            let removed = await owner.removed
+            XCTAssertEqual(removed, [personA])
+            XCTAssertEqual(ledger.ended, 0)
+            XCTAssertNil(kept.pending, "the process that holds it acts on nothing yet")
+            XCTAssertNil(kept.claim())
+            XCTAssertNil(kept.last)
+            XCTAssertEqual(prompts(kept), [.usual, .usual])
+
+            let nextLaunch = SessionEndRecord(defaults: UserDefaults(suiteName: name))
+            XCTAssertEqual(nextLaunch.pending, standing, "the next launch acts on it")
+            XCTAssertEqual(nextLaunch.promptAtSignIn, .credentials)
+            XCTAssertEqual(nextLaunch.claim(), standing)
+        }
+    }
+
+    /// What was kept before an end was held is what someone else's sign-in leaves, in the
+    /// process and for the next launch: an end acted on earlier that no sign-in has followed
+    /// still asks for credentials, and the held one, a disabled account here, is withdrawn,
+    /// so nothing is erased (Q4's first review, R1-1).
+    func testAWithdrawnEndPutsBackWhatWasKeptBefore() async throws {
+        let (kept, _, name) = record()
+        kept.keep(.ended)
+        kept.actedOn(try XCTUnwrap(kept.claim()))
+        let ledger = SharedSessionLedger()
+        let requests = SilentRequest(ledger: ledger, record: kept, keys: msal)
+        let owner = Owner(actingAs: personA)
+        var restoring = SignedInPerson()
+        var signIn: SessionLedger.Ask?
+
+        try await restoreCutShort(for: &restoring, on: owner, through: requests, refusal: refused(codes: [50057])) {
+            signIn = ledger.ask(through: .read, interactive: true)
+        }
+        XCTAssertNil(kept.pending, "the earlier end was acted on, and the held one is unseen")
+        XCTAssertEqual(SessionEndRecord(defaults: UserDefaults(suiteName: name)).pending, .disabled)
+
+        let answer = await signInAnswers(try XCTUnwrap(signIn), for: personB, on: owner, through: requests)
+        XCTAssertEqual(answer, .use)
+        for seen in [kept, SessionEndRecord(defaults: UserDefaults(suiteName: name))] {
+            XCTAssertNil(seen.pending, "the disabled end is withdrawn: no erase")
+            XCTAssertEqual(seen.last, .ended, "the earlier end is as it was")
+            XCTAssertEqual(seen.promptAtSignIn, .credentials)
+        }
     }
 
     // MARK: - a window goes live on its manager's session (fix 5a's last review, R4-2)

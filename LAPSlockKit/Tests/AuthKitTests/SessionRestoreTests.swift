@@ -225,7 +225,16 @@ final class SessionRestoreTests: XCTestCase {
         let shown = try XCTUnwrap(interactive.range(of: "app.acquireToken(with: params)"))
         XCTAssertLessThan(asked.lowerBound, shown.lowerBound)
         XCTAssertTrue(interactive.contains("remove(ledger.unanswered(ask))"), "a sign-in that fails settles what it held back")
-        XCTAssertTrue(interactive.contains("guard settle(result, asked: ask) == .use else { throw AuthError.noAccount }"))
+        XCTAssertTrue(interactive.contains("let settled = settle(result, asked: ask)"))
+        XCTAssertTrue(interactive.contains("guard settled == .use else { throw AuthError.noAccount }"))
+        // An end held while the sign-in was open is decided before the answer is settled,
+        // and again once it is settled or has failed (Q4). Text only: the sequence itself is
+        // run in SignInAfterAnEndTests (testAnOpenSignInBySomeoneElseSurvivesALateRefusal).
+        let answering = try XCTUnwrap(interactive.range(of: "silentRequests.signInAnswering(ask, by: result.account.identifier ?? \"\", on: self, endSession: endHeld)"))
+        let settledAt = try XCTUnwrap(interactive.range(of: "let settled = settle(result, asked: ask)"))
+        XCTAssertLessThan(answering.lowerBound, settledAt.lowerBound)
+        XCTAssertEqual(interactive.components(separatedBy: "silentRequests.signInClosed(on: self, endSession: endHeld)").count, 3,
+                       "after a failed sign-in and after a settled one")
         let silent = try function("private func acquireSilent(_ app: MSALPublicClientApplication, _ params: MSALSilentTokenParameters) async throws -> MSALResult {", in: source)
         let silentAsked = try XCTUnwrap(silent.range(of: "let ask = ledger.ask(through: registration(of: app), interactive: false)"))
         let sent = try XCTUnwrap(silent.range(of: "app.acquireTokenSilent(with: params)"))
