@@ -38,6 +38,9 @@ private final class ScreenAuth: AuthManaging, @unchecked Sendable {
     var signInRefusal: AuthError?
     /// Silent requests Microsoft refuses the refresh for, by their first scope.
     var refusedRefresh: Set<String> = []
+    /// Interactive requests with no claims, Activate's first, Microsoft refuses the refresh
+    /// for: the sign-in manager hears the end and throws it.
+    var refusedInteractive = false
 
     var currentAccount: AdminAccount? {
         get async { AdminAccount(id: "acct", tenantId: "tenant-1", username: "tech@example.com", objectId: "oid-1") }
@@ -48,6 +51,7 @@ private final class ScreenAuth: AuthManaging, @unchecked Sendable {
     func token(scopes: [String], claims: String?, allowInteractive: Bool) async throws -> String {
         lock.withLock { recorded.append(Ask(scopes: scopes, claims: claims, interactive: allowInteractive)) }
         if claims != nil, let signInRefusal { throw signInRefusal }
+        if claims == nil, allowInteractive, refusedInteractive { throw AuthError.sessionEnded }
         if !allowInteractive, let first = scopes.first, refusedRefresh.contains(first) { throw AuthError.sessionEnded }
         return "token"
     }
@@ -1098,6 +1102,86 @@ final class PrivilegedAccessSaysWhatHappenedTests: XCTestCase {
         XCTAssertEqual(failure.title, "The sign-in didn't finish")
         XCTAssertEqual(failure.explanation, "The Microsoft sign-in was closed before it finished, so nothing was activated.")
         XCTAssertNotEqual(failure.title, PrivilegedFailure(.transport).title)
+        XCTAssertEqual(Graph.posts, 1)
+    }
+
+    /// The form, ready to activate the one role, as the view leaves it after the read.
+    private func readyForm() -> ActivateFormState {
+        let state = ActivateFormState()
+        state.eligible = [role]
+        state.selected = role
+        state.justification = "On-call work"
+        state.phase = .ready
+        return state
+    }
+
+    /// Activate as the app's root sends it, with the service.
+    private var send: (EligibleAccess, String, String?, String, ActivationPolicy) async -> Result<ActivationOutcome, PrivilegedAccessError> {
+        let service = service!
+        return { access, justification, ticket, duration, policy in
+            do {
+                return .success(try await service.activate(
+                    access, justification: justification, ticketNumber: ticket, duration: duration, policy: policy))
+            } catch let error as PrivilegedAccessError {
+                return .failure(error)
+            } catch { return .failure(.transport) }
+        }
+    }
+
+    /// Q6: Activate itself heard that Microsoft ended the session, the first request's
+    /// sign-in or the one retry's after a challenge. The form showed the ended sentence with
+    /// no control, and Activate stayed enabled until the window ended. Activate is disabled at
+    /// once, and the form offers what the session check gives: the window ends and says why.
+    func testActivateThatHearsTheEndDisablesActivateAndOffersTheSessionChecksSignIn() async throws {
+        for retry in [false, true] {
+            auth = ScreenAuth()
+            service = PrivilegedAccessService(auth: auth, session: Graph.session())
+            if retry {
+                Graph.reset([policyRead, .challenged(revokedClaims)])
+                auth.signInRefusal = .sessionEnded
+            } else {
+                Graph.reset([policyRead])
+                auth.refusedInteractive = true
+            }
+            let ledger = SharedSessionLedger()
+            let window = liveWindow(ledger)
+            refusalHeard(msalRefusal(subError: "bad_token"), into: window.kept, ledger: ledger)
+
+            let state = readyForm()
+            XCTAssertTrue(state.canActivate, "retry \(retry)")
+            await state.activate(using: send)
+
+            let failure = try XCTUnwrap(state.failure)
+            XCTAssertTrue(failure.explanation.hasPrefix(SessionStanding.endedSentence), failure.explanation)
+            XCTAssertEqual(state.phase, .ready)
+            XCTAssertFalse(state.canActivate, "no enabled Activate beside the ended sentence: retry \(retry)")
+            XCTAssertTrue(state.offersSignInAfterEnd, "what the session check gives: retry \(retry)")
+            XCTAssertFalse(failure.isSignInRenewal, "no Sign in again")
+            XCTAssertEqual(Graph.posts, retry ? 1 : 0, "nothing more sent")
+
+            // Choosing again or typing does not bring Activate back.
+            state.justification = "Something else"
+            XCTAssertFalse(state.canActivate)
+
+            let asksBefore = auth.asks.count
+            await state.signInAfterEnd(using: { await window.root.signInAfterSessionEnded() })
+            XCTAssertEqual(window.root.mode, .signedOut, "the window ends: retry \(retry)")
+            XCTAssertEqual(window.root.signInError, try XCTUnwrap(SessionStanding.ended.sentence), "and says why")
+            XCTAssertEqual(auth.asks.count, asksBefore, "no sign-in, nothing sent again")
+        }
+    }
+
+    /// Activate whose sign-in was closed is not an ended session: Activate stays enabled for
+    /// another try, and the ended session's control is not offered.
+    func testActivateWhoseSignInWasClosedKeepsActivateEnabled() async throws {
+        Graph.reset([policyRead, .challenged(policyClaims)])
+        auth.signInRefusal = .userCancelled
+        let state = readyForm()
+        await state.activate(using: send)
+        XCTAssertEqual(state.failure?.title, "The sign-in didn't finish")
+        XCTAssertNil(state.failure?.endedScopes)
+        XCTAssertFalse(state.offersSignInAfterEnd)
+        XCTAssertTrue(state.canActivate)
         XCTAssertEqual(Graph.posts, 1)
     }
 

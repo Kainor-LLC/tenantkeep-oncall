@@ -225,7 +225,7 @@ struct PrivilegedAccessView: View {
                     Text(s.phase == .activating ? "Activating…" : "Activate")
                 }
             }
-            .disabled(!canActivate)
+            .disabled(!s.canActivate)
             AwayTenantNote()
         } footer: {
             Text("""
@@ -233,16 +233,6 @@ struct PrivilegedAccessView: View {
                 privileged access unless you have verified your identity in this session.
                 """)
         }
-    }
-
-    /// Everything the tenant's own policy requires, so Activate is not a button that fails.
-    private var canActivate: Bool {
-        guard s.selected != nil, s.phase != .activating, !s.isLoadingPolicy else { return false }
-        guard !s.justification.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
-        if s.activePolicy.ticketRequired, s.ticket.trimmingCharacters(in: .whitespaces).isEmpty {
-            return false
-        }
-        return true
     }
 
     // MARK: - outcome, where over-promising is the danger
@@ -446,26 +436,7 @@ struct PrivilegedAccessView: View {
     }
 
     private func performActivation() async {
-        guard let chosen = s.selected else { return }
-        s.phase = .activating
-        s.failure = nil
-
-        let trimmedTicket = s.ticket.trimmingCharacters(in: .whitespaces)
-        let result = await activate(
-            chosen,
-            s.justification.trimmingCharacters(in: .whitespaces),
-            trimmedTicket.isEmpty ? nil : trimmedTicket,
-            s.duration,
-            s.activePolicy)
-
-        switch result {
-        case .success(let value):
-            s.outcome = value
-            s.phase = .finished
-        case .failure(let error):
-            s.failure = PrivilegedFailure(error)
-            s.phase = .ready
-        }
+        await s.activate(using: activate)
     }
 }
 
@@ -506,6 +477,45 @@ final class ActivateFormState {
     /// Set when the eligible access was first read, so a return to the column shows what
     /// was there rather than reading it again. Pull to refresh reads it again.
     var hasLoaded = false
+
+    /// Everything the tenant's own policy requires, so Activate is not a button that fails.
+    /// Never beside the ended sentence: once a read or Activate itself has heard that
+    /// Microsoft ended the session, the way forward is the sign-in the session check gives,
+    /// and Activate stays disabled until the window ends (Q6).
+    var canActivate: Bool {
+        guard selected != nil, phase != .activating, !isLoadingPolicy else { return false }
+        guard !offersSignInAfterEnd else { return false }
+        guard !justification.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        if activePolicy.ticketRequired, ticket.trimmingCharacters(in: .whitespaces).isEmpty {
+            return false
+        }
+        return true
+    }
+
+    /// Activate: sends the chosen access with what was typed, through `send`, the view's
+    /// `activate`. Here so a test can run what the form does with the answer (Q6).
+    func activate(using send: (EligibleAccess, String, String?, String, ActivationPolicy) async -> Result<ActivationOutcome, PrivilegedAccessError>) async {
+        guard let chosen = selected else { return }
+        phase = .activating
+        failure = nil
+
+        let trimmedTicket = ticket.trimmingCharacters(in: .whitespaces)
+        let result = await send(
+            chosen,
+            justification.trimmingCharacters(in: .whitespaces),
+            trimmedTicket.isEmpty ? nil : trimmedTicket,
+            duration,
+            activePolicy)
+
+        switch result {
+        case .success(let value):
+            outcome = value
+            phase = .finished
+        case .failure(let error):
+            failure = PrivilegedFailure(error)
+            phase = .ready
+        }
+    }
 
     // MARK: - the reads, here so a test can run them (fix 2's last review, R4-1 and R4-2)
 
@@ -657,8 +667,9 @@ struct PrivilegedFailure: Equatable {
     /// True when reading what can be activated met a claims challenge, so the sheet offers
     /// Sign in again.
     var isSignInRenewal = false
-    /// The read's scopes when it met a refused refresh, so the sheet says the session ended
-    /// and offers to sign in again for them. Nil otherwise.
+    /// The scopes of the request that met a refused refresh, a read's or Activate's own, so
+    /// the sheet says the session ended and offers what the session check gives. Nil
+    /// otherwise.
     var endedScopes: [String]?
 
     /// Reading what can be activated met a claims challenge. `line` says whether Sign in
@@ -716,6 +727,10 @@ struct PrivilegedFailure: Equatable {
             // sent. It was "Couldn't reach Microsoft" until fix 3.
             title = "The sign-in didn't finish"
             explanation = Self.activationSignIn(why)
+            // Microsoft refused the refresh Activate's sign-in sent: the session ended. The
+            // form offers what the session check gives, as it does when a read hears it, and
+            // not the sentence alone beside an enabled Activate (Q6).
+            if why == .sessionEnded { endedScopes = PrivilegedAccessGraph.activateScopes }
         case .claimsChallenge(let challenge) where challenge.asksForAuthenticationContext:
             // The service retries once, after a sign-in that finished. Reaching here means
             // the new sign-in still did not satisfy the authentication context the policy
