@@ -112,6 +112,9 @@ enum AlertsRunner {
         var posted = 0
         // Whether each tenant answered its probe this run, so a tenant is probed once.
         var signedIn: [String: Bool] = [:]
+        // The tenants this run found had not reached Microsoft for several runs in a row,
+        // said in one notice at the end of the run (R2-4).
+        var unreachedNow: [TenantAlertPreferences] = []
 
         // Break-glass first, for every tenant, from the same starting point as the rest so
         // the same tenants are not always last.
@@ -142,7 +145,7 @@ enum AlertsRunner {
                     posted += await pause(tenant)
                 case .unreachable:
                     signedIn[tenantId] = false
-                    posted += await unreached(tenant)
+                    if unreached(tenant) { unreachedNow.append(tenant) }
                 case .signedIn:
                     signedIn[tenantId] = true
                     reached(tenant)
@@ -159,19 +162,19 @@ enum AlertsRunner {
         }
 
         // Then everything else, tenant by tenant, from where the last run stopped.
-        for tenant in AlertSchedule.rotated(tenants, after: checkLog.lastTenant) {
+        everyTenant: for tenant in AlertSchedule.rotated(tenants, after: checkLog.lastTenant) {
             if Task.isCancelled || Date() >= deadline { break }
             if signedIn[tenant.tenantId] == nil {
                 switch await probe(tenant, auth: auth) {
                 case .cancelled:
-                    return posted
+                    break everyTenant
                 case .needsSignIn:
                     signedIn[tenant.tenantId] = false
                     posted += await pause(tenant)
                     continue
                 case .unreachable:
                     signedIn[tenant.tenantId] = false
-                    posted += await unreached(tenant)
+                    if unreached(tenant) { unreachedNow.append(tenant) }
                     continue
                 case .signedIn:
                     signedIn[tenant.tenantId] = true
@@ -196,6 +199,10 @@ enum AlertsRunner {
             checkLog.setFinished(started, tenantId: tenant.tenantId)
             checkLog.setLastTenant(tenant.tenantId)
         }
+
+        // One notice for every organization that has not reached Microsoft for several runs
+        // in a row, however many there are.
+        posted += await postUnreached(unreachedNow)
 
         // The watch's glance and complications are as fresh as this run, when the app's
         // screens exist to say which mode it is in; a cold background launch skips it. Within
@@ -226,15 +233,16 @@ enum AlertsRunner {
     private static func nobodyToCheckAs(_ why: Probe?, in prefs: NotificationPreferences, managed: ManagedConfiguration) async -> Int {
         let reason = sessionEnds.pending != nil ? .needsSignIn : why
         var posted = 0
+        var unreachedNow: [TenantAlertPreferences] = []
         for tenant in prefs.tenants where !tenant.activeKinds.isEmpty
             && (managed.tenantPin == nil || tenant.tenantId == managed.tenantPin) {
             switch reason {
             case .needsSignIn?: posted += await pause(tenant)
-            case .unreachable?: posted += await unreached(tenant)
+            case .unreachable?: if unreached(tenant) { unreachedNow.append(tenant) }
             case .signedIn?, .cancelled?, nil: break
             }
         }
-        return posted
+        return posted + (await postUnreached(unreachedNow))
     }
 
     /// A scope consented at sign-in, asked for silently. If even this fails, asking for
@@ -274,12 +282,20 @@ enum AlertsRunner {
     }
 
     /// A run that could not reach Microsoft for a tenant. Nothing pauses; after
-    /// `AlertSchedule.unreachedRunsBeforeNotice` such runs in a row, one line says so.
-    private static func unreached(_ tenant: TenantAlertPreferences) async -> Int {
+    /// `AlertSchedule.unreachedRunsBeforeNotice` such runs in a row, true says this run is
+    /// the one that says so, in its one notice (`postUnreached`).
+    private static func unreached(_ tenant: TenantAlertPreferences) -> Bool {
         let (count, notice) = AlertSchedule.unreached(after: checkLog.unreachedRuns(tenantId: tenant.tenantId))
         checkLog.setUnreachedRuns(count, tenantId: tenant.tenantId)
-        guard notice else { return 0 }
-        await post(AlertCopy.cannotReach(tenantId: tenant.tenantId, label: tenant.label))
+        return notice
+    }
+
+    /// One notice for every tenant a run found had not reached Microsoft for several runs in
+    /// a row: it was one for each, so a provider with thirty customers offline for three runs
+    /// got thirty at once (fix 5a's second review, R2-4).
+    private static func postUnreached(_ tenants: [TenantAlertPreferences]) async -> Int {
+        guard let alert = AlertCopy.cannotReach(tenants.map { (tenantId: $0.tenantId, label: $0.label) }) else { return 0 }
+        await post(alert)
         return 1
     }
 
@@ -483,24 +499,47 @@ struct AlertSources {
 @MainActor
 final class SessionAuth {
     static let shared = SessionAuth()
-    /// Each window's sign-in manager, held weakly: every iPad window builds its own. Until
-    /// this fix's third review (R3-1) one was kept, the manager of the window prepared last,
-    /// and used whether or not that window was signed in.
+    /// Each window's sign-in manager and root, held weakly: every iPad window builds its
+    /// own. Until this fix's third review (R3-1) one was kept, the manager of the window
+    /// prepared last, and used whether or not that window was signed in.
     private var windows: [WindowManager] = []
     private var restored: MSALAuthManager?
 
     private struct WindowManager {
         weak var manager: MSALAuthManager?
+        weak var root: AppRootModel?
     }
 
     /// A window has built its sign-in manager.
-    func addWindow(_ manager: MSALAuthManager) {
-        windows.removeAll { $0.manager == nil }
-        windows.append(WindowManager(manager: manager))
+    func addWindow(_ manager: MSALAuthManager, root: AppRootModel) {
+        windows.removeAll { $0.manager == nil || $0.root == nil }
+        windows.append(WindowManager(manager: manager, root: root))
     }
 
     private var windowManagers: [MSALAuthManager] {
         windows.compactMap(\.manager)
+    }
+
+    /// For an organization's wipe: a window that still exists, the one whose sign-in
+    /// manager acts as the person Intune names before any other, and nil only when no window
+    /// does (fix 5a's third review, R3-5). The erase is the app's, not the window's.
+    func windowToErase(for objectId: String) async -> AppRootModel? {
+        var open: [(root: AppRootModel?, signedInAs: AdminAccount?)] = []
+        for window in windows {
+            open.append((window.root, await window.manager?.currentAccount))
+        }
+        return Self.windowToErase(among: open, for: objectId)
+    }
+
+    /// Which window the wipe erases through, apart from the sign-in library so a test runs
+    /// it: the first that still exists and is signed in as `objectId`, else the first that
+    /// still exists.
+    nonisolated static func windowToErase<Root: AnyObject>(
+        among windows: [(root: Root?, signedInAs: AdminAccount?)], for objectId: String
+    ) -> Root? {
+        let open = windows.filter { $0.root != nil }
+        let theirs = open.first { $0.signedInAs?.objectId?.caseInsensitiveCompare(objectId) == .orderedSame }
+        return (theirs ?? open.first)?.root
     }
 
     /// For the background check: the manager, or why nobody could be restored, so the run

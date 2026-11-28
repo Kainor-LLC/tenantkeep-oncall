@@ -18,6 +18,24 @@ import Foundation
 // manager hands in the request itself, the organization it asked, and its own two steps:
 // whether an answer may be used, and ending the session.
 
+/// What an interactive sign-in asks Microsoft for (fix 5b of the session-ended fixes,
+/// CAE-PLAN.md, section 6).
+///
+/// Step 0's first run, on a phone with Microsoft Authenticator: after a revoke, two sign-ins
+/// went to Authenticator and came back within seconds with the access token it already held,
+/// and a refresh token Entra refused, for about 39 minutes, until that token ran out. So the
+/// sign-in after Microsoft ended a session asks for credentials, through every registration
+/// the person signs in to first after it.
+public enum SignInPrompt: Sendable, Equatable {
+    /// What each sign-in has always asked: the sign-in screen's chooses an account, and any
+    /// other names none.
+    case usual
+    /// The person's credentials (`prompt=login`), so nothing Microsoft or Authenticator
+    /// held from before the end is handed back. Whether Authenticator honours it is to be
+    /// seen on a phone (verify).
+    case credentials
+}
+
 /// What is kept when Microsoft ends a session, wherever it was first heard.
 ///
 /// Kept in the app's own settings (`UserDefaults`), not the Keychain: it is not a seventh
@@ -25,7 +43,14 @@ import Foundation
 /// answer came back (ended, disabled or removed) and whether the app has acted on it. No
 /// account, no organization, no name and no time. It survives a relaunch, and an erase
 /// leaves it (`outlastsAnErase`): an erase that follows a disabled account must not forget
-/// that Microsoft ended the session, which the sign-in after it is to read (fix 5b).
+/// that Microsoft ended the session, which the sign-in after it reads.
+///
+/// The sign-in after it reads it (fix 5b, `promptAtSignIn` and `prompt(registrationHoldsThePerson:)`).
+/// While an answer is kept, the sign-in from the sign-in screen asks for credentials. Once
+/// one has succeeded the answer is removed, and the second value alone says that the
+/// session going on began after Microsoft's end: the first sign-in through each other
+/// registration then asks for credentials too, until the person signs out. The same two
+/// values, so nothing more is kept.
 ///
 /// One for the process (`standard`), shared by every sign-in manager and every window. Three
 /// things are held in memory and never kept: that a window has taken the answer to act on,
@@ -54,10 +79,62 @@ public final class SessionEndRecord: @unchecked Sendable {
 
     public static let standard = SessionEndRecord(defaults: .standard)
 
-    /// The answer kept, acted on or not: what the sign-in after an ended session is to read
-    /// (fix 5b). Nothing reads it yet.
+    /// The answer kept, acted on or not, until a sign-in that asked for credentials has
+    /// followed it (fix 5b).
     public var last: SessionStanding? {
         lock.withLock { stored }
+    }
+
+    // MARK: - the sign-in after it (fix 5b)
+
+    /// What the sign-in from the sign-in screen asks for: credentials while an answer is
+    /// kept, acted on or not, that no sign-in has followed; otherwise the usual prompt. A
+    /// relaunch and an erase leave the answer, so either way the next sign-in still asks.
+    public var promptAtSignIn: SignInPrompt {
+        lock.withLock { stored != nil ? .credentials : .usual }
+    }
+
+    /// What a sign-in through a registration asks for, for the person already signed in.
+    /// Credentials when that registration holds no sign-in of theirs and Microsoft's end is
+    /// kept, or the session going on began after it (`signedIn(askedFor:)`): the first sign-in
+    /// through each registration after the end, so none of them is handed the session that
+    /// ended. A registration that holds their sign-in has had its sign-in since: every end
+    /// removes the person from every registration (`AccountSweep.sessionEnded`).
+    public func prompt(registrationHoldsThePerson: Bool) -> SignInPrompt {
+        lock.withLock {
+            guard !registrationHoldsThePerson else { return .usual }
+            return stored != nil || beganAfterAnEnd ? .credentials : .usual
+        }
+    }
+
+    /// The sign-in from the sign-in screen succeeded, having asked for `prompt`
+    /// (`promptAtSignIn` when it began). One that asked for credentials has followed the
+    /// answer kept, which is done with and removed: the next sign-in there asks as usual.
+    /// What stays says that the session going on began after Microsoft's end, for the first
+    /// sign-in through each other registration. A sign-in that asked as usual changes
+    /// nothing, so an answer kept while it was open still asks next time.
+    public func signedIn(askedFor prompt: SignInPrompt) {
+        guard prompt == .credentials else { return }
+        lock.withLock {
+            guard let defaults, stored != nil else { return }
+            defaults.removeObject(forKey: Self.answerKey)
+            defaults.set(true, forKey: Self.actedOnKey)
+        }
+    }
+
+    /// The person signed out. The session that began after Microsoft's end is over, and
+    /// nothing more asks for credentials because of it. An answer no sign-in has followed
+    /// stays: a sign-out is not a sign-in, and the next one still asks.
+    public func signedOut() {
+        lock.withLock {
+            guard let defaults, stored == nil else { return }
+            defaults.removeObject(forKey: Self.actedOnKey)
+        }
+    }
+
+    /// No answer kept, and the second value set: what `signedIn(askedFor:)` leaves.
+    private var beganAfterAnEnd: Bool {
+        stored == nil && defaults?.bool(forKey: Self.actedOnKey) == true
     }
 
     /// The answer kept and not yet marked acted on: what a launch, in front or not, finds
@@ -203,18 +280,40 @@ public final class SharedSessionLedger: @unchecked Sendable {
 
     private let lock = NSLock()
     private var ledger = SessionLedger()
+    private var signInFinished: Date?
 
     public init() {}
 
     /// How many sessions have ended in the process.
     public var ended: Int { lock.withLock { ledger.ended } }
 
-    public func ask(through registration: AppRegistration?, interactive: Bool) -> SessionLedger.Ask {
-        lock.withLock { ledger.ask(through: registration, interactive: interactive) }
+    /// A sign-in is open somewhere in the process: Microsoft's screen, Authenticator or the
+    /// sign-in sheet. Until it answers, MSAL still holds the refresh token it is to replace,
+    /// so a forced refresh sent now sends that one (fix 5b; `SessionCheck.isDue`).
+    public var isSigningIn: Bool { lock.withLock { ledger.hasOpenSignIn } }
+
+    /// When the newest sign-in open in the process opened, through any registration. Nil
+    /// when none is open. What the session check is held off by, for a time
+    /// (`SessionCheck.isDue`).
+    public var newestOpenSignIn: Date? { lock.withLock { ledger.newestOpenSignIn } }
+
+    /// When a sign-in last finished in the process and its answer was used: a check of the
+    /// session as good as the session check's own (`SessionCheck.isDue`). Nil until one has.
+    public var lastSignIn: Date? { lock.withLock { signInFinished } }
+
+    /// `at` is when the request goes out: for a sign-in, when it opened.
+    public func ask(through registration: AppRegistration?, interactive: Bool, at now: Date = Date()) -> SessionLedger.Ask {
+        lock.withLock { ledger.ask(through: registration, interactive: interactive, at: now) }
     }
 
-    public func answered(_ ask: SessionLedger.Ask, by person: String) -> (LateAnswer, [SessionLedger.Removal]) {
-        lock.withLock { ledger.answered(ask, by: person) }
+    /// `at` is when the answer came: for a sign-in whose answer is used, the time the next
+    /// check counts from.
+    public func answered(_ ask: SessionLedger.Ask, by person: String, at now: Date = Date()) -> (LateAnswer, [SessionLedger.Removal]) {
+        lock.withLock {
+            let settled = ledger.answered(ask, by: person)
+            if ask.interactive, settled.0 == .use { signInFinished = now }
+            return settled
+        }
     }
 
     public func unanswered(_ ask: SessionLedger.Ask) -> [SessionLedger.Removal] {
@@ -252,6 +351,15 @@ public struct SignedInPerson: Sendable {
         session == ledger.ended ? person : nil
     }
 
+    /// Who the manager acts as now, with the ledger's count for the session it signed in or
+    /// restored, read together: what a window goes live on, so it never shows a session its
+    /// manager no longer has (fix 5a's last review, R4-2). Nil when it acts as nobody.
+    public func currentSession(in ledger: SharedSessionLedger) -> (account: AdminAccount, session: Int)? {
+        let now = ledger.ended
+        guard session == now, let person else { return nil }
+        return (person, now)
+    }
+
     /// The manager acts as `account` from now on, in the session going on.
     public mutating func set(_ account: AdminAccount?, in ledger: SharedSessionLedger) {
         person = account
@@ -281,17 +389,22 @@ public struct SilentRequest: Sendable {
         self.keys = keys
     }
 
-    /// Where one request was asked: the ledger's ask, the organization asked, and the
-    /// person's own organization when it was asked.
+    /// Where one request was asked: the ledger's ask, the organization asked, the person's
+    /// own organization when it was asked, and the person it was asked for, by the sign-in
+    /// library's account identifier.
     public struct Asked: Sendable {
         public let ask: SessionLedger.Ask
         public let tenant: String?
         public let home: String?
+        /// Whose session a refusal ends: the person the request named, not whoever the
+        /// manager acts as when the answer comes (fix 5a's last review, R4-1).
+        public let person: String?
 
-        public init(ask: SessionLedger.Ask, tenant: String?, home: String?) {
+        public init(ask: SessionLedger.Ask, tenant: String?, home: String?, person: String?) {
             self.ask = ask
             self.tenant = tenant
             self.home = home
+            self.person = person
         }
     }
 
@@ -307,7 +420,11 @@ public struct SilentRequest: Sendable {
     /// - `request` asks the library, and calls back once with what it answered: a token,
     ///   or an error.
     /// - `use` says whether a token may be used, with whatever removals that calls for done.
-    /// - `endSession` ends the person's session: Microsoft has ended it.
+    /// - `endSession` ends the session of the person named, `asked.person`: Microsoft has
+    ///   ended it. That person, whoever the manager acts as by the time the answer comes: a
+    ///   restore cut short lets go of its person without ending a session, and its check's
+    ///   late refusal must still remove them from every registration, or the next launch
+    ///   restores them on the cached token (fix 5a's last review, R4-1).
     ///
     /// Waited for, the caller gets the token, `AuthError.noAccount` for a token not to be
     /// used, or `Refused`. Cancelled first, the caller gets `CancellationError` at once and
@@ -318,7 +435,7 @@ public struct SilentRequest: Sendable {
         on owner: isolated Owner,
         request: (@escaping @Sendable (Value?, Error?) -> Void) -> Void,
         use: @escaping @Sendable (isolated Owner, Value, SessionLedger.Ask) -> Bool,
-        endSession: @escaping @Sendable (isolated Owner) -> Void
+        endSession: @escaping @Sendable (isolated Owner, _ person: String?) -> Void
     ) async throws -> Value {
         let once = SilentResume<Answer<Value>>()
         let answer = try await withTaskCancellationHandler {
@@ -346,7 +463,7 @@ public struct SilentRequest: Sendable {
         _ asked: Asked,
         on owner: isolated Owner,
         use: (isolated Owner, Value, SessionLedger.Ask) -> Bool,
-        endSession: (isolated Owner) -> Void
+        endSession: (isolated Owner, String?) -> Void
     ) -> Result<Value, Error> {
         switch answer {
         case .token(let value):
@@ -354,7 +471,7 @@ public struct SilentRequest: Sendable {
         case .refused(let error):
             let standing = record.hear(error, keys: keys, askedIn: asked.tenant, home: asked.home,
                                        ask: asked.ask, ledger: ledger)
-            if standing.endsTheSession { endSession(owner) }
+            if standing.endsTheSession { endSession(owner, asked.person) }
             return .failure(Refused(error: error, standing: standing))
         }
     }

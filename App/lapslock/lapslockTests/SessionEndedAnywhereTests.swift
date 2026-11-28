@@ -549,6 +549,30 @@ final class AlertsRunnerProbeTests: XCTestCase {
         XCTAssertEqual(AlertsRunner.checkLog.unreachedRuns(tenantId: home), 4)
     }
 
+    /// Fix 5a's second review, R2-4: "Couldn't reach Microsoft" was posted once for each
+    /// organization at the third run, so a provider with thirty customers offline for three
+    /// runs got thirty at once. One notice says it for all of them, whether the run probed
+    /// each or found nobody to check as.
+    func testOneNoticeSaysItForEveryOrganizationThatCouldNotBeReached() async throws {
+        let customers = (1 ... 30).map { n in
+            TenantAlertPreferences(tenantId: String(format: "2222%04d-2222-4222-8222-222222222222", n),
+                                   label: "customer\(n).com", enabled: true, kinds: [.serviceIncident])
+        }
+        try prefs.save(NotificationPreferences(tenants: customers))
+        let lost = RefusingAuth(AuthError.underlying("MSAL error -50000"))
+        var probed: [Int] = []
+        for _ in 0 ..< 4 { probed.append(await AlertsRunner.run(auth: lost)) }
+        XCTAssertEqual(probed, [0, 0, 1, 0], "one notice, not thirty")
+        for customer in customers { XCTAssertEqual(AlertsRunner.checkLog.unreachedRuns(tenantId: customer.tenantId), 4) }
+
+        for customer in customers { AlertsRunner.checkLog.setUnreachedRuns(0, tenantId: customer.tenantId) }
+        var nobody: [Int] = []
+        for _ in 0 ..< 3 {
+            nobody.append(await AlertsRunner.run(restore: { .nobody(AlertsRunner.probeOutcome(for: AuthError.underlying("MSAL error -50000"))) }))
+        }
+        XCTAssertEqual(nobody, [0, 0, 1], "the same with nobody to check as")
+    }
+
     func testNobodySignedInWithNoEndKeptSaysNothing() async {
         let posted = await AlertsRunner.run(restore: { .nobody(nil) })
         XCTAssertEqual(posted, 0)

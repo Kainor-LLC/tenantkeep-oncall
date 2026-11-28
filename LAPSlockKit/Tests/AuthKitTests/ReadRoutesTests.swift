@@ -119,9 +119,9 @@ final class ReadRoutesTests: XCTestCase {
         routes.begin(home: home, person: jane, waiting: [contoso])
         XCTAssertEqual(routes.waiting(home: fabrikam), [], "someone from another organization does not inherit it")
 
-        routes.keep(onlyFor: home, person: jane)
+        routes.keep(onlyFor: home, person: jane, at: .restore)
         XCTAssertTrue(routes.waits(contoso, home: home))
-        routes.keep(onlyFor: fabrikam, person: jane)
+        routes.keep(onlyFor: fabrikam, person: jane, at: .restore)
         XCTAssertFalse(routes.waits(contoso, home: home), "restoring someone else drops it")
 
         routes.begin(home: home, person: jane, waiting: [contoso])
@@ -135,30 +135,48 @@ final class ReadRoutesTests: XCTestCase {
     func testASignInByThePersonWhoBeganTheListKeepsIt() {
         let routes = store()
         routes.begin(home: home, person: jane, waiting: [contoso, fabrikam])
-        routes.keep(onlyFor: home, person: jane.uppercased())
+        routes.keep(onlyFor: home, person: jane.uppercased(), at: .signIn)
         XCTAssertEqual(routes.waiting(home: home), [contoso, fabrikam])
     }
 
     func testAnyoneElseInTheSameOrganizationStartsWithNone() {
         let routes = store()
         routes.begin(home: home, person: jane, waiting: [contoso])
-        routes.keep(onlyFor: home, person: sam)
+        routes.keep(onlyFor: home, person: sam, at: .signIn)
         XCTAssertEqual(routes.waiting(home: home), [])
-        routes.keep(onlyFor: home, person: jane)
+        routes.keep(onlyFor: home, person: jane, at: .signIn)
         XCTAssertEqual(routes.waiting(home: home), [], "once dropped it does not come back")
     }
 
     /// Build 14 kept no person with the list, and cleared it at every sign-in, so the one
-    /// session holding it is the one that began it.
-    func testAListFromBeforeThePersonWasKeptIsAdoptedOnce() throws {
+    /// session holding it is the one that began it: a restore of that session adopts it.
+    func testAListFromBeforeThePersonWasKeptIsAdoptedOnceAtARestore() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "ReadRoutesTests.adopt." + UUID().uuidString))
         defaults.set(home, forKey: "readRoute.home")
         defaults.set([contoso], forKey: "readRoute.waiting")
         let routes = ReadRouteStore(defaults: defaults)
-        routes.keep(onlyFor: home, person: jane)
+        routes.keep(onlyFor: home, person: jane, at: .restore)
         XCTAssertEqual(routes.waiting(home: home), [contoso])
-        routes.keep(onlyFor: home, person: sam)
+        routes.keep(onlyFor: home, person: sam, at: .restore)
         XCTAssertEqual(routes.waiting(home: home), [], "adopted by the first person, so not anyone's after")
+    }
+
+    /// Decided by Connor on 2026-11-26, from fix 4's last review (R4-3): a list that records
+    /// nobody is dropped at a fresh sign-in, so on a phone restored from a backup a
+    /// different person from the same organization signing in first does not inherit it.
+    /// Until then the sign-in adopted it as the restore does.
+    func testAListThatRecordsNobodyIsDroppedAtAFreshSignIn() throws {
+        for who in [jane, sam] {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "ReadRoutesTests.backup." + UUID().uuidString))
+            defaults.set(home, forKey: "readRoute.home")
+            defaults.set([contoso], forKey: "readRoute.waiting")
+            let routes = ReadRouteStore(defaults: defaults)
+            routes.keep(onlyFor: home, person: who, at: .signIn)
+            XCTAssertEqual(routes.waiting(home: home), [], "nobody inherits it at a sign-in")
+            XCTAssertNil(defaults.object(forKey: "readRoute.person"), "and nobody is recorded with it")
+            routes.keep(onlyFor: home, person: who, at: .restore)
+            XCTAssertEqual(routes.waiting(home: home), [], "gone, not adopted by a restore after")
+        }
     }
 
     func testTheListDoesNotKeepThePersonsIdentifier() throws {
@@ -239,15 +257,16 @@ final class ReadRoutesTests: XCTestCase {
     }
 
     /// A sign-out drops the list. A sign-in and a restore keep it only for the person who
-    /// began it (R2-1).
+    /// began it (R2-1), and a list that records nobody only at a restore (R4-3), whose rule
+    /// the tests above run.
     func testASignOutDropsTheListAndASignInKeepsItForItsPerson() throws {
         let source = try managerSource()
         let signIn = try function("public func signIn() async throws -> AdminAccount {", in: source)
-        XCTAssertTrue(signIn.contains("readRoutes.keep(onlyFor: account.tenantId, person: account.id)"))
+        XCTAssertTrue(signIn.contains("readRoutes.keep(onlyFor: account.tenantId, person: account.id, at: .signIn)"))
         XCTAssertFalse(signIn.contains("forgetReadRoutes()"))
         XCTAssertTrue(try function("private func clearSession() {", in: source).contains("forgetReadRoutes()"))
         XCTAssertTrue(try function("private func restore(through registration: AppRegistration) async -> AdminAccount? {", in: source)
-            .contains("readRoutes.keep(onlyFor: account.tenantId, person: account.id)"))
+            .contains("readRoutes.keep(onlyFor: account.tenantId, person: account.id, at: .restore)"))
         XCTAssertTrue(source.contains("readRoutes.begin(home: home.expected, person: account.id, waiting: waiting)"))
     }
 }

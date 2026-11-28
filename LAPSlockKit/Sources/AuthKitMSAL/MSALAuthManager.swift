@@ -239,6 +239,13 @@ public actor MSALAuthManager: AuthManaging {
         get async { pinnedAccount }
     }
 
+    /// Who this manager acts as, with the process ledger's count for the session it signed
+    /// in or restored, read together: what a window goes live on (fix 5a's last review,
+    /// R4-2). Nil when it acts as nobody.
+    public var currentSession: (account: AdminAccount, session: Int)? {
+        signedIn.currentSession(in: ledger)
+    }
+
     /// The user's object id in `tenantId`, from MSAL's profile of the account in that tenant,
     /// which it records from that tenant's ID token. A guest in a customer tenant is a
     /// different object there than at home. Falls back to the home id when MSAL has no
@@ -264,17 +271,24 @@ public actor MSALAuthManager: AuthManaging {
         let app = try application(for: .read)
         let webParams = try await MainActorUI.webviewParameters()
         let params = MSALInteractiveTokenParameters(scopes: Self.baseScopes, webviewParameters: webParams)
-        params.promptType = .selectAccount
+        // After Microsoft ended a session, credentials, so Authenticator cannot hand back
+        // the session that ended (fix 5b). The rule is `SessionEndRecord`'s, in AuthKit.
+        let prompt = sessionEnds.promptAtSignIn
+        params.promptType = prompt == .credentials ? .login : .selectAccount
 
         let result = try await recording(.signIn) { try await acquireInteractive(app, params) }
         let account = try Self.account(from: result)
         self.pinnedAccount = account
         self.sessionOnOriginal = false
+        // Signed in with credentials: the next sign-in here asks as usual, and the first
+        // through each other registration still asks for credentials.
+        sessionEnds.signedIn(askedFor: prompt)
         // The customers still waiting to move stay with the person who began the list, so
         // a sign-in the session needed (a sign-in frequency policy, a changed password, a
-        // revoke) does not undo the move. Anyone else starts with none. Until the second
-        // review (R2-1, 2026-11-24) every sign-in cleared it here.
-        readRoutes.keep(onlyFor: account.tenantId, person: account.id)
+        // revoke) does not undo the move. Anyone else starts with none, and so does a list
+        // that records nobody (R4-3). Until the second review (R2-1, 2026-11-24) every
+        // sign-in cleared it here.
+        readRoutes.keep(onlyFor: account.tenantId, person: account.id, at: .signIn)
         askedRead = []
         probedRead = []
         // A new account starts in its own tenant. Carrying a previous session's customer
@@ -375,7 +389,7 @@ public actor MSALAuthManager: AuthManaging {
 
         pinnedAccount = account
         sessionOnOriginal = (registration == .actions)
-        readRoutes.keep(onlyFor: account.tenantId, person: account.id)
+        readRoutes.keep(onlyFor: account.tenantId, person: account.id, at: .restore)
         // A restored session starts in the account's own tenant. An MSP's customer selection
         // is deliberately not carried across a launch, operating in someone else's tenant
         // should be a decision made now, not one inherited from last week.
@@ -712,8 +726,15 @@ public actor MSALAuthManager: AuthManaging {
     /// for the person's next sign-in. Nobody else's sign-in is touched. Sign-out is
     /// `signOut`, and an erase is `forgetEveryone`. The order is `AccountSweep.sessionEnded`'s.
     public func dropSession() {
+        dropSession(person: pinnedAccount?.id)
+    }
+
+    /// The same for `person`, the person a refused request was asked for, whoever this
+    /// object acts as when the answer comes: a restore cut short has let go of them without
+    /// ending a session, and they must still be removed (fix 5a's last review, R4-1).
+    private func dropSession(person: String?) {
         AccountSweep.sessionEnded(
-            person: pinnedAccount?.id,
+            person: person,
             people: { cachedPeople(on: $0) },
             remove: { removeCached($0, from: $1) },
             end: {
@@ -735,6 +756,9 @@ public actor MSALAuthManager: AuthManaging {
     /// session behind a sign-in screen.
     public func signOut(account: AdminAccount) async throws {
         let primary = primaryRegistration
+        // The person's own choice: a session that began after Microsoft's end is over, so
+        // the next one's sign-ins ask as usual (fix 5b). An end no sign-in has followed stays.
+        sessionEnds.signedOut()
         try await AccountSweep.signOut(
             primary: primary,
             people: { cachedPeople(on: $0) },
@@ -832,6 +856,12 @@ public actor MSALAuthManager: AuthManaging {
         params.authority = try MSALAADAuthority(url: pin.authorityURL)
         params.loginHint = account.username
         if let claims { params.claimsRequest = claims }
+        // The first sign-in through this registration after Microsoft ended a session asks
+        // for credentials, so Authenticator cannot hand back what it held for this
+        // registration from before the end (fix 5b). A registration that holds the person
+        // has had its sign-in since. The rule is `SessionEndRecord`'s, in AuthKit.
+        let holds = (try? app.account(forIdentifier: account.id)) != nil
+        if sessionEnds.prompt(registrationHoldsThePerson: holds) == .credentials { params.promptType = .login }
 
         let result = try await recording(.tokenInteractive) { try await acquireInteractive(app, params) }
         guard result.account.identifier == account.id else {
@@ -1014,7 +1044,7 @@ public actor MSALAuthManager: AuthManaging {
     private func acquireSilent(_ app: MSALPublicClientApplication, _ params: MSALSilentTokenParameters) async throws -> MSALResult {
         let ask = ledger.ask(through: registration(of: app), interactive: false)
         let asked = SilentRequest.Asked(ask: ask, tenant: params.authority?.url.lastPathComponent,
-                                        home: pinnedAccount?.tenantId)
+                                        home: pinnedAccount?.tenantId, person: params.account?.identifier)
         do {
             return try await silentRequests.send(
                 asked, on: self,
@@ -1022,7 +1052,7 @@ public actor MSALAuthManager: AuthManaging {
                 use: { (me: isolated MSALAuthManager, result: MSALResult, ask: SessionLedger.Ask) in
                     me.settle(result, asked: ask) == .use
                 },
-                endSession: { (me: isolated MSALAuthManager) in me.dropSession() })
+                endSession: { (me: isolated MSALAuthManager, person: String?) in me.dropSession(person: person) })
         } catch let refused as SilentRequest.Refused {
             throw MSALFailure(error: refused.error, standing: refused.standing)
         }

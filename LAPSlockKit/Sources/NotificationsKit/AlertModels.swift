@@ -194,4 +194,24 @@ public enum AlertCopy {
             timeSensitive: false,
             threadIdentifier: tenantId + ".unreached")
     }
+
+    /// The one line a run posts for every organization it found had not reached Microsoft
+    /// for several runs in a row: one organization by its label, as above, and more than one
+    /// in one line, so a provider with thirty customers offline for three runs gets one
+    /// notice and not thirty (fix 5a's second review, R2-4). Nil for none. No label is shown
+    /// for more than one: the lock screen names no customers.
+    public static func cannotReach(_ tenants: [(tenantId: String, label: String)]) -> PlannedAlert? {
+        guard let first = tenants.first else { return nil }
+        guard tenants.count > 1 else { return cannotReach(tenantId: first.tenantId, label: first.label) }
+        return PlannedAlert(
+            tenantId: "",
+            tenantLabel: "",
+            kind: nil,
+            count: tenants.count,
+            title: "Couldn't reach Microsoft",
+            body: "TenantKeep couldn't reach Microsoft for its last few checks of \(tenants.count) organizations. It keeps trying, and checks again on its own.",
+            moduleId: nil,
+            timeSensitive: false,
+            threadIdentifier: "organizations.unreached")
+    }
 }

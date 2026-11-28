@@ -85,6 +85,18 @@ final class RelayCoordinator {
     /// Whether iOS will show this app's notifications. Read when the section appears and
     /// when the app comes forward, so a phone that is registered but silent says so.
     private(set) var notificationsAllowed = true
+    /// The daily check-in could not get its token because Microsoft needs a sign-in to
+    /// TenantKeep Alerts again. After Microsoft ends a session the person's sign-in there is
+    /// removed with every other, and signing in again signs in to the read registration
+    /// only, so the check-in stays silent until Update signs in to it (fix 4's implementer;
+    /// fix 5b). Shown under On until a registration goes through.
+    private(set) var checkInNeedsSignIn = false
+
+    static let checkInNeedsSignInMessage = "This phone can't check in with Kainor's alert service until you sign in to Instant alerts again. Tap Update and sign in. The service removes a phone it has not heard from in 30 days."
+
+    /// What the reminder before the service forgets the phone says: what to do, since
+    /// signing in to TenantKeep again does not sign in to Instant alerts.
+    static let reminderBody = "Open TenantKeep so this phone checks in and Instant alerts stay on. If Settings, Notifications, Instant Alerts asks you to sign in, tap Update there. Kainor's alert service removes a phone it has not heard from in 30 days."
     @ObservationIgnored var setup: InstantAlertsSetup?
     @ObservationIgnored private var planAllows = false
     @ObservationIgnored private var checkingIn = false
@@ -290,7 +302,7 @@ final class RelayCoordinator {
         guard set, NotificationDetail.current() != .none else { return }
         let content = UNMutableNotificationContent()
         content.title = "Instant Alerts"
-        content.body = "Open TenantKeep and sign in to keep Instant alerts on. Kainor's alert service removes a phone it has not heard from in 30 days."
+        content.body = Self.reminderBody
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: Self.reminderAfter, repeats: false)
         center.add(UNNotificationRequest(identifier: Self.reminderId, content: content, trigger: trigger))
     }
@@ -335,6 +347,7 @@ final class RelayCoordinator {
         }
         try? phone.turnOff()
         addressConfirmed = false
+        checkInNeedsSignIn = false
         dependencies.push(false)
         defaults.removeObject(forKey: Self.stateKey)
         defaults.removeObject(forKey: Self.checkInKey)
@@ -418,6 +431,15 @@ final class RelayCoordinator {
         }
     }
 
+    /// Whether a token the check-in could not get needs a sign-in to TenantKeep Alerts, which
+    /// only Update can make: Microsoft asks for one, ended the session, or wants a consent.
+    static func needsSignIn(_ error: Error) -> Bool {
+        switch error as? AuthError {
+        case .interactionRequired?, .consentRequired?, .sessionEnded?: return true
+        default: return false
+        }
+    }
+
     /// One registration with Kainor's alert service: turning on, Update, and the daily
     /// check-in. Not private, so a test can run it with stand-ins.
     func register(_ code: PairingCode, setup: InstantAlertsSetup, interactive: Bool, quiet: Bool = false) async {
@@ -425,7 +447,13 @@ final class RelayCoordinator {
         do {
             token = try await setup.token(interactive)
         } catch {
-            if !quiet { status = .problem(Self.tokenProblem(error)) }
+            if !quiet {
+                status = .problem(Self.tokenProblem(error))
+            } else if Self.needsSignIn(error) {
+                // The check-in is quiet about a lost connection, which the next one gets
+                // past. Not about a sign-in only Update can give.
+                checkInNeedsSignIn = true
+            }
             return
         }
         var request = URLRequest(url: Self.endpoint)
@@ -455,6 +483,7 @@ final class RelayCoordinator {
             let saved = Saved(label: label, accounts: count, canConfigure: canConfigure, tenantId: tenantId)
             defaults.set(try? JSONEncoder().encode(saved), forKey: Self.stateKey)
             defaults.set(Date(), forKey: Self.checkInKey)
+            checkInNeedsSignIn = false
             if let who = await setup.person() { defaults.set(Self.digest(who), forKey: Self.personKey) }
             dependencies.reminder(true)
             status = .on(label: label, accounts: count, canConfigure: canConfigure)
@@ -760,6 +789,12 @@ struct RelaySettingsSection: View {
             if !canConfigure {
                 Text("Only a Global Administrator or Security Administrator can change which accounts are watched.")
                     .font(.footnote).foregroundStyle(.secondary)
+            }
+            if relay.checkInNeedsSignIn {
+                // After Microsoft ended a session: signing in to TenantKeep again does not
+                // sign in to Instant alerts, so the daily check-in cannot (fix 5b).
+                Label(RelayCoordinator.checkInNeedsSignInMessage, systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(.red)
             }
             Button("Update") { Task { await relay.update() } }
         case .needsApproval(let url):

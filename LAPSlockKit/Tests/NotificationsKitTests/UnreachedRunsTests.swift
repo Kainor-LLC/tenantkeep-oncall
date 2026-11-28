@@ -40,6 +40,31 @@ final class UnreachedRunsTests: XCTestCase {
         XCTAssertNotEqual(alert.threadIdentifier, AlertCopy.needsSignIn(tenantId: tenant, label: "contoso.com").threadIdentifier)
     }
 
+    /// Fix 5a's second review, R2-4: one notice for every organization a run found had not
+    /// reached Microsoft for several runs in a row. One by its label, as before; more than one
+    /// in one line that names none of them on the lock screen, and that, too, asks for no
+    /// sign-in. None, nothing.
+    func testOneNoticeSaysItForEveryOrganization() throws {
+        XCTAssertNil(AlertCopy.cannotReach([]))
+        let one = try XCTUnwrap(AlertCopy.cannotReach([(tenantId: tenant, label: "contoso.com")]))
+        XCTAssertEqual(one, AlertCopy.cannotReach(tenantId: tenant, label: "contoso.com"))
+
+        let thirty = (1 ... 30).map { (tenantId: "t-\($0)", label: "customer\($0).com") }
+        let all = try XCTUnwrap(AlertCopy.cannotReach(thirty))
+        XCTAssertEqual(all.title, one.title)
+        XCTAssertTrue(all.body.contains("30 organizations"), all.body)
+        for label in thirty.map(\.label) { XCTAssertFalse(all.body.contains(label), "no customer on the lock screen") }
+        XCTAssertNil(all.kind)
+        XCTAssertNil(all.moduleId)
+        XCTAssertFalse(all.timeSensitive)
+        XCTAssertNotEqual(all.threadIdentifier, one.threadIdentifier)
+        for text in [all.title, all.body] {
+            XCTAssertFalse(text.contains("\u{2014}"), text)
+            XCTAssertFalse(text.contains("!"), text)
+            XCTAssertFalse(text.lowercased().contains("sign in"), "no sign-in is asked for: " + text)
+        }
+    }
+
     func testTheCountIsKeptPerTenantAndClearedWithIt() {
         let defaults = UserDefaults(suiteName: "unreached-" + UUID().uuidString)!
         let store = UserDefaultsLastSeenStore(defaults: defaults)

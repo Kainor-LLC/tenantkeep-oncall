@@ -615,7 +615,7 @@ final class AppRootModel {
         do {
             let made = try MSALAuthManager(config: .vendorDefault, sessionEnds: sessionEnds)
             auth = made
-            SessionAuth.shared.addWindow(made)
+            SessionAuth.shared.addWindow(made, root: self)
             connectAppProtection()
             observeSessionEnds()
         } catch {
@@ -660,7 +660,13 @@ final class AppRootModel {
         await auth.setCombinedWrites(
             WriteRoutes.startingRoute(for: tenant, beforeTheSplit: readsThroughOriginalRegistration), inTenant: tenant)
         liveSession = LiveSession(auth: auth, tenantId: tenant)
-        beginShowing(account)
+        // Only on the session the manager restored, while it still acts as the person: a
+        // session that ended meanwhile, here or in another window, is not shown (R4-2).
+        guard goLive(account, now: await auth.currentSession) else {
+            endSession(forgetting: false)
+            await actOnRecordedEnd(for: nil)
+            return
+        }
         AlertsRunner.unpauseAll()
         recomputeEntitlement()
         Task { await settleAllWriteRoutes() }
@@ -690,6 +696,9 @@ final class AppRootModel {
         signInError = nil
         consentState = nil
         defer { isSigningIn = false }
+        // The session in the process when the sign-in began, to say why if it ends while
+        // Microsoft's sign-in is open (R2-4).
+        let began = ledger.ended
 
         do {
             let account = try await auth.signIn()
@@ -703,7 +712,13 @@ final class AppRootModel {
             updateWaiting = nil
             customersWaitingToMove = []
             liveSession = LiveSession(auth: auth, tenantId: tenant)
-            beginShowing(account)
+            // Only while the manager still acts as the person who signed in: another window
+            // can sign out, or Microsoft end the session, before this one goes live (R4-2).
+            guard goLive(account, now: await auth.currentSession) else {
+                endSession(forgetting: false)
+                await signInOvertaken(since: began)
+                return
+            }
             AlertsRunner.unpauseAll()
             recomputeEntitlement()
             Task { await settleAllWriteRoutes() }
@@ -723,6 +738,12 @@ final class AppRootModel {
             } else if case .tenantMismatch = error {
                 signInError = "The sign-in came back for a different organization than expected. Sign in again."
                 await recordSignInFailure(.tenantMismatch)
+            } else if case .noAccount = error {
+                // The sign-in finished after the session it was for had ended: another
+                // window signed out, or Microsoft ended the session, while it was open, and
+                // what it saved was removed again (`LateAnswer`). Not a lost connection.
+                await signInOvertaken(since: began)
+                await recordSignInFailure(.missingIdentifier)
             } else {
                 signInError = "Sign-in didn't complete. Check your connection and try again."
                 await recordSignInFailure(.unknown)
@@ -884,11 +905,48 @@ final class AppRootModel {
     /// This window shows a live session for `account`, from this point in the process.
     /// Someone is signed in again, so an end taken earlier is no longer why a window is
     /// signed out (R3-2).
-    func beginShowing(_ account: AdminAccount) {
-        showingSession = ledger.ended
+    ///
+    /// `session` is the ledger's count for the session the window's sign-in manager signed
+    /// in or restored (`goLive`). The window shows that session or none: one that has ended
+    /// since is not shown, and false says so (fix 5a's last review, R4-2). Nil takes the
+    /// session going on, as a test's window does.
+    @discardableResult
+    func beginShowing(_ account: AdminAccount, session: Int? = nil) -> Bool {
+        let now = ledger.ended
+        if let session, session != now { return false }
+        showingSession = now
         sessionEnds.sessionBegan()
         saidWhy = false
         mode = .live(account)
+        return true
+    }
+
+    /// The window goes live for `account` only while its sign-in manager acts as that
+    /// person, on the session the manager has: `now` is the manager's `currentSession`,
+    /// read just before. Nobody, someone else, or a session that has ended since, and the
+    /// window stays as it is, and false says so (R4-2).
+    func goLive(_ account: AdminAccount, now: (account: AdminAccount, session: Int)?) -> Bool {
+        guard let now, now.account.id == account.id else { return false }
+        return beginShowing(account, session: now.session)
+    }
+
+    /// What the sign-in screen says when a sign-in in this window finished after the
+    /// session it was for had ended: another window signed out, or Microsoft ended the
+    /// session, while Microsoft's sign-in was open here (fix 5a's second review, R2-4).
+    static let signInOvertakenLine = "TenantKeep was signed out in another window while Microsoft's sign-in was open here, so this sign-in was not kept. Sign in again."
+
+    /// A sign-in in this window was overtaken by the end of the session it began in,
+    /// `began` by the ledger's count. Says what happened: Microsoft's end, acted on here if
+    /// nobody has yet, or a sign-out elsewhere. It used to say "Sign-in didn't complete.
+    /// Check your connection and try again", which is not the reason (R2-4).
+    func signInOvertaken(since began: Int) async {
+        signInError = nil
+        if await actOnRecordedEnd(for: nil) { return }
+        if let microsofts = sessionEnds.answer(endingSession: began) {
+            sayWhy(microsofts)
+        } else if signInError == nil {
+            signInError = Self.signInOvertakenLine
+        }
     }
 
     /// The sign-in screen says why: Microsoft's answer.
@@ -922,13 +980,26 @@ final class AppRootModel {
         sessionCheck = nil
     }
 
+    /// Whether Microsoft is asked now (fix 5b, raised by fix 2's second review). Not while
+    /// a sign-in opened in the last ten minutes is open anywhere in the process: coming
+    /// back from Authenticator or Microsoft's sign-in sheet would send the refresh token
+    /// that sign-in is replacing, which Entra refuses after a revoke, and the check would
+    /// end the session the person is renewing. One open longer than that holds nothing
+    /// off (R2-1). Not within `gap` of this window's last check, nor of the last sign-in
+    /// that finished in the process, from Sign in again or any other, which counts as a
+    /// check. The rule is `SessionCheck.isDue`'s, in AuthKit.
+    func sessionCheckIsDue(within gap: TimeInterval, now: Date = Date()) -> Bool {
+        SessionCheck.isDue(lastCheck: lastSessionCheck, lastSignIn: ledger.lastSignIn,
+                           newestOpenSignIn: ledger.newestOpenSignIn, gap: gap, now: now)
+    }
+
     private func checkSession(unlessWithin gap: TimeInterval) async {
         #if DEBUG
         // For the measurement in CAE-PLAN.md, step 0: Microsoft Graph's own answer is timed.
         if ProcessInfo.processInfo.arguments.contains("-LAPSlockNoSessionCheck") { return }
         #endif
         guard case .live(let account) = mode, let auth else { return }
-        if let last = lastSessionCheck, Date().timeIntervalSince(last) < gap { return }
+        guard sessionCheckIsDue(within: gap) else { return }
         lastSessionCheck = Date()
         let standing = await auth.checkSession()
         // The person may have signed out, or someone else signed in, while it was out.
@@ -1047,8 +1118,13 @@ final class AppRootModel {
             return AppProtectionToken(accessToken: token, username: signedIn.account.username,
                                       objectId: objectId, tenantId: signedIn.account.tenantId)
         }
-        AppProtection.shared.wipe = { [weak self] _ in
-            await self?.eraseForOrganization() ?? false
+        // Through any window that still exists, the one signed in as the person Intune
+        // names first. It held the root of the window prepared last, weakly, so with that
+        // window closed a wipe erased nothing and answered false (fix 5a's third review,
+        // R3-5). The erase is the whole app's: every window's session ends with it.
+        AppProtection.shared.wipe = { objectId in
+            guard let window = await SessionAuth.shared.windowToErase(for: objectId) else { return false }
+            return await window.eraseForOrganization()
         }
     }
 
@@ -1966,7 +2042,10 @@ struct AppRootView: View {
                                     actionsEnabled: AppSettings.shared.deviceActionsEffective,
                                     meter: RevealMeters.live,
                                     isPro: root.isPro,
-                                    bitLockerApprovalLink: { await root.bitLockerApprovalURL() }
+                                    bitLockerApprovalLink: { await root.bitLockerApprovalURL() },
+                                    // After Microsoft ended the session: what the session
+                                    // check gives, the sign-in screen's sign-in (fix 5b).
+                                    signInAfterEnd: { await root.signIn() }
                                 ),
                                 // Not offered when the organization turned Privileged Access off,
                                 // which also takes "Activate your role" off the device screen.
@@ -2182,11 +2261,15 @@ enum GraphDiagnostics {
             durationMs: record.durationMs)
     }
 
+    /// A 401 is Microsoft refusing the token sent, recorded as not authorized, as the
+    /// modules record it: it was `consentRequired`, which says a permission was missing
+    /// (fix 3's last review). A claims challenge is a 401 too, and the module's own record
+    /// says which.
     static func outcome(for status: Int?) -> DiagnosticOutcome {
         guard let status else { return .transportError }
         switch status {
         case 200...299: return .success
-        case 401:       return .consentRequired
+        case 401:       return .notAuthorized
         case 403:       return .notAuthorized
         case 404:       return .notFound
         case 429:       return .throttled

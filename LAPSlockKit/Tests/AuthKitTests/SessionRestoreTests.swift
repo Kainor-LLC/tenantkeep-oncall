@@ -130,13 +130,17 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertTrue(microsoft.contains("try await performSignout(app, msalAccount, params)"))
     }
 
-    /// Microsoft ending the session runs `AccountSweep.sessionEnded` for the person signed
-    /// in, read before anything is cleared, and touches nothing the plan says stays
-    /// (CAE-PLAN.md, section 1).
+    /// Microsoft ending the session runs `AccountSweep.sessionEnded` for the person: the one
+    /// signed in, read before anything is cleared, or, for a refused request, the person it
+    /// was asked for (fix 5b, R4-1, run in SignInAfterAnEndTests). It touches nothing the
+    /// plan says stays (CAE-PLAN.md, section 1).
     func testTheSessionEndingSweepsThePersonAndOnlyThem() throws {
-        let drop = try function("public func dropSession() {", in: try managerSource())
+        let source = try managerSource()
+        let signedIn = try function("public func dropSession() {", in: source)
+        XCTAssertTrue(signedIn.contains("dropSession(person: pinnedAccount?.id)"))
+        let drop = try function("private func dropSession(person: String?) {", in: source)
         let sequence = try XCTUnwrap(drop.range(of: "AccountSweep.sessionEnded("))
-        let person = try XCTUnwrap(drop.range(of: "person: pinnedAccount?.id,"))
+        let person = try XCTUnwrap(drop.range(of: "person: person,"))
         let end = try XCTUnwrap(drop.range(of: "end: {"))
         let ended = try XCTUnwrap(drop.range(of: "ledger.endSession()"))
         let cleared = try XCTUnwrap(drop.range(of: "pinnedAccount = nil"))
@@ -144,7 +148,7 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertLessThan(person.lowerBound, end.lowerBound)
         XCTAssertLessThan(end.lowerBound, ended.lowerBound, "the ledger moves on in the end step, after the sweep")
         XCTAssertLessThan(end.lowerBound, cleared.lowerBound, "the person is read before they are cleared")
-        XCTAssertEqual(drop.components(separatedBy: "pinnedAccount").count - 1, 2, "read once for the sweep, cleared once")
+        XCTAssertEqual(drop.components(separatedBy: "pinnedAccount").count - 1, 1, "cleared once, read by the caller")
         for wider in ["sweep(", ".erase", ".unclearCache", ".othersThan(", "forgetEveryone", "emptyCacheGroup", "clearSession"] {
             XCTAssertFalse(drop.contains(wider), wider)
         }

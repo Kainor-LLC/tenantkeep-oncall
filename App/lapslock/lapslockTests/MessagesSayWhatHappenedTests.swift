@@ -763,6 +763,63 @@ final class PeopleRowsProblemTests: XCTestCase {
         XCTAssertNil(model.searchNote, "answered, with a match on screen: nothing more to say")
     }
 
+    /// Fix 3's last review: after one revoke People showed two Sign in again, the directory's
+    /// row and the lookup's note, each on its own sign-in, and signing in through one left the
+    /// other offered, whose tap sent Microsoft's prompt a second time. One sign-in answers
+    /// both, as on the device screen, whichever is tapped.
+    func testOneSignInAnswersBothTheDirectoryAndTheLookup() async {
+        for throughTheLookup in [false, true] {
+            // The revoke: the directory's second page and the search's lookup in Graph both
+            // meet the claims challenge, with the first page on screen.
+            let auth = ScreenAuth()
+            let provider = Directory(auth: auth)
+            provider.pageRefusal = provider.renewal()
+            provider.lookupRefusal = provider.renewal()
+            let model = PeopleDirectoryModel(provider: provider)
+            model.loadIfNeeded()
+            await settle { model.fill == .incomplete(loaded: 1) }
+            model.query = "Raj"
+            await settle { model.lookupProblem != nil }
+            XCTAssertEqual(model.problemOverRows, SignInRenewal.needsRenewingLine)
+            XCTAssertEqual(model.searchNote, .lookupFailed(SignInRenewal.needsRenewingLine))
+            XCTAssertTrue(model.signInAgain.offer.isOffered && model.lookupSignIn.offer.isOffered, "two buttons, one revoke")
+
+            if throughTheLookup {
+                await model.lookupSignIn.signIn()
+            } else {
+                await model.signInAgain.signIn()
+            }
+            await settle { !model.isLookingUp && model.problemOverRows == nil && model.lookupProblem == nil }
+            XCTAssertEqual(auth.withClaims.count, 1, "one sign-in, through the lookup's: \(throughTheLookup)")
+            XCTAssertNil(model.problemOverRows, "the directory's row is answered: \(throughTheLookup)")
+            XCTAssertNil(model.lookupProblem, "and the lookup's note: \(throughTheLookup)")
+            XCTAssertEqual(model.fill, .complete)
+        }
+    }
+
+    /// Fix 3's last review: the lookup's note offered Search again for a missing permission,
+    /// which repeats the silent request and fails the same way, where the rows offer Request
+    /// permission. It chooses through `ReadProblemOffer`, as they do.
+    func testALookupMissingAPermissionOffersTheRequest() async {
+        let provider = Directory(auth: ScreenAuth())
+        provider.pageRefusal = .throttled(retryAfter: 120)
+        provider.lookupRefusal = .consentRequired
+        let model = PeopleDirectoryModel(provider: provider)
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        model.query = "Raj"
+        await settle { model.lookupProblem != nil }
+        XCTAssertTrue(model.lookupFailureWasConsent)
+        XCTAssertEqual(model.lookupOffer(canRequestPermission: true), .requestPermission)
+        XCTAssertEqual(model.lookupOffer(canRequestPermission: false), .tryAgain, "the demo has no request")
+
+        provider.lookupRefusal = .notAuthorized
+        model.searchAgain()
+        await settle { !model.isLookingUp && model.lookupProblem != nil }
+        XCTAssertFalse(model.lookupFailureWasConsent)
+        XCTAssertEqual(model.lookupOffer(canRequestPermission: true), .tryAgain, "Search again for the rest")
+    }
+
     /// Any other failure says why, and what it means for the results.
     func testALookupThatFailsSaysWhy() async {
         let provider = Directory(auth: ScreenAuth())

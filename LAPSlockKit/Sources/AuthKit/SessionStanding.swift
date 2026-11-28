@@ -50,6 +50,20 @@ import Foundation
 // Still to be measured: which codes Entra sends for a revoke, a disabled account and a
 // deleted one. The lists change to match what is seen.
 //
+// On a phone with Microsoft's Enterprise SSO extension (a managed phone), traced in MSAL
+// 1.9.0's source by fix 5b and not seen on a phone: MSAL skips its own refresh token and asks
+// the extension (`MSIDRequestControllerFactory.m`, `skipLocalRt` with the extension as the
+// fallback in `MSIDSilentController.m`). An Entra refusal the extension relays is read as a
+// token response with an error (`MSIDOauth2Factory.m`, `verifyResponse`), so it reaches this
+// file in MSAL's domain with the same keys, `invalid_grant`, the sub-error and Entra's codes
+// as Entra sent them, under MSAL's internal error code rather than "User interaction is
+// required"; nothing here reads the code, so it is read by the same rules. The extension's
+// own refusals carry no OAuth error and no code ("requires interaction", cancelled, or its
+// own error passed through, `MSIDSSOExtensionRequestDelegate.m`) and read `unknown`. So
+// through the extension, `bad_token` with no code ends the session and asks for a sign-in,
+// whatever event caused it, and only a disabled or deleted code actually read erases. MSAL
+// deletes nothing of its own there, so a later request can hear the same answer again.
+//
 // These rules are for the person's own organization. A customer organization's refusal,
 // about the person's guest account there, is read as `ended` at most, and only when MSAL
 // has deleted the refresh token (`from(customerRefusal:keys:)`, decided by Connor on
@@ -278,4 +292,40 @@ public enum SessionCheck {
     public static let interval: TimeInterval = 600
     /// Coming back to the front this soon after a check does not ask again.
     public static let foregroundGap: TimeInterval = 120
+    /// How long a sign-in that is open holds the check off: one check's interval
+    /// (`isDue`).
+    public static let signInHold: TimeInterval = interval
+
+    /// Whether the app asks Microsoft now (fix 5b, raised by fix 2's second review).
+    ///
+    /// Coming back from Microsoft Authenticator or Microsoft's sign-in sheet runs the check.
+    /// A forced refresh sends the refresh token MSAL holds, and until a sign-in has answered,
+    /// that is still the one it is replacing: Entra refuses it after a revoke, and the check
+    /// would end the session the person is renewing. MSAL 1.9.0 saves what a sign-in returns
+    /// before it calls back, whichever way it went: `validateAndSaveTokenResponse` and then
+    /// the completion in IdentityCore's `MSIDTokenResponseHandler.m` (the sign-in sheet and
+    /// the Enterprise SSO extension), and `validateAndSaveBrokerResponse` inside
+    /// `handleMSALResponse` before the completion in `MSIDBrokerInteractiveController.m`
+    /// (Authenticator), which MSAL expects iOS to call before the app becomes active. So the
+    /// refresh token is old only while a sign-in is open.
+    ///
+    /// So: not while a sign-in opened less than `signInHold` ago is open in the process, and
+    /// not within `gap` of the last check or of the last sign-in that finished, which counts
+    /// as one. `gap` 0 asks whenever no such sign-in is open.
+    ///
+    /// The hold has a limit (this fix's second review, R2-1). A sign-in can stay open for as
+    /// long as the person likes, in another iPad window or behind a callback that never
+    /// comes, and a check held off for that long would leave a revoke unheard. The race it
+    /// is held off for lasts as long as the trip back from Authenticator or the sign-in
+    /// sheet: seconds.
+    ///
+    /// `newestOpenSignIn` is when the newest sign-in open now opened, nil when none is.
+    public static func isDue(lastCheck: Date?, lastSignIn: Date?, newestOpenSignIn: Date?,
+                             gap: TimeInterval, now: Date) -> Bool {
+        if let opened = newestOpenSignIn, now.timeIntervalSince(opened) < signInHold { return false }
+        for last in [lastCheck, lastSignIn].compactMap({ $0 }) where now.timeIntervalSince(last) < gap {
+            return false
+        }
+        return true
+    }
 }

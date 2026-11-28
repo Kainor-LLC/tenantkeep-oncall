@@ -306,7 +306,13 @@ final class AppWiringTests: XCTestCase {
         XCTAssertFalse(erase.contains("auth.signOut("), "Microsoft's sign-out page waits on a person")
         XCTAssertFalse(erase.contains("signingOut("), "the SDK ends the enrolment itself during a wipe")
         XCTAssertTrue(body(of: "func signOut() async {", in: app).contains("endSession()"), "sign-out and a wipe end the session the same way")
-        XCTAssertTrue(app.contains("AppProtection.shared.wipe = { [weak self] _ in"))
+        // Through a window that still exists, chosen by `SessionAuth.windowToErase`, which the
+        // app's WipeThroughAnyWindowTests run (fix 5b, from fix 5a's third review, R3-5).
+        let connect = body(of: "private func connectAppProtection() {", in: app)
+        XCTAssertTrue(connect.contains("AppProtection.shared.wipe = { objectId in"))
+        XCTAssertTrue(connect.contains("guard let window = await SessionAuth.shared.windowToErase(for: objectId) else { return false }"))
+        XCTAssertTrue(connect.contains("return await window.eraseForOrganization()"))
+        XCTAssertFalse(connect.contains("[weak self] _ in"), "not the window prepared last")
 
         // Microsoft's SDK is answered only once the data is gone, and never by blocking the
         // main thread on work the main thread must do.
@@ -452,8 +458,10 @@ final class AppWiringTests: XCTestCase {
         let live = try XCTUnwrap(restore.range(of: "liveSession = LiveSession("))
         XCTAssertLessThan(nobody.lowerBound, someone.lowerBound)
         XCTAssertLessThan(someone.lowerBound, live.lowerBound, "before any screen loads")
-        XCTAssertTrue(restore.contains("beginShowing(account)"))
-        XCTAssertTrue(body(of: "func signIn() async {", in: app).contains("beginShowing(account)"))
+        // A window goes live only on the session its manager has (R4-2), which the app's
+        // GoLiveTests run.
+        XCTAssertTrue(restore.contains("guard goLive(account, now: await auth.currentSession) else {"))
+        XCTAssertTrue(body(of: "func signIn() async {", in: app).contains("guard goLive(account, now: await auth.currentSession) else {"))
         let prepare = body(of: "func prepare() {", in: app)
         XCTAssertTrue(prepare.contains("observeSessionEnds()"))
         XCTAssertTrue(prepare.contains("MSALAuthManager(config: .vendorDefault, sessionEnds: sessionEnds)"))
@@ -497,7 +505,7 @@ final class AppWiringTests: XCTestCase {
 
         let app = try appSource("LAPSlockApp.swift")
         let prepare = body(of: "func prepare() {", in: app)
-        XCTAssertTrue(prepare.contains("SessionAuth.shared.addWindow(made)"))
+        XCTAssertTrue(prepare.contains("SessionAuth.shared.addWindow(made, root: self)"))
         XCTAssertTrue(prepare.contains("connectAppProtection()"))
         let connect = body(of: "private func connectAppProtection() {", in: app)
         XCTAssertTrue(connect.contains("let signedIn = await SessionAuth.shared.windowSignedIn(as: objectId),"))

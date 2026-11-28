@@ -183,15 +183,29 @@ public struct ReadRouteStore: @unchecked Sendable {
         defaults?.set(left.sorted(), forKey: Self.waitingKey)
     }
 
+    /// How a session began, which decides what becomes of a list that records no person.
+    public enum SessionStart: Sendable, Equatable {
+        /// An existing session restored at a launch.
+        case restore
+        /// A sign-in from the sign-in screen.
+        case signIn
+    }
+
     /// Keeps the list for the person who began it, at a restore and at a sign-in, and drops
-    /// it for anyone else. A list from before the person was recorded with it (build 14) is
-    /// taken as theirs: until then any sign-in cleared it, so only the session it was begun
-    /// in can be holding it.
-    public func keep(onlyFor home: String, person: String) {
+    /// it for anyone else.
+    ///
+    /// A list from before the person was recorded with it (build 14) is taken as theirs only
+    /// when an existing session is restored: until then any sign-in cleared it, so only the
+    /// session it was begun in can be holding it, and a restore is that session going on.
+    /// At a sign-in it is dropped: on a phone restored from a backup, a different person
+    /// from the same organization signing in first must not inherit it (decided by Connor,
+    /// 2026-11-26, from fix 4's last review, R4-3).
+    public func keep(onlyFor home: String, person: String, at start: SessionStart) {
         guard let defaults, let stored = defaults.string(forKey: Self.homeKey) else { return }
         guard stored == home.lowercased() else { return clear() }
         let who = Self.digest(person)
         guard let began = defaults.string(forKey: Self.personKey) else {
+            guard start == .restore else { return clear() }
             return defaults.set(who, forKey: Self.personKey)
         }
         if began != who { clear() }

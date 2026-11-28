@@ -358,9 +358,11 @@ final class SessionStandingTests: XCTestCase {
     /// removes is run in SignOutClearsEveryRegistrationTests; this holds that the session
     /// ending calls it, for the person signed in.
     func testDroppingTheSessionRemovesThePersonsSignInAndNothingElse() throws {
-        let drop = try function("public func dropSession() {", in: try managerSource())
+        let source = try managerSource()
+        XCTAssertTrue(try function("public func dropSession() {", in: source).contains("dropSession(person: pinnedAccount?.id)"))
+        let drop = try function("private func dropSession(person: String?) {", in: source)
         XCTAssertTrue(drop.contains("AccountSweep.sessionEnded("))
-        XCTAssertTrue(drop.contains("person: pinnedAccount?.id,"))
+        XCTAssertTrue(drop.contains("person: person,"))
         XCTAssertFalse(drop.contains("readRoutes"))
         XCTAssertFalse(drop.contains("forgetReadRoutes"))
         XCTAssertFalse(drop.contains("clearSession"))

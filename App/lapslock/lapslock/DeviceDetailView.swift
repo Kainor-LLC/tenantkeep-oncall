@@ -98,6 +98,14 @@ final class DeviceDetailModel {
     /// Builds that link when it is needed, for the organization and registration of the
     /// moment. Nil in demo, which never needs one.
     @ObservationIgnored private let bitLockerApprovalLink: (@MainActor () async -> URL?)?
+    /// True when the list could not load because Microsoft refused the refresh: the session
+    /// ended. The section then offers what the session check gives, the sign-in
+    /// (`signInAfterSessionEnded()`), where it showed the ended sentence with no control
+    /// (fix 3's last review; fix 5b).
+    private(set) var bitLockerListSessionEnded = false
+    /// The window's sign-in, as its sign-in screen offers it: says why first when nothing
+    /// has yet, then signs in, asking for credentials after an ended session. Nil in demo.
+    @ObservationIgnored private let signInAfterEnd: (@MainActor () async -> Void)?
     var revealedKeyInfo: BitLockerKeyInfo?
 
     let device: ManagedDeviceSummary
@@ -162,12 +170,14 @@ final class DeviceDetailModel {
         // in-memory meter and never touch the Keychain.
         meter: RevealMeter? = nil,
         isPro: Bool = false,
-        bitLockerApprovalLink: (@MainActor () async -> URL?)? = nil
+        bitLockerApprovalLink: (@MainActor () async -> URL?)? = nil,
+        signInAfterEnd: (@MainActor () async -> Void)? = nil
     ) {
         self.device = device
         self.provider = provider
         self.bitLocker = bitLocker
         self.bitLockerApprovalLink = bitLockerApprovalLink
+        self.signInAfterEnd = signInAfterEnd
         self.capabilities = provider.capabilities
         self.isDemo = isDemo
         self.actionsEnabled = actionsEnabled
@@ -527,9 +537,11 @@ final class DeviceDetailModel {
         do {
             bitLockerKeys = try await bitLocker.keys(forEntraDeviceId: entraDeviceId)
             bitLockerListNeedsPermission = false
+            bitLockerListSessionEnded = false
             keysSignIn.readAnswered()
         } catch {
             bitLockerListNeedsPermission = Self.bitLockerListNeedsPermission(error)
+            bitLockerListSessionEnded = (error as? AuthError) == .sessionEnded
             bitLockerListError = keysSignIn.readFailed(error) { [weak self] in
                 await self?.loadBitLockerKeys()
                 await self?.readWaitingAgain(except: .keys)
@@ -559,6 +571,17 @@ final class DeviceDetailModel {
         isAskingForBitLockerPermission = false
         await loadBitLockerKeys()
     }
+
+    /// The key list's control after Microsoft ended the session: what the session check
+    /// gives. The window's sign-in, which says why on the sign-in screen when nothing has
+    /// yet and otherwise signs in, with credentials after the end (fix 5b). Nothing in demo.
+    func signInAfterSessionEnded() async {
+        guard bitLockerListSessionEnded, let signInAfterEnd else { return }
+        await signInAfterEnd()
+    }
+
+    /// Whether this screen was given the window's sign-in: not in demo.
+    var offersSignInAfterEnd: Bool { signInAfterEnd != nil }
 
     /// The approval link for reading BitLocker keys: the two BitLocker permissions and
     /// nothing else, for `tenant`, through the registration `route` sends this
@@ -1367,6 +1390,12 @@ struct DeviceDetailView: View {
                     bitLockerPermissionRows
                 } else if let error = model.bitLockerListError {
                     explanation(error, icon: "exclamationmark.triangle")
+                    if model.bitLockerListSessionEnded, model.offersSignInAfterEnd {
+                        // Microsoft ended the session: the sign-in, as the session check
+                        // gives it, not a dead end (fix 5b).
+                        Button("Sign in") { Task { await model.signInAfterSessionEnded() } }
+                            .accessibilityHint("Goes to the sign-in screen, which says why, then opens Microsoft's sign-in.")
+                    }
                     SignInAgainButton(signIn: model.keysSignIn)
                 } else if model.bitLockerKeys.isEmpty {
                     explanation(

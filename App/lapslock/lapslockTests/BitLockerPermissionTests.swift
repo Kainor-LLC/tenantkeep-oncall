@@ -222,6 +222,34 @@ final class BitLockerListPermissionTests: XCTestCase {
         }
     }
 
+    /// Fix 3's last review: on a refused refresh the list showed the ended sentence with no
+    /// control, where it used to show the permission button. Now it gives what the session
+    /// check gives: the window's sign-in, which says why on the sign-in screen and then signs
+    /// in with credentials (fix 5b). Not the permission request, which a refused refresh
+    /// cannot answer. The demo has none to give.
+    func testARefusedRefreshOffersTheSignInAsTheSessionCheckGivesIt() async {
+        let signIns = Count()
+        let screen = DeviceDetailModel(device: windows,
+                                       provider: DemoLapsProvider(platform: .windows, latency: .milliseconds(1)),
+                                       bitLocker: StandInBitLocker(auth: UngrantedAuth(refusal: .sessionEnded)),
+                                       isDemo: false,
+                                       signInAfterEnd: { signIns.value += 1 })
+        await screen.loadBitLockerKeys()
+        XCTAssertEqual(screen.bitLockerListError, SessionStanding.endedSentence)
+        XCTAssertTrue(screen.bitLockerListSessionEnded)
+        XCTAssertTrue(screen.offersSignInAfterEnd)
+        XCTAssertFalse(screen.bitLockerListNeedsPermission, "not the permission request")
+        await screen.signInAfterSessionEnded()
+        XCTAssertEqual(signIns.value, 1, "the window's sign-in")
+
+        // Any other failure offers no sign-in, and the demo has none.
+        let other = model(StandInBitLocker(auth: UngrantedAuth(refusal: .underlying("MSAL error -50000"))))
+        await other.loadBitLockerKeys()
+        XCTAssertFalse(other.bitLockerListSessionEnded)
+        await other.signInAfterSessionEnded()
+        XCTAssertFalse(other.offersSignInAfterEnd)
+    }
+
     /// The demo's list never needs permission, so its section is as it was.
     func testTheDemoListLoadsAsBefore() async {
         let screen = DeviceDetailModel(device: windows,

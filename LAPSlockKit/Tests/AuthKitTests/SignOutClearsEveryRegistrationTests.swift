@@ -356,7 +356,7 @@ final class SignOutClearsEveryRegistrationTests: XCTestCase {
         caches.sessionEnded(jane)
         // The sign-in again: the read registration only, and the list stays theirs.
         caches.held[.read] = [jane]
-        routes.keep(onlyFor: home, person: jane)
+        routes.keep(onlyFor: home, person: jane, at: .signIn)
         XCTAssertTrue(routes.waits(contoso, home: home))
         XCTAssertEqual(caches.people(.actions), [])
 
@@ -412,7 +412,7 @@ final class SignOutClearsEveryRegistrationTests: XCTestCase {
         XCTAssertFalse(routes.hasMoved)
         routes.recordMove()
         routes.begin(home: home, person: jane, waiting: [contoso])
-        routes.keep(onlyFor: home, person: sam)
+        routes.keep(onlyFor: home, person: sam, at: .signIn)
         XCTAssertEqual(routes.waiting(home: home), [])
         routes.clear()
         XCTAssertTrue(routes.hasMoved)

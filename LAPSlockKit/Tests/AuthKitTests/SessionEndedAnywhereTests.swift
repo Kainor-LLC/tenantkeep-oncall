@@ -61,6 +61,8 @@ final class SessionEndedAnywhereTests: XCTestCase {
     /// be used, and ending the session, which moves the ledger on as `dropSession` does.
     private actor Manager {
         var ended = 0
+        /// Whose session each end was for: the person the request named.
+        var endedFor: [String?] = []
         var used: [String] = []
         var allowed = true
         func refuseTokens() { allowed = false }
@@ -77,8 +79,9 @@ final class SessionEndedAnywhereTests: XCTestCase {
         let manager = Manager()
         let requests: SilentRequest
 
-        func asked(in tenant: String?, home: String?) -> SilentRequest.Asked {
-            SilentRequest.Asked(ask: ledger.ask(through: .read, interactive: false), tenant: tenant, home: home)
+        func asked(in tenant: String?, home: String?, person: String? = "p") -> SilentRequest.Asked {
+            SilentRequest.Asked(ask: ledger.ask(through: .read, interactive: false), tenant: tenant, home: home,
+                                person: person)
         }
 
         /// One request through the sequence the sign-in manager uses, answered by `answer`.
@@ -92,8 +95,9 @@ final class SessionEndedAnywhereTests: XCTestCase {
                     me.used.append(token)
                     return me.allowed
                 },
-                endSession: { (me: isolated Manager) in
+                endSession: { (me: isolated Manager, person: String?) in
                     me.ended += 1
+                    me.endedFor.append(person)
                     ledger.endSession()
                 })
         }
@@ -607,10 +611,11 @@ final class SessionEndedAnywhereTests: XCTestCase {
         let source = try managerSource()
         let silent = try function("private func acquireSilent(_ app: MSALPublicClientApplication, _ params: MSALSilentTokenParameters) async throws -> MSALResult {", in: source)
         for hand in ["SilentRequest.Asked(ask: ask, tenant: params.authority?.url.lastPathComponent,",
-                     "home: pinnedAccount?.tenantId)", "return try await silentRequests.send(", "asked, on: self,",
+                     "home: pinnedAccount?.tenantId, person: params.account?.identifier)",
+                     "return try await silentRequests.send(", "asked, on: self,",
                      "request: { done in app.acquireTokenSilent(with: params) { result, error in done(result, error) } },",
                      "me.settle(result, asked: ask) == .use",
-                     "endSession: { (me: isolated MSALAuthManager) in me.dropSession() })",
+                     "endSession: { (me: isolated MSALAuthManager, person: String?) in me.dropSession(person: person) })",
                      "throw MSALFailure(error: refused.error, standing: refused.standing)"] {
             XCTAssertTrue(silent.contains(hand), hand)
         }
@@ -652,6 +657,33 @@ final class SessionEndedAnywhereTests: XCTestCase {
         let through = try function("private func restore(through registration: AppRegistration) async -> AdminAccount? {", in: source)
         XCTAssertTrue(through.contains("if await checkSession().endsTheSession {\n            restoreProblem = .sessionEnded\n            return nil"))
         XCTAssertTrue(through.contains("} catch {\n            restoreProblem = error as? AuthError"))
+    }
+
+    /// Text, not proof (fix 5b): the manager asks `SessionEndRecord`, run in
+    /// SignInAfterAnEndTests, what each sign-in asks for, and tells it when the sign-in
+    /// screen's has succeeded and when the person signs out. That MSAL then sends
+    /// `prompt=login` is MSAL's (`MSIDWebviewFactory.m`, `MSIDDefaultBrokerTokenRequest.m`),
+    /// and whether Authenticator honours it is to be seen on a phone.
+    func testEverySignInAsksTheRecordWhatToAskFor() throws {
+        let source = try managerSource()
+        let signIn = try function("public func signIn() async throws -> AdminAccount {", in: source)
+        let asked = try XCTUnwrap(signIn.range(of: "let prompt = sessionEnds.promptAtSignIn"))
+        let set = try XCTUnwrap(signIn.range(of: "params.promptType = prompt == .credentials ? .login : .selectAccount"))
+        let sent = try XCTUnwrap(signIn.range(of: "acquireInteractive(app, params)"))
+        let pinned = try XCTUnwrap(signIn.range(of: "self.pinnedAccount = account"))
+        let done = try XCTUnwrap(signIn.range(of: "sessionEnds.signedIn(askedFor: prompt)"))
+        XCTAssertLessThan(asked.lowerBound, set.lowerBound)
+        XCTAssertLessThan(set.lowerBound, sent.lowerBound)
+        XCTAssertLessThan(pinned.lowerBound, done.lowerBound, "only once the sign-in has succeeded")
+        let interactive = try function("private func interactiveToken(", in: source)
+        XCTAssertTrue(interactive.contains("let holds = (try? app.account(forIdentifier: account.id)) != nil"))
+        XCTAssertTrue(interactive.contains("if sessionEnds.prompt(registrationHoldsThePerson: holds) == .credentials { params.promptType = .login }"))
+        XCTAssertLessThan(try XCTUnwrap(interactive.range(of: "params.promptType = .login")).lowerBound,
+                          try XCTUnwrap(interactive.range(of: "acquireInteractive(app, params)")).lowerBound)
+        XCTAssertTrue(try function("public func signOut(account: AdminAccount) async throws {", in: source)
+            .contains("sessionEnds.signedOut()"))
+        XCTAssertFalse(try function("public func dropSession() {", in: source).contains("signedOut"),
+                       "Microsoft's end is not a sign-out")
     }
 
     /// Text, not proof: the manager's ledger is the process's, and who it acts as is

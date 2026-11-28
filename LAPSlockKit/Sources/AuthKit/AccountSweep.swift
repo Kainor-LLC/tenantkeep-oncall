@@ -168,6 +168,8 @@ public struct SessionLedger: Sendable {
         public let session: Int
         public let registration: AppRegistration?
         public let interactive: Bool
+        /// When the sign-in it shows opened. Nil for a request that shows none.
+        public let opened: Date?
     }
 
     /// Someone to take out of one registration's cache.
@@ -185,6 +187,14 @@ public struct SessionLedger: Sendable {
     public private(set) var ended = 0
     /// Sign-ins open now, by registration.
     private var open: [AppRegistration: Int] = [:]
+
+    /// When each sign-in open now opened, through any registration.
+    private var openedAt: [Date] = []
+
+    /// Whether any sign-in is open now, through any registration.
+    public var hasOpenSignIn: Bool { open.values.contains { $0 > 0 } }
+    /// When the newest sign-in open now opened, through any registration. Nil when none is.
+    public var newestOpenSignIn: Date? { openedAt.max() }
     /// Who the session going on has signed in through each registration, from a sign-in of
     /// its own. A silent answer does not count: after an ending the caches are empty, so a
     /// silent answer in the session that follows can only stand on a sign-in it made, or on
@@ -202,10 +212,14 @@ public struct SessionLedger: Sendable {
         signedInThrough = [:]
     }
 
-    /// A request is about to go out.
-    public mutating func ask(through registration: AppRegistration?, interactive: Bool) -> Ask {
-        if interactive, let registration { open[registration, default: 0] += 1 }
-        return Ask(session: ended, registration: registration, interactive: interactive)
+    /// A request is about to go out, at `now`.
+    public mutating func ask(through registration: AppRegistration?, interactive: Bool, at now: Date = Date()) -> Ask {
+        guard interactive, let registration else {
+            return Ask(session: ended, registration: registration, interactive: interactive, opened: nil)
+        }
+        open[registration, default: 0] += 1
+        openedAt.append(now)
+        return Ask(session: ended, registration: registration, interactive: interactive, opened: now)
     }
 
     /// The answer to `ask` came back for `person`, and the library has saved it. Says what
@@ -252,6 +266,7 @@ public struct SessionLedger: Sendable {
     private mutating func close(_ ask: Ask) {
         guard ask.interactive, let registration = ask.registration else { return }
         open[registration] = max(0, (open[registration] ?? 0) - 1)
+        if let opened = ask.opened, let index = openedAt.firstIndex(of: opened) { openedAt.remove(at: index) }
     }
 
     private mutating func release(_ ask: Ask) -> [Removal] {

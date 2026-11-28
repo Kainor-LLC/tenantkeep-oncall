@@ -55,6 +55,9 @@ final class PeopleDirectoryModel {
     private(set) var isLookingUp = false
     /// Why the last lookup in Graph did not answer, for the screen. Nil when it answered.
     private(set) var lookupProblem: String?
+    /// The last lookup failed for a permission not granted, so the note offers the
+    /// permission request, as the rows do, not Search again (`ReadProblemOffer`).
+    private(set) var lookupFailureWasConsent = false
     /// Sign in again, for a lookup Microsoft refused with a claims challenge.
     let lookupSignIn = SignInAgain()
 
@@ -202,9 +205,16 @@ final class PeopleDirectoryModel {
         case .cancelled:
             return
         case .failed(let error):
+            // After Sign in again here, the lookup waiting on a sign-in is searched again
+            // too: one sign-in renews both reads, so its own button would only send
+            // Microsoft's prompt a second time (fix 3's last review), as the device screen
+            // reads its other sections again.
             if entries.isEmpty {
                 fill = .idle
-                errorMessage = signInAgain.readFailed(error) { [weak self] in self?.retry() } ?? Self.describe(error)
+                errorMessage = signInAgain.readFailed(error) { [weak self] in
+                    self?.retry()
+                    self?.searchAgainIfWaitingOnASignIn()
+                } ?? Self.describe(error)
                 lastFailureWasConsent = error == .consentRequired
             } else {
                 // What loaded stays, a refresh keeps the list it had, and search asks Graph.
@@ -212,7 +222,10 @@ final class PeopleDirectoryModel {
                 // section 6, finding 5): it was not said at all, so after a revoke with the
                 // directory open nobody met Sign in again.
                 fill = .incomplete(loaded: entries.count)
-                errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.tryAgain() } ?? Self.describe(error)
+                errorMessage = signInAgain.readFailed(error) { [weak self] in
+                    self?.searchAgainIfWaitingOnASignIn()
+                    await self?.tryAgain()
+                } ?? Self.describe(error)
                 lastFailureWasConsent = error == .consentRequired
             }
             await Self.record(SignInTriageModel.outcome(for: error), since: started)
@@ -261,6 +274,7 @@ final class PeopleDirectoryModel {
         lookupTask?.cancel()
         isLookingUp = false
         lookupProblem = nil
+        lookupFailureWasConsent = false
         let query = appliedQuery
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             visible = entries
@@ -299,13 +313,18 @@ final class PeopleDirectoryModel {
                 // Not "nobody": Graph did not answer. Before the second review (R2-28,
                 // 2026-11-24) the screen said Microsoft Graph had no one. Since fix 3 it says
                 // why, and a claims challenge offers Sign in again; it said only that Graph
-                // did not answer. The same search may ask again.
+                // did not answer. The same search may ask again. After Sign in again here,
+                // the directory waiting on a sign-in is read again too: one sign-in renews
+                // both (fix 3's last review).
                 self.lookedUpQuery = nil
+                self.lookupFailureWasConsent = (failure as? SignInTriageError) == .consentRequired
                 self.lookupProblem = self.lookupSignIn.readFailed(failure ?? SignInTriageError.cancelled) { [weak self] in
                     self?.searchAgain()
+                    await self?.readDirectoryAgainIfWaitingOnASignIn()
                 } ?? Self.describeLookup(failure)
                 return
             }
+            self.lookupFailureWasConsent = false
             self.lookupSignIn.readAnswered()
             self.add(found.map(DirectoryEntry.init))
         }
@@ -316,7 +335,28 @@ final class PeopleDirectoryModel {
     func searchAgain() {
         lookedUpQuery = nil
         lookupProblem = nil
+        lookupFailureWasConsent = false
         lookUp(appliedQuery)
+    }
+
+    /// After Sign in again for the directory: the lookup, when it is waiting on a sign-in
+    /// too, is searched again rather than offering its own.
+    private func searchAgainIfWaitingOnASignIn() {
+        guard lookupProblem != nil, lookupSignIn.offer.isOffered else { return }
+        searchAgain()
+    }
+
+    /// After Sign in again for the lookup: the directory, when it is waiting on a sign-in
+    /// too, is read again rather than offering its own.
+    private func readDirectoryAgainIfWaitingOnASignIn() async {
+        guard errorMessage != nil, signInAgain.offer.isOffered else { return }
+        if entries.isEmpty { retry() } else { await tryAgain() }
+    }
+
+    /// What the lookup's note offers beside its line: chosen as the rows choose theirs.
+    func lookupOffer(canRequestPermission: Bool) -> ReadProblemOffer {
+        ReadProblemOffer.after(lookupSignIn, consentRequired: lookupFailureWasConsent,
+                               canRequestPermission: canRequestPermission)
     }
 
     /// Why a lookup did not answer, and what that means for the results on screen.
@@ -514,7 +554,7 @@ struct PeopleView: View {
                 PeopleNote(directory: directory)
                 // Above the people who match, so a lookup that failed is seen beside them.
                 if let note = directory.searchNote {
-                    PeopleSearchNote(directory: directory, note: note)
+                    PeopleSearchNote(directory: directory, note: note, requestConsent: requestConsent)
                 }
                 ForEach(directory.visible) { entry in
                     // A value link: the shell owns the selection and builds the person's page
@@ -607,6 +647,11 @@ private struct PeopleNote: View {
 private struct PeopleSearchNote: View {
     let directory: PeopleDirectoryModel
     let note: PeopleDirectoryModel.SearchNote
+    /// The screen's permission request. Nil where it has none (demo).
+    var requestConsent: (() async -> String?)? = nil
+
+    /// Why the permission request did not finish.
+    @State private var consentRefusal: String?
 
     var body: some View {
         Group {
@@ -616,12 +661,28 @@ private struct PeopleSearchNote: View {
             case .lookupFailed(let problem):
                 VStack(alignment: .leading, spacing: 6) {
                     Text(problem).font(.footnote).foregroundStyle(.secondary)
-                    // What fits, as a first load offers it: Sign in again for a claims
-                    // challenge, which searching again would only send to be refused again.
-                    if directory.lookupSignIn.offer.metChallenge {
+                    // What fits, chosen as the rows choose it (`ReadProblemOffer`): Sign in
+                    // again for a claims challenge, which searching again would only send to
+                    // be refused again; the permission request for a permission not
+                    // granted, which Search again repeats and fails the same way (fix 3's
+                    // last review); Search again for the rest.
+                    switch directory.lookupOffer(canRequestPermission: requestConsent != nil) {
+                    case .signInAgain:
                         SignInAgainButton(signIn: directory.lookupSignIn)
                             .font(.footnote.weight(.medium))
-                    } else {
+                    case .requestPermission:
+                        if let requestConsent {
+                            ConsentRequestButton(request: requestConsent) { refusal in
+                                consentRefusal = refusal
+                                if refusal == nil { directory.searchAgain() }
+                            }
+                            .font(.footnote.weight(.medium))
+                            .accessibilityHint("Opens Microsoft's sign-in to ask for the permission, then searches again.")
+                        }
+                        if let consentRefusal {
+                            Text(consentRefusal).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    case .tryAgain:
                         Button("Search again") { directory.searchAgain() }
                             .font(.footnote.weight(.medium))
                             .accessibilityHint("Asks Microsoft Graph again for people whose name or sign-in address starts with what you typed.")

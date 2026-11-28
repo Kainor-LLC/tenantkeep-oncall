@@ -2,6 +2,7 @@ import XCTest
 import CryptoKit
 import ActionGateKit
 import ApprovalsKit
+import AuthKit
 import CredentialKit
 import ManagedConfigKit
 import NotificationsKit
@@ -765,5 +766,62 @@ final class AlertsRunnerPauseTests: XCTestCase {
         XCTAssertFalse(kept.breakGlassClearPending)
         AlertsRunner.markPaused("t-gone", in: store)
         XCTAssertEqual(try store.load().tenants.map(\.tenantId), ["t-home"], "an organization removed meanwhile is not added back")
+    }
+}
+
+// MARK: - the check-in after the session ended (fix 4's implementer; fix 5b)
+
+/// After Microsoft ends a session, the person's sign-in on TenantKeep Alerts is removed with
+/// every other, and signing in again signs in to the read registration only. The daily
+/// check-in asks silently, so it failed without a word until the person tapped Update, and
+/// the reminder before the service forgets the phone said "sign in", which signing in again
+/// does not fix. The screen and the reminder say what to do.
+extension BreakGlassListClearingTests {
+
+    /// The setup `alerts` has, with every token refused with `error`, as the check-in finds
+    /// it after the session ended.
+    private func refusingTokens(_ alerts: RelayCoordinator, with error: Error) throws {
+        let setup = try XCTUnwrap(alerts.setup)
+        alerts.setup = InstantAlertsSetup(token: { _ in throw error }, tenantId: setup.tenantId,
+                                          watching: setup.watching, person: setup.person)
+    }
+
+    func testACheckInThatNeedsASignInSaysToTapUpdate() async throws {
+        for needsSignIn in [AuthError.interactionRequired, .sessionEnded, .consentRequired] {
+            let service = StandInAlertService()
+            let alerts = relay(store(["bg@contoso.com"]), service)
+            let setup = try XCTUnwrap(alerts.setup)
+            try refusingTokens(alerts, with: needsSignIn)
+            try await register(alerts)
+            XCTAssertTrue(alerts.checkInNeedsSignIn, "\(needsSignIn)")
+            XCTAssertTrue(alerts.isRegistered, "still on with the service: it is the check-in that cannot")
+
+            // Update signs in, and the line goes once a registration goes through.
+            alerts.setup = setup
+            await alerts.register(try alerts.phone.pairingCode(), setup: setup, interactive: true)
+            XCTAssertFalse(alerts.checkInNeedsSignIn)
+        }
+    }
+
+    /// A lost connection is still quiet: the next check-in gets past it, and Update is no fix.
+    func testACheckInThatCouldNotReachMicrosoftSaysNothing() async throws {
+        let alerts = relay(store(["bg@contoso.com"]), StandInAlertService())
+        try refusingTokens(alerts, with: AuthError.underlying("MSAL error -50000"))
+        try await register(alerts)
+        XCTAssertFalse(alerts.checkInNeedsSignIn)
+        XCTAssertTrue(alerts.isRegistered)
+    }
+
+    /// The words say what to do, which signing in to TenantKeep again does not.
+    func testTheScreenAndTheReminderSayWhatToDo() {
+        for line in [RelayCoordinator.checkInNeedsSignInMessage, RelayCoordinator.reminderBody] {
+            XCTAssertTrue(line.contains("Update"), line)
+            XCTAssertTrue(line.contains("30 days"), line)
+            XCTAssertFalse(line.contains("\u{2014}"), "no em dashes: " + line)
+            XCTAssertFalse(line.contains("!"), line)
+        }
+        XCTAssertFalse(RelayCoordinator.reminderBody.contains("Open TenantKeep and sign in to keep"),
+                       "not the line that said signing in again would do")
+        XCTAssertTrue(RelayCoordinator.reminderBody.contains("Instant Alerts"), "where to tap Update")
     }
 }
