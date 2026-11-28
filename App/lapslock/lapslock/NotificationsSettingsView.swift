@@ -241,12 +241,12 @@ struct NotificationsSettingsSection: View {
 
     /// What the question before clearing the organization's list says. It does not promise
     /// the list stays empty: another administrator's phone that still lists accounts sends
-    /// them at its next check-in, and the service takes them. Nor that this phone's next
-    /// check-in sends it: the question can be asked for an organization other than the one
-    /// being worked in, and the clear goes only with a registration for its own (R4-3).
+    /// them at its next check-in, and the service takes them. It is asked only for the
+    /// person's own organization, the one this phone's Instant alerts register as whichever
+    /// organization is being worked in (D1), so this phone's next check-in sends it.
     static func clearMessage(_ clearing: NotificationsSettingsModel.ListClearing) -> String {
         clearing.upn + " is the last break-glass account for " + clearing.tenant.label
-            + ". Removing it clears the break-glass list on Kainor's alert service for the whole organization, not only on this phone, so no phone there gets Instant alerts for break-glass sign-ins. That lasts until a phone signed in as a Global Administrator or Security Administrator sends accounts again, which another such phone that still lists accounts does at its next daily check-in, without anyone acting. This phone clears the list the next time it checks in while you are working in " + clearing.tenant.label + ": at its daily check-in, or when you tap Update under Instant Alerts. If Instant alerts are turned off before then, signing out included, nothing is cleared."
+            + ". Removing it clears the break-glass list on Kainor's alert service for the whole organization, not only on this phone, so no phone there gets Instant alerts for break-glass sign-ins. That lasts until a phone signed in as a Global Administrator or Security Administrator sends accounts again, which another such phone that still lists accounts does at its next daily check-in, without anyone acting. This phone clears the list the next time it checks in: at its daily check-in, or when you tap Update under Instant Alerts. If Instant alerts are turned off before then, signing out included, nothing is cleared."
     }
 
     /// When the background check last read everything due for this organization. iOS

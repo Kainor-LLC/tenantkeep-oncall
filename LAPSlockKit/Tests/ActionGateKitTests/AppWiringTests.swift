@@ -526,9 +526,12 @@ final class AppWiringTests: XCTestCase {
         XCTAssertLessThan(live.lowerBound, off.lowerBound, "leaving the demo touches no real alert key (R2-17)")
         // Each session says whose it is, after a restore and after a sign-in.
         XCTAssertEqual(app.components(separatedBy: "await RelayCoordinator.shared.sessionStarted(for: account.id)").count - 1, 2)
-        XCTAssertTrue(app.contains("person: { await session.auth.currentAccount?.id })"))
-
+        // The setup's person is the session's sign-in manager's (D1 moved it into the setup's
+        // builder, which the app's InstantAlertsOwnOrganizationTests run).
+        XCTAssertTrue(app.contains("signIn: session.auth,"))
         let relay = try appSource("RelaySettingsView.swift")
+        XCTAssertTrue(relay.contains("person: { await signIn.currentAccount?.id },"))
+
         let signOutOff = body(of: "func turnOffForSignOut() async {", in: relay)
         XCTAssertTrue(signOutOff.contains("guard phone.isOn || status != .off else { return }"), "the key decides, not the status (R2-9)")
         let started = body(of: "func sessionStarted(for person: String) async {", in: relay)

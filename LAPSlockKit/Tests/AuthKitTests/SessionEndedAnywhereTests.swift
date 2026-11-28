@@ -626,7 +626,14 @@ final class SessionEndedAnywhereTests: XCTestCase {
         let recording = try function("private func recording<T>(_ step: AuthStep, _ body: () async throws -> T) async throws -> T {", in: source)
         XCTAssertTrue(recording.contains("if step == .tokenSilent, failure.standing.endsTheSession {"))
         XCTAssertFalse(recording.contains("SessionStanding.from(refusal:"), "read once, where the organization and the session are known")
-        let token = try function("public func token(scopes: [String], allowInteractive: Bool) async throws -> String {", in: source)
+        // Both public ways in hand their request to the one sequence: the organization being
+        // worked in, and the person's own for Instant alerts (D1).
+        let operating = try function("public func token(scopes: [String], allowInteractive: Bool) async throws -> String {", in: source)
+        XCTAssertTrue(operating.contains("return try await token(scopes: scopes, allowInteractive: allowInteractive, account: account, pin: pin)"))
+        let own = try function("public func ownOrganizationToken(scopes: [String], allowInteractive: Bool) async throws -> String {", in: source)
+        XCTAssertTrue(own.contains("guard let account = pinnedAccount, let home = TenantPin(expected: account.tenantId) else { throw AuthError.noAccount }"))
+        XCTAssertTrue(own.contains("return try await token(scopes: scopes, allowInteractive: allowInteractive, account: account, pin: home)"))
+        let token = try function("private func token(scopes: [String], allowInteractive: Bool, account: AdminAccount, pin: TenantPin) async throws -> String {", in: source)
         XCTAssertTrue(token.contains("switch PromptAfterSilent.after(error, allowInteractive: allowInteractive,"))
         XCTAssertTrue(token.contains("sessionStands: pinnedAccount?.id == account.id)"))
         XCTAssertEqual(token.components(separatedBy: "interactiveToken(").count - 1, 2, "the first token on a registration, and the one prompt the rule allows")

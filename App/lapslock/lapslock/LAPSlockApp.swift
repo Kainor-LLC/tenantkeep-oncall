@@ -232,6 +232,9 @@ final class AppRootModel {
         /// new session, so everything this one records, the shift log above all, names this
         /// tenant and never whichever tenant the manager has moved to when a response lands.
         let tenantId: String
+        /// The person signed in, whose own organization is `home.tenantId`: Instant alerts
+        /// act there whichever organization the session is for (V2.1-PLAN.md, item 5, D1).
+        let home: AdminAccount
         /// What every service here asks for tokens: bound to `tenantId`, so work still in
         /// flight after a switch is never served the next tenant's tokens.
         let pinnedAuth: SessionPinnedAuth
@@ -252,8 +255,9 @@ final class AppRootModel {
         private let macLaps: MacOSLapsProvider
         private let bitLockerKeys: BitLockerService
 
-        init(auth: MSALAuthManager, tenantId: String) {
+        init(auth: MSALAuthManager, tenantId: String, home: AdminAccount) {
             self.auth = auth
+            self.home = home
             let sessionTenant = tenantId.lowercased()
             self.tenantId = sessionTenant
             let pinned = SessionPinnedAuth(base: auth, tenantId: sessionTenant)
@@ -355,14 +359,18 @@ final class AppRootModel {
             if let old = oldValue?.urlSession, old !== liveSession?.urlSession {
                 old.invalidateAndCancel()
             }
-            // Instant alerts register as the session's organization; none without one.
+            // Instant alerts register as the person's own organization, whichever one the
+            // session is for (V2.1-PLAN.md, item 5, D1); none without a session.
             RelayCoordinator.shared.setup = liveSession.map { session in
-                let tenantId = session.tenantId.lowercased()
-                return InstantAlertsSetup(
-                    token: { interactive in
-                        try await session.auth.token(scopes: [InstantAlertsScope.register], allowInteractive: interactive)
+                InstantAlertsSetup.ownOrganization(
+                    signIn: session.auth,
+                    home: session.home,
+                    sessionTenantId: session.tenantId,
+                    // Read when the screen asks, as the tenant banner is: a customer added
+                    // and switched into is saved only after its session is built (R1-1).
+                    customerName: { [weak self] tenant in
+                        self?.savedTenants.first(where: { $0.tenantId.lowercased() == tenant })?.label
                     },
-                    tenantId: tenantId,
                     watching: { [weak self] tenant, own in
                         // The person's, and the organization's own from Intune, as the
                         // background check watches them.
@@ -372,9 +380,7 @@ final class AppRootModel {
                             managed: managed.breakGlassUPNs,
                             managedTenant: managed.tenantPin ?? self?.signedInTenantId?.lowercased(),
                             tenantId: tenant)
-                    },
-                    holdsAlertsSignIn: { await session.auth.holdsSignIn(for: [InstantAlertsScope.register]) },
-                    person: { await session.auth.currentAccount?.id })
+                    })
             }
         }
     }
@@ -583,7 +589,7 @@ final class AppRootModel {
         // the operating tenant and builds every module's model from the session it finds at
         // that moment: an await here lets it build the new tenant's shell on the old
         // tenant's session, and keep it. A test holds the two lines together.
-        liveSession = LiveSession(auth: session.auth, tenantId: tenant)
+        liveSession = LiveSession(auth: session.auth, tenantId: tenant, home: session.home)
         operatingTenantId = tenant
         Task { await settleAllWriteRoutes() }
         return nil
@@ -660,7 +666,7 @@ final class AppRootModel {
         await refreshUpdateWaiting(from: auth)
         await auth.setCombinedWrites(
             WriteRoutes.startingRoute(for: tenant, beforeTheSplit: readsThroughOriginalRegistration), inTenant: tenant)
-        liveSession = LiveSession(auth: auth, tenantId: tenant)
+        liveSession = LiveSession(auth: auth, tenantId: tenant, home: account)
         // Only on the session the manager restored, while it still acts as the person: a
         // session that ended meanwhile, here or in another window, is not shown (R4-2).
         guard goLive(account, now: await auth.currentSession) else {
@@ -719,7 +725,7 @@ final class AppRootModel {
             await auth.setCombinedWrites(WriteRoutes.startingRoute(for: tenant, beforeTheSplit: false), inTenant: tenant)
             updateWaiting = nil
             customersWaitingToMove = []
-            liveSession = LiveSession(auth: auth, tenantId: tenant)
+            liveSession = LiveSession(auth: auth, tenantId: tenant, home: account)
             // Only while the manager still acts as the person who signed in: another window
             // can sign out, or Microsoft end the session, before this one goes live (R4-2).
             guard goLive(account, now: await auth.currentSession) else {
@@ -2490,3 +2496,7 @@ private struct SceneChanges: ViewModifier {
             }
     }
 }
+
+/// Instant alerts ask the sign-in library for their token at the person's own organization
+/// (V2.1-PLAN.md, item 5, D1).
+extension MSALAuthManager: InstantAlertsSignIn {}

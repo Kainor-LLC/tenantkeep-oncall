@@ -627,7 +627,16 @@ public actor MSALAuthManager: AuthManaging {
     /// as after Microsoft ended a session and `dropSession` removed the person from every
     /// registration (fix 10). Nil when nobody is signed in or no registration holds the scopes.
     public func holdsSignIn(for scopes: [String]) -> Bool? {
-        guard let account = pinnedAccount, let pin = operatingPin,
+        holdsSignIn(for: scopes, at: operatingPin)
+    }
+
+    /// The same, in the person's own organization, whichever one is being worked in.
+    public func holdsOwnOrganizationSignIn(for scopes: [String]) -> Bool? {
+        holdsSignIn(for: scopes, at: pinnedAccount.flatMap { TenantPin(expected: $0.tenantId) })
+    }
+
+    private func holdsSignIn(for scopes: [String], at pin: TenantPin?) -> Bool? {
+        guard let account = pinnedAccount, let pin,
               let app = try? client(for: scopes, tenant: pin.expected) else { return nil }
         return (try? app.account(forIdentifier: account.id)) != nil
     }
@@ -635,6 +644,19 @@ public actor MSALAuthManager: AuthManaging {
     public func token(scopes: [String], allowInteractive: Bool) async throws -> String {
         guard let account = pinnedAccount else { throw AuthError.noAccount }
         guard let pin = operatingPin else { throw AuthError.noAccount }
+        return try await token(scopes: scopes, allowInteractive: allowInteractive, account: account, pin: pin)
+    }
+
+    /// A token asked for at the person's own organization's authority, and accepted only
+    /// from it, whichever organization is being worked in. For Instant alerts, which an
+    /// organization turns on for itself: a provider working in a customer still registers
+    /// as their own organization (V2.1-PLAN.md, item 5, D1).
+    public func ownOrganizationToken(scopes: [String], allowInteractive: Bool) async throws -> String {
+        guard let account = pinnedAccount, let home = TenantPin(expected: account.tenantId) else { throw AuthError.noAccount }
+        return try await token(scopes: scopes, allowInteractive: allowInteractive, account: account, pin: home)
+    }
+
+    private func token(scopes: [String], allowInteractive: Bool, account: AdminAccount, pin: TenantPin) async throws -> String {
         let app = try client(for: scopes, tenant: pin.expected)
 
         // A registration this person has not signed into on this device has nothing
@@ -646,8 +668,9 @@ public actor MSALAuthManager: AuthManaging {
 
         // Pin acquisition to the tenant we are deliberately operating in (§2.1, §3.3). For a
         // single-organization admin that is their own tenant; for an MSP who has switched, it
-        // is the customer's. Either way the authority we ASK and the tenant we ACCEPT are the
-        // same value, which is the property that makes the guard below meaningful.
+        // is the customer's, and for `ownOrganizationToken` always their own. Either way the
+        // authority we ASK and the tenant we ACCEPT are the same value, which is the property
+        // that makes the guard below meaningful.
         let silent = MSALSilentTokenParameters(scopes: scopes, account: msalAccount)
         silent.authority = try MSALAADAuthority(url: pin.authorityURL)
 

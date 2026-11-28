@@ -18,12 +18,18 @@ import NotificationsKit
 // Replaces relayed alerts from the customer's own Automation account (retired 2026-10-29):
 // no codes to copy.
 
-/// What the root gives the coordinator for a signed-in organization. Nil in demo and when
-/// signed out.
+/// What the root gives the coordinator for a signed-in person. Nil in demo and when signed
+/// out.
+///
+/// Always the person's own organization, whichever one the app is working in. Instant alerts
+/// are turned on by an organization for itself, so a provider's controls act on the
+/// provider's own organization and never on the customer being worked in (V2.1-PLAN.md,
+/// item 5, D1, decided by Connor on 2026-11-24). `ownOrganization` builds it that way.
 struct InstantAlertsSetup {
-    /// A Microsoft token for Alerts.Register. Interactive only when the person asked for it.
+    /// A Microsoft token for Alerts.Register, asked for at the person's own organization's
+    /// authority. Interactive only when the person asked for it.
     let token: @MainActor (_ interactive: Bool) async throws -> String
-    /// The organization this session registers as, lowercased.
+    /// The organization this phone registers as, lowercased: the person's own.
     let tenantId: String
     /// The break-glass accounts watched in an organization when the person's own there are
     /// `own`: theirs, and in the organization's own tenant the ones it names through Intune,
@@ -36,6 +42,45 @@ struct InstantAlertsSetup {
     /// Who is signed in, by the sign-in library's account identifier: recorded with the
     /// registration, so another person's session on this phone is not taken for theirs.
     let person: @MainActor () async -> String?
+    /// The customer the app is working in, by its tenant ID, lowercased. Nil in the person's
+    /// own organization.
+    var workingInTenant: String? = nil
+    /// The name a customer is saved under on this phone, read each time the screen asks, so
+    /// a customer saved, renamed or forgotten after the session began is named as it is now.
+    var customerName: @MainActor (_ tenantId: String) -> String? = { _ in nil }
+    /// The person's own organization, by their sign-in address's domain, for the screen
+    /// until the alert service has named it.
+    var ownLabel: String = ""
+
+    /// The setup for `home`, the person signed in, while the session is for
+    /// `sessionTenantId`: their own organization, or a customer, named by `customerName`
+    /// each time the screen asks. Every token is their own organization's
+    /// (`ownOrganizationToken`), and so is the tenant registered, whichever the session is for.
+    static func ownOrganization(signIn: some InstantAlertsSignIn, home: AdminAccount, sessionTenantId: String,
+                                customerName: @escaping @MainActor (_ tenantId: String) -> String?,
+                                watching: @escaping @MainActor (_ tenantId: String, _ own: [String]) -> [String]) -> InstantAlertsSetup {
+        let own = home.tenantId.lowercased()
+        let session = sessionTenantId.lowercased()
+        let scope = AppRootModel.InstantAlertsScope.register
+        let domain = home.username.split(separator: "@").last.map(String.init) ?? ""
+        return InstantAlertsSetup(
+            token: { interactive in try await signIn.ownOrganizationToken(scopes: [scope], allowInteractive: interactive) },
+            tenantId: own,
+            watching: watching,
+            holdsAlertsSignIn: { await signIn.holdsOwnOrganizationSignIn(for: [scope]) },
+            person: { await signIn.currentAccount?.id },
+            workingInTenant: session == own ? nil : session,
+            customerName: customerName,
+            ownLabel: domain.isEmpty ? own : domain)
+    }
+}
+
+/// What Instant alerts ask of the sign-in, always in the person's own organization: the
+/// sign-in library's manager in the app, a stand-in in a test.
+nonisolated protocol InstantAlertsSignIn: Sendable {
+    func ownOrganizationToken(scopes: [String], allowInteractive: Bool) async throws -> String
+    func holdsOwnOrganizationSignIn(for scopes: [String]) async -> Bool?
+    var currentAccount: AdminAccount? { get async }
 }
 
 /// What the coordinator reaches outside itself. The app's are this phone's own (`live`); a
@@ -109,7 +154,28 @@ final class RelayCoordinator {
     /// TenantKeep's own Settings: on a lock screen "Settings" alone reads as the phone's
     /// (fix 10).
     static let reminderBody = "Open TenantKeep so this phone checks in and Instant alerts stay on. If Instant Alerts, in TenantKeep's own Settings under Notifications, asks you to sign in, tap Update there. Kainor's alert service removes a phone it has not heard from in 30 days."
-    @ObservationIgnored var setup: InstantAlertsSetup?
+    @ObservationIgnored var setup: InstantAlertsSetup? {
+        didSet { workingInTenant = setup?.workingInTenant }
+    }
+    /// The customer the app is working in, by tenant ID, while it is in one: the screen says
+    /// its settings are for the person's own organization (D1).
+    private var workingInTenant: String?
+    /// That customer by the name it is saved under now, read when asked as the tenant banner
+    /// is, or by its tenant ID when it has none (R1-1).
+    var workingIn: String? {
+        guard let tenant = workingInTenant else { return nil }
+        return setup?.customerName(tenant) ?? tenant
+    }
+
+    /// What the screen says while the app is working in a customer, naming the person's own
+    /// organization, as the alert service named it when it has. Nil in their own.
+    var ownOrganizationNotice: String? {
+        guard let setup, let customer = workingIn else { return nil }
+        let named = savedAnswer().flatMap { $0.tenantId?.lowercased() == setup.tenantId ? $0.label : nil }
+        let own = named ?? setup.ownLabel
+        return "You're working in " + customer + ". Instant alerts are for your own organization, " + own
+            + ": everything here, the break-glass accounts included, applies to " + own + " and not to " + customer + "."
+    }
     @ObservationIgnored private var planAllows = false
     @ObservationIgnored private var checkingIn = false
     /// True once Apple has given this phone its push address in this launch. The address
@@ -523,7 +589,7 @@ final class RelayCoordinator {
         case .notPermitted:
             status = .problem("Your account needs an active Global Administrator, Security Administrator, Security Operator, Security Reader or Global Reader role. If yours is eligible in PIM, activate it first.")
         case .accountNotFound:
-            status = .problem("A break-glass account set under Notifications isn't in this organization. Check the addresses and try again.")
+            status = .problem("A break-glass account set under Notifications isn't in your own organization. Check the addresses and try again.")
         case .tooManyPhones(let limit):
             status = .problem("Your organization already has \(limit) phones with Instant alerts on. Turn them off on a phone that is no longer used, then try again.")
         case .failed(let code):
@@ -558,9 +624,11 @@ final class RelayCoordinator {
     /// that organization's list on the alert service, and so must be confirmed first: nothing
     /// would be left to watch there, the organization's own accounts from Intune included,
     /// and this phone's Instant alerts can change that organization's list. False without a
-    /// session, so in demo too, and while Instant alerts are turning off.
+    /// session, so in demo too, while Instant alerts are turning off, and for any organization
+    /// but the person's own, the only one this phone registers as (D1).
     func clearsBreakGlassList(of tenantId: String, leaving own: [String]) -> Bool {
-        guard turningOff == 0, let setup, setup.watching(tenantId.lowercased(), own).isEmpty else { return false }
+        guard turningOff == 0, let setup, tenantId.lowercased() == setup.tenantId,
+              setup.watching(tenantId.lowercased(), own).isEmpty else { return false }
         return Self.changesBreakGlassList(of: tenantId, saved: savedAnswer(), pinned: phone.pinnedTenants(), isOn: phone.isOn)
     }
 
@@ -753,6 +821,10 @@ struct RelaySettingsSection: View {
             } else if !isPro {
                 Text("Instant alerts are part of Pro.").font(.footnote).foregroundStyle(.secondary)
             } else {
+                if let notice = relay.ownOrganizationNotice {
+                    Label(notice, systemImage: "building.2")
+                        .font(.footnote)
+                }
                 Toggle(isOn: Binding(
                     get: { relay.isOn },
                     set: { on in if on { confirmingOn = true } else { confirmingOff = true } })) {

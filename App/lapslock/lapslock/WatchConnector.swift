@@ -178,7 +178,7 @@ final class WatchConnector: NSObject {
               let account = await manager.currentAccount else { return nil }
         if let pin = ManagedConfigStore.read().tenantPin, account.tenantId.lowercased() != pin { return nil }
         let tenant = await manager.operatingTenantId ?? account.tenantId
-        let session = AppRootModel.LiveSession(auth: manager, tenantId: tenant)
+        let session = AppRootModel.LiveSession(auth: manager, tenantId: tenant, home: account)
         headlessSession = session.urlSession
         let domain = account.username.split(separator: "@").last.map(String.init)
         let built = WatchHandlers.live(

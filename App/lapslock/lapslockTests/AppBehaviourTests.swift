@@ -143,6 +143,13 @@ private final class StandInAlertService: @unchecked Sendable {
 
     /// How many times the phone asked to be removed.
     var removals: Int { lock.withLock { received }.filter { $0.httpMethod == "DELETE" }.count }
+
+    /// Each request's method and the Microsoft token it carried, in order.
+    var tokens: [(method: String, token: String)] {
+        lock.withLock { received }.map { request in
+            (request.httpMethod ?? "", (request.value(forHTTPHeaderField: "Authorization") ?? "").replacingOccurrences(of: "Bearer ", with: ""))
+        }
+    }
 }
 
 /// Holds the first caller of `first()` until `release()`, and lets every later one pass. Put
@@ -403,9 +410,10 @@ final class BreakGlassListClearingTests: XCTestCase {
         XCTAssertTrue(text.contains("another such phone that still lists accounts does at its next daily check-in"), text)
         XCTAssertTrue(text.contains("If Instant alerts are turned off before then, signing out included, nothing is cleared."), text)
         XCTAssertFalse(text.contains("until an administrator adds accounts again"), text)
-        // R4-3: asked for an organization other than the one being worked in, the clear goes
-        // with a registration made in its own, not with this phone's next check-in.
-        XCTAssertTrue(text.contains("This phone clears the list the next time it checks in while you are working in contoso.com: at its daily check-in, or when you tap Update under Instant Alerts."), text)
+        // D1: asked only for the person's own organization, which every registration from
+        // this phone is for, so its next check-in sends the clear wherever the app is working.
+        XCTAssertTrue(text.contains("This phone clears the list the next time it checks in: at its daily check-in, or when you tap Update under Instant Alerts."), text)
+        XCTAssertFalse(text.contains("while you are working in"), text)
         XCTAssertFalse(text.contains("clears the list at its next check-in, or when you tap Update"), text)
         XCTAssertFalse(text.contains("\u{2014}"), "no em dashes")
         XCTAssertFalse(text.contains("!"))
@@ -909,5 +917,270 @@ extension BreakGlassListClearingTests {
         root.inFrontStandIn = { true }
         root.beginShowing(Self.person)
         return (root, kept)
+    }
+}
+
+/// The sign-in, stood in for: it gives a token issued in the person's own organization, as
+/// `MSALAuthManager.ownOrganizationToken` asks for one, and counts what it was asked.
+private actor StandInOwnSignIn: InstantAlertsSignIn {
+    let home: AdminAccount
+    private(set) var tokenScopes: [[String]] = []
+    /// Whether each of those asks allowed a prompt.
+    private(set) var tokenInteractive: [Bool] = []
+    private(set) var holdsAsked = 0
+    init(home: AdminAccount) { self.home = home }
+
+    func ownOrganizationToken(scopes: [String], allowInteractive: Bool) -> String {
+        tokenScopes.append(scopes)
+        tokenInteractive.append(allowInteractive)
+        return InstantAlertsOwnOrganizationTests.token(issuedIn: home.tenantId)
+    }
+
+    func holdsOwnOrganizationSignIn(for scopes: [String]) -> Bool? {
+        holdsAsked += 1
+        return true
+    }
+
+    var currentAccount: AdminAccount? { home }
+}
+
+/// The names customers are saved under, as the root's `savedTenants` holds them, changed by
+/// a test while the setup is in place.
+@MainActor
+private final class SavedNames {
+    var names: [String: String] = [:]
+}
+
+/// V2.1-PLAN.md, item 5, D1, decided by Connor on 2026-11-24: a provider's Instant Alerts
+/// controls act on their own organization only, whichever customer the app is working in.
+/// Each test builds the setup the app builds (`InstantAlertsSetup.ownOrganization`) for a
+/// session in a customer, `t-customer`, or in the person's own, `t-home`, and runs Instant
+/// alerts' own code over stand-ins for the sign-in, the alert key, the service and the
+/// settings.
+@MainActor
+final class InstantAlertsOwnOrganizationTests: XCTestCase {
+    private static let home = AdminAccount(id: "aaaaaaaa-0000-4000-8000-000000000001.t-home", tenantId: "T-Home",
+                                           username: "admin@contoso.com")
+    private let contoso = NotificationTenant(id: "t-home", label: "contoso.com")
+    private let fabrikam = NotificationTenant(id: "t-customer", label: "fabrikam.com")
+
+    /// A stand-in for a Microsoft token issued in `tenant`: a header, the claims and a
+    /// signature, each base64url. Nothing here checks its signature.
+    nonisolated static func token(issuedIn tenant: String) -> String {
+        func part(_ object: [String: Any]) -> String {
+            ((try? JSONSerialization.data(withJSONObject: object)) ?? Data()).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        }
+        return part(["alg": "RS256", "typ": "JWT"]) + "." + part(["tid": tenant]) + "." + part(["stand-in": true])
+    }
+
+    /// Both organizations' break-glass accounts on this phone: the person's own and the
+    /// customer's.
+    private func store(home: [String] = ["bg@contoso.com"]) -> InMemoryNotificationPreferencesStore {
+        InMemoryNotificationPreferencesStore(NotificationPreferences(tenants: [
+            TenantAlertPreferences(tenantId: "t-home", label: "contoso.com", enabled: true, kinds: [.breakGlassSignIn],
+                                   breakGlassUPNs: home),
+            TenantAlertPreferences(tenantId: "t-customer", label: "fabrikam.com", enabled: true, kinds: [.breakGlassSignIn],
+                                   breakGlassUPNs: ["bg@fabrikam.com"]),
+        ]))
+    }
+
+    /// Instant alerts for the person signed in, with the session in `session`. When
+    /// `registered`, they were turned on by this person and the service answered for
+    /// `answeredFor`, where this administrator may change the list; otherwise none is kept.
+    private func relay(_ store: InMemoryNotificationPreferencesStore, _ service: StandInAlertService,
+                       session: String, registered: Bool = true,
+                       answeredFor: String = "t-home",
+                       saved: (@MainActor (String) -> String?)? = nil) -> (RelayCoordinator, StandInOwnSignIn) {
+        let suite = "lapslockTests.ownOrganization." + UUID().uuidString
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let defaults = UserDefaults(suiteName: suite)!
+        let state = RelayState(keyReference: P256.KeyAgreement.PrivateKey().rawRepresentation, enclave: false,
+                               deviceToken: String(repeating: "ab", count: 32), environment: "sandbox",
+                               pins: registered ? [answeredFor: "pinned"] : [:])
+        if registered {
+            let answer = RelayCoordinator.Saved(label: "Contoso", accounts: 1, canConfigure: true, tenantId: answeredFor)
+            defaults.set(try? JSONEncoder().encode(answer), forKey: RelayCoordinator.stateKey)
+            defaults.set(RelayCoordinator.digest(Self.home.id), forKey: RelayCoordinator.personKey)
+        }
+        let coordinator = RelayCoordinator(RelayDependencies(
+            phone: RelayPhone(store: MemoryRelayStateStore(state)), defaults: defaults, preferences: store,
+            send: { service.send($0) }, push: { _ in }, reminder: { _ in }))
+        let signIn = StandInOwnSignIn(home: Self.home)
+        coordinator.setup = InstantAlertsSetup.ownOrganization(
+            signIn: signIn, home: Self.home, sessionTenantId: session,
+            customerName: saved ?? { $0 == "t-customer" ? "fabrikam.com" : nil },
+            watching: { _, own in TenantAlertPreferences.cleanUPNs(own) })
+        return (coordinator, signIn)
+    }
+
+    /// The organization each request to the service was for, by its token, with its method.
+    private func organizations(_ service: StandInAlertService) -> [String] {
+        service.tokens.map { $0.method + " " + (RelayCoordinator.organization(ofToken: $0.token) ?? "unreadable") }
+    }
+
+    /// Apple has given the phone its push address in this launch, as Update needs.
+    private func addressGiven(_ alerts: RelayCoordinator) {
+        alerts.registered(token: Data(repeating: 0xab, count: 32))
+    }
+
+    // MARK: - with a customer active
+
+    func testTheSetupIsTheOwnOrganizationWhileACustomerIsWorkedIn() async throws {
+        let (alerts, signIn) = relay(store(), StandInAlertService(), session: "t-customer")
+        let setup = try XCTUnwrap(alerts.setup)
+        XCTAssertEqual(setup.tenantId, "t-home", "the person's own, lowercased, not the session's")
+        XCTAssertEqual(alerts.workingIn, "fabrikam.com")
+        _ = try await setup.token(false)
+        let scopes = await signIn.tokenScopes
+        XCTAssertEqual(scopes, [[AppRootModel.InstantAlertsScope.register]], "asked for at the own organization")
+    }
+
+    /// Turning on ends in this registration, made interactively from a phone with no answer kept.
+    func testTurningOnWithACustomerActiveRegistersTheOwnOrganization() async throws {
+        let service = StandInAlertService()
+        let (alerts, _) = relay(store(), service, session: "t-customer", registered: false)
+        let setup = try XCTUnwrap(alerts.setup)
+        await alerts.register(try alerts.phone.pairingCode(), setup: setup, interactive: true)
+        XCTAssertEqual(organizations(service), ["POST t-home"])
+        XCTAssertEqual(service.lists, [["bg@contoso.com"]], "the own organization's accounts, not the customer's")
+        XCTAssertEqual(alerts.savedAnswer()?.tenantId, "t-home")
+        XCTAssertEqual(alerts.phone.pinnedTenants(), ["t-home"])
+        XCTAssertTrue(alerts.isRegistered)
+    }
+
+    func testUpdateWithACustomerActiveRegistersTheOwnOrganization() async throws {
+        let service = StandInAlertService()
+        let (alerts, _) = relay(store(), service, session: "t-customer")
+        addressGiven(alerts)
+        await alerts.update()
+        XCTAssertEqual(organizations(service), ["POST t-home"])
+        XCTAssertEqual(service.lists, [["bg@contoso.com"]])
+    }
+
+    func testTheCheckInWithACustomerActiveRegistersTheOwnOrganization() async throws {
+        let service = StandInAlertService()
+        let (alerts, _) = relay(store(), service, session: "t-customer")
+        addressGiven(alerts)
+        alerts.planChanged(allows: true)
+        for _ in 0..<200 where service.lists.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(organizations(service), ["POST t-home"], "the check-in")
+        XCTAssertEqual(service.lists, [["bg@contoso.com"]])
+    }
+
+    func testABreakGlassChangeWithACustomerActiveGoesToTheOwnOrganization() async throws {
+        let store = store()
+        let service = StandInAlertService()
+        let (alerts, _) = relay(store, service, session: "t-customer")
+        let model = NotificationsSettingsModel(tenants: [contoso, fabrikam], store: store, clearsOrganizationList: { tenant, own in
+            alerts.clearsBreakGlassList(of: tenant, leaving: own)
+        })
+        model.newUPN["t-home"] = "bg2@contoso.com"
+        model.addUPN(for: contoso)
+        // The customer's last account goes at once: this phone never registers as the customer.
+        model.removeUPN("bg@fabrikam.com", for: fabrikam)
+        XCTAssertNil(model.confirmingClear, "no question for the customer's list")
+        addressGiven(alerts)
+        await alerts.update()
+        XCTAssertEqual(organizations(service), ["POST t-home"])
+        XCTAssertEqual(service.lists, [["bg@contoso.com", "bg2@contoso.com"]])
+    }
+
+    func testTheClearWithACustomerActiveIsAskedAndSentForTheOwnOrganization() async throws {
+        let store = store()
+        let service = StandInAlertService()
+        let (alerts, _) = relay(store, service, session: "t-customer")
+        XCTAssertFalse(alerts.clearsBreakGlassList(of: "t-customer", leaving: []), "never the customer's")
+        let model = NotificationsSettingsModel(tenants: [contoso, fabrikam], store: store, clearsOrganizationList: { tenant, own in
+            alerts.clearsBreakGlassList(of: tenant, leaving: own)
+        })
+        model.removeUPN("bg@contoso.com", for: contoso)
+        let clearing = try XCTUnwrap(model.confirmingClear, "asked for the own organization while in a customer")
+        model.confirmClear(clearing)
+        XCTAssertEqual((try? store.load())?.tenant("t-home")?.breakGlassClearPending, true)
+        addressGiven(alerts)
+        await alerts.update()
+        XCTAssertEqual(organizations(service), ["POST t-home"])
+        XCTAssertEqual(service.lists, [[]], "the empty list, carried with the own organization's token")
+        XCTAssertEqual((try? store.load())?.tenant("t-home")?.breakGlassClearPending, false, "taken, so not sent again")
+    }
+
+    /// A build before this one registered a phone working in a customer as the customer. Its
+    /// answer is kept until the next registration, which is the own organization's, and until
+    /// then removing the customer's last account asks nothing: no registration would send it.
+    func testAnAnswerKeptForTheCustomerFromBeforeAsksNoClearThere() {
+        let (alerts, _) = relay(store(), StandInAlertService(), session: "t-customer", answeredFor: "t-customer")
+        XCTAssertTrue(RelayCoordinator.changesBreakGlassList(of: "t-customer", saved: alerts.savedAnswer(),
+                                                             pinned: alerts.phone.pinnedTenants(), isOn: true),
+                      "the kept answer alone would allow it")
+        XCTAssertFalse(alerts.clearsBreakGlassList(of: "t-customer", leaving: []))
+    }
+
+    func testTurningOffWithACustomerActiveRemovesThePhoneFromTheOwnOrganization() async throws {
+        let service = StandInAlertService()
+        let (alerts, signIn) = relay(store(), service, session: "t-customer")
+        await alerts.turnOff()
+        XCTAssertEqual(organizations(service), ["DELETE t-home"])
+        // The service deletes by the token's organization, so what decides this is that the
+        // one token turning off asks for is the own organization's, quietly (R1-2).
+        let scopes = await signIn.tokenScopes
+        let interactive = await signIn.tokenInteractive
+        XCTAssertEqual(scopes, [[AppRootModel.InstantAlertsScope.register]])
+        XCTAssertEqual(interactive, [false], "no prompt while turning off")
+        XCTAssertFalse(alerts.isOn)
+    }
+
+    func testTheScreenSaysItsSettingsAreForTheOwnOrganizationAndNamesIt() async throws {
+        let (alerts, signIn) = relay(store(), StandInAlertService(), session: "t-customer")
+        let notice = try XCTUnwrap(alerts.ownOrganizationNotice)
+        XCTAssertTrue(notice.contains("You're working in fabrikam.com."), notice)
+        XCTAssertTrue(notice.contains("for your own organization, Contoso"), "as the service named it: " + notice)
+        XCTAssertFalse(notice.contains("\u{2014}"), "no em dashes")
+        XCTAssertFalse(notice.contains("!"))
+        // Before the service has named it, by the sign-in address's domain.
+        let (fresh, _) = relay(store(), StandInAlertService(), session: "t-customer", registered: false)
+        XCTAssertTrue(try XCTUnwrap(fresh.ownOrganizationNotice).contains("for your own organization, contoso.com"))
+        // The screen's look for the sign-in to TenantKeep Alerts is the own organization's too.
+        await alerts.lookForAlertsSignIn()
+        let held = await signIn.holdsAsked
+        XCTAssertEqual(held, 1)
+    }
+
+    /// R1-1: a customer added and switched into is saved only after its session is built,
+    /// and a saved name can change while it is worked in. The notice names the customer as
+    /// it is saved when the screen asks, not as it was when the session began.
+    func testTheNoticeNamesTheCustomerAsItIsSavedNow() throws {
+        let savedTenants = SavedNames()
+        let (alerts, _) = relay(store(), StandInAlertService(), session: "T-Customer",
+                                saved: { savedTenants.names[$0] })
+        XCTAssertTrue(try XCTUnwrap(alerts.ownOrganizationNotice).contains("You're working in t-customer."),
+                      "by tenant ID while nothing is saved")
+        savedTenants.names["t-customer"] = "fabrikam.com"
+        let named = try XCTUnwrap(alerts.ownOrganizationNotice)
+        XCTAssertTrue(named.contains("You're working in fabrikam.com."), named)
+        XCTAssertTrue(named.hasSuffix("and not to fabrikam.com."), named)
+        savedTenants.names["t-customer"] = "Fabrikam Ltd"
+        XCTAssertEqual(alerts.workingIn, "Fabrikam Ltd", "renamed while worked in")
+    }
+
+    // MARK: - with no customer active
+
+    func testWithNoCustomerActiveNothingChanges() async throws {
+        let store = store()
+        let service = StandInAlertService()
+        let (alerts, _) = relay(store, service, session: "t-home")
+        XCTAssertNil(alerts.workingIn)
+        XCTAssertNil(alerts.ownOrganizationNotice, "nothing more on the screen")
+        XCTAssertEqual(alerts.setup?.tenantId, "t-home")
+        let model = NotificationsSettingsModel(tenants: [contoso], store: store, clearsOrganizationList: { tenant, own in
+            alerts.clearsBreakGlassList(of: tenant, leaving: own)
+        })
+        model.removeUPN("bg@contoso.com", for: contoso)
+        model.confirmClear(try XCTUnwrap(model.confirmingClear))
+        addressGiven(alerts)
+        await alerts.update()
+        await alerts.turnOff()
+        XCTAssertEqual(organizations(service), ["POST t-home", "DELETE t-home"])
+        XCTAssertEqual(service.lists, [[]])
     }
 }
