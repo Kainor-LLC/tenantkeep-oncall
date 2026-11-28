@@ -170,6 +170,9 @@ public struct SessionLedger: Sendable {
         public let interactive: Bool
         /// When the sign-in it shows opened. Nil for a request that shows none.
         public let opened: Date?
+        /// The ledger's count of removals when it went out: a removal after it, of the
+        /// person it answers for, from its registration, means the answer is removed again.
+        public let removalsBefore: Int
     }
 
     /// Someone to take out of one registration's cache.
@@ -200,6 +203,10 @@ public struct SessionLedger: Sendable {
     private var signedInThrough: [AppRegistration: Set<String>] = [:]
     /// Late answers waiting for the sign-in open on their registration to finish.
     private var held: [AppRegistration: [String]] = [:]
+    /// How many removals the library has made, and, for each registration, the count at
+    /// each person's latest removal from it.
+    private var removalCount = 0
+    private var lastRemoved: [AppRegistration: [String: Int]] = [:]
 
     public init() {}
 
@@ -213,11 +220,13 @@ public struct SessionLedger: Sendable {
     /// A request is about to go out, at `now`.
     public mutating func ask(through registration: AppRegistration?, interactive: Bool, at now: Date = Date()) -> Ask {
         guard interactive, let registration else {
-            return Ask(session: ended, registration: registration, interactive: interactive, opened: nil)
+            return Ask(session: ended, registration: registration, interactive: interactive, opened: nil,
+                       removalsBefore: removalCount)
         }
         open[registration, default: 0] += 1
         openedAt.append(now)
-        return Ask(session: ended, registration: registration, interactive: interactive, opened: now)
+        return Ask(session: ended, registration: registration, interactive: interactive, opened: now,
+                   removalsBefore: removalCount)
     }
 
     /// The answer to `ask` came back for `person`, and the library has saved it. Says what
@@ -227,7 +236,15 @@ public struct SessionLedger: Sendable {
         close(ask)
         let answer: LateAnswer
         var removals: [Removal] = []
-        if ask.session == ended {
+        if ask.session == ended, !ask.interactive, let registration = ask.registration,
+           let removed = lastRemoved[registration]?[person], removed > ask.removalsBefore {
+            // A silent answer for someone removed from its registration while it was out,
+            // in the session going on: a sign-in by someone else swept them as it waited
+            // for this, which was asked for them to hand over (Q12, its first review, R1-1).
+            // What the library saved is removed again, and it is not used.
+            answer = .remove
+            removals.append(Removal(person: person, registration: registration))
+        } else if ask.session == ended {
             answer = .use
             if ask.interactive, let registration = ask.registration {
                 signedInThrough[registration, default: []].insert(person)
@@ -259,6 +276,8 @@ public struct SessionLedger: Sendable {
     /// no sign-in of theirs there any more.
     public mutating func removed(_ person: String, from registration: AppRegistration) {
         signedInThrough[registration]?.remove(person)
+        removalCount += 1
+        lastRemoved[registration, default: [:]][person] = removalCount
     }
 
     private mutating func close(_ ask: Ask) {

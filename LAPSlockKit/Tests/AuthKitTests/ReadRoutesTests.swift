@@ -339,7 +339,7 @@ final class ReadRoutesTests: XCTestCase {
     /// the tests above run, through `SessionStarts` (SessionStartsTests).
     func testASignOutDropsTheListAndASignInKeepsItForItsPerson() throws {
         let source = try managerSource()
-        let signIn = try function("public func signIn() async throws -> AdminAccount {", in: source)
+        let signIn = try function("public func signIn(handingOver scopes: [String], from earlier: (@Sendable (String) -> Bool)?)", in: source)
         XCTAssertTrue(signIn.contains("starts.signedIn(person: account.id, tenant: account.tenantId, askedFor: prompt)"))
         XCTAssertFalse(signIn.contains("forgetReadRoutes()"))
         XCTAssertTrue(try function("private func clearSession(forgettingReadRoutes: Bool = true) {", in: source).contains("forgetReadRoutes()"))

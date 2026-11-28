@@ -205,7 +205,7 @@ final class SessionRestoreTests: XCTestCase {
     /// A sign-in records the move, and so does finishing the update.
     func testASignInOnTheReadRegistrationRecordsTheMove() throws {
         let source = try managerSource()
-        let signIn = try function("public func signIn() async throws -> AdminAccount {", in: source)
+        let signIn = try function("public func signIn(handingOver scopes: [String], from earlier: (@Sendable (String) -> Bool)?)", in: source)
         let signed = try XCTUnwrap(signIn.range(of: "let account = try Self.account(from: result)"))
         let recorded = try XCTUnwrap(signIn.range(of: "readRoutes.recordMove()"))
         XCTAssertLessThan(signed.lowerBound, recorded.lowerBound, "recorded once the sign-in has come back")

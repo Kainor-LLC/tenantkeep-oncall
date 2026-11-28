@@ -237,7 +237,7 @@ final class RelayCoordinator {
     /// (watch/function/Housekeeping.cs).
     static let serviceKeepsAPhone: TimeInterval = 31 * 86_400
 
-    static func digest(_ person: String) -> String {
+    nonisolated static func digest(_ person: String) -> String {
         SHA256.hash(data: Data(person.lowercased().utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -562,7 +562,15 @@ final class RelayCoordinator {
     /// arriving here and this person is not shown "On" for an organization that is not
     /// theirs (R2-9). A key from before the person was recorded with it is taken as this
     /// person's, the one session that could have kept it.
-    func sessionStarted(for person: String) async {
+    ///
+    /// `earlierToken` is a token of the person who turned them on, asked for by the sign-in before
+    /// it removed their sign-in from the phone (`registrant`): the alert service removes a
+    /// phone by the caller's organization, so only their token removes it there (third
+    /// review, W3; Q12). Without it, as when their sign-in had already gone or gave no token
+    /// without a prompt, the service is told with this person's, as before, which removes
+    /// nothing for another organization: Apple then refuses the old address, given up here,
+    /// and the service drops it once it hears that.
+    func sessionStarted(for person: String, earlierToken: String? = nil) async {
         let who = Self.digest(person)
         guard let began = defaults.string(forKey: Self.personKey) else {
             if phone.isOn {
@@ -573,7 +581,16 @@ final class RelayCoordinator {
             }
             return
         }
-        if began != who { await turnOff() }
+        if began != who { await turnOff(with: earlierToken) }
+    }
+
+    /// Who turned Instant alerts on, on this phone, for a sign-in to ask one token for before
+    /// it removes their sign-in (`sessionStarted`): a test of the sign-in library's account
+    /// identifier against the digest recorded with the registration. Nil when none is
+    /// recorded, so nothing is asked for.
+    var registrant: (@Sendable (String) -> Bool)? {
+        guard let began = defaults.string(forKey: Self.personKey) else { return nil }
+        return { RelayCoordinator.digest($0) == began }
     }
 
     /// A phone checks in only when the app is opened with a session, and the service drops
@@ -613,8 +630,11 @@ final class RelayCoordinator {
     /// Returns whether the alert key's Keychain item is gone: true when it was deleted or
     /// was never there, false when the delete failed. An Intune wipe is not complete without
     /// it (third review, S5). Everything else here is done either way.
+    ///
+    /// `token`, when given, is the Microsoft token the service is told with, in place of one
+    /// for the session (`sessionStarted`).
     @discardableResult
-    func turnOff() async -> Bool {
+    func turnOff(with token: String? = nil) async -> Bool {
         turningOff += 1
         defer { turningOff -= 1 }
         // First, before anything is waited on, so what is stored keeps no clear while the
@@ -622,18 +642,18 @@ final class RelayCoordinator {
         // organization's list goes only with the registration it was confirmed under
         // (V2.1-PLAN.md, item 6).
         endWaitingClears()
-        await tellTheServiceOff()
+        await tellTheServiceOff(with: token)
         return finishTurningOff()
     }
 
-    /// Tells Kainor's alert service to remove this phone, with a token for the session had
-    /// without a prompt. Returns whether it was told: the service answered with success,
+    /// Tells Kainor's alert service to remove this phone, with `given`, or else a token for
+    /// the session had without a prompt. Returns whether it was told: the service answered with success,
     /// which it does for a phone it does not know too, or there is no push address, so the
     /// service was never given this phone. False without a session or a token, with no
     /// answer, or with any other answer: a 404 is not the service's, which never gives one,
     /// but the host's while the service is being published (R2-1).
     @discardableResult
-    private func tellTheServiceOff() async -> Bool {
+    private func tellTheServiceOff(with given: String? = nil) async -> Bool {
         let code: PairingCode
         do {
             code = try phone.pairingCode()
@@ -642,7 +662,13 @@ final class RelayCoordinator {
         } catch {
             return false
         }
-        guard let setup, let token = await Self.within(seconds: 8, { try? await setup.token(false) }) else { return false }
+        let token: String
+        if let given {
+            token = given
+        } else {
+            guard let setup, let had = await Self.within(seconds: 8, { try? await setup.token(false) }) else { return false }
+            token = had
+        }
         var request = URLRequest(url: Self.endpoint)
         request.httpMethod = "DELETE"
         // Short: this also runs at sign-out, and a phone with no connection must not sit on

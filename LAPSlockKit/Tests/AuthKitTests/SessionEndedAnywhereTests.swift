@@ -677,7 +677,7 @@ final class SessionEndedAnywhereTests: XCTestCase {
     /// and whether Authenticator honours it is to be seen on a phone.
     func testEverySignInAsksTheRecordWhatToAskFor() throws {
         let source = try managerSource()
-        let signIn = try function("public func signIn() async throws -> AdminAccount {", in: source)
+        let signIn = try function("public func signIn(handingOver scopes: [String], from earlier: (@Sendable (String) -> Bool)?)", in: source)
         let asked = try XCTUnwrap(signIn.range(of: "let prompt = sessionEnds.promptAtSignIn"))
         let set = try XCTUnwrap(signIn.range(of: "params.promptType = prompt == .credentials ? .login : .selectAccount"))
         let sent = try XCTUnwrap(signIn.range(of: "acquireInteractive(app, params)"))

@@ -638,6 +638,53 @@ final class BreakGlassListClearingTests: XCTestCase {
         XCTAssertEqual(kept(store)?.breakGlassClearPending, false)
     }
 
+    // MARK: - another person's session, with the earlier person's token (third review, W3; Q12)
+
+    /// The service removes a phone by the caller's organization, so the removal goes with the
+    /// token of the person who turned Instant alerts on, which their sign-in gave before it
+    /// was removed, and not with the new person's.
+    func testAnotherPersonsSessionTellsTheServiceWithTheEarlierPersonsToken() async {
+        let service = StandInAlertService()
+        let alerts = relay(store([]), service)
+        await alerts.sessionStarted(for: "person-2", earlierToken: "token-of-person-1")
+        XCTAssertEqual(service.tokens.map(\.method), ["DELETE"])
+        XCTAssertEqual(service.tokens.map(\.token), ["token-of-person-1"])
+        XCTAssertFalse(alerts.phone.isOn)
+        XCTAssertNil(alerts.registrant, "nobody is recorded once it is off")
+    }
+
+    /// No token from the earlier person, as when their sign-in had gone already: the service is
+    /// told with the session's, as before Q12.
+    func testWithoutTheEarlierPersonsTokenTheSessionsIsUsedAsBefore() async {
+        let service = StandInAlertService()
+        let alerts = relay(store([]), service)
+        await alerts.sessionStarted(for: "person-2", earlierToken: nil)
+        XCTAssertEqual(service.tokens.map(\.method), ["DELETE"])
+        // The session's stand-in token, issued in t-home: not one a test handed in.
+        XCTAssertEqual(service.tokens.map { RelayCoordinator.organization(ofToken: $0.token) }, ["t-home"])
+        XCTAssertFalse(alerts.phone.isOn)
+    }
+
+    /// R2-9: never off for the person who turned them on, whatever token comes with the session.
+    func testTheSamePersonsSessionNeverTurnsOffWithAToken() async {
+        let service = StandInAlertService()
+        let alerts = relay(store([]), service)
+        await alerts.sessionStarted(for: "person-1", earlierToken: "token-of-person-1")
+        XCTAssertTrue(service.tokens.isEmpty)
+        XCTAssertTrue(alerts.phone.isOn)
+    }
+
+    /// What the sign-in asks the earlier token for: only the person recorded with the
+    /// registration, by the sign-in library's identifier in any case, and nobody when none is.
+    func testTheRegistrantIsThePersonRecordedWithTheRegistration() throws {
+        let named = try XCTUnwrap(relay(store([]), StandInAlertService()).registrant)
+        XCTAssertTrue(named("person-1"))
+        XCTAssertTrue(named("PERSON-1"))
+        XCTAssertFalse(named("person-2"))
+        XCTAssertNil(relay(store([]), StandInAlertService(), registeredAs: nil).registrant)
+        XCTAssertNil(relay(store([]), StandInAlertService(), registered: false).registrant)
+    }
+
     /// No answer kept, as after a turn-off or a reinstall: the registration that turns Instant
     /// alerts on sends no clear, and ends every one waiting, so the next check-in sends none.
     func testARegistrationThatTurnsInstantAlertsOnNeverSendsAWaitingClear() async throws {

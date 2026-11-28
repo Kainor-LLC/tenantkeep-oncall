@@ -277,6 +277,18 @@ public actor MSALAuthManager: AuthManaging {
 
     @discardableResult
     public func signIn() async throws -> AdminAccount {
+        try await signIn(handingOver: [], from: nil).account
+    }
+
+    /// `signIn()`, and before anyone else's sign-in is removed from this phone, one token
+    /// for `scopes` for the earlier person `earlier` names, asked silently at their own
+    /// organization's authority and never with a prompt: for Instant alerts, which only that
+    /// person's token can remove from Kainor's alert service (Q12). Nil when `earlier` names
+    /// nobody cached there but the person signing in (`SessionHandOver`), or when no token
+    /// comes without a prompt within eight seconds. The person signing in is never asked
+    /// for. The token is not kept here.
+    public func signIn(handingOver scopes: [String], from earlier: (@Sendable (String) -> Bool)?)
+        async throws -> (account: AdminAccount, earlierToken: String?) {
         // Always the read registration. A person who signs in today has no session on the
         // original one to fall back to, and should not acquire one.
         starts.forget()
@@ -306,9 +318,53 @@ public actor MSALAuthManager: AuthManaging {
         // This install signs in through the read registration from now on, whatever is
         // removed later (`SessionRestore`).
         readRoutes.recordMove()
+        // Asked while the earlier person is still cached, and after this person's session
+        // has begun, so a refusal for them removes them and ends nothing of this one (fix 9).
+        let handed = scopes.isEmpty ? nil : await earlierToken(scopes: scopes, otherThan: account.id, earlier)
         // Nor does anyone else's session on another registration survive it.
         sweep(.othersThan(account.id))
-        return account
+        return (account, handed)
+    }
+
+    /// The silent token `signIn(handingOver:from:)` asks for the earlier person.
+    private func earlierToken(scopes: [String], otherThan incoming: String,
+                              _ earlier: (@Sendable (String) -> Bool)?) async -> String? {
+        guard let registration = try? ScopeRouter.registration(for: scopes),
+              let app = try? application(for: registration),
+              let cached = try? app.allAccounts(),
+              let person = SessionHandOver.earlier(among: cached.map { $0.identifier ?? "" },
+                                                   incoming: incoming, named: earlier),
+              let found = cached.first(where: { $0.identifier == person }),
+              let account = Self.account(from: found),
+              let pin = TenantPin(expected: account.tenantId) else { return nil }
+        return await withTaskGroup(of: String?.self) { group in
+            group.addTask { await self.handOverToken(scopes: scopes, through: registration, account: account, pin: pin) }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(8))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    /// One silent request for `account` at `pin`'s authority, accepted only from it, and
+    /// never a prompt. Straight to the silent sequence, not through `recording`: a refusal
+    /// here is about the earlier person, and must not become the diagnostics report's last
+    /// failure for the person signing in (Q12, its first review, R1-3). A token that lands
+    /// after `earlierToken` stopped waiting is removed again by the ledger, since the
+    /// sweep has removed this person by then (`SessionLedger.answered`, R1-1).
+    private func handOverToken(scopes: [String], through registration: AppRegistration,
+                               account: AdminAccount, pin: TenantPin) async -> String? {
+        guard let app = try? application(for: registration),
+              let msalAccount = try? app.account(forIdentifier: account.id),
+              let authority = try? MSALAADAuthority(url: pin.authorityURL) else { return nil }
+        let silent = MSALSilentTokenParameters(scopes: scopes, account: msalAccount)
+        silent.authority = authority
+        guard let result = try? await acquireSilent(app, silent),
+              (try? pin.validate(returnedTenantId: Self.tenantId(of: result))) != nil else { return nil }
+        return result.accessToken
     }
 
     /// Removes whoever `reason` names from every registration's cache, the original

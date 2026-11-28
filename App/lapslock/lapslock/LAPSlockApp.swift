@@ -859,7 +859,12 @@ final class AppRootModel {
         let began = ledger.ended
 
         do {
-            let account = try await auth.signIn()
+            // With one token for whoever turned Instant alerts on here, asked before their
+            // sign-in is removed: only theirs removes this phone from the alert service for
+            // their organization, should this be someone else (Q12).
+            let signedIn = try await auth.signIn(handingOver: [InstantAlertsScope.register],
+                                                 from: RelayCoordinator.shared.registrant)
+            let account = signedIn.account
             if let refusal = await refuseIfOutsidePin(account, auth: auth, justSignedIn: true) {
                 signInError = refusal
                 return
@@ -884,7 +889,7 @@ final class AppRootModel {
             // Signed in just now, so the first check is ten minutes away.
             lastSessionCheck = Date()
             cameToFront()
-            await RelayCoordinator.shared.sessionStarted(for: account.id)
+            await RelayCoordinator.shared.sessionStarted(for: account.id, earlierToken: signedIn.earlierToken)
         } catch let error as AuthError {
             // Consent problems get a recovery path, not just an error (§8).
             if let state = ConsentDiagnostics.state(from: error) {

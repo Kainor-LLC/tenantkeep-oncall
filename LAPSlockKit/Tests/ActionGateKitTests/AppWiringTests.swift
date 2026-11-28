@@ -183,7 +183,7 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(body(of: "private func pairingCode() async -> PairingCode? {", in: relay)
             .contains("if addressConfirmed, let code = try? phone.pairingCode() { return code }"))
         // Since Q10 the end of every turn-off is `finishTurningOff`, which `turnOff` returns.
-        XCTAssertTrue(body(of: "func turnOff() async -> Bool {", in: relay).contains("return finishTurningOff()"))
+        XCTAssertTrue(body(of: "func turnOff(with token: String? = nil) async -> Bool {", in: relay).contains("return finishTurningOff()"))
         XCTAssertTrue(body(of: "private func finishTurningOff() -> Bool {", in: relay).contains("addressConfirmed = false"))
     }
 
@@ -555,7 +555,7 @@ final class AppWiringTests: XCTestCase {
         let off = try XCTUnwrap(signOut.range(of: "await RelayCoordinator.shared.turnOffForSignOut()"))
         XCTAssertLessThan(live.lowerBound, off.lowerBound, "leaving the demo touches no real alert key (R2-17)")
         // Each session says whose it is, after a restore and after a sign-in.
-        XCTAssertEqual(app.components(separatedBy: "await RelayCoordinator.shared.sessionStarted(for: account.id)").count - 1, 2)
+        XCTAssertEqual(app.components(separatedBy: "await RelayCoordinator.shared.sessionStarted(for: account.id").count - 1, 2)
         // The setup's person is the session's sign-in manager's (D1 moved it into the setup's
         // builder, which the app's InstantAlertsOwnOrganizationTests run).
         XCTAssertTrue(app.contains("signIn: session.auth,"))
@@ -564,14 +564,14 @@ final class AppWiringTests: XCTestCase {
 
         let signOutOff = body(of: "func turnOffForSignOut() async {", in: relay)
         XCTAssertTrue(signOutOff.contains("guard phone.isOn || status != .off else { return }"), "the key decides, not the status (R2-9)")
-        let started = body(of: "func sessionStarted(for person: String) async {", in: relay)
-        XCTAssertTrue(started.contains("if began != who { await turnOff() }"))
+        let started = body(of: "func sessionStarted(for person: String, earlierToken: String? = nil) async {", in: relay)
+        XCTAssertTrue(started.contains("if began != who { await turnOff(with: earlierToken) }"))
         // Since Q10 `turnOff` tells the service through `tellTheServiceOff` and ends through
         // `finishTurningOff`, which the organization's turn-off shares.
-        let turnOff = body(of: "func turnOff() async -> Bool {", in: relay)
-        XCTAssertTrue(turnOff.contains("await tellTheServiceOff()"))
+        let turnOff = body(of: "func turnOff(with token: String? = nil) async -> Bool {", in: relay)
+        XCTAssertTrue(turnOff.contains("await tellTheServiceOff(with: token)"))
         XCTAssertTrue(turnOff.contains("return finishTurningOff()"))
-        XCTAssertTrue(body(of: "private func tellTheServiceOff() async -> Bool {", in: relay)
+        XCTAssertTrue(body(of: "private func tellTheServiceOff(with given: String? = nil) async -> Bool {", in: relay)
             .contains("await Self.within(seconds: 8,"), "the token wait has a limit of its own (R2-18)")
         XCTAssertTrue(body(of: "private func finishTurningOff() -> Bool {", in: relay)
             .contains("defaults.removeObject(forKey: Self.personKey)"))
