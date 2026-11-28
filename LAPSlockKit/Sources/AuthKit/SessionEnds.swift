@@ -15,8 +15,8 @@ import Foundation
 // itself.
 //
 // No MSAL here, so every rule and the order of every step is run by a test. The sign-in
-// manager hands in the request itself, the organization it asked, and its own two steps:
-// whether an answer may be used, and ending the session.
+// manager hands in the request itself, the organization it asked, and its own three steps:
+// whether an answer may be used, ending the session, and removing one person (fix 9).
 
 /// What an interactive sign-in asks Microsoft for (fix 5b of the session-ended fixes,
 /// CAE-PLAN.md, section 6).
@@ -268,12 +268,19 @@ public final class SessionEndRecord: @unchecked Sendable {
     @discardableResult
     public func hear(_ refusal: Error?, keys: SessionStanding.AnswerKeys, askedIn tenant: String?, home: String?,
                      ask: SessionLedger.Ask, ledger: SharedSessionLedger) -> SessionStanding {
-        guard ledger.isCurrent(ask), let tenant, let home else { return .unknown }
-        let standing = tenant.lowercased() == home.lowercased()
-            ? SessionStanding.from(refusal: refusal, keys: keys)
-            : SessionStanding.from(customerRefusal: refusal, keys: keys)
+        let standing = Self.reading(refusal, keys: keys, askedIn: tenant, home: home, ask: ask, ledger: ledger)
         if standing.endsTheSession { keep(standing, endingSession: ask.session) }
         return standing
+    }
+
+    /// What `hear` reads, kept nowhere: for an answer about someone whose session is not
+    /// the one going on (`SilentRequest`, fix 9).
+    static func reading(_ refusal: Error?, keys: SessionStanding.AnswerKeys, askedIn tenant: String?, home: String?,
+                        ask: SessionLedger.Ask, ledger: SharedSessionLedger) -> SessionStanding {
+        guard ledger.isCurrent(ask), let tenant, let home else { return .unknown }
+        return tenant.lowercased() == home.lowercased()
+            ? SessionStanding.from(refusal: refusal, keys: keys)
+            : SessionStanding.from(customerRefusal: refusal, keys: keys)
     }
 
     private var stored: SessionStanding? {
@@ -321,11 +328,37 @@ public final class SharedSessionLedger: @unchecked Sendable {
     private let lock = NSLock()
     private var ledger = SessionLedger()
     private var signInFinished: Date?
+    private var sessionFor: String?
 
     public init() {}
 
     /// How many sessions have ended in the process.
     public var ended: Int { lock.withLock { ledger.ended } }
+
+    /// Whose session is going on in the process, by the sign-in library's account
+    /// identifier: the person a manager last signed in or restored since the last ending,
+    /// in any window. Nil once a session ends (a sign-out, Microsoft's end, an erase), until
+    /// someone signs in or restores again. Held in memory only: a relaunch starts with
+    /// nobody, and the restore says who (fix 9).
+    public var person: String? { lock.withLock { sessionFor } }
+
+    /// A manager acts as `person` from now on (`SignedInPerson.set`): the session going on
+    /// is theirs. Returns the count of the session it is theirs in, read with it. A manager
+    /// that lets go of its person without ending a session (a restore cut short) says
+    /// nothing here: another window may still be showing that person's session.
+    public func began(for person: String) -> Int {
+        lock.withLock {
+            sessionFor = person
+            return ledger.ended
+        }
+    }
+
+    /// Whether an answer for `person` is about the session going on: it is theirs, or no
+    /// manager has said whose it is. A refusal for anyone else ends nothing but their own
+    /// sign-in (`SilentRequest`, fix 9).
+    public func isFor(_ person: String?) -> Bool {
+        lock.withLock { sessionFor == nil || sessionFor == person }
+    }
 
     /// A sign-in is open somewhere in the process: Microsoft's screen, Authenticator or the
     /// sign-in sheet. Until it answers, MSAL still holds the refresh token it is to replace,
@@ -365,7 +398,10 @@ public final class SharedSessionLedger: @unchecked Sendable {
     }
 
     public func endSession() {
-        lock.withLock { ledger.endSession() }
+        lock.withLock {
+            ledger.endSession()
+            sessionFor = nil
+        }
         NotificationCenter.default.post(name: Self.endedNotification, object: self)
     }
 
@@ -400,17 +436,23 @@ public struct SignedInPerson: Sendable {
         return (person, now)
     }
 
-    /// The manager acts as `account` from now on, in the session going on.
+    /// The manager acts as `account` from now on, in the session going on, and the ledger
+    /// records the session as theirs. Nil lets go of the person and leaves the ledger's
+    /// record as it is: letting go is not the session ending (fix 9).
     public mutating func set(_ account: AdminAccount?, in ledger: SharedSessionLedger) {
         person = account
-        session = ledger.ended
+        if let account {
+            session = ledger.began(for: account.id)
+        } else {
+            session = ledger.ended
+        }
     }
 }
 
 /// One silent token request to the sign-in library, from asking to reading the answer,
 /// wherever the answer comes back: to a caller still waiting, or after the caller was
 /// cancelled (this fix's first review, R1-1). The sign-in manager hands in the request
-/// itself and two steps of its own; the reading and its order are here.
+/// itself and three steps of its own; the reading and its order are here.
 ///
 /// Every answer is read, waited for or not, because only the first request to send a
 /// refresh token Entra refuses hears why. A token is settled against the session it was
@@ -465,6 +507,11 @@ public struct SilentRequest: Sendable {
     ///   restore cut short lets go of its person without ending a session, and its check's
     ///   late refusal must still remove them from every registration, or the next launch
     ///   restores them on the cached token (fix 5a's last review, R4-1).
+    /// - `removePerson` removes the person named from every registration and does nothing
+    ///   else: for a refusal that would end the session of someone whose session is not the
+    ///   one going on (fix 9). A restore for A cut short, then B signs in, then A's refusal
+    ///   lands: A goes, and B's session, windows and next sign-in are untouched. Nothing is
+    ///   kept, so nothing says Microsoft ended it, asks for credentials or erases.
     ///
     /// Waited for, the caller gets the token, `AuthError.noAccount` for a token not to be
     /// used, or `Refused`. Cancelled first, the caller gets `CancellationError` at once and
@@ -475,7 +522,8 @@ public struct SilentRequest: Sendable {
         on owner: isolated Owner,
         request: (@escaping @Sendable (Value?, Error?) -> Void) -> Void,
         use: @escaping @Sendable (isolated Owner, Value, SessionLedger.Ask) -> Bool,
-        endSession: @escaping @Sendable (isolated Owner, _ person: String?) -> Void
+        endSession: @escaping @Sendable (isolated Owner, _ person: String?) -> Void,
+        removePerson: @escaping @Sendable (isolated Owner, _ person: String) -> Void
     ) async throws -> Value {
         let once = SilentResume<Answer<Value>>()
         let answer = try await withTaskCancellationHandler {
@@ -487,14 +535,17 @@ public struct SilentRequest: Sendable {
                     // the session check is when the app goes to the background. Read on the
                     // owner all the same: a refusal here is the only one anyone will hear.
                     if !once.finish(.success(answer)) {
-                        Task { _ = await self.read(answer, asked, on: owner, use: use, endSession: endSession) }
+                        Task {
+                            _ = await self.read(answer, asked, on: owner, use: use, endSession: endSession,
+                                                removePerson: removePerson)
+                        }
                     }
                 }
             }
         } onCancel: {
             once.cancel()
         }
-        return try read(answer, asked, on: owner, use: use, endSession: endSession).get()
+        return try read(answer, asked, on: owner, use: use, endSession: endSession, removePerson: removePerson).get()
     }
 
     /// What one answer is, read on the owner, waited for or not.
@@ -503,11 +554,20 @@ public struct SilentRequest: Sendable {
         _ asked: Asked,
         on owner: isolated Owner,
         use: (isolated Owner, Value, SessionLedger.Ask) -> Bool,
-        endSession: (isolated Owner, String?) -> Void
+        endSession: (isolated Owner, String?) -> Void,
+        removePerson: (isolated Owner, String) -> Void
     ) -> Result<Value, Error> {
         switch answer {
         case .token(let value):
             return use(owner, value, asked.ask) ? .success(value) : .failure(AuthError.noAccount)
+        case .refused(let error) where !ledger.isFor(asked.person):
+            // Someone else's session is going on: the refusal is about the person asked for,
+            // who is removed, and about nothing else. The caller learns nothing about the
+            // session going on from it (fix 9).
+            let standing = SessionEndRecord.reading(error, keys: keys, askedIn: asked.tenant, home: asked.home,
+                                                    ask: asked.ask, ledger: ledger)
+            if standing.endsTheSession, let person = asked.person { removePerson(owner, person) }
+            return .failure(Refused(error: error, standing: .unknown))
         case .refused(let error):
             let standing = record.hear(error, keys: keys, askedIn: asked.tenant, home: asked.home,
                                        ask: asked.ask, ledger: ledger)

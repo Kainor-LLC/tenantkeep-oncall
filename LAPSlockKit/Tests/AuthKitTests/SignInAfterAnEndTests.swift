@@ -369,6 +369,8 @@ final class SignInAfterAnEndTests: XCTestCase {
     private actor Owner {
         var actingAs: String?
         var endedFor: [String?] = []
+        /// Who was removed from every registration and nothing else (fix 9).
+        var removed: [String] = []
         init(actingAs: String?) { self.actingAs = actingAs }
         func letGo() { actingAs = nil }
     }
@@ -403,7 +405,8 @@ final class SignInAfterAnEndTests: XCTestCase {
                 endSession: { (me: isolated Owner, whose: String?) in
                     me.endedFor.append(whose)
                     ledger.endSession()
-                })
+                },
+                removePerson: { (me: isolated Owner, whose: String) in me.removed.append(whose) })
         }
         await fulfillment(of: [sent], timeout: 2)
         restore.cancel()                  // the background check's deadline
@@ -418,6 +421,182 @@ final class SignInAfterAnEndTests: XCTestCase {
         XCTAssertEqual(endedFor, [person], "the person the request was asked for, not nobody")
         XCTAssertEqual(kept.pending, .ended)
         XCTAssertEqual(kept.promptAtSignIn, .credentials, "and the next sign-in asks for credentials")
+    }
+
+    // MARK: - a late refusal for one person ends no one else's session (fix 9)
+
+    private let personA = "aaaaaaaa-0000-4000-8000-000000000001.11111111-1111-4111-8111-111111111111"
+    private let personB = "bbbbbbbb-0000-4000-8000-000000000002.11111111-1111-4111-8111-111111111111"
+
+    private func account(_ id: String) -> AdminAccount {
+        AdminAccount(id: id, tenantId: home, username: "admin@contoso.com")
+    }
+
+    /// One silent request for `person` on `owner`, the way the sign-in manager sends it,
+    /// with the manager's three steps recorded on `owner`.
+    private func send(for person: String, on owner: Owner, through requests: SilentRequest,
+                      request: @escaping @Sendable (@escaping @Sendable (String?, Error?) -> Void) -> Void) async throws -> String {
+        let ledger = requests.ledger
+        let asked = SilentRequest.Asked(ask: ledger.ask(through: .read, interactive: false), tenant: home, home: home,
+                                        person: person)
+        return try await requests.send(
+            asked, on: owner,
+            request: request,
+            use: { (_: isolated Owner, _: String, _: SessionLedger.Ask) in true },
+            endSession: { (me: isolated Owner, whose: String?) in
+                me.endedFor.append(whose)
+                ledger.endSession()
+            },
+            removePerson: { (me: isolated Owner, whose: String) in me.removed.append(whose) })
+    }
+
+    /// The background check's restore for A is cut short and lets go of A, `meanwhile` runs,
+    /// then Microsoft's `refusal` of A's check lands with nobody waiting. Returns once the
+    /// owner has acted on it, or after two seconds.
+    private func restoreCutShort(for restoring: inout SignedInPerson, on owner: Owner, through requests: SilentRequest,
+                                 refusal: NSError, meanwhile: () -> Void) async throws {
+        let ledger = requests.ledger
+        restoring.set(account(personA), in: ledger)
+        let held = Held()
+        let sent = expectation(description: "sent")
+        let restore = Task {
+            try await send(for: personA, on: owner, through: requests) { done in
+                held.done = done
+                sent.fulfill()
+            }
+        }
+        await fulfillment(of: [sent], timeout: 2)
+        restore.cancel()                          // the background check's deadline
+        _ = try? await restore.value
+        restoring.set(nil, in: ledger)            // the restore lets go of A
+        await owner.letGo()
+        meanwhile()
+        held.done?(nil, refusal)
+        for _ in 0 ..< 200 {
+            let endedFor = await owner.endedFor, removed = await owner.removed
+            if !endedFor.isEmpty || !removed.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    /// The remediation report of fix 5b, R2-2: a restore for A cut short, B signs in in the
+    /// same ledger session, then A's late refusal lands. A is removed from every registration
+    /// and nothing else changes: B's session goes on in every window, nothing is announced,
+    /// nothing is kept, so no sentence, no credentials asked at B's next sign-in, no erase.
+    /// Before this fix B's session was ended and told Microsoft ended it.
+    func testALateRefusalForSomeoneElseRemovesOnlyThemAndEndsNothing() async throws {
+        for refusal in [refused(subError: "bad_token"), refused(codes: [50057]), refused(codes: [50034])] {
+            let (kept, _, _) = record()
+            let ledger = SharedSessionLedger()
+            let requests = SilentRequest(ledger: ledger, record: kept, keys: msal)
+            let owner = Owner(actingAs: personA)
+            var restoring = SignedInPerson()
+            var window = SignedInPerson()
+            let announced = expectation(forNotification: SharedSessionLedger.endedNotification, object: ledger)
+            announced.isInverted = true
+
+            try await restoreCutShort(for: &restoring, on: owner, through: requests, refusal: refusal) {
+                window.set(account(personB), in: ledger)   // B signs in in a window
+            }
+            await fulfillment(of: [announced], timeout: 0.2)
+
+            let removed = await owner.removed
+            let endedFor = await owner.endedFor
+            XCTAssertEqual(removed, [personA], "A, from every registration")
+            XCTAssertEqual(endedFor, [], "no session is ended")
+            XCTAssertEqual(ledger.ended, 0)
+            XCTAssertEqual(window.current(in: ledger)?.id, personB, "B's window goes on")
+            XCTAssertEqual(ledger.person, personB)
+            XCTAssertNil(kept.pending, "nothing to act on: no sentence, no erase")
+            XCTAssertNil(kept.last)
+            XCTAssertNil(kept.claim())
+            XCTAssertEqual(kept.promptAtSignIn, .usual, "B's next sign-in asks as usual")
+            XCTAssertEqual(kept.prompt(registrationHoldsThePerson: false), .usual)
+        }
+    }
+
+    /// The same while a caller still waits for A's answer, as the background check's restore
+    /// does when B signs in in a window: A is removed, nothing ends, and the caller is told
+    /// nothing about the session going on.
+    func testARefusalWaitedForForSomeoneElseTellsTheCallerNothingAboutTheSession() async throws {
+        let (kept, _, _) = record()
+        let ledger = SharedSessionLedger()
+        let requests = SilentRequest(ledger: ledger, record: kept, keys: msal)
+        let owner = Owner(actingAs: personA)
+        var restoring = SignedInPerson()
+        var window = SignedInPerson()
+        restoring.set(account(personA), in: ledger)
+        window.set(account(personB), in: ledger)
+        let refusal = refused(subError: "bad_token")
+        do {
+            _ = try await send(for: personA, on: owner, through: requests) { done in done(nil, refusal) }
+            XCTFail("refused")
+        } catch let thrown as SilentRequest.Refused {
+            XCTAssertEqual(thrown.standing, .unknown)
+            XCTAssertEqual(thrown.error as NSError?, refusal)
+        }
+        let removed = await owner.removed
+        let endedFor = await owner.endedFor
+        XCTAssertEqual(removed, [personA])
+        XCTAssertEqual(endedFor, [])
+        XCTAssertEqual(window.current(in: ledger)?.id, personB)
+        XCTAssertNil(kept.last)
+    }
+
+    /// The same late refusal, for the person of the session going on, ends it as before:
+    /// every window, announced, kept for the sentence, and the next sign-in asks for
+    /// credentials. Here A's restore was cut short while A was signed in in a window.
+    func testALateRefusalForThePersonOfTheSessionGoingOnEndsItAsBefore() async throws {
+        let (kept, _, _) = record()
+        let ledger = SharedSessionLedger()
+        let requests = SilentRequest(ledger: ledger, record: kept, keys: msal)
+        let owner = Owner(actingAs: personA)
+        var restoring = SignedInPerson()
+        var window = SignedInPerson()
+        let announced = expectation(forNotification: SharedSessionLedger.endedNotification, object: ledger)
+
+        try await restoreCutShort(for: &restoring, on: owner, through: requests, refusal: refused(subError: "bad_token")) {
+            window.set(account(personA), in: ledger)   // A is signed in in a window
+        }
+        await fulfillment(of: [announced], timeout: 2)
+
+        let removed = await owner.removed
+        let endedFor = await owner.endedFor
+        XCTAssertEqual(endedFor, [personA])
+        XCTAssertEqual(removed, [], "the end removes them, not the removal alone")
+        XCTAssertEqual(ledger.ended, 1)
+        XCTAssertNil(window.current(in: ledger), "every window showing A's session ends")
+        XCTAssertNil(ledger.person)
+        XCTAssertEqual(kept.pending, .ended)
+        XCTAssertEqual(kept.promptAtSignIn, .credentials)
+    }
+
+    /// Whose session it is, is the ledger's, shared by every manager in the process: the
+    /// last person signed in or restored, kept when a manager lets go of them, cleared when
+    /// a session ends (a sign-out, Microsoft's end and an erase all end it).
+    func testTheLedgerKnowsWhoseSessionIsGoingOn() {
+        let ledger = SharedSessionLedger()
+        var restoring = SignedInPerson()
+        var window = SignedInPerson()
+        XCTAssertNil(ledger.person)
+        XCTAssertTrue(ledger.isFor(personA), "nobody has said whose it is")
+
+        restoring.set(account(personA), in: ledger)
+        XCTAssertEqual(ledger.person, personA)
+        restoring.set(nil, in: ledger)
+        XCTAssertEqual(ledger.person, personA, "letting go is not the session ending")
+        XCTAssertTrue(ledger.isFor(personA))
+
+        window.set(account(personB), in: ledger)
+        XCTAssertEqual(ledger.person, personB)
+        XCTAssertFalse(ledger.isFor(personA))
+        XCTAssertFalse(ledger.isFor(nil))
+        XCTAssertTrue(ledger.isFor(personB))
+        XCTAssertEqual(window.currentSession(in: ledger)?.session, ledger.ended)
+
+        ledger.endSession()
+        XCTAssertNil(ledger.person)
+        XCTAssertTrue(ledger.isFor(personA))
     }
 
     // MARK: - a window goes live on its manager's session (fix 5a's last review, R4-2)

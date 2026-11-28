@@ -63,6 +63,8 @@ final class SessionEndedAnywhereTests: XCTestCase {
         var ended = 0
         /// Whose session each end was for: the person the request named.
         var endedFor: [String?] = []
+        /// Who was removed and nothing else (fix 9).
+        var removed: [String] = []
         var used: [String] = []
         var allowed = true
         func refuseTokens() { allowed = false }
@@ -99,7 +101,8 @@ final class SessionEndedAnywhereTests: XCTestCase {
                     me.ended += 1
                     me.endedFor.append(person)
                     ledger.endSession()
-                })
+                },
+                removePerson: { (me: isolated Manager, person: String) in me.removed.append(person) })
         }
 
         /// The caller's error, or nil when a token came back.
@@ -605,7 +608,7 @@ final class SessionEndedAnywhereTests: XCTestCase {
 
     /// Text, not proof: the manager hands every silent request to `SilentRequest`, which
     /// the tests above run, with MSAL's own request, the organization the authority names,
-    /// the person's own organization, and its two steps. What it throws for a refusal
+    /// the person's own organization, and its three steps. What it throws for a refusal
     /// carries the reading, and `token` asks `PromptAfterSilent` before any prompt.
     func testTheManagerHandsEveryRequestToTheSequence() throws {
         let source = try managerSource()
@@ -615,7 +618,8 @@ final class SessionEndedAnywhereTests: XCTestCase {
                      "return try await silentRequests.send(", "asked, on: self,",
                      "request: { done in app.acquireTokenSilent(with: params) { result, error in done(result, error) } },",
                      "me.settle(result, asked: ask) == .use",
-                     "endSession: { (me: isolated MSALAuthManager, person: String?) in me.dropSession(person: person) })",
+                     "endSession: { (me: isolated MSALAuthManager, person: String?) in me.dropSession(person: person) },",
+                     "removePerson: { (me: isolated MSALAuthManager, person: String) in me.sweep(.sessionEnded(person)) })",
                      "throw MSALFailure(error: refused.error, standing: refused.standing)"] {
             XCTAssertTrue(silent.contains(hand), hand)
         }

@@ -1044,7 +1044,7 @@ public actor MSALAuthManager: AuthManaging {
     ///
     /// The sequence, and the reading of every answer, are `SilentRequest`'s, in AuthKit,
     /// where a test runs them. This hands it the request, the organization asked (from the
-    /// authority every caller sets: only the person's own can erase), and its own two steps.
+    /// authority every caller sets: only the person's own can erase), and its own three steps.
     private func acquireSilent(_ app: MSALPublicClientApplication, _ params: MSALSilentTokenParameters) async throws -> MSALResult {
         let ask = ledger.ask(through: registration(of: app), interactive: false)
         let asked = SilentRequest.Asked(ask: ask, tenant: params.authority?.url.lastPathComponent,
@@ -1056,7 +1056,8 @@ public actor MSALAuthManager: AuthManaging {
                 use: { (me: isolated MSALAuthManager, result: MSALResult, ask: SessionLedger.Ask) in
                     me.settle(result, asked: ask) == .use
                 },
-                endSession: { (me: isolated MSALAuthManager, person: String?) in me.dropSession(person: person) })
+                endSession: { (me: isolated MSALAuthManager, person: String?) in me.dropSession(person: person) },
+                removePerson: { (me: isolated MSALAuthManager, person: String) in me.sweep(.sessionEnded(person)) })
         } catch let refused as SilentRequest.Refused {
             throw MSALFailure(error: refused.error, standing: refused.standing)
         }
