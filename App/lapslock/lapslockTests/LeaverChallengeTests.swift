@@ -95,6 +95,38 @@ private struct LetGraphDecide: RoleGateChecking {
     func eligibleAccess() async -> [EligibleAccess] { [] }
 }
 
+/// The live service, with its shift log read held until released: the moment a write has
+/// answered and the model is still finishing it. Before Q15b the model offered Continue
+/// sign-in in that moment, and a tap then dropped the challenge without sending anything.
+private final class HeldLogRead: UserActionsProviding, @unchecked Sendable {
+    private let inner: any UserActionsProviding
+    private let lock = NSLock()
+    private var held = true
+    private var waits = 0
+    init(_ inner: any UserActionsProviding) { self.inner = inner }
+    var waiting: Int { lock.withLock { waits } }
+    func release() { lock.withLock { held = false } }
+    func run(_ kind: UserActionKind, on target: UserActionTarget) async -> ActionOutcome { await inner.run(kind, on: target) }
+    func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
+        await inner.resume(kind, on: target, satisfying: challenge, confirmedAt: confirmedAt)
+    }
+    func methods(of target: UserActionTarget) async throws -> [AuthenticationMethodRef] { try await inner.methods(of: target) }
+    func authenticationWipe(_ target: UserActionTarget, satisfying challenge: ClaimsChallenge?, confirmedAt: Date) async -> AuthenticationWipeResult {
+        await inner.authenticationWipe(target, satisfying: challenge, confirmedAt: confirmedAt)
+    }
+    func checkRoles(_ kind: UserActionKind, on target: UserActionTarget) async -> ActionOutcome? { await inner.checkRoles(kind, on: target) }
+    func logOffGate(_ kind: UserActionKind, on target: UserActionTarget, outcome: ActionOutcome) async {
+        await inner.logOffGate(kind, on: target, outcome: outcome)
+    }
+    func lastLogEntry(userId: String) async -> ShiftLogEntry? {
+        lock.withLock { waits += 1 }
+        while lock.withLock({ held }) { try? await Task.sleep(for: .milliseconds(2)) }
+        return await inner.lastLogEntry(userId: userId)
+    }
+    func devices(of target: UserActionTarget) async throws -> [UserDevice] { try await inner.devices(of: target) }
+    func snapshot(of target: UserActionTarget) async -> PersonSnapshot { await inner.snapshot(of: target) }
+}
+
 @MainActor
 private func settle(until done: () -> Bool) async {
     let deadline = ContinuousClock.now + .seconds(3)
@@ -114,14 +146,17 @@ final class LeaverChallengeTests: XCTestCase {
     private var revokePath: String { "POST /users/u-jane/revokeSignInSessions" }
 
     private func model(challenging suffix: String) -> UserActionsModel {
+        UserActionsModel(target: jane, provider: service(challenging: suffix), tapIssuer: DemoTemporaryAccessPassService())
+    }
+
+    private func service(challenging suffix: String) -> UserActionsService {
         ChallengeOnePath.reset(challenging: suffix)
         ahead = Ahead()
         auth = CountingAuth()
         log = InMemoryShiftLog()
         let graph = GraphClient(auth: auth, session: ChallengeOnePath.session(), retryPolicy: .none)
         let runner = ActionRunner(graph: graph, gate: LetGraphDecide(), log: log, tenantId: { "tenant-1" }, now: { [ahead] in ahead!.now })
-        return UserActionsModel(target: jane, provider: UserActionsService(graph: graph, runner: runner, log: log, tenantId: { "tenant-1" }),
-                                tapIssuer: DemoTemporaryAccessPassService())
+        return UserActionsService(graph: graph, runner: runner, log: log, tenantId: { "tenant-1" })
     }
 
     /// Block sign-in is done; Revoke sessions meets a challenge. The revoke step offers
@@ -230,5 +265,45 @@ final class LeaverChallengeTests: XCTestCase {
         XCTAssertEqual(model.leaverControl(for: .revokeSessions), .run)
         await model.continueSignIn()
         XCTAssertEqual(ChallengeOnePath.sent, [revokePath], "nothing sent once abandoned")
+    }
+
+    /// Q15b: the wipe has met its challenge and the model is still finishing it (its shift
+    /// log read is held). Continue sign-in is not offered until the wipe has finished, so a
+    /// tap cannot reach a wipe still under way, which returned at its guard and dropped the
+    /// challenge with nothing sent and nothing said (the step read Run, not Retry).
+    func testAChallengedMethodWipeOffersContinueSignInOnlyOnceTheWipeHasFinished() async {
+        let held = HeldLogRead(service(challenging: "/m-1"))
+        let model = UserActionsModel(target: jane, provider: held, tapIssuer: DemoTemporaryAccessPassService())
+        model.confirmed(.authenticationWipe)
+        await settle { held.waiting > 0 }
+        XCTAssertEqual(held.waiting, 1, "the wipe answered and is finishing")
+        XCTAssertEqual(model.working, .authenticationWipe)
+        XCTAssertNil(model.pendingChallenge, "no Continue sign-in while the wipe is still under way")
+        XCTAssertEqual(model.leaverControl(for: .removeMethods), .run)
+
+        held.release()
+        await settle { model.pendingChallenge != nil }
+        XCTAssertNil(model.working, "offered only once the wipe has finished")
+        XCTAssertEqual(model.leaverControl(for: .removeMethods), .continueSignIn)
+        ahead.by(5 * 60 + 10)
+        await model.continueSignIn()
+        XCTAssertEqual(ChallengeOnePath.sent.count, 1, "nothing sent after five minutes")
+        XCTAssertEqual(model.leaverControl(for: .removeMethods), .retry)
+    }
+
+    /// The same for a step that is not the wipe: while its write is finishing, the step
+    /// does not offer Continue sign-in, so a resume never runs beside the write it resumes.
+    func testAChallengedStepOffersContinueSignInOnlyOnceItsWriteHasFinished() async {
+        let held = HeldLogRead(service(challenging: "/revokeSignInSessions"))
+        let model = UserActionsModel(target: jane, provider: held, tapIssuer: DemoTemporaryAccessPassService())
+        model.confirmed(.revokeSessions)
+        await settle { held.waiting > 0 }
+        XCTAssertEqual(model.working, .revokeSessions)
+        XCTAssertNil(model.pendingChallenge, "no Continue sign-in while the write is still under way")
+
+        held.release()
+        await settle { model.pendingChallenge != nil }
+        XCTAssertNil(model.working)
+        XCTAssertEqual(model.leaverControl(for: .revokeSessions), .continueSignIn)
     }
 }

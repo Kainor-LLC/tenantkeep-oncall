@@ -283,9 +283,9 @@ final class UserActionsModel {
             // The sign-in step's sentence goes, so a resume that is sent shows only its note.
             clearMessages()
             defer { working = nil }
-            handle(await provider.resume(pending.kind, on: target, satisfying: pending.challenge, confirmedAt: pending.confirmedAt),
-                   kind: pending.kind, confirmedAt: pending.confirmedAt)
+            let outcome = await provider.resume(pending.kind, on: target, satisfying: pending.challenge, confirmedAt: pending.confirmedAt)
             lastEntry = await provider.lastLogEntry(userId: target.userId)
+            handle(outcome, kind: pending.kind, confirmedAt: pending.confirmedAt)
         }
     }
 
@@ -295,8 +295,13 @@ final class UserActionsModel {
         working = kind
         clearMessages()
         defer { working = nil }
-        handle(await provider.run(kind, on: target), kind: kind, confirmedAt: confirmedAt)
+        let outcome = await provider.run(kind, on: target)
         lastEntry = await provider.lastLogEntry(userId: target.userId)
+        // The outcome last, with no wait after it: a challenge it keeps is offered only once
+        // `working` is clear (Q15b). Read after the log, it was offered while the write was
+        // still finishing, and Continue sign-in then ran beside it, or for the wipe returned
+        // at its guard and dropped the challenge with nothing sent.
+        handle(outcome, kind: kind, confirmedAt: confirmedAt)
     }
 
     private func wipe(challenge: ClaimsChallenge?, confirmedAt: Date) async {
@@ -305,11 +310,12 @@ final class UserActionsModel {
         clearMessages()
         defer { working = nil }
         let result = await provider.authenticationWipe(target, satisfying: challenge, confirmedAt: confirmedAt)
+        lastEntry = await provider.lastLogEntry(userId: target.userId)
+        // As in `run`: the outcome last, so a challenge is offered only once the wipe is done.
         wipeResult = result
         if let outcome = result.outcome {
             handle(outcome, kind: .authenticationWipe, confirmedAt: confirmedAt)
         }
-        lastEntry = await provider.lastLogEntry(userId: target.userId)
     }
 
     // MARK: - the Temporary Access Pass
