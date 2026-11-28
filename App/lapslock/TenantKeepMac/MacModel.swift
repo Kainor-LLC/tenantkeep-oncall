@@ -232,15 +232,16 @@ final class MacModel {
 
     /// Goes live, unless the organization keeps this app to another organization than the
     /// one that signed in. Then the account is signed straight back out, as on the iPhone:
-    /// one that has just signed in is refused as a sign-in, which leaves what Microsoft's
-    /// end keeps as it was before it (fix 7); one restored at launch is signed out.
+    /// one that has just signed in is refused as a sign-in, and one restored at launch as a
+    /// restore, which leaves what Microsoft's end keeps and the customers waiting to move as
+    /// they were before it (fix 7, and Q3).
     private func enter(_ auth: MSALAuthManager, _ signed: AdminAccount, policy: Policy,
                        justSignedIn: Bool = false) async {
         guard policy.allows(tenant: signed.tenantId) else {
             if justSignedIn {
                 try? await auth.refuseSignIn(account: signed)
             } else {
-                try? await auth.signOut(account: signed)
+                try? await auth.refuseRestore(account: signed)
             }
             message = "This Mac's organization allows TenantKeep for its own tenant only. That account belongs to another."
             return

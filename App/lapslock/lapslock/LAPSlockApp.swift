@@ -826,15 +826,16 @@ final class AppRootModel {
 
     /// The organization pinned the app to its own tenant: an account from any other is
     /// signed straight back out, with the reason, before any screen loads its data. One
-    /// that has just signed in is refused as a sign-in, which leaves what Microsoft's end
-    /// keeps as it was before it (fix 7); one restored at launch is signed out.
+    /// that has just signed in is refused as a sign-in, and one restored at launch as a
+    /// restore, which leaves what Microsoft's end keeps and the customers waiting to move as
+    /// they were before it (fix 7, and Q3).
     private func refuseIfOutsidePin(_ account: AdminAccount, auth: MSALAuthManager,
                                     justSignedIn: Bool = false) async -> String? {
         guard let pin = ManagedConfigStore.read().tenantPin, account.tenantId.lowercased() != pin else { return nil }
         if justSignedIn {
             try? await auth.refuseSignIn(account: account)
         } else {
-            try? await auth.signOut(account: account)
+            try? await auth.refuseRestore(account: account)
         }
         return "Your organization has set TenantKeep to work only with its own Microsoft tenant. Sign in with your work account there."
     }

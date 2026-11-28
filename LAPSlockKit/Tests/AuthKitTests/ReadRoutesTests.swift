@@ -196,6 +196,84 @@ final class ReadRoutesTests: XCTestCase {
         XCTAssertFalse(ReadRouteStore.none.waits(contoso, home: home))
     }
 
+    // MARK: - a session refused as soon as it began (Q3)
+
+    /// The list's three values as kept, for comparing before and after.
+    private func kept(_ defaults: UserDefaults) -> NSDictionary {
+        defaults.dictionaryRepresentation().filter {
+            ["readRoute.home", "readRoute.waiting", "readRoute.person"].contains($0.key)
+        } as NSDictionary
+    }
+
+    /// A sign-in or a restore the tenant pin refuses is signed straight back out, leaving the
+    /// list to be put back: the waiting customers are as they were before it, whether its
+    /// start dropped the list, adopted it or kept it. Before Q3 the start's change stood and
+    /// the sign-out then dropped what was left.
+    func testASessionRefusedAtItsStartLeavesTheWaitingCustomersAsTheyWere() throws {
+        let cases: [(String, (UserDefaults) -> Void, String, ReadRouteStore.SessionStart)] = [
+            ("another person signs in", { ReadRouteStore(defaults: $0).begin(home: self.home, person: self.jane, waiting: [self.contoso]) }, sam, .signIn),
+            ("another organization restores", { ReadRouteStore(defaults: $0).begin(home: self.home, person: self.jane, waiting: [self.contoso]) }, "x." + fabrikam, .restore),
+            ("the same person signs in", { ReadRouteStore(defaults: $0).begin(home: self.home, person: self.jane, waiting: [self.contoso, self.fabrikam]) }, jane, .signIn),
+            ("the same person restores", { ReadRouteStore(defaults: $0).begin(home: self.home, person: self.jane, waiting: [self.contoso]) }, jane, .restore),
+            ("a list of nobody's, adopted at a restore", { $0.set(self.home, forKey: "readRoute.home"); $0.set([self.contoso], forKey: "readRoute.waiting") }, jane, .restore),
+            ("a list of nobody's, dropped at a sign-in", { $0.set(self.home, forKey: "readRoute.home"); $0.set([self.contoso], forKey: "readRoute.waiting") }, jane, .signIn),
+            ("no list", { _ in }, jane, .signIn),
+        ]
+        for (name, setUp, who, start) in cases {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "ReadRoutesTests.refused." + UUID().uuidString))
+            setUp(defaults)
+            let routes = ReadRouteStore(defaults: defaults)
+            let before = kept(defaults)
+            let tenant = who.hasPrefix("x.") ? fabrikam : home
+
+            let receipt = routes.keep(onlyFor: tenant, person: who, at: start)
+            routes.startRefused(receipt)
+
+            XCTAssertEqual(kept(defaults), before, name)
+        }
+    }
+
+    /// After a refused sign-in by someone else, the person who began the list signs in and
+    /// still has their waiting customers.
+    func testThePersonWhoBeganTheListKeepsItAfterSomeoneElsesRefusedSignIn() {
+        let routes = store()
+        routes.begin(home: home, person: jane, waiting: [contoso])
+        routes.startRefused(routes.keep(onlyFor: home, person: sam, at: .signIn))
+        routes.keep(onlyFor: home, person: jane, at: .signIn)
+        XCTAssertEqual(routes.waiting(home: home), [contoso])
+    }
+
+    /// A customer that moved while the refused session was open stays moved: a refusal puts
+    /// back what the start changed, and never adds a customer to a list that is kept.
+    func testACustomerThatMovedMeanwhileStaysMoved() {
+        let routes = store()
+        routes.begin(home: home, person: jane, waiting: [contoso, fabrikam])
+        let receipt = routes.keep(onlyFor: home, person: jane, at: .signIn)
+        routes.remove(contoso, home: home)
+        routes.startRefused(receipt)
+        XCTAssertEqual(routes.waiting(home: home), [fabrikam])
+    }
+
+    /// What happened to the list meanwhile, elsewhere, stands: a dropped list is not put back
+    /// over one begun since, and a cleared list is not brought back by undoing an adoption.
+    func testARefusalPutsNothingBackOverWhatChangedSince() throws {
+        let routes = store()
+        routes.begin(home: home, person: jane, waiting: [contoso])
+        let dropped = routes.keep(onlyFor: home, person: sam, at: .signIn)
+        routes.begin(home: home, person: sam, waiting: [fabrikam])
+        routes.startRefused(dropped)
+        XCTAssertEqual(routes.waiting(home: home), [fabrikam])
+
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "ReadRoutesTests.adoptedThenCleared." + UUID().uuidString))
+        defaults.set(home, forKey: "readRoute.home")
+        defaults.set([contoso], forKey: "readRoute.waiting")
+        let other = ReadRouteStore(defaults: defaults)
+        let adopted = other.keep(onlyFor: home, person: jane, at: .restore)
+        other.clear()
+        other.startRefused(adopted)
+        XCTAssertEqual(kept(defaults), [:] as NSDictionary)
+    }
+
     // MARK: - the manager follows it
 
     private func managerSource() throws -> String {
@@ -258,15 +336,15 @@ final class ReadRoutesTests: XCTestCase {
 
     /// A sign-out drops the list. A sign-in and a restore keep it only for the person who
     /// began it (R2-1), and a list that records nobody only at a restore (R4-3), whose rule
-    /// the tests above run.
+    /// the tests above run, through `SessionStarts` (SessionStartsTests).
     func testASignOutDropsTheListAndASignInKeepsItForItsPerson() throws {
         let source = try managerSource()
         let signIn = try function("public func signIn() async throws -> AdminAccount {", in: source)
-        XCTAssertTrue(signIn.contains("readRoutes.keep(onlyFor: account.tenantId, person: account.id, at: .signIn)"))
+        XCTAssertTrue(signIn.contains("starts.signedIn(person: account.id, tenant: account.tenantId, askedFor: prompt)"))
         XCTAssertFalse(signIn.contains("forgetReadRoutes()"))
-        XCTAssertTrue(try function("private func clearSession() {", in: source).contains("forgetReadRoutes()"))
+        XCTAssertTrue(try function("private func clearSession(forgettingReadRoutes: Bool = true) {", in: source).contains("forgetReadRoutes()"))
         XCTAssertTrue(try function("private func restore(through registration: AppRegistration) async -> AdminAccount? {", in: source)
-            .contains("readRoutes.keep(onlyFor: account.tenantId, person: account.id, at: .restore)"))
+            .contains("starts.restored(person: account.id, tenant: account.tenantId)"))
         XCTAssertTrue(source.contains("readRoutes.begin(home: home.expected, person: account.id, waiting: waiting)"))
     }
 }

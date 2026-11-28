@@ -91,9 +91,12 @@ public actor MSALAuthManager: AuthManaging {
     /// to act on the next time it is in front (`SessionEndRecord`, fix 5a).
     private let sessionEnds: SessionEndRecord
 
-    /// The person the last sign-in from the sign-in screen signed in, and what the record
-    /// held before it: for `refuseSignIn`, when the organization refuses that sign-in (fix 7).
-    private var lastSignIn: (person: String, before: SessionEndRecord.BeforeSignIn)?
+    /// What the last sign-in from the sign-in screen, or the last restore at launch, began,
+    /// and what Microsoft's end and the waiting customers held before it: for `refuseSignIn`
+    /// and `refuseRestore`, when the organization refuses that session as soon as it has
+    /// begun (fix 7, and Q3 for a restore and the waiting customers). The rules are
+    /// `SessionStarts`', in AuthKit, where a test runs them.
+    private let starts: SessionStarts
 
     /// How every silent request is sent and its answer read, waited for or not
     /// (`SilentRequest`, in AuthKit, where a test runs it).
@@ -163,6 +166,7 @@ public actor MSALAuthManager: AuthManaging {
         self.config = config
         self.readRoutes = readRoutes
         self.sessionEnds = sessionEnds
+        self.starts = SessionStarts(record: sessionEnds, routes: readRoutes)
 
         #if DEBUG
         _ = Self.debugLoggingInstalled
@@ -275,7 +279,7 @@ public actor MSALAuthManager: AuthManaging {
     public func signIn() async throws -> AdminAccount {
         // Always the read registration. A person who signs in today has no session on the
         // original one to fall back to, and should not acquire one.
-        lastSignIn = nil
+        starts.forget()
         let app = try application(for: .read)
         let webParams = try await MainActorUI.webviewParameters()
         let params = MSALInteractiveTokenParameters(scopes: Self.baseScopes, webviewParameters: webParams)
@@ -289,14 +293,10 @@ public actor MSALAuthManager: AuthManaging {
         self.pinnedAccount = account
         self.sessionOnOriginal = false
         // Signed in with credentials: the next sign-in here asks as usual, and the first
-        // through each other registration still asks for credentials.
-        lastSignIn = (account.id, sessionEnds.signedIn(askedFor: prompt))
-        // The customers still waiting to move stay with the person who began the list, so
-        // a sign-in the session needed (a sign-in frequency policy, a changed password, a
-        // revoke) does not undo the move. Anyone else starts with none, and so does a list
-        // that records nobody (R4-3). Until the second review (R2-1, 2026-11-24) every
-        // sign-in cleared it here.
-        readRoutes.keep(onlyFor: account.tenantId, person: account.id, at: .signIn)
+        // through each other registration still asks for credentials. The customers still
+        // waiting to move stay with the person who began the list, and anyone else starts
+        // with none (`SessionStarts.signedIn`, R2-1, R4-3).
+        starts.signedIn(person: account.id, tenant: account.tenantId, askedFor: prompt)
         askedRead = []
         probedRead = []
         // A new account starts in its own tenant. Carrying a previous session's customer
@@ -368,6 +368,7 @@ public actor MSALAuthManager: AuthManaging {
         // asks nobody (no session cached) must not be read as Microsoft's answer.
         lastSessionStanding = nil
         restoreProblem = nil
+        starts.forget()
         // `SessionRestore` holds the decision and its reasons. In short: an install from
         // before the split has its session on the original registration and none on the
         // read one, and carries on reading through the original until the person signs
@@ -398,7 +399,9 @@ public actor MSALAuthManager: AuthManaging {
 
         pinnedAccount = account
         sessionOnOriginal = (registration == .actions)
-        readRoutes.keep(onlyFor: account.tenantId, person: account.id, at: .restore)
+        // The waiting customers stay with the person who began the list, and what this
+        // start found is kept for a refusal by the organization (`SessionStarts.restored`).
+        starts.restored(person: account.id, tenant: account.tenantId)
         // A restored session starts in the account's own tenant. An MSP's customer selection
         // is deliberately not carried across a launch, operating in someone else's tenant
         // should be a decision made now, not one inherited from last week. A switch still
@@ -411,6 +414,7 @@ public actor MSALAuthManager: AuthManaging {
         // token decides, as before. CAE-PLAN.md, decisions 2 and 3. The session has been
         // ended where the answer was heard (`SilentRequest`), so it is not ended twice.
         if await checkSession().endsTheSession {
+            starts.forget()
             restoreProblem = .sessionEnded
             return nil
         }
@@ -420,6 +424,7 @@ public actor MSALAuthManager: AuthManaging {
             return account
         } catch {
             restoreProblem = error as? AuthError
+            starts.forget()
             pinnedAccount = nil
             tenantSwitch.startOver { activeTenant = nil }
             sessionOnOriginal = false
@@ -800,6 +805,12 @@ public actor MSALAuthManager: AuthManaging {
     /// even when Microsoft's sign-out throws, so a failure there cannot leave a live
     /// session behind a sign-in screen.
     public func signOut(account: AdminAccount) async throws {
+        try await signOut(account, forgettingReadRoutes: true)
+    }
+
+    /// `signOut(account:)`, which forgets the waiting customers; a refused session's
+    /// (`SessionStarts.refuse`) leaves them to be put back as they were.
+    private func signOut(_ account: AdminAccount, forgettingReadRoutes: Bool) async throws {
         let primary = primaryRegistration
         // The person's own choice: a session that began after Microsoft's end is over, so
         // the next one's sign-ins ask as usual (fix 5b). An end no sign-in has followed stays.
@@ -809,19 +820,31 @@ public actor MSALAuthManager: AuthManaging {
             people: { cachedPeople(on: $0) },
             remove: { removeCached($0, from: $1) },
             atMicrosoft: { try await signOutAtMicrosoft(account, through: primary) },
-            end: { if pinnedAccount?.id == account.id { clearSession() } })
+            end: { if pinnedAccount?.id == account.id { clearSession(forgettingReadRoutes: forgettingReadRoutes) } })
     }
 
     /// The sign-in that just succeeded is refused by the organization (the managed
     /// configuration's tenant pin): signed out as `signOut` does, every account from every
     /// registration, and then what Microsoft's end keeps is put back as it was before that
-    /// sign-in, so the next one still asks for credentials if this one did (fix 7). The
-    /// rule is `SessionEndRecord.signInRefused`'s, in AuthKit. For a session restored at
-    /// launch, which no sign-in here began, it is `signOut`.
+    /// sign-in, so the next one still asks for credentials if this one did (fix 7), and so
+    /// are the customers waiting to move (Q3). The rules are
+    /// `SessionEndRecord.signInRefused`'s and `ReadRouteStore.startRefused`'s, in AuthKit.
     public func refuseSignIn(account: AdminAccount) async throws {
-        let before = lastSignIn?.person == account.id ? lastSignIn?.before : nil
-        lastSignIn = nil
-        try await sessionEnds.signInRefused(before) { try await signOut(account: account) }
+        try await refuse(account, began: .signIn)
+    }
+
+    /// The same for the session the last restore at launch restored, refused by the
+    /// organization before anything is shown (Q3).
+    public func refuseRestore(account: AdminAccount) async throws {
+        try await refuse(account, began: .restore)
+    }
+
+    /// Only for the session the last sign-in or restore here began, by the same person:
+    /// anything else is `signOut`, as before (`SessionStarts.refuse`).
+    private func refuse(_ account: AdminAccount, began how: ReadRouteStore.SessionStart) async throws {
+        try await starts.refuse(person: account.id, began: how) { forgetting in
+            try await signOut(account, forgettingReadRoutes: forgetting)
+        }
     }
 
     /// Microsoft's own sign-out, through the registration the session lives on. Nothing
@@ -869,14 +892,19 @@ public actor MSALAuthManager: AuthManaging {
             delete: { SecItemDelete($0 as CFDictionary) })
     }
 
-    private func clearSession() {
+    private func clearSession(forgettingReadRoutes: Bool = true) {
         ledger.endSession()
         pinnedAccount = nil
         // Sign-out and the erase: a switch still out commits nothing after them, even once
         // the same person has signed in again (Q1b).
         tenantSwitch.startOver { activeTenant = nil }
         sessionOnOriginal = false
-        forgetReadRoutes()
+        if forgettingReadRoutes {
+            forgetReadRoutes()
+        } else {
+            askedRead = []
+            probedRead = []
+        }
         combinedWrites = [:]
     }
 

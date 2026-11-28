@@ -200,15 +200,63 @@ public struct ReadRouteStore: @unchecked Sendable {
     /// At a sign-in it is dropped: on a phone restored from a backup, a different person
     /// from the same organization signing in first must not inherit it (decided by Connor,
     /// 2026-11-26, from fix 4's last review, R4-3).
-    public func keep(onlyFor home: String, person: String, at start: SessionStart) {
-        guard let defaults, let stored = defaults.string(forKey: Self.homeKey) else { return }
-        guard stored == home.lowercased() else { return clear() }
+    ///
+    /// Returns what it found and changed, so a session the organization refuses as soon as
+    /// it has begun can put it back (`startRefused`, Q3).
+    @discardableResult
+    public func keep(onlyFor home: String, person: String, at start: SessionStart) -> BeforeStart {
+        guard let defaults, let stored = defaults.string(forKey: Self.homeKey) else { return BeforeStart(change: .none) }
+        let began = defaults.string(forKey: Self.personKey)
+        let dropped = BeforeStart(change: .dropped(home: stored, person: began,
+                                                   waiting: defaults.stringArray(forKey: Self.waitingKey)))
+        guard stored == home.lowercased() else { clear(); return dropped }
         let who = Self.digest(person)
-        guard let began = defaults.string(forKey: Self.personKey) else {
-            guard start == .restore else { return clear() }
-            return defaults.set(who, forKey: Self.personKey)
+        guard let began else {
+            guard start == .restore else { clear(); return dropped }
+            defaults.set(who, forKey: Self.personKey)
+            return BeforeStart(change: .adopted(home: stored, person: who))
         }
-        if began != who { clear() }
+        guard began == who else { clear(); return dropped }
+        return BeforeStart(change: .none)
+    }
+
+    /// What `keep(onlyFor:person:at:)` found and what it did to the list. Nothing about the
+    /// person but the digest the list already keeps.
+    public struct BeforeStart: Sendable, Equatable {
+        fileprivate enum Change: Sendable, Equatable {
+            case none
+            /// Dropped: another organization's list, another person's, or one that recorded
+            /// nobody, at a sign-in.
+            case dropped(home: String, person: String?, waiting: [String]?)
+            /// A list that recorded nobody, adopted at a restore by `person` (a digest).
+            case adopted(home: String, person: String)
+        }
+        fileprivate let change: Change
+    }
+
+    /// The session whose start left `before` was refused by the organization (the managed
+    /// configuration's tenant pin) as soon as it began, and signed straight back out
+    /// without dropping the list. A refused session is not the person's, and its sign-out
+    /// is not theirs: what its start changed is put back, so the waiting customers are as
+    /// they were before it (Q3, after fix 7). A list the start dropped comes back only while
+    /// no list is kept, and one a restore adopted records nobody again only while it is
+    /// still that list. Nothing here adds a customer to a list that is kept, so one that
+    /// moved meanwhile stays moved.
+    public func startRefused(_ before: BeforeStart) {
+        guard let defaults else { return }
+        switch before.change {
+        case .none:
+            return
+        case .dropped(let home, let person, let waiting):
+            guard defaults.string(forKey: Self.homeKey) == nil else { return }
+            defaults.set(home, forKey: Self.homeKey)
+            if let person { defaults.set(person, forKey: Self.personKey) }
+            if let waiting { defaults.set(waiting, forKey: Self.waitingKey) }
+        case .adopted(let home, let person):
+            guard defaults.string(forKey: Self.homeKey) == home,
+                  defaults.string(forKey: Self.personKey) == person else { return }
+            defaults.removeObject(forKey: Self.personKey)
+        }
     }
 
     public func clear() {

@@ -115,14 +115,16 @@ final class SessionRestoreTests: XCTestCase {
     /// the end, even when Microsoft's sign-out throws.
     func testSignOutLeavesNobodyCachedEvenWhenItThrows() throws {
         let source = try managerSource()
-        let signOut = try function("public func signOut(account: AdminAccount) async throws {", in: source)
+        XCTAssertTrue(try function("public func signOut(account: AdminAccount) async throws {", in: source)
+            .contains("try await signOut(account, forgettingReadRoutes: true)"))
+        let signOut = try function("private func signOut(_ account: AdminAccount, forgettingReadRoutes: Bool) async throws {", in: source)
         let primary = try XCTUnwrap(signOut.range(of: "let primary = primaryRegistration"))
         let sequence = try XCTUnwrap(signOut.range(of: "try await AccountSweep.signOut("))
         XCTAssertLessThan(primary.lowerBound, sequence.lowerBound)
         XCTAssertEqual(signOut.components(separatedBy: "try ").count - 1, 2, "only the sequence, and Microsoft's sign-out inside it")
         for hand in ["primary: primary,", "people: { cachedPeople(on: $0) },", "remove: { removeCached($0, from: $1) },",
                      "atMicrosoft: { try await signOutAtMicrosoft(account, through: primary) },",
-                     "end: { if pinnedAccount?.id == account.id { clearSession() } })"] {
+                     "end: { if pinnedAccount?.id == account.id { clearSession(forgettingReadRoutes: forgettingReadRoutes) } })"] {
             XCTAssertTrue(signOut.contains(hand), hand)
         }
         let microsoft = try function("private func signOutAtMicrosoft(_ account: AdminAccount, through registration: AppRegistration) async throws {", in: source)
@@ -239,7 +241,7 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertTrue(settle.contains("remove(removals)"))
         XCTAssertTrue(try function("private func remove(_ removals: [SessionLedger.Removal]) {", in: source)
             .contains("removeCached(removal.person, from: removal.registration)"))
-        XCTAssertTrue(try function("private func clearSession() {", in: source).contains("ledger.endSession()"))
+        XCTAssertTrue(try function("private func clearSession(forgettingReadRoutes: Bool = true) {", in: source).contains("ledger.endSession()"))
         // Every MSAL request goes through the two wrappers, and the ledger moves on only
         // where a session ends: Microsoft's end, and the session cleared.
         XCTAssertEqual(source.components(separatedBy: "app.acquireToken(with:").count - 1, 1)

@@ -244,10 +244,24 @@ final class AppWiringTests: XCTestCase {
 
         let enter = body(of: "justSignedIn: Bool = false) async {", in: mac)
         XCTAssertTrue(enter.contains("guard policy.allows(tenant: signed.tenantId) else {"))
-        XCTAssertTrue(enter.contains("try? await auth.signOut(account: signed)"))
+        XCTAssertTrue(enter.contains("try? await auth.refuseRestore(account: signed)"), "a refused restore, Q3")
         XCTAssertTrue(enter.contains("try? await auth.refuseSignIn(account: signed)"), "a refused sign-in, fix 7")
         XCTAssertTrue(body(of: "func refreshStatus() async {", in: mac).contains("await applyPolicy()"), "read again while it runs")
         XCTAssertEqual(mac.components(separatedBy: "goLive(auth, ").count - 1, 1, "one way in, and it is through the pin")
+    }
+
+    /// Text, not proof: the iPhone refuses an account outside the tenant pin as a sign-in
+    /// after a sign-in and as a restore after a restore, as the Mac does (fix 7, Q3). What
+    /// each refusal does is `SessionStarts.refuse`, run by SessionStartsTests.
+    func testTheIPhoneRefusesARestoreOutsideThePinAsARestore() throws {
+        let app = try appSource("LAPSlockApp.swift")
+        let refuse = body(of: "justSignedIn: Bool = false) async -> String? {", in: app)
+        XCTAssertTrue(refuse.contains("try? await auth.refuseRestore(account: account)"), "a refused restore, Q3")
+        XCTAssertTrue(refuse.contains("try? await auth.refuseSignIn(account: account)"), "a refused sign-in, fix 7")
+        XCTAssertFalse(refuse.contains("auth.signOut("), "neither is the person's own sign-out")
+        XCTAssertEqual(app.components(separatedBy: "refuseIfOutsidePin(account, auth: auth)").count - 1, 1, "the restore's")
+        XCTAssertEqual(app.components(separatedBy: "refuseIfOutsidePin(account, auth: auth, justSignedIn: true)").count - 1, 1,
+                       "the sign-in's")
     }
 
     // MARK: - a provider's customers move one at a time

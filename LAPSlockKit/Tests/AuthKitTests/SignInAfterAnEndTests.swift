@@ -244,6 +244,57 @@ final class SignInAfterAnEndTests: XCTestCase {
         XCTAssertTrue((defaults.persistentDomain(forName: name) ?? [:]).isEmpty, "nothing kept")
     }
 
+    // MARK: - a restore the organization refuses (Q3)
+
+    /// A session restored at launch that the tenant pin refuses is signed straight back out,
+    /// and that sign-out is not the person's either: the record holds what it held before
+    /// the restore. Before Q3 the restore was signed out as a sign-out chosen by the person,
+    /// which cleared "the session began after an end", so the first sign-in through each
+    /// other registration after it asked as usual.
+    func testARestoreRefusedByThePinLeavesTheRecordAsItWas() async throws {
+        for start in ["waiting", "acted on", "signed in since", "nothing"] {
+            let (kept, defaults, name) = record()
+            if start != "nothing" { kept.keep(.ended) }
+            if start == "acted on" || start == "signed in since" { kept.actedOn(try XCTUnwrap(kept.claim())) }
+            if start == "signed in since" { kept.signedIn(askedFor: kept.promptAtSignIn) }
+            let promptsBefore = prompts(kept)
+            let storedBefore = (defaults.persistentDomain(forName: name) ?? [:]) as NSDictionary
+
+            let before = kept.restored()
+            XCTAssertEqual((defaults.persistentDomain(forName: name) ?? [:]) as NSDictionary, storedBefore,
+                           "a restore changes nothing: " + start)
+            var signOuts = 0
+            await kept.signInRefused(before) { signOuts += 1; kept.signedOut() }
+
+            XCTAssertEqual(signOuts, 1, start)
+            XCTAssertEqual(prompts(kept), promptsBefore, start)
+            XCTAssertEqual((defaults.persistentDomain(forName: name) ?? [:]) as NSDictionary, storedBefore, start)
+        }
+    }
+
+    /// After an end, the person signed in with credentials and the app was relaunched; the
+    /// restore is refused by the pin. The next sign-in, and the first through each other
+    /// registration after it, ask as they would have before the restore: the session going
+    /// on began after the end. A sign-out the person chooses after that still ends it, as
+    /// fix 5b left it.
+    func testAfterARefusedRestoreTheNextSessionStillAsksForCredentialsElsewhere() async throws {
+        let (kept, defaults, name) = record()
+        kept.keep(.ended)
+        kept.actedOn(try XCTUnwrap(kept.claim()))
+        kept.signedIn(askedFor: kept.promptAtSignIn)
+        XCTAssertEqual(prompts(kept), [.usual, .credentials])
+
+        await kept.signInRefused(kept.restored()) { kept.signedOut() }
+
+        let theirs = kept.promptAtSignIn
+        kept.signedIn(askedFor: theirs)
+        XCTAssertEqual(kept.prompt(registrationHoldsThePerson: false), .credentials,
+                       "the first sign-in through each other registration asks for credentials")
+        kept.signedOut()
+        XCTAssertEqual(prompts(kept), [.usual, .usual])
+        XCTAssertTrue((defaults.persistentDomain(forName: name) ?? [:]).isEmpty, "nothing kept")
+    }
+
     // MARK: - a relaunch and an erase
 
     /// It is read from what fix 5a keeps, so a relaunch finds it: before the sign-in, and

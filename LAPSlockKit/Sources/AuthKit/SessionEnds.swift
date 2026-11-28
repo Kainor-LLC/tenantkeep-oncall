@@ -129,17 +129,29 @@ public final class SessionEndRecord: @unchecked Sendable {
     }
 
     /// The record's two values as the sign-in from the sign-in screen found them, before it
-    /// changed them (`signedIn(askedFor:)`). Nothing about the person.
+    /// changed them (`signedIn(askedFor:)`), or as a restore at launch found them
+    /// (`restored()`). Nothing about the person.
     public struct BeforeSignIn: Sendable, Equatable {
         fileprivate let answer: String?
         fileprivate let actedOn: Bool?
     }
 
-    /// The sign-in that left `before` succeeded and was refused by the organization (the
-    /// managed configuration's tenant pin), and is signed straight back out by `signOut`.
-    /// A refused sign-in has not followed Microsoft's end, and its sign-out is not the
-    /// person's: once `signOut` has run, or thrown, the record holds what it held before
-    /// that sign-in, so the next sign-in asks as it would have asked for this one (fix 7).
+    /// A session was restored at launch. A restore changes nothing here: this returns what
+    /// is kept as it found it, so a restore the organization refuses can put it back after
+    /// its sign-out (`signInRefused`, Q3).
+    public func restored() -> BeforeSignIn {
+        lock.withLock {
+            BeforeSignIn(answer: defaults?.string(forKey: Self.answerKey),
+                         actedOn: defaults?.object(forKey: Self.actedOnKey) as? Bool)
+        }
+    }
+
+    /// The sign-in that left `before` succeeded, or the session restored at launch that left
+    /// it (`restored()`), and was refused by the organization (the managed configuration's
+    /// tenant pin), and is signed straight back out by `signOut`. A refused sign-in has not
+    /// followed Microsoft's end, and its sign-out is not the person's: once `signOut` has
+    /// run, or thrown, the record holds what it held before that sign-in or restore, so the
+    /// next sign-in asks as it would have asked for this one (fix 7, and Q3 for a restore).
     /// An answer kept since the sign-in stays as it is.
     public func signInRefused(_ before: BeforeSignIn?, signOut: () async throws -> Void) async rethrows {
         defer { putBack(before) }

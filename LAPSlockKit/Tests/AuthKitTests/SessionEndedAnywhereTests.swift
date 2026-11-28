@@ -666,7 +666,7 @@ final class SessionEndedAnywhereTests: XCTestCase {
         let restore = try function("public func restoreSession() async -> AdminAccount? {", in: source)
         XCTAssertTrue(restore.contains("restoreProblem = nil"))
         let through = try function("private func restore(through registration: AppRegistration) async -> AdminAccount? {", in: source)
-        XCTAssertTrue(through.contains("if await checkSession().endsTheSession {\n            restoreProblem = .sessionEnded\n            return nil"))
+        XCTAssertTrue(through.contains("if await checkSession().endsTheSession {\n            starts.forget()\n            restoreProblem = .sessionEnded\n            return nil"))
         XCTAssertTrue(through.contains("} catch {\n            restoreProblem = error as? AuthError"))
     }
 
@@ -682,7 +682,7 @@ final class SessionEndedAnywhereTests: XCTestCase {
         let set = try XCTUnwrap(signIn.range(of: "params.promptType = prompt == .credentials ? .login : .selectAccount"))
         let sent = try XCTUnwrap(signIn.range(of: "acquireInteractive(app, params)"))
         let pinned = try XCTUnwrap(signIn.range(of: "self.pinnedAccount = account"))
-        let done = try XCTUnwrap(signIn.range(of: "sessionEnds.signedIn(askedFor: prompt)"))
+        let done = try XCTUnwrap(signIn.range(of: "starts.signedIn(person: account.id, tenant: account.tenantId, askedFor: prompt)"))
         XCTAssertLessThan(asked.lowerBound, set.lowerBound)
         XCTAssertLessThan(set.lowerBound, sent.lowerBound)
         XCTAssertLessThan(pinned.lowerBound, done.lowerBound, "only once the sign-in has succeeded")
@@ -691,7 +691,7 @@ final class SessionEndedAnywhereTests: XCTestCase {
         XCTAssertTrue(interactive.contains("if sessionEnds.prompt(registrationHoldsThePerson: holds) == .credentials { params.promptType = .login }"))
         XCTAssertLessThan(try XCTUnwrap(interactive.range(of: "params.promptType = .login")).lowerBound,
                           try XCTUnwrap(interactive.range(of: "acquireInteractive(app, params)")).lowerBound)
-        XCTAssertTrue(try function("public func signOut(account: AdminAccount) async throws {", in: source)
+        XCTAssertTrue(try function("private func signOut(_ account: AdminAccount, forgettingReadRoutes: Bool) async throws {", in: source)
             .contains("sessionEnds.signedOut()"))
         XCTAssertFalse(try function("public func dropSession() {", in: source).contains("signedOut"),
                        "Microsoft's end is not a sign-out")
