@@ -33,6 +33,6 @@ final class ManagedConfigStore {
     nonisolated static func read() -> ManagedConfiguration {
         ManagedConfiguration.parse(
             device: UserDefaults.standard.dictionary(forKey: ManagedConfiguration.userDefaultsKey),
-            appChannel: UserDefaults.standard.dictionary(forKey: ManagedConfiguration.appChannelDefaultsKey))
+            appPolicies: ManagedConfiguration.storedAppPolicies(UserDefaults.standard.object(forKey: ManagedConfiguration.appChannelDefaultsKey)))
     }
 }

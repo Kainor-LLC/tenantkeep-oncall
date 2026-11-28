@@ -76,6 +76,14 @@ Settings, Managed by Your Organization, naming both policies, and in the diagnos
 which names the key and not its values. Every problem the app lists says which of the two
 policies it came from.
 
+More than one managed apps policy can reach a person: the default one for the app and any
+targeted at them. They combine by the same rules, first with each other and then with the
+managed devices policy, so no policy can loosen what another set, whichever Intune lists
+last. Where two managed apps policies set `tenant.pin` to different tenants, the default
+one's pin is used (or, when the default sets none, the first one Intune lists); where they set
+`groupWrite.administrativeUnit` or `groupWrite.prefix` differently, group changes are off.
+Each clash is listed and reported the same way, as one between two managed apps policies.
+
 Settings that arrive this way arrive after sign-in, when Intune answers. Most apply at once.
 `tenant.pin` is checked when the app opens and at sign-in, so from the app channel it takes
 effect the next time the app is opened, not in the session that fetched it.

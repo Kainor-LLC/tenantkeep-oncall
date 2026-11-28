@@ -248,25 +248,29 @@ final class AppProtection {
 
         let defaults = UserDefaults.standard
         let key = ManagedConfiguration.appChannelDefaultsKey
-        var fromAppChannel: [String: Any] = [:]
+        var fromAppChannel: [[String: Any]] = []
         var arrived: Set<String> = []
         if let enrolled {
             let policies = IntuneMAMAppConfigManager.instance().appConfig(forAccountId: enrolled).fullData?.map { policy in
                 Dictionary(uniqueKeysWithValues: policy.compactMap { key, value in (key as? String).map { ($0, value) } })
             }
             for policy in policies ?? [] { arrived.formUnion(policy.keys) }
-            fromAppChannel = ManagedConfiguration.flatten(policies)
+            fromAppChannel = ManagedConfiguration.appChannelPolicies(policies)
         }
         let seen = "policy " + (managed ? "in force" : "none") + ", notifications " + detail.rawValue
-            + ", configuration keys kept " + fromAppChannel.keys.sorted().joined(separator: " ")
+            + ", configuration keys kept " + Set(fromAppChannel.flatMap(\.keys)).sorted().joined(separator: " ")
             + ", arrived " + arrived.sorted().joined(separator: " ")
         if seen != lastSeen {
             lastSeen = seen
             Bridge.trace(seen)
         }
-        let held = defaults.dictionary(forKey: key) ?? [:]
-        if !NSDictionary(dictionary: held).isEqual(to: fromAppChannel) {
-            if fromAppChannel.isEmpty { defaults.removeObject(forKey: key) } else { defaults.set(fromAppChannel, forKey: key) }
+        // Each policy is kept on its own, so ManagedConfigStore combines them to the stricter
+        // value. An earlier build kept one dictionary here; it is replaced on this first read.
+        let held = defaults.object(forKey: key)
+        if fromAppChannel.isEmpty {
+            if held != nil { defaults.removeObject(forKey: key) }
+        } else if !((held as? NSArray)?.isEqual(to: fromAppChannel) ?? false) {
+            defaults.set(fromAppChannel, forKey: key)
         }
 
         if managed != policyInForce {

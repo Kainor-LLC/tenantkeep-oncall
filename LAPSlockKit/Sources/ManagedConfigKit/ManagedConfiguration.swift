@@ -83,6 +83,16 @@ public struct ManagedConfiguration: Sendable, Equatable {
         combine(device: parse(device, from: .device), app: parse(appChannel, from: .app))
     }
 
+    /// The same, with the app channel as the several policies Intune hands over, as
+    /// `appChannelPolicies` keeps them. The policies are combined with each other by the
+    /// same rules first, so one policy cannot loosen what another set: where two name
+    /// different tenants the default policy's pin is used (or the first listed, when the
+    /// default sets none), and where two name a different administrative unit or prefix
+    /// group changes are off. Then that is combined with the device channel.
+    public static func parse(device: [String: Any]?, appPolicies: [[String: Any]]) -> ManagedConfiguration {
+        combine(device: parse(device, from: .device), app: parseAppPolicies(appPolicies))
+    }
+
     /// Where a setting came from, as an administrator names it in Intune.
     public enum Channel: Sendable {
         /// iOS's managed configuration, for an enrolled device.
@@ -98,8 +108,24 @@ public struct ManagedConfiguration: Sendable, Equatable {
         }
     }
 
-    /// Keys both channels set to values that cannot both hold, in the order they are listed.
-    public private(set) var clashes: [String] = []
+    /// Two settings for one key that cannot both hold.
+    struct Clash: Sendable, Equatable {
+        enum Between: Sendable, Equatable {
+            /// The managed devices policy and the managed apps policies.
+            case channels
+            /// Two of the managed apps policies. True when the pin kept is the default policy's.
+            case appPolicies(defaultKept: Bool)
+        }
+        let key: String
+        let between: Between
+    }
+
+    var clashEntries: [Clash] = []
+
+    /// Keys set to values that cannot both hold, each once, in the order they are listed.
+    public var clashes: [String] {
+        Self.keyOrder.filter { key in clashEntries.contains { $0.key == key } }
+    }
 
     /// The keys in the order they are parsed and listed.
     static let keyOrder = ["modules.disabled", "confirmation.level", "groupWrite.scope", "groupWrite.administrativeUnit",
@@ -111,25 +137,64 @@ public struct ManagedConfiguration: Sendable, Equatable {
         return config
     }
 
+    /// The marker `appChannelPolicies` leaves on the organization-wide default policy.
+    static let defaultMarker = "__IsDefault"
+
+    static func parseAppPolicies(_ policies: [[String: Any]]) -> ManagedConfiguration {
+        let parsed = policies.map { policy in
+            parse(policy.filter { $0.key != defaultMarker }, from: .app)
+        }
+        let isDefault = policies.map { $0[defaultMarker].flatMap(bool) ?? false }
+        var config = combine(parsed) { key, firstSetter in
+            Clash(key: key, between: .appPolicies(defaultKept: isDefault[firstSetter]))
+        }
+        // Two policies with the same mistake give the same line; Settings lists each once.
+        var seen = Set<String>()
+        config.problems = config.problems.filter { seen.insert($0).inserted }
+        return config
+    }
+
     /// Why a clash matters, in one line. Fixed words and a key name from `keyOrder` only,
     /// so it can go in the support report: neither tenant ID is in it.
-    static func clashLine(_ key: String) -> String {
-        let both = key + ": the " + Channel.device.label + " and the " + Channel.app.label + " set different values"
-        return key == "tenant.pin" ? both + ", so the " + Channel.device.label + "'s is used" : both + ", so group changes are off"
+    static func clashLine(_ clash: Clash) -> String {
+        let key = clash.key
+        let pinOutcome: String
+        let both: String
+        switch clash.between {
+        case .channels:
+            both = key + ": the " + Channel.device.label + " and the " + Channel.app.label + " set different values"
+            pinOutcome = ", so the " + Channel.device.label + "'s is used"
+        case .appPolicies(let defaultKept):
+            both = key + ": two " + Channel.app.label.replacingOccurrences(of: "policy", with: "policies") + " set different values"
+            pinOutcome = defaultKept ? ", so the default policy's is used" : ", so the first one listed is used"
+        }
+        return key == "tenant.pin" ? both + pinOutcome : both + ", so group changes are off"
     }
 
     static func combine(device: ManagedConfiguration, app: ManagedConfiguration) -> ManagedConfiguration {
+        combine([device, app]) { key, _ in Clash(key: key, between: .channels) }
+    }
+
+    /// Combines settings key by key to the stricter value. For the keys that cannot be
+    /// combined, the first source that sets one is kept: the device channel before the app
+    /// channel, the default app policy before the targeted ones. `clash` names a clash on a
+    /// key, given the index of the source whose value was kept.
+    static func combine(_ sources: [ManagedConfiguration], clash: (String, Int) -> Clash) -> ManagedConfiguration {
         var config = ManagedConfiguration()
-        var applied = Set(device.appliedKeys).union(app.appliedKeys)
-        // The channels that set a key, device first.
+        var applied = Set(sources.flatMap(\.appliedKeys))
+        var found: [Clash] = []
+        // The sources that set a key, in order.
         func setting(_ key: String) -> [ManagedConfiguration] {
-            [device, app].filter { $0.appliedKeys.contains(key) }
+            sources.filter { $0.appliedKeys.contains(key) }
+        }
+        func firstSetting(_ key: String) -> Int {
+            sources.firstIndex { $0.appliedKeys.contains(key) } ?? 0
         }
 
-        // A channel that leaves a key out has its default, which is never the stricter.
-        config.disabledIds = device.disabledIds.union(app.disabledIds)
-        config.confirmationLevel = device.confirmationLevel == .strict || app.confirmationLevel == .strict ? .strict : .standard
-        config.appLockRequired = device.appLockRequired || app.appLockRequired
+        // A source that leaves a key out has its default, which is never the stricter.
+        config.disabledIds = sources.reduce(into: Set<String>()) { $0.formUnion($1.disabledIds) }
+        config.confirmationLevel = sources.contains { $0.confirmationLevel == .strict } ? .strict : .standard
+        config.appLockRequired = sources.contains { $0.appLockRequired }
 
         let watch = setting("watch.allowed").map(\.watchAllowed)
         config.watchAllowed = !watch.isEmpty && watch.allSatisfy { $0 }
@@ -139,43 +204,48 @@ public struct ManagedConfiguration: Sendable, Equatable {
         if let narrowest = narrowestFirst.first(where: scopes.contains) { config.groupWriteScope = narrowest }
 
         var upns: [String] = []
-        for upn in device.breakGlassUPNs + app.breakGlassUPNs where !upns.contains(upn) { upns.append(upn) }
+        for upn in sources.flatMap(\.breakGlassUPNs) where !upns.contains(upn) { upns.append(upn) }
         config.breakGlassUPNs = upns
 
-        config.tenantPin = device.tenantPin ?? app.tenantPin
-        if let one = device.tenantPin, let other = app.tenantPin, one != other { config.clashes.append("tenant.pin") }
+        let pins = setting("tenant.pin").compactMap(\.tenantPin)
+        config.tenantPin = pins.first
+        if Set(pins).count > 1 { found.append(clash("tenant.pin", firstSetting("tenant.pin"))) }
 
         let units = setting("groupWrite.administrativeUnit").map(\.groupWriteAdministrativeUnit)
         if let first = units.first { config.groupWriteAdministrativeUnit = first }
-        if Set(units).count > 1 { config.clashes.append("groupWrite.administrativeUnit") }
+        if Set(units).count > 1 { found.append(clash("groupWrite.administrativeUnit", firstSetting("groupWrite.administrativeUnit"))) }
 
-        config.groupWritePrefix = device.groupWritePrefix ?? app.groupWritePrefix
-        if let one = device.groupWritePrefix, let other = app.groupWritePrefix, one != other { config.clashes.append("groupWrite.prefix") }
+        let prefixes = setting("groupWrite.prefix").compactMap(\.groupWritePrefix)
+        config.groupWritePrefix = prefixes.first
+        if Set(prefixes).count > 1 { found.append(clash("groupWrite.prefix", firstSetting("groupWrite.prefix"))) }
 
-        if config.clashes.contains(where: { $0.hasPrefix("groupWrite.") }) {
+        if found.contains(where: { $0.key.hasPrefix("groupWrite.") }) {
             config.groupWriteScope = .none
             applied.insert("groupWrite.scope")
         }
-        config.clashes = keyOrder.filter(config.clashes.contains)
+        found = keyOrder.flatMap { key in found.filter { $0.key == key } }
 
         config.appliedKeys = keyOrder.filter(applied.contains)
-        config.problems = device.problems + app.problems + config.clashes.map(clashLine)
+        config.clashEntries = sources.flatMap(\.clashEntries) + found
+        config.problems = sources.flatMap(\.problems) + found.map(clashLine)
         return config
     }
 
     /// Lines for the support report: the clashes, in fixed words. Empty when there are none.
     public var reportLines: [String] {
-        clashes.isEmpty ? [] : ["Managed configuration"] + clashes.map { "  " + Self.clashLine($0) }
+        clashEntries.isEmpty ? [] : ["Managed configuration"] + clashEntries.map { "  " + Self.clashLine($0) }
     }
 
     /// The families TenantKeep's keys belong to. A key from Intune's app channel counts as
     /// TenantKeep's only when it begins with one of these.
     public static let keyFamilies = ["modules.", "confirmation.", "groupWrite.", "tenant.", "appLock.", "breakGlass.", "watch."]
 
-    /// One dictionary from what Intune's app channel hands over: a list of dictionaries, one
+    /// What to keep from what Intune's app channel hands over: a list of dictionaries, one
     /// for each configuration policy that reaches the person, the organization-wide default
-    /// marked `__IsDefault`. The default goes in first and the targeted policies over it, in
-    /// the order given.
+    /// marked `__IsDefault`. Each policy is kept on its own, so `parse(device:appPolicies:)`
+    /// can combine them to the stricter value; the default goes first, still marked, and the
+    /// targeted policies after it in the order given. A policy with none of TenantKeep's keys
+    /// is left out.
     ///
     /// Only TenantKeep's keys are kept. Intune uses the same channel to configure its own
     /// SDK, with keys no administrator typed (seen on a phone, 2026-11-24, listed in
@@ -183,16 +253,30 @@ public struct ManagedConfiguration: Sendable, Equatable {
     /// mistyped key inside one of TenantKeep's families is still kept, so it is still
     /// reported. Any value that is not a string, a number, a boolean or a list of strings
     /// is left out.
-    public static func flatten(_ policies: [[String: Any]]?) -> [String: Any] {
-        guard let policies else { return [:] }
-        func isDefault(_ policy: [String: Any]) -> Bool { policy["__IsDefault"].flatMap(bool) ?? false }
-        var flat: [String: Any] = [:]
+    public static func appChannelPolicies(_ policies: [[String: Any]]?) -> [[String: Any]] {
+        guard let policies else { return [] }
+        func isDefault(_ policy: [String: Any]) -> Bool { policy[defaultMarker].flatMap(bool) ?? false }
+        var kept: [[String: Any]] = []
         for policy in policies.filter(isDefault) + policies.filter({ !isDefault($0) }) {
+            var ours: [String: Any] = [:]
             for (key, value) in policy where keyFamilies.contains(where: { key.hasPrefix($0) }) {
-                if value is String || value is NSNumber || value is [String] { flat[key] = value }
+                if value is String || value is NSNumber || value is [String] { ours[key] = value }
             }
+            guard !ours.isEmpty else { continue }
+            if isDefault(policy) { ours[defaultMarker] = true }
+            kept.append(ours)
         }
-        return flat
+        return kept
+    }
+
+    /// The app channel's policies as the app keeps them in its defaults. An earlier build
+    /// kept one dictionary, already flattened; that still reads, as one policy, until the
+    /// app channel is next read.
+    public static func storedAppPolicies(_ stored: Any?) -> [[String: Any]] {
+        if let list = stored as? [[String: Any]] { return list }
+        if let list = stored as? [Any] { return list.compactMap { $0 as? [String: Any] } }
+        if let one = stored as? [String: Any], !one.isEmpty { return [one] }
+        return []
     }
 
     public static func parse(_ dictionary: [String: Any]?) -> ManagedConfiguration {

@@ -299,7 +299,7 @@ final class AppWiringTests: XCTestCase {
                      "case .block:        detail = .none", "@unknown default:   detail = .withoutDetails"] {
             XCTAssertTrue(wrapper.contains(line), line)
         }
-        XCTAssertTrue(try appSource("ManagedConfigStore.swift").contains("appChannel: UserDefaults.standard.dictionary(forKey: ManagedConfiguration.appChannelDefaultsKey)"))
+        XCTAssertTrue(try appSource("ManagedConfigStore.swift").contains("appPolicies: ManagedConfiguration.storedAppPolicies(UserDefaults.standard.object(forKey: ManagedConfiguration.appChannelDefaultsKey))"))
     }
 
     /// Intune can order an organization's data off the device. Everything goes, in an order

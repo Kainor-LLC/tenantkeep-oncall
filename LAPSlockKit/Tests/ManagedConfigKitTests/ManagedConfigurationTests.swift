@@ -120,21 +120,28 @@ final class ManagedConfigurationTests: XCTestCase {
     // MARK: - Intune's app channel
 
     /// A phone that is not enrolled gets its settings through Intune's app channel, as a
-    /// list of policies. The organization-wide default goes under the policies targeted at
-    /// the person, Intune's bookkeeping keys are dropped, and so is anything that is not a
-    /// plain value.
-    func test_appChannelPoliciesFlattenWithTargetedOverTheDefault() {
-        let flat = ManagedConfiguration.flatten([
+    /// list of policies. Each is kept on its own, the organization-wide default first and
+    /// still marked, Intune's bookkeeping keys are dropped, and so is anything that is not
+    /// a plain value.
+    func test_appChannelPoliciesAreKeptApartWithTheDefaultFirst() {
+        let kept = ManagedConfiguration.appChannelPolicies([
             ["confirmation.level": "strict", "watch.allowed": "false", "__PolicyId": "b"],
             ["__IsDefault": true, "confirmation.level": "standard", "appLock.required": "true"],
-            ["watch.allowed": "true", "odd": ["nested": 1]]
+            ["watch.allowed": "true", "odd": ["nested": 1]],
+            ["__PolicyId": "c", "IntuneMAMUPN": "someone@contoso.com"]
         ])
-        XCTAssertEqual(flat["confirmation.level"] as? String, "strict")
-        XCTAssertEqual(flat["appLock.required"] as? String, "true", "the default still fills what nobody else set")
-        XCTAssertEqual(flat["watch.allowed"] as? String, "true", "a later targeted policy is over an earlier one")
-        XCTAssertNil(flat["__PolicyId"])
-        XCTAssertNil(flat["__IsDefault"])
-        XCTAssertNil(flat["odd"])
+        XCTAssertEqual(kept.count, 3, "a policy with none of our keys is left out")
+        XCTAssertEqual(kept[0]["__IsDefault"] as? Bool, true)
+        XCTAssertEqual(kept[0]["confirmation.level"] as? String, "standard")
+        XCTAssertEqual(kept[0]["appLock.required"] as? String, "true")
+        XCTAssertEqual(Set(kept[1].keys), ["confirmation.level", "watch.allowed"])
+        XCTAssertEqual(Set(kept[2].keys), ["watch.allowed"])
+
+        let config = ManagedConfiguration.parse(device: nil, appPolicies: kept)
+        XCTAssertEqual(config.confirmationLevel, .strict, "a targeted policy's strict is not undone by the default")
+        XCTAssertTrue(config.appLockRequired)
+        XCTAssertFalse(config.watchAllowed, "one policy keeping the watch empty is enough")
+        XCTAssertTrue(config.problems.isEmpty, "the default marker is not reported as a setting")
     }
 
     /// Intune configures its own SDK through the same channel, with keys no administrator
@@ -142,16 +149,17 @@ final class ManagedConfigurationTests: XCTestCase {
     /// setting". Only keys in TenantKeep's families are taken, so those are neither applied
     /// nor reported, while a mistyped TenantKeep key still is.
     func test_intunesOwnKeysInTheAppChannelAreNotOurs() {
-        let flat = ManagedConfiguration.flatten([
+        let kept = ManagedConfiguration.appChannelPolicies([
             ["DisableMonotonicClock": "true", "com.microsoft.intune.mam.MenuFilterAction": "1", "IntuneMAMUPN": "someone@contoso.com"],
             ["confirmation.levl": "strict", "appLock.required": "true"]
         ])
-        XCTAssertEqual(Set(flat.keys), ["confirmation.levl", "appLock.required"])
-        let config = ManagedConfiguration.parse(device: nil, appChannel: flat)
+        XCTAssertEqual(kept.count, 1)
+        XCTAssertEqual(Set(kept[0].keys), ["confirmation.levl", "appLock.required"])
+        let config = ManagedConfiguration.parse(device: nil, appPolicies: kept)
         XCTAssertTrue(config.appLockRequired)
         XCTAssertEqual(config.problems, ["confirmation.levl: not a TenantKeep setting (managed apps policy)"])
-        XCTAssertTrue(ManagedConfiguration.flatten(nil).isEmpty)
-        XCTAssertTrue(ManagedConfiguration.flatten([]).isEmpty)
+        XCTAssertTrue(ManagedConfiguration.appChannelPolicies(nil).isEmpty)
+        XCTAssertTrue(ManagedConfiguration.appChannelPolicies([]).isEmpty)
     }
 
     /// Both channels feed one configuration. Each fills what the other left out; neither
