@@ -133,6 +133,27 @@ public enum ReadRoutes {
     }
 }
 
+/// The silent requests' try of a waiting customer on the read registration, so a customer
+/// that has approved it moves without being switched into: once a launch for each
+/// customer, and only with the app in front (Connor, 2026-11-28, "Foreground only"). A
+/// background launch (the alerts check, a notification, the watch) reads each waiting
+/// customer through the original registration, where it already is, and asks the read one
+/// nothing: every such try that a customer has not approved shows as a failed sign-in in
+/// that customer's log. A customer skipped in the background is tried the first time a
+/// request asks for it with the app in front.
+public struct SilentMoveTries: Sendable, Equatable {
+    private var tried: Set<String> = []
+
+    public init() {}
+
+    /// Whether a silent request for `tenant` tries the read registration first, and if so,
+    /// counts the try.
+    public mutating func shouldTry(_ tenant: String, waiting: Bool, inFront: Bool) -> Bool {
+        guard waiting, inFront else { return false }
+        return tried.insert(tenant.lowercased()).inserted
+    }
+}
+
 /// Where the list of waiting customers is kept. Every sign-in manager in the process
 /// reads the same one (the background check builds its own manager), and a customer is
 /// only ever taken off it, so two of them cannot put one back.

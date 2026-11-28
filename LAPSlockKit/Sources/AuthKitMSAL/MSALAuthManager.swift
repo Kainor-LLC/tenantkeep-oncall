@@ -118,7 +118,7 @@ public actor MSALAuthManager: AuthManaging {
     /// Customers the person was asked about through the read registration this session
     /// with no token coming back, and customers a silent request has already tried to move.
     private var askedRead: Set<String> = []
-    private var probedRead: Set<String> = []
+    private var probedRead = SilentMoveTries()
 
     /// Per tenant, the kinds of write that go through the combined registration because
     /// the organization approved that one and not the separate one. Decided by the app
@@ -298,7 +298,7 @@ public actor MSALAuthManager: AuthManaging {
         // with none (`SessionStarts.signedIn`, R2-1, R4-3).
         starts.signedIn(person: account.id, tenant: account.tenantId, askedFor: prompt)
         askedRead = []
-        probedRead = []
+        probedRead = SilentMoveTries()
         // A new account starts in its own tenant. Carrying a previous session's customer
         // tenant across a sign-in would be both confusing and wrong. A switch still out
         // commits nothing after it (Q1b).
@@ -508,7 +508,7 @@ public actor MSALAuthManager: AuthManaging {
     private func forgetReadRoutes() {
         readRoutes.clear()
         askedRead = []
-        probedRead = []
+        probedRead = SilentMoveTries()
     }
 
     private struct ProbeAnswer {
@@ -710,7 +710,10 @@ public actor MSALAuthManager: AuthManaging {
         guard let pin = TenantPin(expected: tenantId) else { throw AuthError.tenantMismatch }
         // A customer that has not moved is tried on the read registration once a launch,
         // so it moves as soon as it has approved it, without waiting to be switched into.
-        if waits(pin.expected), probedRead.insert(pin.expected).inserted,
+        // Only with the app in front: a background launch asks the read registration
+        // nothing for a waiting customer (`SilentMoveTries`, Q5).
+        let inFront = waits(pin.expected) ? await MainActorUI.inFront() : false
+        if probedRead.shouldTry(pin.expected, waiting: waits(pin.expected), inFront: inFront),
            await probe(.read, pin: pin, account: account).probe == .token {
             markMoved(pin.expected)
         }
@@ -794,7 +797,7 @@ public actor MSALAuthManager: AuthManaging {
                 sessionOnOriginal = false
                 combinedWrites = [:]
                 askedRead = []
-                probedRead = []
+                probedRead = SilentMoveTries()
             })
     }
 
@@ -903,7 +906,7 @@ public actor MSALAuthManager: AuthManaging {
             forgetReadRoutes()
         } else {
             askedRead = []
-            probedRead = []
+            probedRead = SilentMoveTries()
         }
         combinedWrites = [:]
     }
@@ -1289,6 +1292,16 @@ private enum MainActorUI {
 
     static func webviewParameters() throws -> MSALWebviewParameters {
         MSALWebviewParameters(authPresentationViewController: try topViewController())
+    }
+
+    /// Whether the app is in front, as `AppRootModel.isInFront` reads it: not a background
+    /// launch, nor an app put away. The Mac menu bar app is always in front.
+    static func inFront() -> Bool {
+        #if os(iOS)
+        UIApplication.shared.applicationState != .background
+        #else
+        true
+        #endif
     }
 
     #if os(macOS)

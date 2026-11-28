@@ -347,4 +347,28 @@ final class ReadRoutesTests: XCTestCase {
             .contains("starts.restored(person: account.id, tenant: account.tenantId)"))
         XCTAssertTrue(source.contains("readRoutes.begin(home: home.expected, person: account.id, waiting: waiting)"))
     }
+
+    // MARK: - a silent request's try of a waiting customer (Q5)
+
+    /// A background launch (the alerts check, a notification, the watch) asks the read
+    /// registration nothing for a waiting customer: each such try a customer has not
+    /// approved shows as a failed sign-in in its log (Connor, 2026-11-28, "Foreground
+    /// only"). A try skipped in the background is not counted, so the first request with
+    /// the app in front still tries it, once a launch.
+    func testABackgroundLaunchNeverTriesAWaitingCustomerOnTheReadRegistration() {
+        var tries = SilentMoveTries()
+        XCTAssertFalse(tries.shouldTry(contoso, waiting: true, inFront: false))
+        XCTAssertFalse(tries.shouldTry(contoso, waiting: true, inFront: false), "not on the next background request either")
+        XCTAssertTrue(tries.shouldTry(contoso, waiting: true, inFront: true), "the app in front asks as before")
+        XCTAssertFalse(tries.shouldTry(contoso.uppercased(), waiting: true, inFront: true), "once a launch")
+        XCTAssertTrue(tries.shouldTry(fabrikam, waiting: true, inFront: true), "each customer has its own try")
+    }
+
+    /// A customer that is not waiting, and the person's own organization, are never tried:
+    /// they read through the read registration already.
+    func testOnlyAWaitingCustomerIsTried() {
+        var tries = SilentMoveTries()
+        XCTAssertFalse(tries.shouldTry(home, waiting: false, inFront: true))
+        XCTAssertTrue(tries.shouldTry(home, waiting: true, inFront: true), "a declined try is not counted")
+    }
 }
