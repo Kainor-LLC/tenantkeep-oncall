@@ -421,7 +421,12 @@ final class RelayCoordinator {
 
     /// Every route to Off comes here: the switch, sign-out, another person's session, the
     /// organization's settings and an Intune wipe.
-    func turnOff() async {
+    ///
+    /// Returns whether the alert key's Keychain item is gone: true when it was deleted or
+    /// was never there, false when the delete failed. An Intune wipe is not complete without
+    /// it (third review, S5). Everything else here is done either way.
+    @discardableResult
+    func turnOff() async -> Bool {
         turningOff += 1
         defer { turningOff -= 1 }
         // First, before anything is waited on, so what is stored keeps no clear while the
@@ -442,7 +447,7 @@ final class RelayCoordinator {
             request.httpBody = try? JSONEncoder().encode(["deviceToken": code.deviceToken])
             _ = try? await dependencies.send(request)
         }
-        try? phone.turnOff()
+        let keyGone = (try? phone.turnOff()) != nil
         addressConfirmed = false
         checkInNeedsSignIn = false
         dependencies.push(false)
@@ -455,6 +460,7 @@ final class RelayCoordinator {
         endWaitingClears()
         dependencies.reminder(false)
         status = .off
+        return keyGone
     }
 
     /// From the app delegate, once APNs gives the phone a token. A new token, or a day since

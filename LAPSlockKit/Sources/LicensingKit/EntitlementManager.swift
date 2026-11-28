@@ -198,8 +198,13 @@ public final class EntitlementManager {
     }
 
     /// User tapped Remove. Back to never-calling.
-    public func remove() {
-        try? store.clear()
+    ///
+    /// Returns whether the record is gone: true when it was deleted or was never there,
+    /// false when the store could not delete it. An Intune wipe is not complete without it
+    /// (third review, S5).
+    @discardableResult
+    public func remove() -> Bool {
+        (try? store.clear()) != nil
     }
 
     // MARK: - internals

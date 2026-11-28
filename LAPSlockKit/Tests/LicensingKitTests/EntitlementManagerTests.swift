@@ -60,6 +60,14 @@ final class FakeFetcher: EntitlementFetching, @unchecked Sendable {
     func fail(_ error: EntitlementFetchError) { script.append(.failure(error)) }
 }
 
+/// A store whose delete fails, as a Keychain delete can.
+final class UndeletableEntitlementStore: EntitlementStoring, @unchecked Sendable {
+    struct Refused: Error {}
+    func load() throws -> EntitlementRecord? { nil }
+    func save(_ record: EntitlementRecord) throws {}
+    func clear() throws { throw Refused() }
+}
+
 // MARK: - tests
 
 @MainActor
@@ -342,7 +350,7 @@ final class EntitlementManagerTests: XCTestCase {
         fetcher.respond(token: token("enterprise"))
         _ = await manager.activate(tenantId: tenantA)
 
-        manager.remove()
+        XCTAssertTrue(manager.remove())
 
         XCTAssertFalse(manager.isActivated)
         XCTAssertEqual(manager.state(signedInTenantId: tenantA), .free)
@@ -350,6 +358,15 @@ final class EntitlementManagerTests: XCTestCase {
         let later = await manager.refreshIfDue()
         XCTAssertNil(later)
         XCTAssertEqual(fetcher.calls.count, 1, "after Remove, the network is never touched again")
+    }
+
+    /// An Intune wipe counts the record as cleared only when the store says it is gone
+    /// (third review, S5). A record that was never there is gone.
+    func test_removeSaysWhetherTheRecordIsGone() {
+        XCTAssertTrue(manager.remove(), "a record that was never there counts as gone")
+        let failing = EntitlementManager(store: UndeletableEntitlementStore(), client: fetcher,
+                                         verifier: factory.verifier, clock: clock)
+        XCTAssertFalse(failing.remove(), "a store that could not delete it is not cleared")
     }
 
     // MARK: helpers

@@ -115,8 +115,13 @@ public final class RevealMeter {
 
     /// Wipes the ledger. Not reachable from the UI; present for tests and for support to
     /// talk somebody through if the meter is ever provably wrong.
-    public func resetLedger() {
-        try? store.reset()
+    ///
+    /// Returns whether the ledger is gone: true when it was deleted or was never there,
+    /// false when the store could not delete it. An Intune wipe is not complete without it
+    /// (third review, S5).
+    @discardableResult
+    public func resetLedger() -> Bool {
+        (try? store.reset()) != nil
     }
 
     // MARK: - internals

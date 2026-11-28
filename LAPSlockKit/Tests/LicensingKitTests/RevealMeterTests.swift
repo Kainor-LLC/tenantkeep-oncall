@@ -231,8 +231,17 @@ final class RevealMeterTests: XCTestCase {
             clock.advance(2 * hour)
         }
         XCTAssertEqual(meter.remaining(isPro: false), 2)
-        meter.resetLedger()
+        XCTAssertTrue(meter.resetLedger())
         XCTAssertEqual(meter.remaining(isPro: false), 5)
+    }
+
+    /// An Intune wipe counts the ledger as cleared only when the store says it is gone
+    /// (third review, S5). A ledger that was never there is gone.
+    func test_resetSaysWhetherTheLedgerIsGone() {
+        let (empty, _) = makeMeter()
+        XCTAssertTrue(empty.resetLedger(), "a ledger that was never there counts as gone")
+        let failing = RevealMeter(store: ThrowingStore())
+        XCTAssertFalse(failing.resetLedger(), "a store that could not delete it is not cleared")
     }
 }
 

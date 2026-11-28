@@ -171,6 +171,41 @@ enum Entitlements {
     )
 }
 
+/// The steps of an Intune selective wipe, in the order they run, each saying whether what
+/// it clears is gone. `run` answers complete only when every step did, and a step that
+/// fails never stops the ones after it (third review, S5: before it, the alert key, the
+/// reveal meter and the licence record were cleared without asking whether they had gone).
+/// `AppRootModel.eraseForOrganization` gives the app's own stores; a test gives stand-ins.
+@MainActor
+struct OrganizationErase {
+    /// Instant alerts turned off, with the alert key's Keychain item.
+    var alertKey: @MainActor () async -> Bool
+    /// Every sign-in on every registration, and the sign-in cache's Keychain group.
+    var signIns: @MainActor () async -> Bool
+    var revealMeter: @MainActor () -> Bool
+    var entitlement: @MainActor () -> Bool
+    /// The customer organizations.
+    var tenants: @MainActor () -> Bool
+    /// The notification choices with the break-glass accounts.
+    var preferences: @MainActor () -> Bool
+    /// The shift log and saved searches as held in memory, so nothing writes itself back.
+    var heldInMemory: @MainActor () async -> Void
+    var filesAndSettings: @MainActor () -> Bool
+
+    func run() async -> Bool {
+        var complete = true
+        if !(await alertKey()) { complete = false }
+        if !(await signIns()) { complete = false }
+        if !revealMeter() { complete = false }
+        if !entitlement() { complete = false }
+        if !tenants() { complete = false }
+        if !preferences() { complete = false }
+        await heldInMemory()
+        if !filesAndSettings() { complete = false }
+        return complete
+    }
+}
+
 /// A notification observer that is removed when its owner goes, as a window's root model
 /// does when an iPad window closes.
 final class ObserverToken {
@@ -1171,24 +1206,27 @@ final class AppRootModel {
             return complete
         }
         #endif
-        var complete = true
-        // Instant alerts first: unregistering needs the sign-in that goes next.
-        await RelayCoordinator.shared.turnOff()
-        // Every sign-in on every registration, with no Microsoft page. Not complete while
-        // any registration still lists someone or the sign-in cache's Keychain group could
-        // not be emptied, nor with no sign-in system to empty it.
-        if await auth?.forgetEveryone() != true { complete = false }
-        // The rest of the Keychain: the reveal count, the licence record, the customer
-        // organizations, and the notification choices with the break-glass accounts.
-        RevealMeters.live.resetLedger()
-        Entitlements.live.remove()
-        do { try TenantStores.live.clear() } catch { complete = false }
-        do { try AlertsRunner.preferencesStore.clear() } catch { complete = false }
-        // What is held in memory over a file, so nothing writes itself back.
-        await FileShiftLog.shared.clearAll()
-        savedSearches.clear()
-        // Then the files and settings themselves.
-        if !AppProtection.eraseFilesAndSettings() { complete = false }
+        let complete = await OrganizationErase(
+            // Instant alerts first: unregistering needs the sign-in that goes next.
+            alertKey: { await RelayCoordinator.shared.turnOff() },
+            // Every sign-in on every registration, with no Microsoft page. Not complete while
+            // any registration still lists someone or the sign-in cache's Keychain group could
+            // not be emptied, nor with no sign-in system to empty it.
+            signIns: { await self.auth?.forgetEveryone() == true },
+            // The rest of the Keychain: the reveal count, the licence record, the customer
+            // organizations, and the notification choices with the break-glass accounts.
+            revealMeter: { RevealMeters.live.resetLedger() },
+            entitlement: { Entitlements.live.remove() },
+            tenants: { (try? TenantStores.live.clear()) != nil },
+            preferences: { (try? AlertsRunner.preferencesStore.clear()) != nil },
+            // What is held in memory over a file, so nothing writes itself back.
+            heldInMemory: {
+                await FileShiftLog.shared.clearAll()
+                self.savedSearches.clear()
+            },
+            // Then the files and settings themselves.
+            filesAndSettings: { AppProtection.eraseFilesAndSettings() }
+        ).run()
         endSession()
         return complete
     }

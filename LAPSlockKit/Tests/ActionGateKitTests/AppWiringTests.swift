@@ -182,7 +182,7 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(body(of: "private func checkInIfDue() {", in: relay).contains("isRegistered, addressConfirmed,"))
         XCTAssertTrue(body(of: "private func pairingCode() async -> PairingCode? {", in: relay)
             .contains("if addressConfirmed, let code = try? phone.pairingCode() { return code }"))
-        XCTAssertTrue(body(of: "func turnOff() async {", in: relay).contains("addressConfirmed = false"))
+        XCTAssertTrue(body(of: "func turnOff() async -> Bool {", in: relay).contains("addressConfirmed = false"))
     }
 
     /// An address is registered under the push service of the build that was given it.
@@ -294,14 +294,20 @@ final class AppWiringTests: XCTestCase {
         let app = try appSource("LAPSlockApp.swift")
         let erase = body(of: "func eraseForOrganization() async -> Bool {", in: app)
         let alerts = try XCTUnwrap(erase.range(of: "await RelayCoordinator.shared.turnOff()"))
-        let signIns = try XCTUnwrap(erase.range(of: "await auth?.forgetEveryone()"))
+        let signIns = try XCTUnwrap(erase.range(of: "await self.auth?.forgetEveryone()"))
         XCTAssertLessThan(alerts.lowerBound, signIns.lowerBound, "unregistering needs the sign-in that goes next")
         // An erase that left a sign-in restorable, or the sign-in cache's Keychain group
-        // not emptied, does not tell Intune it is complete.
-        XCTAssertTrue(erase.contains("if await auth?.forgetEveryone() != true { complete = false }"))
-        for store in ["RevealMeters.live.resetLedger()", "Entitlements.live.remove()", "try TenantStores.live.clear()",
-                      "try AlertsRunner.preferencesStore.clear()", "await FileShiftLog.shared.clearAll()",
-                      "savedSearches.clear()", "AppProtection.eraseFilesAndSettings()", "endSession()"] {
+        // not emptied, does not tell Intune it is complete. How the steps fold into
+        // complete is run by the app's OrganizationEraseTests (third review, S5); this
+        // only reads which store each step is given.
+        XCTAssertTrue(erase.contains("signIns: { await self.auth?.forgetEveryone() == true }"))
+        for store in ["alertKey: { await RelayCoordinator.shared.turnOff() }",
+                      "revealMeter: { RevealMeters.live.resetLedger() }",
+                      "entitlement: { Entitlements.live.remove() }",
+                      "tenants: { (try? TenantStores.live.clear()) != nil }",
+                      "preferences: { (try? AlertsRunner.preferencesStore.clear()) != nil }",
+                      "await FileShiftLog.shared.clearAll()", "savedSearches.clear()",
+                      "filesAndSettings: { AppProtection.eraseFilesAndSettings() }", "endSession()"] {
             XCTAssertTrue(erase.contains(store), store)
         }
         XCTAssertFalse(erase.contains("auth.signOut("), "Microsoft's sign-out page waits on a person")
@@ -536,7 +542,7 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(signOutOff.contains("guard phone.isOn || status != .off else { return }"), "the key decides, not the status (R2-9)")
         let started = body(of: "func sessionStarted(for person: String) async {", in: relay)
         XCTAssertTrue(started.contains("if began != who { await turnOff() }"))
-        let turnOff = body(of: "func turnOff() async {", in: relay)
+        let turnOff = body(of: "func turnOff() async -> Bool {", in: relay)
         XCTAssertTrue(turnOff.contains("await Self.within(seconds: 8,"), "the token wait has a limit of its own (R2-18)")
         XCTAssertTrue(turnOff.contains("defaults.removeObject(forKey: Self.personKey)"))
     }
@@ -597,7 +603,7 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(relay.contains("static let reminderAfter: TimeInterval = 25 * 86_400"))
         // Since item 6 the reminder is reached through a seam a test can stand in for: the
         // app's own sets it at a check-in and only removes it when Instant alerts go off.
-        XCTAssertTrue(body(of: "func turnOff() async {", in: relay).contains("dependencies.reminder(false)"))
+        XCTAssertTrue(body(of: "func turnOff() async -> Bool {", in: relay).contains("dependencies.reminder(false)"))
         XCTAssertTrue(body(of: "static func live() -> RelayDependencies {", in: relay)
             .contains("reminder: { set in RelayCoordinator.remindBeforeTheServiceForgets(set) })"))
         let remind = body(of: "static func remindBeforeTheServiceForgets(_ set: Bool) {", in: relay)
