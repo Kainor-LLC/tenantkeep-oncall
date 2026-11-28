@@ -823,5 +823,91 @@ extension BreakGlassListClearingTests {
         XCTAssertFalse(RelayCoordinator.reminderBody.contains("Open TenantKeep and sign in to keep"),
                        "not the line that said signing in again would do")
         XCTAssertTrue(RelayCoordinator.reminderBody.contains("Instant Alerts"), "where to tap Update")
+        // On a lock screen "Settings" alone reads as the phone's (fix 10).
+        XCTAssertTrue(RelayCoordinator.reminderBody.contains("TenantKeep's own Settings"), "the app's Settings")
+        XCTAssertFalse(RelayCoordinator.reminderBody.contains("If Settings,"), "not the phone's")
+    }
+
+    // MARK: - said from the screen's next opening after a revoke (fix 10)
+
+    /// Acting on Microsoft's end removes the person's sign-in on TenantKeep Alerts with every
+    /// other, so the screen says Update is needed from then on. It waited for the daily
+    /// check-in, up to a day, after a revoke and a sign-in again (fix 5b's last review, R3-5).
+    func testActingOnMicrosoftsEndSaysAtOnceThatTheCheckInNeedsUpdate() async throws {
+        let alerts = relay(store(["bg@contoso.com"]), StandInAlertService())
+        let setup = try XCTUnwrap(alerts.setup)
+        XCTAssertFalse(alerts.checkInNeedsSignIn)
+        let (root, kept) = window(relay: alerts)
+        kept.keep(.ended)
+        let acted = await root.actOnRecordedEnd(for: Self.person)
+        XCTAssertTrue(acted)
+        XCTAssertEqual(root.mode, .signedOut)
+        XCTAssertTrue(alerts.checkInNeedsSignIn, "said before any check-in")
+        XCTAssertTrue(alerts.isRegistered, "still on with the service")
+
+        // Update signs in, and the line goes once a registration goes through.
+        await alerts.register(try alerts.phone.pairingCode(), setup: setup, interactive: true)
+        XCTAssertFalse(alerts.checkInNeedsSignIn)
+    }
+
+    /// After a relaunch the end is not in memory: the screen's opening reads the sign-in
+    /// library's cache, and a person it does not hold on TenantKeep Alerts is told before
+    /// any check-in (fix 10's review, R1-1). A held sign-in says nothing, and so does a
+    /// cache that cannot be read or Instant alerts that are off.
+    func testAFreshLaunchSaysAtTheScreensOpeningThatTheCheckInNeedsUpdate() async throws {
+        func relaunched(holds: Bool?, on: Bool = true) async throws -> RelayCoordinator {
+            let alerts = relay(store(["bg@contoso.com"]), StandInAlertService())
+            if !on { await alerts.turnOff() }
+            let setup = try XCTUnwrap(alerts.setup)
+            var asked = 0
+            alerts.setup = InstantAlertsSetup(token: { _ in XCTFail("no token is asked for"); return "" },
+                                              tenantId: setup.tenantId, watching: setup.watching,
+                                              holdsAlertsSignIn: { asked += 1; return holds }, person: setup.person)
+            XCTAssertFalse(alerts.checkInNeedsSignIn)
+            await alerts.lookForAlertsSignIn()
+            XCTAssertEqual(asked, on ? 1 : 0, "the cache is read only with Instant alerts on")
+            return alerts
+        }
+        let lost = try await relaunched(holds: false)
+        XCTAssertTrue(lost.checkInNeedsSignIn, "said at the screen's opening, before any check-in")
+        XCTAssertTrue(lost.isRegistered, "still on with the service")
+        let held = try await relaunched(holds: true)
+        XCTAssertFalse(held.checkInNeedsSignIn, "held: nothing to say")
+        let unread = try await relaunched(holds: nil)
+        XCTAssertFalse(unread.checkInNeedsSignIn, "nobody signed in to read for")
+        let off = try await relaunched(holds: false, on: false)
+        XCTAssertFalse(off.checkInNeedsSignIn, "off")
+    }
+
+    /// With Instant alerts off there is no check-in to speak of, and an erase turns them off.
+    func testNothingIsSaidWithInstantAlertsOffOrForAnErase() async throws {
+        let off = relay(store(["bg@contoso.com"]), StandInAlertService())
+        await off.turnOff()
+        off.sessionEndedByMicrosoft()
+        XCTAssertFalse(off.checkInNeedsSignIn, "off")
+
+        let alerts = relay(store(["bg@contoso.com"]), StandInAlertService())
+        let (root, kept) = window(relay: alerts)
+        kept.keep(.disabled)
+        let acted = await root.actOnRecordedEnd(for: Self.person)
+        XCTAssertTrue(acted)
+        XCTAssertFalse(alerts.checkInNeedsSignIn, "an erase, which turns Instant alerts off itself")
+    }
+
+    private static let person = AdminAccount(id: "aaaaaaaa-0000-4000-8000-000000000001.t-home", tenantId: "t-home",
+                                             username: "admin@contoso.com")
+
+    /// A window signed in as `person`, keeping answers in settings of its own, telling
+    /// `relay`, with the erase and "in front" stood in for.
+    private func window(relay: RelayCoordinator) -> (AppRootModel, SessionEndRecord) {
+        let name = "lapslockTests.sessionEnd." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        let kept = SessionEndRecord(defaults: defaults)
+        let root = AppRootModel(sessionEnds: kept, ledger: SharedSessionLedger(), relay: relay)
+        root.eraseStandIn = { true }
+        root.inFrontStandIn = { true }
+        root.beginShowing(Self.person)
+        return (root, kept)
     }
 }

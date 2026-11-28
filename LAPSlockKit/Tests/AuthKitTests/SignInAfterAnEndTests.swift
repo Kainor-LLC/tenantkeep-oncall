@@ -135,6 +135,27 @@ final class SignInAfterAnEndTests: XCTestCase {
         XCTAssertEqual(before.pending, .disabled)
     }
 
+    /// A sign-out with an answer kept and already acted on leaves it acted on: a disabled
+    /// account erased once is never waiting again, in this launch or the next, so nothing
+    /// erases twice. Fix 10 (fix 5b's last review, R3-2): the case above signs out before the
+    /// answer is acted on, where clearing the mark changes nothing, so the guard in
+    /// `signedOut()` was held by no test.
+    func testASignOutLeavesAnAnswerActedOnActedOn() {
+        for standing in [SessionStanding.disabled, .removed, .ended] {
+            let (kept, defaults, _) = record()
+            kept.keep(standing)
+            XCTAssertEqual(kept.claim(), standing)
+            kept.actedOn(standing)
+            XCTAssertNil(kept.pending, "acted on: \(standing)")
+
+            kept.signedOut()
+            XCTAssertNil(kept.pending, "still acted on after the sign-out: \(standing)")
+            XCTAssertNil(SessionEndRecord(defaults: defaults).claim(), "the next launch has nothing to act on: \(standing)")
+            XCTAssertEqual(kept.last, standing, "and the answer is still kept for the next sign-in")
+            XCTAssertEqual(prompts(kept), [.credentials, .credentials], "\(standing)")
+        }
+    }
+
     /// A new end in a session that began after one asks again from the sign-in screen.
     func testANewEndAfterTheSignInAsksAgain() {
         let (kept, _, _) = record()
@@ -336,24 +357,24 @@ final class SignInAfterAnEndTests: XCTestCase {
         let ledger = SharedSessionLedger()
         let person = "p." + home
         let finished = Date(timeIntervalSince1970: 1_800_000_000)
-        XCTAssertFalse(ledger.isSigningIn)
+        XCTAssertNil(ledger.newestOpenSignIn)
         XCTAssertNil(ledger.lastSignIn)
 
         let silent = ledger.ask(through: .read, interactive: false)
-        XCTAssertFalse(ledger.isSigningIn, "a silent request is not a sign-in")
+        XCTAssertNil(ledger.newestOpenSignIn, "a silent request is not a sign-in")
         _ = ledger.answered(silent, by: person, at: finished)
         XCTAssertNil(ledger.lastSignIn)
 
         let signIn = ledger.ask(through: .roleActivation, interactive: true)
-        XCTAssertTrue(ledger.isSigningIn)
+        XCTAssertNotNil(ledger.newestOpenSignIn)
         _ = ledger.answered(signIn, by: person, at: finished)
-        XCTAssertFalse(ledger.isSigningIn)
+        XCTAssertNil(ledger.newestOpenSignIn)
         XCTAssertEqual(ledger.lastSignIn, finished)
 
         let cancelled = ledger.ask(through: .read, interactive: true)
-        XCTAssertTrue(ledger.isSigningIn)
+        XCTAssertNotNil(ledger.newestOpenSignIn)
         _ = ledger.unanswered(cancelled)
-        XCTAssertFalse(ledger.isSigningIn)
+        XCTAssertNil(ledger.newestOpenSignIn)
         XCTAssertEqual(ledger.lastSignIn, finished, "a sign-in that did not finish is not a check")
 
         let overtaken = ledger.ask(through: .read, interactive: true)

@@ -191,8 +191,6 @@ public struct SessionLedger: Sendable {
     /// When each sign-in open now opened, through any registration.
     private var openedAt: [Date] = []
 
-    /// Whether any sign-in is open now, through any registration.
-    public var hasOpenSignIn: Bool { open.values.contains { $0 > 0 } }
     /// When the newest sign-in open now opened, through any registration. Nil when none is.
     public var newestOpenSignIn: Date? { openedAt.max() }
     /// Who the session going on has signed in through each registration, from a sign-in of

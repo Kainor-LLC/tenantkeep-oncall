@@ -360,14 +360,11 @@ public final class SharedSessionLedger: @unchecked Sendable {
         lock.withLock { sessionFor == nil || sessionFor == person }
     }
 
-    /// A sign-in is open somewhere in the process: Microsoft's screen, Authenticator or the
-    /// sign-in sheet. Until it answers, MSAL still holds the refresh token it is to replace,
-    /// so a forced refresh sent now sends that one (fix 5b; `SessionCheck.isDue`).
-    public var isSigningIn: Bool { lock.withLock { ledger.hasOpenSignIn } }
-
-    /// When the newest sign-in open in the process opened, through any registration. Nil
-    /// when none is open. What the session check is held off by, for a time
-    /// (`SessionCheck.isDue`).
+    /// When the newest sign-in open in the process opened, through any registration:
+    /// Microsoft's screen, Authenticator or the sign-in sheet. Nil when none is open. Until
+    /// it answers, MSAL still holds the refresh token it is to replace, so a forced refresh
+    /// sent now sends that one: what the session check is held off by, for a time
+    /// (fix 5b; `SessionCheck.isDue`).
     public var newestOpenSignIn: Date? { lock.withLock { ledger.newestOpenSignIn } }
 
     /// When a sign-in last finished in the process and its answer was used: a check of the

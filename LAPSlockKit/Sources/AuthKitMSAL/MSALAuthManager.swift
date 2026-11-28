@@ -621,6 +621,17 @@ public actor MSALAuthManager: AuthManaging {
 
     // MARK: - token acquisition
 
+    /// Whether the registration `scopes` go through holds the person signed in, read from
+    /// MSAL's cache on this device: no request to Microsoft and nothing that can prompt.
+    /// False is what `token` answers with `interactionRequired` before asking anything,
+    /// as after Microsoft ended a session and `dropSession` removed the person from every
+    /// registration (fix 10). Nil when nobody is signed in or no registration holds the scopes.
+    public func holdsSignIn(for scopes: [String]) -> Bool? {
+        guard let account = pinnedAccount, let pin = operatingPin,
+              let app = try? client(for: scopes, tenant: pin.expected) else { return nil }
+        return (try? app.account(forIdentifier: account.id)) != nil
+    }
+
     public func token(scopes: [String], allowInteractive: Bool) async throws -> String {
         guard let account = pinnedAccount else { throw AuthError.noAccount }
         guard let pin = operatingPin else { throw AuthError.noAccount }

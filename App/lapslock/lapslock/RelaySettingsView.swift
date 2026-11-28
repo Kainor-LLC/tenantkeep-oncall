@@ -29,6 +29,10 @@ struct InstantAlertsSetup {
     /// `own`: theirs, and in the organization's own tenant the ones it names through Intune,
     /// as the background check watches them.
     let watching: @MainActor (_ tenantId: String, _ own: [String]) -> [String]
+    /// Whether the person is still signed in to TenantKeep Alerts on this phone, read from
+    /// the sign-in library's cache: no request and no prompt. False after Microsoft ended a
+    /// session, until Update signs in there again (fix 10). Nil when it cannot be read.
+    var holdsAlertsSignIn: @MainActor () async -> Bool? = { nil }
     /// Who is signed in, by the sign-in library's account identifier: recorded with the
     /// registration, so another person's session on this phone is not taken for theirs.
     let person: @MainActor () async -> String?
@@ -90,13 +94,21 @@ final class RelayCoordinator {
     /// removed with every other, and signing in again signs in to the read registration
     /// only, so the check-in stays silent until Update signs in to it (fix 4's implementer;
     /// fix 5b). Shown under On until a registration goes through.
+    ///
+    /// Set too when this launch acts on Microsoft's end (`sessionEndedByMicrosoft`), and
+    /// when the screen opens and the sign-in library's cache holds no sign-in to TenantKeep
+    /// Alerts for the person (`lookForAlertsSignIn`), so after a relaunch too the screen
+    /// says it at its next opening rather than after the next check-in, up to a day on
+    /// (fix 10). Held in memory only; the cache is what says it again at a launch.
     private(set) var checkInNeedsSignIn = false
 
     static let checkInNeedsSignInMessage = "This phone can't check in with Kainor's alert service until you sign in to Instant alerts again. Tap Update and sign in. The service removes a phone it has not heard from in 30 days."
 
     /// What the reminder before the service forgets the phone says: what to do, since
     /// signing in to TenantKeep again does not sign in to Instant alerts.
-    static let reminderBody = "Open TenantKeep so this phone checks in and Instant alerts stay on. If Settings, Notifications, Instant Alerts asks you to sign in, tap Update there. Kainor's alert service removes a phone it has not heard from in 30 days."
+    /// TenantKeep's own Settings: on a lock screen "Settings" alone reads as the phone's
+    /// (fix 10).
+    static let reminderBody = "Open TenantKeep so this phone checks in and Instant alerts stay on. If Instant Alerts, in TenantKeep's own Settings under Notifications, asks you to sign in, tap Update there. Kainor's alert service removes a phone it has not heard from in 30 days."
     @ObservationIgnored var setup: InstantAlertsSetup?
     @ObservationIgnored private var planAllows = false
     @ObservationIgnored private var checkingIn = false
@@ -270,6 +282,25 @@ final class RelayCoordinator {
     func turnOffForSignOut() async {
         guard phone.isOn || status != .off else { return }
         await turnOff()
+    }
+
+    /// The app acted on Microsoft's end of the session, which removed the person's sign-in
+    /// on TenantKeep Alerts with every other: with Instant alerts on, the check-in needs
+    /// Update, and the screen says so from now on, until a registration goes through or
+    /// Instant alerts are turned off (fix 10).
+    func sessionEndedByMicrosoft() {
+        guard phone.isOn else { return }
+        checkInNeedsSignIn = true
+    }
+
+    /// The screen is opening. With Instant alerts on, a person the sign-in library's cache
+    /// does not hold on TenantKeep Alerts cannot be checked in silently, so the screen says
+    /// Update is needed now, not at the next check-in (fix 10). A cache read: no request and
+    /// no prompt. A sign-in that is held clears nothing, since the check-in may still have
+    /// found one it could not use.
+    func lookForAlertsSignIn() async {
+        guard phone.isOn, isRegistered, let setup else { return }
+        if await setup.holdsAlertsSignIn() == false { checkInNeedsSignIn = true }
     }
 
     /// A session has begun for `person`. Instant alerts that someone else turned on, on this
@@ -730,6 +761,9 @@ struct RelaySettingsSection: View {
                 }
                 .disabled(isWorking)
                 .task { await relay.refreshPermission() }
+                // The screen's opening: a sign-in to TenantKeep Alerts lost to Microsoft's
+                // end is said now, not at the next check-in (fix 10).
+                .task { await relay.lookForAlertsSignIn() }
                 // Back from Settings, where the answer may have changed.
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active { Task { await relay.refreshPermission() } }

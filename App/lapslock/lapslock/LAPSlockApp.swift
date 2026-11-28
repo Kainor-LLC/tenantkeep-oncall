@@ -373,6 +373,7 @@ final class AppRootModel {
                             managedTenant: managed.tenantPin ?? self?.signedInTenantId?.lowercased(),
                             tenantId: tenant)
                     },
+                    holdsAlertsSignIn: { await session.auth.holdsSignIn(for: [InstantAlertsScope.register]) },
                     person: { await session.auth.currentAccount?.id })
             }
         }
@@ -870,6 +871,9 @@ final class AppRootModel {
     /// The process's one ledger, which every sign-in manager ends its sessions in, and
     /// whose count says which session this window is showing.
     let ledger: SharedSessionLedger
+    /// Instant alerts, told when Microsoft ended the session (`act`). The app's one
+    /// coordinator; a test gives its own.
+    @ObservationIgnored private let relay: RelayCoordinator
     @ObservationIgnored private var sessionEndObserver: ObserverToken?
     /// The session this window began showing, by the ledger's count: a window can then tell
     /// Microsoft's end of it, heard by any manager in the process, from a sign-out elsewhere.
@@ -888,9 +892,10 @@ final class AppRootModel {
     @ObservationIgnored var inFrontStandIn: (@MainActor () -> Bool)?
     #endif
 
-    init(sessionEnds: SessionEndRecord = .standard, ledger: SharedSessionLedger = .process) {
+    init(sessionEnds: SessionEndRecord = .standard, ledger: SharedSessionLedger = .process, relay: RelayCoordinator? = nil) {
         self.sessionEnds = sessionEnds
         self.ledger = ledger
+        self.relay = relay ?? .shared
     }
 
     /// The person signed in, while the app is live.
@@ -1046,6 +1051,10 @@ final class AppRootModel {
         } else {
             await auth?.dropSession()
             endSession(forgetting: false)
+            // The end removed the person's sign-in on TenantKeep Alerts with every other, so
+            // the Instant Alerts screen says so from its next opening, not up to a day later
+            // at the next check-in (fix 10).
+            relay.sessionEndedByMicrosoft()
         }
         signInError = standing.sentence
         saidWhy = true

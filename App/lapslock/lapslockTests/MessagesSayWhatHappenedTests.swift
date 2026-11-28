@@ -651,6 +651,9 @@ private final class Directory: SignInTriageProviding, @unchecked Sendable {
     var pageRefusal: SignInTriageError?
     /// What a lookup meets: nil to be answered.
     var lookupRefusal: SignInTriageError?
+    /// What a page after the first meets once the person has signed in again: nil to be
+    /// answered. The directory's read failing again after the sign-in, for a reason of its own.
+    var pageRefusalAfterSignIn: SignInTriageError?
     private var counts = (pages: 0, lookups: 0)
     var lookups: Int { lock.withLock { counts.lookups } }
     var pages: Int { lock.withLock { counts.pages } }
@@ -672,6 +675,7 @@ private final class Directory: SignInTriageProviding, @unchecked Sendable {
     func directoryPage(after next: URL?) async throws -> DirectoryPage {
         let page = lock.withLock { counts.pages += 1; return counts.pages }
         if page > 1, let error = refused(pageRefusal) { throw error }
+        if page > 1, !auth.withClaims.isEmpty, let error = pageRefusalAfterSignIn { throw error }
         if next == nil, page == 1 {
             return DirectoryPage(users: [DemoSignInTriageProvider.users[0]], next: URL(string: "https://graph.microsoft.com/v1.0/users?$skiptoken=x"))
         }
@@ -787,14 +791,22 @@ final class PeopleRowsProblemTests: XCTestCase {
     /// row and the lookup's note, each on its own sign-in, and signing in through one left the
     /// other offered, whose tap sent Microsoft's prompt a second time. One sign-in answers
     /// both, as on the device screen, whichever is tapped.
+    ///
+    /// Fix 10 (fix 5b's last review, R3-1): also when the directory's read fails again after
+    /// the sign-in through its own button. A refresh that succeeds refilters and so reaches
+    /// the lookup on its own; one that fails again does not, and only the directory's call
+    /// to the lookup answers its note. And Graph is asked no more than once after the sign-in.
     func testOneSignInAnswersBothTheDirectoryAndTheLookup() async {
-        for throughTheLookup in [false, true] {
+        for (throughTheLookup, directoryFailsAgain) in [(false, false), (true, false), (false, true)] {
+            let pass = "through the lookup's: \(throughTheLookup), the directory fails again: \(directoryFailsAgain)"
             // The revoke: the directory's second page and the search's lookup in Graph both
             // meet the claims challenge, with the first page on screen.
             let auth = ScreenAuth()
             let provider = Directory(auth: auth)
             provider.pageRefusal = provider.renewal()
             provider.lookupRefusal = provider.renewal()
+            let again = SignInTriageError.throttled(retryAfter: 120)
+            if directoryFailsAgain { provider.pageRefusalAfterSignIn = again }
             let model = PeopleDirectoryModel(provider: provider)
             model.loadIfNeeded()
             await settle { model.fill == .incomplete(loaded: 1) }
@@ -803,17 +815,36 @@ final class PeopleRowsProblemTests: XCTestCase {
             XCTAssertEqual(model.problemOverRows, SignInRenewal.needsRenewingLine)
             XCTAssertEqual(model.searchNote, .lookupFailed(SignInRenewal.needsRenewingLine))
             XCTAssertTrue(model.signInAgain.offer.isOffered && model.lookupSignIn.offer.isOffered, "two buttons, one revoke")
+            XCTAssertEqual(provider.lookups, 1)
 
             if throughTheLookup {
                 await model.lookupSignIn.signIn()
             } else {
                 await model.signInAgain.signIn()
             }
-            await settle { !model.isLookingUp && model.problemOverRows == nil && model.lookupProblem == nil }
-            XCTAssertEqual(auth.withClaims.count, 1, "one sign-in, through the lookup's: \(throughTheLookup)")
-            XCTAssertNil(model.problemOverRows, "the directory's row is answered: \(throughTheLookup)")
-            XCTAssertNil(model.lookupProblem, "and the lookup's note: \(throughTheLookup)")
-            XCTAssertEqual(model.fill, .complete)
+            let directoryLine = directoryFailsAgain ? PeopleDirectoryModel.describe(again) : nil
+            await settle { !model.isLookingUp && model.problemOverRows == directoryLine && model.lookupProblem == nil
+                && (!directoryFailsAgain || provider.lookups == 2) }
+            XCTAssertEqual(auth.withClaims.count, 1, "one sign-in, " + pass)
+            XCTAssertEqual(model.problemOverRows, directoryLine, "the directory's row: " + pass)
+            XCTAssertNil(model.lookupProblem, "the lookup's note is answered: " + pass)
+            if directoryFailsAgain {
+                // The list keeps what it had, and gains whoever the lookup found.
+                XCTAssertTrue(model.isPartial, pass)
+                XCTAssertTrue(model.entries.contains { $0.id == DemoSignInTriageProvider.users[1].id }, pass)
+            } else {
+                XCTAssertEqual(model.fill, .complete, pass)
+            }
+            // Settled a little longer, so a second request would have been counted. Failing
+            // again, Graph must be asked once; after a refresh that succeeds and ends complete,
+            // as here, at most once (the complete directory answers the search itself). A
+            // refresh that ends capped can ask again, which this does not run.
+            try? await Task.sleep(for: .milliseconds(100))
+            if directoryFailsAgain {
+                XCTAssertEqual(provider.lookups, 2, "Graph asked once after the sign-in: " + pass)
+            } else {
+                XCTAssertLessThanOrEqual(provider.lookups, 2, "Graph asked no more than once after the sign-in: " + pass)
+            }
         }
     }
 
