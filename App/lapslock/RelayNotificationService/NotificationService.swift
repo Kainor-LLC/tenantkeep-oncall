@@ -33,7 +33,8 @@ final class NotificationService: UNNotificationServiceExtension {
             // writes it for this extension, which does not link Microsoft's SDK. An
             // extension cannot stop a notification that has already been sent, so where
             // the policy allows none, the app unregisters this phone instead and one that
-            // was already on its way shows no details.
+            // was already on its way shows no details. While the organization has turned
+            // Notifications off in TenantKeep, the app writes no details here too (Q10).
             let detail = NotificationDetail.current()
             let shown = detail.shown(title: alert.title, body: alert.body)
                 ?? (NotificationDetail.withheldTitle, NotificationDetail.withheldBody)

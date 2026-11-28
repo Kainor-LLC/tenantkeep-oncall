@@ -40,6 +40,17 @@ final class NotificationDetailTests: XCTestCase {
         XCTAssertEqual(NotificationDetail.current(in: defaults), .withoutDetails)
     }
 
+    /// With the organization's Notifications off, the extension shows nothing of an alert,
+    /// whatever the policy; with it on, what the policy allows (Q10).
+    func testTheOrganizationsSwitchWithholdsWhatAnAlertSays() {
+        for policy in NotificationDetail.allCases {
+            XCTAssertEqual(NotificationDetail.forExtension(policy: policy, organizationOff: false), policy)
+            let off = NotificationDetail.forExtension(policy: policy, organizationOff: true)
+            XCTAssertNotEqual(off, .full, "nothing of the alert is shown under \(policy)")
+            XCTAssertEqual(off, policy == .none ? .none : .withoutDetails, "and never less strict than the policy")
+        }
+    }
+
     func testWithoutDetailsSaysOnlyThatSomethingHappened() {
         let shown = NotificationDetail.withoutDetails.shown(title: "Break-glass sign-in", body: "admin signed in from Lagos")
         XCTAssertEqual(shown?.title, "TenantKeep")

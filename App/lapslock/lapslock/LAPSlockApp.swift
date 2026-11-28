@@ -108,6 +108,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         WatchConnector.shared.start()
         // Apple asks for push registration at every launch; a token can change.
         RelayCoordinator.shared.registerIfOn()
+        // And the organization's switch for them, whenever a new policy arrives (Q10).
+        RelayCoordinator.shared.watchOrganizationSettings()
         return true
     }
 

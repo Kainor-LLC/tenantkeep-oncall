@@ -182,7 +182,9 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(body(of: "private func checkInIfDue() {", in: relay).contains("isRegistered, addressConfirmed,"))
         XCTAssertTrue(body(of: "private func pairingCode() async -> PairingCode? {", in: relay)
             .contains("if addressConfirmed, let code = try? phone.pairingCode() { return code }"))
-        XCTAssertTrue(body(of: "func turnOff() async -> Bool {", in: relay).contains("addressConfirmed = false"))
+        // Since Q10 the end of every turn-off is `finishTurningOff`, which `turnOff` returns.
+        XCTAssertTrue(body(of: "func turnOff() async -> Bool {", in: relay).contains("return finishTurningOff()"))
+        XCTAssertTrue(body(of: "private func finishTurningOff() -> Bool {", in: relay).contains("addressConfirmed = false"))
     }
 
     /// An address is registered under the push service of the build that was given it.
@@ -564,9 +566,15 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(signOutOff.contains("guard phone.isOn || status != .off else { return }"), "the key decides, not the status (R2-9)")
         let started = body(of: "func sessionStarted(for person: String) async {", in: relay)
         XCTAssertTrue(started.contains("if began != who { await turnOff() }"))
+        // Since Q10 `turnOff` tells the service through `tellTheServiceOff` and ends through
+        // `finishTurningOff`, which the organization's turn-off shares.
         let turnOff = body(of: "func turnOff() async -> Bool {", in: relay)
-        XCTAssertTrue(turnOff.contains("await Self.within(seconds: 8,"), "the token wait has a limit of its own (R2-18)")
-        XCTAssertTrue(turnOff.contains("defaults.removeObject(forKey: Self.personKey)"))
+        XCTAssertTrue(turnOff.contains("await tellTheServiceOff()"))
+        XCTAssertTrue(turnOff.contains("return finishTurningOff()"))
+        XCTAssertTrue(body(of: "private func tellTheServiceOff() async -> Bool {", in: relay)
+            .contains("await Self.within(seconds: 8,"), "the token wait has a limit of its own (R2-18)")
+        XCTAssertTrue(body(of: "private func finishTurningOff() -> Bool {", in: relay)
+            .contains("defaults.removeObject(forKey: Self.personKey)"))
     }
 
     /// Second review, R2-22: a pass lost on the network may exist, and the log says so.
@@ -625,7 +633,7 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(relay.contains("static let reminderAfter: TimeInterval = 25 * 86_400"))
         // Since item 6 the reminder is reached through a seam a test can stand in for: the
         // app's own sets it at a check-in and only removes it when Instant alerts go off.
-        XCTAssertTrue(body(of: "func turnOff() async -> Bool {", in: relay).contains("dependencies.reminder(false)"))
+        XCTAssertTrue(body(of: "private func finishTurningOff() -> Bool {", in: relay).contains("dependencies.reminder(false)"))
         XCTAssertTrue(body(of: "static func live() -> RelayDependencies {", in: relay)
             .contains("reminder: { set in RelayCoordinator.remindBeforeTheServiceForgets(set) })"))
         let remind = body(of: "static func remindBeforeTheServiceForgets(_ set: Bool) {", in: relay)
@@ -715,11 +723,18 @@ final class AppWiringTests: XCTestCase {
     /// the break-glass accounts it names go to the service as the background check watches them.
     func testTheOrganizationsSettingsReachInstantAlerts() throws {
         let relay = try appSource("RelaySettingsView.swift")
-        XCTAssertTrue(relay.contains("static var turnedOffByOrganization: Bool { ManagedConfigStore.read().isDisabled(\"notifications\") }"))
-        XCTAssertTrue(body(of: "func turnOn() async {", in: relay).contains("guard !Self.turnedOffByOrganization else {"))
-        XCTAssertTrue(body(of: "func registerIfOn() {", in: relay).contains("Task { await turnOff() }"))
-        XCTAssertTrue(relay.contains("guard planAllows, !Self.turnedOffByOrganization,"))
+        // What the coordinator does with the switch is run by the app tests
+        // (InstantAlertsOrganizationOffTests). What they cannot reach: the app's reads the
+        // managed configuration, a launch watches it, Settings shows the switch's words, the
+        // app's writes the extension's detail, and so does an Intune policy's refresh
+        // (AppProtection.swift links Microsoft's SDK, which no test here can run).
+        XCTAssertTrue(relay.contains("var turnedOffByOrganization: @MainActor () -> Bool = { ManagedConfigStore.read().isDisabled(\"notifications\") }"))
+        XCTAssertTrue(relay.contains("let detail = NotificationDetail.forExtension(policy: AppProtection.shared.notificationDetail, organizationOff: withhold)"))
+        XCTAssertTrue(try appSource("AppProtection.swift")
+            .contains("let forExtension = NotificationDetail.forExtension(policy: detail, organizationOff: ManagedConfigStore.read().isDisabled(\"notifications\"))"))
+        XCTAssertTrue(relay.contains("} else if ManagedConfigStore.shared.config.isDisabled(\"notifications\") {"))
         let app = try appSource("LAPSlockApp.swift")
+        XCTAssertTrue(app.contains("RelayCoordinator.shared.watchOrganizationSettings()"))
         XCTAssertTrue(app.contains("return TenantAlertPreferences.watchedUPNs("))
         let runner = try appSource("AlertsRunner.swift")
         XCTAssertTrue(runner.contains("own.breakGlassUPNs = TenantAlertPreferences.watchedUPNs("))

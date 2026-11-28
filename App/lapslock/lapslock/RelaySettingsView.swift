@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import CryptoKit
 import AuthKit
 import UserNotifications
@@ -98,6 +99,16 @@ struct RelayDependencies {
     /// Sets the reminder to open the app before the service forgets the phone (true), or
     /// removes it (false).
     var reminder: @MainActor (_ set: Bool) -> Void
+    /// Whether the organization turned Notifications off in TenantKeep (`modules.disabled`),
+    /// read each time it is asked. The app's reads its managed configuration.
+    var turnedOffByOrganization: @MainActor () -> Bool = { ManagedConfigStore.read().isDisabled("notifications") }
+    /// Tells the notification extension whether to withhold what an alert says (true) while
+    /// the organization has Notifications off, through the `NotificationDetail` the app
+    /// already writes for it, combined with what the Intune policy allows.
+    var withholdAlertContent: @MainActor (_ withhold: Bool) -> Void = { withhold in
+        let detail = NotificationDetail.forExtension(policy: AppProtection.shared.notificationDetail, organizationOff: withhold)
+        if detail != NotificationDetail.current() { detail.store() }
+    }
 
     static func live() -> RelayDependencies {
         let prefix = (Bundle.main.object(forInfoDictionaryKey: "TKAppIdentifierPrefix") as? String).flatMap { $0.isEmpty || $0.contains("$(") ? nil : $0 }
@@ -155,7 +166,11 @@ final class RelayCoordinator {
     /// (fix 10).
     static let reminderBody = "Open TenantKeep so this phone checks in and Instant alerts stay on. If Instant Alerts, in TenantKeep's own Settings under Notifications, asks you to sign in, tap Update there. Kainor's alert service removes a phone it has not heard from in 30 days."
     @ObservationIgnored var setup: InstantAlertsSetup? {
-        didSet { workingInTenant = setup?.workingInTenant }
+        didSet {
+            workingInTenant = setup?.workingInTenant
+            // A turn-off the organization asked for before there was a session goes now.
+            followOrganization()
+        }
     }
     /// The customer the app is working in, by tenant ID, while it is in one: the screen says
     /// its settings are for the person's own organization (D1).
@@ -199,13 +214,17 @@ final class RelayCoordinator {
 
     static let endpoint = URL(string: "https://kainor-watch-prod-func.azurewebsites.net/api/v1/devices")!
     static let stateKey = "instantAlerts.state"
-    private static let checkInKey = "instantAlerts.lastCheckIn"
+    static let checkInKey = "instantAlerts.lastCheckIn"
     /// Who turned Instant alerts on, as a digest of their account identifier.
     static let personKey = "instantAlerts.person"
     /// The reminder to open the app before the alert service forgets the phone.
     static let reminderId = "instantAlerts.checkInReminder"
     /// Kainor's service removes a phone 30 days after its last check-in; the reminder comes five days before.
     static let reminderAfter: TimeInterval = 25 * 86_400
+    /// How long after its last check-in a phone is surely gone from Kainor's alert service: 30
+    /// days, and a day more for its cleanup, which runs once a day
+    /// (watch/function/Housekeeping.cs).
+    static let serviceKeepsAPhone: TimeInterval = 31 * 86_400
 
     static func digest(_ person: String) -> String {
         SHA256.hash(data: Data(person.lowercased().utf8)).map { String(format: "%02x", $0) }.joined()
@@ -244,9 +263,10 @@ final class RelayCoordinator {
     /// or whose callback was missed otherwise never happens again.
     func registerIfOn() {
         guard phone.isOn else { return }
-        // Turned off by the organization since: off here too (see `turnedOffByOrganization`).
-        if Self.turnedOffByOrganization {
-            Task { await turnOff() }
+        // Turned off by the organization since: off here too (see `turnedOffByOrganization`),
+        // and no push address is asked for.
+        if turnedOffByOrganization {
+            followOrganization()
             return
         }
         dependencies.push(true)
@@ -255,11 +275,113 @@ final class RelayCoordinator {
     /// The organization turned Notifications off in TenantKeep (`modules.disabled`), and
     /// Instant alerts are notifications: before the second review's follow-up (2026-11-24)
     /// they went on arriving, and could still be turned on.
-    static var turnedOffByOrganization: Bool { ManagedConfigStore.read().isDisabled("notifications") }
+    var turnedOffByOrganization: Bool { dependencies.turnedOffByOrganization() }
+
+    /// The organization turned Instant alerts off and this phone still has its key, because
+    /// Kainor's alert service has not yet been told: no session, no token without a prompt,
+    /// or no answer from the service. Settings says so.
+    private(set) var offWaitsForSignIn = false
+    /// A turn-off for the organization is under way, so a second is not started.
+    @ObservationIgnored private var followingOrganization = false
+    /// The organization's switch as last seen while the app runs, so a change is acted on once.
+    @ObservationIgnored private var lastSeenTurnedOff: Bool?
+    @ObservationIgnored private var organizationWatch: AnyCancellable?
+
+    /// With the organization's Notifications off, Instant alerts that are on here are turned
+    /// off, and the alert key is deleted only once Kainor's alert service has been told
+    /// (`turnOffForOrganization`). Deleting it first would leave the service sending to this
+    /// phone for up to 30 days, with no way left to tell it. Until then the key is kept,
+    /// nothing is registered or checked in and no push address is asked for, and the
+    /// turn-off is tried again at the next session (`setup`) or launch (`registerIfOn`).
+    /// The wait ends without the service once it has removed the phone by its own rule, 30
+    /// days after the last check-in (`serviceHasRemovedThePhone`): nothing is left to tell it,
+    /// and the key goes. Off is off from the next time TenantKeep runs all the same: the
+    /// notification extension shows nothing of what an alert says while the switch is off
+    /// (`withholdAlertContent`). Before Q10 (2026-11-28) a launch, which comes before any
+    /// session, deleted the key at once and the service was never told.
+    func followOrganization() {
+        guard turnedOffByOrganization, phone.isOn else {
+            offWaitsForSignIn = false
+            return
+        }
+        // The reminder the last check-in set for 25 days on would still show, and no
+        // check-in comes to move it while the switch is off (R2-2).
+        dependencies.reminder(false)
+        // Until the service is told, which clears it (`finishTurningOff`).
+        offWaitsForSignIn = true
+        guard !followingOrganization else { return }
+        guard setup != nil else {
+            // No session to tell the service with (R2-3).
+            if serviceHasRemovedThePhone { finishTurningOff() }
+            return
+        }
+        followingOrganization = true
+        Task {
+            await turnOffForOrganization()
+            followingOrganization = false
+        }
+    }
+
+    /// The organization's turn-off: what `turnOff` does, but the alert key is deleted only
+    /// once the service has been told, or has removed the phone by its own rule. Returns
+    /// whether the key went.
+    @discardableResult
+    private func turnOffForOrganization() async -> Bool {
+        turningOff += 1
+        defer { turningOff -= 1 }
+        endWaitingClears()
+        guard await tellTheServiceOff() || serviceHasRemovedThePhone else { return false }
+        finishTurningOff()
+        return true
+    }
+
+    /// The organization's settings changed while the app runs, as when Intune sends a new
+    /// policy or the app channel's arrives after launch: a switch to off is acted on now,
+    /// not at the next launch. A switch back on lets alerts show again, and a phone that
+    /// kept its key because the service was not yet told asks for its push address and
+    /// checks in as before.
+    func organizationSettingsChanged() {
+        let off = turnedOffByOrganization
+        guard off != lastSeenTurnedOff else { return }
+        lastSeenTurnedOff = off
+        dependencies.withholdAlertContent(off)
+        followOrganization()
+        if !off { registerIfOn() }
+    }
+
+    /// By when Kainor's alert service has removed this phone by its own rule, from the last
+    /// check-in this phone recorded. Nil when it recorded none. Settings shows it while the
+    /// organization's turn-off waits.
+    var serviceRemovesThePhoneBy: Date? {
+        (defaults.object(forKey: Self.checkInKey) as? Date).map { $0.addingTimeInterval(Self.serviceKeepsAPhone) }
+    }
+
+    /// Whether the service has removed this phone by its own rule, so there is nothing left
+    /// to tell it. With no check-in recorded and no answer kept, this install never
+    /// registered, as after a reinstall, which leaves the key in the Keychain and gives the
+    /// app a new push address: the service holds none for this install. With an answer kept
+    /// and no check-in recorded, Apple gave a new push address that has not been registered
+    /// since, and when the service last heard from the phone is not known: not yet.
+    private var serviceHasRemovedThePhone: Bool {
+        if let by = serviceRemovesThePhoneBy { return Date() >= by }
+        return savedAnswer() == nil
+    }
+
+    /// From launch: every change to the app's settings, where iOS and the app channel put the
+    /// organization's, is looked at by `organizationSettingsChanged`. The extension is told
+    /// the switch as it stands now.
+    func watchOrganizationSettings() {
+        let off = turnedOffByOrganization
+        lastSeenTurnedOff = off
+        dependencies.withholdAlertContent(off)
+        organizationWatch = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.organizationSettingsChanged() }
+    }
 
     /// The person turned Instant alerts on, after reading what they share.
     func turnOn() async {
-        guard !Self.turnedOffByOrganization else {
+        guard !turnedOffByOrganization else {
             status = .problem("Your organization has turned off notifications in TenantKeep, so Instant alerts stay off.")
             return
         }
@@ -331,6 +453,8 @@ final class RelayCoordinator {
 
     /// Update: the break-glass accounts changed, or after the organization approved.
     func update() async {
+        // Before "Updating" is shown, so nothing is left saying it (Q10).
+        guard !turnedOffByOrganization else { return followOrganization() }
         guard let setup, addressConfirmed, let code = try? phone.pairingCode() else { return await turnOn() }
         status = .working("Updating")
         await register(code, setup: setup, interactive: true)
@@ -434,22 +558,49 @@ final class RelayCoordinator {
         // organization's list goes only with the registration it was confirmed under
         // (V2.1-PLAN.md, item 6).
         endWaitingClears()
-        if let setup, let code = try? phone.pairingCode(),
-           let token = await Self.within(seconds: 8, { try? await setup.token(false) }) {
-            var request = URLRequest(url: Self.endpoint)
-            request.httpMethod = "DELETE"
-            // Short: this now also runs at sign-out, and a phone with no connection must
-            // not sit on the sign-out button for the default minute. The key is deleted
-            // below either way, and the service drops a phone it cannot reach.
-            request.timeoutInterval = 8
-            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try? JSONEncoder().encode(["deviceToken": code.deviceToken])
-            _ = try? await dependencies.send(request)
+        await tellTheServiceOff()
+        return finishTurningOff()
+    }
+
+    /// Tells Kainor's alert service to remove this phone, with a token for the session had
+    /// without a prompt. Returns whether it was told: the service answered with success,
+    /// which it does for a phone it does not know too, or there is no push address, so the
+    /// service was never given this phone. False without a session or a token, with no
+    /// answer, or with any other answer: a 404 is not the service's, which never gives one,
+    /// but the host's while the service is being published (R2-1).
+    @discardableResult
+    private func tellTheServiceOff() async -> Bool {
+        let code: PairingCode
+        do {
+            code = try phone.pairingCode()
+        } catch RelayError.notPaired {
+            return true
+        } catch {
+            return false
         }
+        guard let setup, let token = await Self.within(seconds: 8, { try? await setup.token(false) }) else { return false }
+        var request = URLRequest(url: Self.endpoint)
+        request.httpMethod = "DELETE"
+        // Short: this also runs at sign-out, and a phone with no connection must not sit on
+        // the sign-out button for the default minute. Except in the organization's turn-off,
+        // the key is deleted either way, and the service drops a phone it cannot reach.
+        request.timeoutInterval = 8
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(["deviceToken": code.deviceToken])
+        guard let (_, response) = try? await dependencies.send(request),
+              let status = (response as? HTTPURLResponse)?.statusCode else { return false }
+        return (200..<300).contains(status)
+    }
+
+    /// The end of every turn-off, once any telling of the service is done. Returns whether
+    /// the alert key's Keychain item is gone.
+    @discardableResult
+    private func finishTurningOff() -> Bool {
         let keyGone = (try? phone.turnOff()) != nil
         addressConfirmed = false
         checkInNeedsSignIn = false
+        offWaitsForSignIn = false
         dependencies.push(false)
         defaults.removeObject(forKey: Self.stateKey)
         defaults.removeObject(forKey: Self.checkInKey)
@@ -490,7 +641,7 @@ final class RelayCoordinator {
 
     private func checkInIfDue() {
         let last = defaults.object(forKey: Self.checkInKey) as? Date ?? .distantPast
-        guard planAllows, !Self.turnedOffByOrganization, !checkingIn, isRegistered, addressConfirmed, Date().timeIntervalSince(last) > 86_400,
+        guard planAllows, !turnedOffByOrganization, !checkingIn, isRegistered, addressConfirmed, Date().timeIntervalSince(last) > 86_400,
               let setup, let code = try? phone.pairingCode() else { return }
         checkingIn = true
         Task {
@@ -546,6 +697,12 @@ final class RelayCoordinator {
     /// One registration with Kainor's alert service: turning on, Update, and the daily
     /// check-in. Not private, so a test can run it with stand-ins.
     func register(_ code: PairingCode, setup: InstantAlertsSetup, interactive: Bool, quiet: Bool = false) async {
+        // Nothing is registered while the organization has Notifications off: Update on a
+        // phone still On when the policy arrived registered it again before Q10.
+        guard !turnedOffByOrganization else {
+            followOrganization()
+            return
+        }
         let token: String
         do {
             token = try await setup.token(interactive)
@@ -813,6 +970,12 @@ private extension Data {
 
 struct RelaySettingsSection: View {
     let relay = RelayCoordinator.shared
+
+    /// What Settings says while the organization's turn-off waits for the service to be told.
+    static func removalWaits(by date: Date?) -> String {
+        let by = date.map { ", by " + $0.formatted(date: .long, time: .omitted) + " at the latest" } ?? ""
+        return "Kainor's alert service still has this phone. It is removed when TenantKeep can tell the service while you are signed in, or by the service itself 30 days after this phone last checked in" + by + ", whichever comes first."
+    }
     let isPro: Bool
     let isDemo: Bool
     @State private var confirmingOn = false
@@ -824,6 +987,18 @@ struct RelaySettingsSection: View {
             if isDemo {
                 Text("Instant alerts come from Kainor's alert service to a signed-in organization's phones. Sign in to turn them on.")
                     .font(.footnote).foregroundStyle(.secondary)
+            } else if ManagedConfigStore.shared.config.isDisabled("notifications") {
+                // The organization's switch, in place of the app's: nothing here can turn
+                // Instant alerts on (Q10).
+                Label("Your organization has turned off notifications in TenantKeep, so Instant alerts are off.",
+                      systemImage: "lock.shield")
+                    .font(.footnote)
+                if relay.offWaitsForSignIn {
+                    Text(Self.removalWaits(by: relay.serviceRemovesThePhoneBy))
+                        .font(.footnote).foregroundStyle(.secondary)
+                        // A wait that ended while the app stayed open ends when this is seen.
+                        .task { relay.followOrganization() }
+                }
             } else if !isPro {
                 Text("Instant alerts are part of Pro.").font(.footnote).foregroundStyle(.secondary)
             } else {

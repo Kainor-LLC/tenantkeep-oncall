@@ -43,6 +43,16 @@ public enum NotificationDetail: String, Sendable, CaseIterable {
         }
     }
 
+    /// What the app writes for the extension: what the Intune policy allows (`policy`), and
+    /// while the organization has turned Notifications off in TenantKeep (`modules.disabled`)
+    /// nothing of what an alert says. An extension cannot stop a notification already sent,
+    /// so that is how Instant alerts are off from the next time the app runs, in front or in
+    /// a background launch, since the extension reads only what the app last wrote (Q10,
+    /// 2026-11-28).
+    public static func forExtension(policy: NotificationDetail, organizationOff: Bool) -> NotificationDetail {
+        organizationOff && policy == .full ? .withoutDetails : policy
+    }
+
     /// The title and body to show for a notification that would have said `title` and
     /// `body`. Nil when nothing may be shown.
     public func shown(title: String, body: String) -> (title: String, body: String)? {

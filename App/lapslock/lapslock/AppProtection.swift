@@ -235,7 +235,10 @@ final class AppProtection {
             @unknown default:   detail = .withoutDetails
             }
         }
-        if detail != NotificationDetail.current() { detail.store() }
+        // What the extension is given also withholds an alert's words while the organization
+        // has Notifications off (Q10); `notificationDetail` stays the policy's alone.
+        let forExtension = NotificationDetail.forExtension(policy: detail, organizationOff: ManagedConfigStore.read().isDisabled("notifications"))
+        if forExtension != NotificationDetail.current() { forExtension.store() }
         if detail != notificationDetail {
             notificationDetail = detail
             // No notifications at all: the alert service is told to stop sending to this
