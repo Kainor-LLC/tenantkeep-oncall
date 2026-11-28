@@ -338,7 +338,9 @@ final class AppWiringTests: XCTestCase {
         let emptied = try XCTUnwrap(forget.range(of: "emptyGroup: { emptyCacheGroup() },"))
         XCTAssertLessThan(removed.lowerBound, emptied.lowerBound)
         XCTAssertTrue(msal.contains("pcaConfig.cacheConfig.keychainSharingGroup = Bundle.main.bundleIdentifier ?? \"com.kainor.lapslock\""))
-        XCTAssertTrue(msal.contains("let own = \".\" + (Bundle.main.bundleIdentifier ?? \"com.kainor.lapslock\")"))
+        // The group emptied is named from the same bundle identifier (`CacheGroupErase`, run
+        // by AuthKitTests, takes it and matches the group by that suffix).
+        XCTAssertTrue(msal.contains("bundleIdentifier: Bundle.main.bundleIdentifier ?? \"com.kainor.lapslock\","))
     }
 
     /// Approval is per organization, so the move to the read-only app is too. Finishing
@@ -638,6 +640,36 @@ final class AppWiringTests: XCTestCase {
         let offered = try XCTUnwrap(view.range(of: "Button(model.busy ? \"Signing in…\" : \"Sign in\")"))
         XCTAssertLessThan(restoringShown.lowerBound, offered.lowerBound)
         XCTAssertEqual(view.components(separatedBy: "await model.signIn()").count - 1, 1, "one Sign in, and it is behind the restore")
+        // Set at launch and cleared when the restore returns, nowhere else (R4-1).
+        XCTAssertEqual(mac.components(separatedBy: "restoring = true").count - 1, 1)
+        XCTAssertEqual(mac.components(separatedBy: "restoring = false").count - 1, 1)
+        // And the restore is given a time limit (fix 6; R4-2).
+        XCTAssertTrue(body(of: "private func start() async {", in: mac).contains("await MenuBarCheck.cancelling(after: MenuBarCheck.restoreLimit) {"))
+    }
+
+    /// The Mac's wiring to its session check (fix 6). What the check does is run by
+    /// `MenuBarSessionTests` and `MenuBarActivationTests`; the Mac app has no test bundle, so
+    /// this reads the text only, and proves nothing about it running.
+    func testTheMacWiresItsSessionCheck() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let mac = try String(contentsOf: root.appendingPathComponent("App/lapslock/TenantKeepMac/MacModel.swift"), encoding: .utf8)
+        XCTAssertTrue(body(of: "func menuOpened() {", in: mac).contains("await session.menuOpened()"))
+        let activate = body(of: "func activate(_ access: EligibleAccess, justification: String, duration: String) async -> String {", in: mac)
+        XCTAssertTrue(activate.contains("return await MenuBarActivation.activate("))
+        XCTAssertTrue(activate.contains("check: { await session.beforeWrite() })"))
+        XCTAssertFalse(activate.contains("await activate("), "never sends itself again")
+        XCTAssertTrue(body(of: "private func start() async {", in: mac).contains("await session.restored(heard: await auth.lastSessionStanding)"))
+        XCTAssertTrue(firstStatement(of: "func signOut() async {", in: mac).hasPrefix("if mode == .live, let auth, let account { try? await auth.signOut(account: account) }"),
+                      "Leave demo does not sign out through the manager (R4-4)")
+        let forget = body(of: "private func forgetSession() {", in: mac)
+        XCTAssertTrue(forget.contains("signInOffers = [:]") && forget.contains("signInNotes = [:]"), "a new session starts every offer afresh (R4-3)")
+        XCTAssertTrue(body(of: "private func endForMicrosoft() async {", in: mac).contains("forgetSession()"))
+        let erase = body(of: "private func erase() async {", in: mac)
+        XCTAssertTrue(erase.contains("_ = await auth?.forgetEveryone()"))
+        XCTAssertTrue(erase.contains("!SessionEndRecord.outlastsAnErase(key)"))
+        XCTAssertTrue(erase.contains("forgetSession()"))
+        XCTAssertFalse(mac.contains("Timer"), "no timer for the session check")
     }
 
     /// The scripted reveal for screenshots opens a credential, so it runs on demo data only.

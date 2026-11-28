@@ -11,6 +11,7 @@ import ConditionalAccessKit
 import SignInTriageKit
 import UserActionsKit
 import SavedSearchKit
+import WatchBridgeKit
 @testable import lapslock
 
 // Messages say what happened: fix 3 of the session-ended fixes (CAE-PLAN.md, section 6,
@@ -1070,5 +1071,32 @@ final class RelayTokenProblemTests: XCTestCase {
             XCTAssertFalse(line.lowercased().contains("sign in again"), "\(error): " + line)
             XCTAssertFalse(line.lowercased().contains("expired"), "\(error): " + line)
         }
+    }
+}
+
+/// The watch's activation answers a sign-in that did not finish with what happened, not
+/// "Your policy may need a ticket number" (fix 6, from fix 3's last review, R2-3). Nothing
+/// was sent then, and a ticket number would not help.
+@MainActor
+final class WatchActivationLineTests: XCTestCase {
+    func testASignInThatDidNotFinishIsNotATicketNumber() {
+        for why in [AuthError.userCancelled, .interactionRequired, .noAccount, .underlying("x")] {
+            let reply = WatchHandlers.activationFailed(PrivilegedAccessError.signInDidNotFinish(why), name: "Reports Reader")
+            XCTAssertEqual(reply.outcome, .failed)
+            XCTAssertFalse(reply.message.contains("ticket number"), "\(why): " + reply.message)
+            XCTAssertTrue(reply.message.contains("not activated"), "\(why): " + reply.message)
+        }
+    }
+
+    func testAnEndedSessionSaysMicrosoftEndedIt() {
+        for error in [PrivilegedAccessError.signInDidNotFinish(.sessionEnded), .sessionEnded(scopes: [])] {
+            let reply = WatchHandlers.activationFailed(error, name: "Reports Reader")
+            XCTAssertTrue(reply.message.hasPrefix("Microsoft ended your sign-in"), reply.message)
+        }
+    }
+
+    func testARefusalStillMentionsTheTicketNumber() {
+        let reply = WatchHandlers.activationFailed(PrivilegedAccessError.serviceError(status: 400, code: nil), name: "Reports Reader")
+        XCTAssertTrue(reply.message.contains("ticket number"))
     }
 }

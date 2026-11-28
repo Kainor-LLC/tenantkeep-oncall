@@ -19,8 +19,9 @@ final class MacModel {
     /// True from launch until `start()` has finished restoring the last session. No Sign in
     /// is offered meanwhile, as on the iPhone: a sign-in begun while the restore is still
     /// asking Microsoft was removed again when the restore found that session ended, and
-    /// one that finished first was removed by it (fix 4's third review, R3-1).
-    private(set) var restoring = false
+    /// one that finished first was removed by it (fix 4's third review, R3-1). The restore
+    /// is given a time limit (`MenuBarCheck.restoreLimit`), so this ends (fix 6).
+    private(set) var restoring: Bool = false
     var message: String?
     /// The organization turned this app off on its Macs. Nothing is signed in or read.
     private(set) var turnedOffByOrganization = false
@@ -115,6 +116,16 @@ final class MacModel {
     private(set) var signInNotes: [RenewableRead: String] = [:]
 
     @ObservationIgnored private var auth: MSALAuthManager?
+    /// The session check, and what is done with its answer (fix 6, `MenuBarSession` in
+    /// AuthKit). Made with the sign-in manager.
+    @ObservationIgnored private var session: MenuBarSession?
+    /// The session shown, by the process ledger's count: Microsoft's end of it, heard by any
+    /// request, is told apart from a sign-out.
+    @ObservationIgnored private var showingSession = 0
+    @ObservationIgnored private var sessionEndObserver: NSObjectProtocol?
+    /// Counts the sessions this model has let go of. A read still out when one ends puts
+    /// nothing of it back on screen.
+    @ObservationIgnored private var generation = 0
     @ObservationIgnored private var inventory: (any DeviceInventoryProviding)?
     @ObservationIgnored private var pulse: (any TenantPulseProviding)?
     @ObservationIgnored private var privileged: PrivilegedAccessService?
@@ -125,8 +136,10 @@ final class MacModel {
     /// days holds no copy of the tenant's devices.
     @ObservationIgnored private var devicesWanted = false
     @ObservationIgnored private var resultsTask: Task<Void, Never>?
-    /// Reads the session and service health every fifteen minutes, so the icon is not left
-    /// showing the state at launch for days. The system's scheduler, which waits out sleep.
+    /// Reads the session line and service health every fifteen minutes, so the icon is not
+    /// left showing the state at launch for days. The system's scheduler, which waits out
+    /// sleep. Not the session check, which asks only when the menu opens and before an
+    /// activation (fix 6).
     @ObservationIgnored private var statusRefresher: NSBackgroundActivityScheduler?
     @ObservationIgnored private var statusCheckedAt: Date?
     /// Whether this session has read which app the organization approved for role activation.
@@ -136,6 +149,9 @@ final class MacModel {
     /// redirect, which the read and role activation registrations list for this bundle id.
     static let authConfiguration = AuthConfiguration(
         redirectUri: "msauth." + (Bundle.main.bundleIdentifier ?? "com.kainor.tenantkeep.menubar") + "://auth")
+
+    /// What the menu says when the launch's restore did not finish within its time limit.
+    static let restoreCutShortLine = "Microsoft didn't answer in time to restore your sign-in, so this Mac starts signed out. Sign in to carry on."
 
     var attention: Bool { !degraded.isEmpty || sessionProblem != nil }
 
@@ -167,20 +183,51 @@ final class MacModel {
         #if DEBUG
         if CommandLine.arguments.contains("-LAPSlockDemo") { enterDemo(); return }
         #endif
-        guard let auth = try? MSALAuthManager(config: Self.authConfiguration) else {
+        guard let auth = prepare() else {
             sessionProblem = "The sign-in library could not start."
             return
         }
-        self.auth = auth
         let policy = Policy.current()
-        let restored = await auth.restoreSession()
+        // Within a time limit: the restore asks Microsoft twice, and nothing else bounded
+        // it but the sign-in library's 300-second request timeout (R4-2). A restore cut
+        // short starts signed out and keeps what is cached, for the next sign-in.
+        let (restored, cutShort) = await MenuBarCheck.cancelling(after: MenuBarCheck.restoreLimit) {
+            await auth.restoreSession()
+        }
         if policy.disabled {
             // Turned off since somebody last signed in here: that session ends too.
             if let restored { try? await auth.signOut(account: restored) }
             turnedOffByOrganization = true
             return
         }
-        if let restored { await enter(auth, restored, policy: policy) }
+        guard let restored else {
+            // Microsoft said at the restore that the session has ended, or that the account
+            // is disabled or gone: acted on, with the reason shown, as on the phone. Or a
+            // request heard it before and nobody acted on it (fix 6).
+            if let session, await session.restored(heard: await auth.lastSessionStanding) { return }
+            if cutShort { message = Self.restoreCutShortLine }
+            return
+        }
+        // An end kept from before, found with the person still cached: the session ends
+        // before anything is read, and a disabled or deleted account is erased.
+        if let session, await session.actOnRecordedEnd() { return }
+        await enter(auth, restored, policy: policy)
+    }
+
+    /// The sign-in manager and the session check, made once.
+    private func prepare() -> MSALAuthManager? {
+        if let auth { return auth }
+        guard let made = try? MSALAuthManager(config: Self.authConfiguration) else { return nil }
+        auth = made
+        session = MenuBarSession(
+            record: .standard, ledger: .process,
+            steps: MenuBarSession.Steps(
+                check: { await made.checkSession() },
+                endSession: { [weak self] in await self?.endForMicrosoft() },
+                erase: { [weak self] in await self?.erase() },
+                say: { [weak self] in self?.message = $0 }))
+        observeSessionEnds()
+        return made
     }
 
     /// Goes live, unless the organization keeps this app to another organization than the
@@ -191,7 +238,7 @@ final class MacModel {
             message = "This Mac's organization allows TenantKeep for its own tenant only. That account belongs to another."
             return
         }
-        goLive(auth, signed)
+        await goLive(auth, signed)
     }
 
     /// The policy again, while running: a menu bar app stays open for days.
@@ -214,8 +261,12 @@ final class MacModel {
         guard !restoring else { return }
         let policy = Policy.current()
         guard !policy.disabled else { turnedOffByOrganization = true; return }
-        guard let auth = auth ?? (try? MSALAuthManager(config: Self.authConfiguration)) else { return }
-        self.auth = auth
+        guard let auth = prepare() else { return }
+        // Microsoft's end of a session, kept by a request and not acted on yet: acted on
+        // first, so the menu says why and a disabled or deleted account is erased before
+        // anyone signs in, as on the phone. The next click signs in.
+        if let session, await session.actOnRecordedEnd() { return }
+        message = nil
         busy = true
         defer { busy = false }
         do {
@@ -227,22 +278,87 @@ final class MacModel {
     }
 
     func signOut() async {
-        if let auth, let account { try? await auth.signOut(account: account) }
+        // Through the sign-in manager only from a live session, as on the iPhone (R2-17).
+        // Leave demo used to sign out here too, and the manager's sign-out removes every
+        // account, so a real sign-in left cached by a restore that found no network was lost
+        // (fix 4's last review, R4-4).
+        if mode == .live, let auth, let account { try? await auth.signOut(account: account) }
+        forgetSession()
+    }
+
+    /// Everything shown or held in memory for the session: at a sign-out, when Microsoft
+    /// ends the session, and at the erase. Every offer of Sign in again goes with it, so a
+    /// new session starts each one afresh (fix 2's last review, R4-3).
+    private func forgetSession() {
+        generation += 1
         statusRefresher?.invalidate()
         statusRefresher = nil
         mode = .signedOut
         account = nil
         activationRouteSettled = false
+        inventory = nil
+        pulse = nil
+        privileged = nil
+        devicesWanted = false
         devices = []
+        results = []
+        query = ""
+        devicesError = nil
         eligible = []
+        rolesError = nil
         degraded = []
         expiringSoon = nil
         secureScorePercent = nil
+        pulseError = nil
         sessionCheckedAt = nil
         sessionProblem = nil
         // An offer of Sign in again belongs to the person it was made for.
         signInOffers = [:]
         signInNotes = [:]
+    }
+
+    /// Microsoft ended the session (fix 6): as on the phone, the person's sign-in is removed
+    /// from every registration and the menu goes back to signed out. The sign-in manager
+    /// removed it where the answer was heard; this removes nothing more. What the person set
+    /// up stays: the customers waiting to move.
+    private func endForMicrosoft() async {
+        await auth?.dropSession()
+        forgetSession()
+    }
+
+    /// The account is disabled or gone (fix 6): everything this Mac holds for the person,
+    /// as the phone's erase does. Every sign-in on every registration and the sign-in
+    /// cache's Keychain group (`forgetEveryone`); every setting this app keeps but the
+    /// record that Microsoft ended a session, which names nobody and which the next sign-in
+    /// reads (`SessionEndRecord`); and what is in memory.
+    private func erase() async {
+        _ = await auth?.forgetEveryone()
+        let defaults = UserDefaults.standard
+        let domain = Bundle.main.bundleIdentifier ?? "com.kainor.tenantkeep.menubar"
+        for key in (defaults.persistentDomain(forName: domain) ?? [:]).keys where !SessionEndRecord.outlastsAnErase(key) {
+            defaults.removeObject(forKey: key)
+        }
+        URLCache.shared.removeAllCachedResponses()
+        forgetSession()
+    }
+
+    /// Hears every session that ends in the process: the session check's, any read's whose
+    /// refresh Microsoft refused, a check cut short whose answer came late, a sign-out.
+    private func observeSessionEnds() {
+        guard sessionEndObserver == nil else { return }
+        sessionEndObserver = NotificationCenter.default.addObserver(
+            forName: SharedSessionLedger.endedNotification, object: SharedSessionLedger.process, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in await self?.sessionEndedInProcess() }
+        }
+    }
+
+    /// The sign-in manager acts as nobody now. Microsoft's end of the session shown is acted
+    /// on, with the reason; a sign-out ends what is shown with nothing said.
+    private func sessionEndedInProcess() async {
+        guard mode == .live, let auth, await auth.currentAccount == nil else { return }
+        if let session, await session.sessionEnded(showing: showingSession) { return }
+        if mode == .live { forgetSession() }
     }
 
     func enterDemo() {
@@ -256,10 +372,22 @@ final class MacModel {
         Task { await refreshAll() }
     }
 
-    private func goLive(_ auth: MSALAuthManager, _ signed: AdminAccount) {
+    private func goLive(_ auth: MSALAuthManager, _ signed: AdminAccount) async {
+        // Only on the session the manager has, while it acts as that person: one Microsoft
+        // ended meanwhile is not shown, and its end is acted on.
+        guard let now = await auth.currentSession, now.account.id == signed.id else {
+            if let session { await session.actOnRecordedEnd() }
+            return
+        }
+        showingSession = now.session
+        // Signed in or restored just now, which asked Microsoft: the next check is two
+        // minutes away.
+        session?.sessionBegan()
         mode = .live
         account = signed
         activationRouteSettled = false
+        signInOffers = [:]
+        signInNotes = [:]
         inventory = DeviceInventoryService(auth: auth, pageSize: 1000)
         pulse = TenantPulseService(graph: GraphClient(auth: auth))
         privileged = PrivilegedAccessService(auth: auth)
@@ -283,7 +411,7 @@ final class MacModel {
         statusRefresher = scheduler
     }
 
-    /// The session and service health: what the menu bar icon shows. Never the devices.
+    /// The session line and service health: what the menu bar icon shows. Never the devices.
     func refreshStatus() async {
         statusCheckedAt = Date()
         await applyPolicy()
@@ -292,13 +420,26 @@ final class MacModel {
         await loadPulse()
     }
 
-    /// The menu opened: a status older than five minutes is read again.
+    /// The menu opened. Signed in, Microsoft is asked whether the session still stands, at
+    /// most once every two minutes (fix 6), and a status older than five minutes is read
+    /// again after it.
     func menuOpened() {
         // Signed out, the timer is not running: the organization's switch is read here, so
-        // turning the app off or back on shows without a relaunch.
-        guard mode != .signedOut else { turnedOffByOrganization = Policy.current().disabled; return }
-        if let statusCheckedAt, Date().timeIntervalSince(statusCheckedAt) < 5 * 60 { return }
-        Task { await refreshStatus() }
+        // turning the app off or back on shows without a relaunch. An end some request heard
+        // after the Mac was signed out, as a restore cut short hears one late, is acted on.
+        guard mode != .signedOut else {
+            turnedOffByOrganization = Policy.current().disabled
+            if !restoring, let session { Task { await session.actOnRecordedEnd() } }
+            return
+        }
+        let statusDue = statusCheckedAt.map { Date().timeIntervalSince($0) >= 5 * 60 } ?? true
+        Task {
+            if mode == .live, let session, await session.menuOpened() == .current, mode == .live {
+                sessionCheckedAt = Date()
+                sessionProblem = nil
+            }
+            if statusDue { await refreshStatus() }
+        }
     }
 
     func refreshAll() async {
@@ -317,33 +458,40 @@ final class MacModel {
         await loadDevices()
     }
 
-    /// A silent token for the base scope says whether the session still works, without a
-    /// prompt. Conditional Access sign-in frequency is the usual reason it does not.
+    /// The session line: a silent token for the base scope, from the cache when it holds
+    /// one, so no request to Microsoft each time. Not the session check (`MenuBarSession`),
+    /// which skips the cache. Conditional Access sign-in frequency is the usual reason it
+    /// fails. A refused refresh heard here ends the session in the sign-in manager, and the
+    /// menu acts on it as on the check's (`sessionEndedInProcess`).
     func checkSession() async {
         guard mode == .live, let auth else { return }
+        let problem: String?
         do {
             _ = try await auth.token(scopes: DeviceInventoryService.requiredScopes, allowInteractive: false)
-            sessionCheckedAt = Date()
-            sessionProblem = nil
+            problem = nil
         } catch AuthError.sessionEnded {
-            // Microsoft refused the refresh (fix 3). What the Mac does about it is fix 6's.
-            sessionProblem = SessionStanding.endedSentence
+            problem = SessionStanding.endedSentence
         } catch AuthError.noAccount {
             // The sign-in manager ended the session when Microsoft refused a refresh, at this
-            // check or an earlier request (fix 5a), and acts as nobody now. The same words.
-            sessionProblem = SessionStanding.endedSentence
+            // request or an earlier one (fix 5a), and acts as nobody now. The same words.
+            problem = SessionStanding.endedSentence
         } catch AuthError.interactionRequired {
-            sessionProblem = "Microsoft needs you to sign in again before this Mac can read anything."
+            problem = "Microsoft needs you to sign in again before this Mac can read anything."
         } catch {
             // Not the session: no network, or Microsoft not answering. It said the session
             // needed a sign-in again for these too.
-            sessionProblem = "TenantKeep couldn't check your sign-in with Microsoft. Check your connection."
+            problem = "TenantKeep couldn't check your sign-in with Microsoft. Check your connection."
         }
+        // Gone meanwhile, by a sign-out or the session's end: nothing is put back.
+        guard mode == .live else { return }
+        if problem == nil { sessionCheckedAt = Date() }
+        sessionProblem = problem
     }
 
     func loadDevices() async {
         if let deviceLoad { return await deviceLoad.value }
         guard let inventory else { return }
+        let started = generation
         let load = Task { [weak self] in
             guard let self else { return }
             devicesLoading = true
@@ -353,10 +501,12 @@ final class MacModel {
                 // A thousand a page: a 20,000-device tenant in 20 requests. Each page is
                 // merged into the sorted list, not the whole list sorted again.
                 var loaded = try await inventory.loadFirstPage().devices.sorted(by: DeviceSearch.inNameOrder)
+                guard generation == started else { return }
                 devices = loaded
                 updateResults()
                 while try await inventory.hasMore() {
                     guard let page = try await inventory.loadNextPage() else { break }
+                    guard generation == started else { return }
                     loaded = DeviceSearch.merged(loaded, adding: page.devices)
                     devices = loaded
                     updateResults()
@@ -364,7 +514,8 @@ final class MacModel {
                 devicesError = nil
                 readAnswered(.devices)
             } catch {
-                devicesError = readFailed(.devices, error) ?? "Couldn't read the device list."
+                guard generation == started else { return }
+                devicesError = readFailed(.devices, error) ?? MenuBarDeviceLine.describe(error)
             }
         }
         deviceLoad = load
@@ -378,14 +529,20 @@ final class MacModel {
     func loadRoles() async {
         guard !Policy.current().privilegedAccessOff else { eligible = []; rolesError = Policy.privilegedAccessOffMessage; readNotMade(.roles); return }
         guard let privileged else { eligible = []; rolesError = mode == .demo ? "Demo data has no roles to activate." : nil; readNotMade(.roles); return }
+        let started = generation
         rolesLoading = true
         defer { rolesLoading = false }
         do {
-            eligible = try await privileged.eligibleAccess()
+            let read = try await privileged.eligibleAccess()
+            guard generation == started else { return }
+            eligible = read
             rolesError = nil
             readAnswered(.roles)
         } catch {
-            rolesError = readFailed(.roles, error) ?? "Couldn't read eligible roles. Turn on role activation in the iPhone or iPad app once, in this tenant."
+            guard generation == started else { return }
+            // Nothing eligible is an empty list, not a failure.
+            if (error as? PrivilegedAccessError) == .noEligibleAccess { eligible = [] }
+            rolesError = readFailed(.roles, error) ?? MenuBarActivation.eligibleReadLine(for: error)
         }
     }
 
@@ -410,54 +567,46 @@ final class MacModel {
         activationRouteSettled = true
     }
 
+    /// A role activation, the one write this app can start. The session check runs
+    /// immediately before it is sent, and an end it hears stops it (fix 6). It is sent
+    /// once: a claims challenge is answered inside `PrivilegedAccessService.activate`, with
+    /// one interactive request and one more send, and what survives that is shown. Until
+    /// fix 6 this answered it again and called itself, with no limit (`MenuBarActivation`).
     func activate(_ access: EligibleAccess, justification: String, duration: String) async -> String {
         // The organization's switch, at the moment of acting, as on the watch.
         guard !Policy.current().privilegedAccessOff else { return Policy.privilegedAccessOffMessage }
-        guard let privileged else { return "Sign in to activate." }
+        guard mode == .live, let privileged, let session else { return "Sign in to activate." }
         busy = true
         defer { busy = false }
         // Activation goes through an app registration other than the one this app reads
         // with: the organization's choice of the two. Its first use on this Mac is one
         // sign-in; after that this is silent.
         await settleActivationRoute()
-        do {
-            _ = try await auth?.token(scopes: [access.activateScope], allowInteractive: true)
-        } catch {
-            return "Role activation needs one more sign-in, to the app your organization approved for it, and it didn't complete. An Entra administrator can approve one at tenantkeep.app/consent."
-        }
-        do {
-            switch try await privileged.activate(access, justification: justification, ticketNumber: nil, duration: duration) {
-            case .activated:                return (access.displayName ?? "The role") + " is active."
-            case .provisioning:             return "Being applied. It becomes active on its own."
-            case .pendingApproval:          return "Sent for approval."
-            case .requested(_, let status): return "Requested. PIM says " + status + "."
-            case .refused(let status):      return "PIM refused: " + status + "."
-            }
-        } catch PrivilegedAccessError.claimsChallenge(let challenge) {
-            do {
-                _ = try await auth?.token(scopes: [PrivilegedAccessGraph.roleActivateScope], claims: challenge.json, allowInteractive: true)
-                return await activate(access, justification: justification, duration: duration)
-            } catch {
-                return "Microsoft wanted a fresh sign-in step, and it didn't complete."
-            }
-        } catch {
-            return "Couldn't activate. Your policy may need a ticket number; use the iPhone or iPad app for that."
-        }
+        return await MenuBarActivation.activate(
+            access, justification: justification, duration: duration, through: privileged,
+            signIn: { _ = try await self.auth?.token(scopes: [access.activateScope], allowInteractive: true) },
+            check: { await session.beforeWrite() })
     }
 
     func loadPulse() async {
         guard let pulse else { return }
+        let started = generation
         do {
             let report = try await pulse.health()
+            guard generation == started else { return }
             degraded = report.degraded.map(\.service)
             pulseError = nil
             readAnswered(.pulse)
         } catch {
+            guard generation == started else { return }
             pulseError = readFailed(.pulse, error) ?? "Couldn't read service health. Open Tenant Pulse in the iPhone or iPad app once to grant it."
         }
         let horizon = Date().addingTimeInterval(30 * 86_400)
-        expiringSoon = (try? await pulse.expiringItems())?.filter { $0.expiresAt <= horizon }.count
-        if let latest = (try? await pulse.secureScore(snapshots: 1))?.latest, let current = latest.currentScore, let max = latest.maxScore, max > 0 {
+        let expiring = (try? await pulse.expiringItems())?.filter { $0.expiresAt <= horizon }.count
+        let latest = (try? await pulse.secureScore(snapshots: 1))?.latest
+        guard generation == started else { return }
+        expiringSoon = expiring
+        if let latest, let current = latest.currentScore, let max = latest.maxScore, max > 0 {
             secureScorePercent = Int((current / max * 100).rounded())
         }
     }

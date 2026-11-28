@@ -165,10 +165,17 @@ final class SessionRestoreTests: XCTestCase {
             XCTAssertTrue(forget.contains(hand), hand)
         }
         let group = try function("private func emptyCacheGroup() -> Bool {", in: source)
-        XCTAssertTrue(group.contains("if listed == errSecItemNotFound { return true }"))
-        XCTAssertTrue(group.contains("guard listed == errSecSuccess, let items = found as? [[String: Any]] else { return false }"))
-        XCTAssertTrue(group.contains("if deleted != errSecSuccess && deleted != errSecItemNotFound { emptied = false }"))
-        XCTAssertTrue(group.contains("return emptied"))
+        // The rule moved to AuthKit's `CacheGroupErase` (fix 6, R1-1), where
+        // `CacheGroupEraseTests` runs it: nothing found is empty, a failed listing or delete
+        // is not, and both queries stay in the data protection keychain. Here, the manager
+        // hands it the real Keychain calls and the group MSAL is told to use.
+        for hand in ["CacheGroupErase.run(",
+                     "bundleIdentifier: Bundle.main.bundleIdentifier ?? \"com.kainor.lapslock\",",
+                     "let status = SecItemCopyMatching(query as CFDictionary, &found)",
+                     "return (status, found as? [[String: Any]])",
+                     "delete: { SecItemDelete($0 as CFDictionary) })"] {
+            XCTAssertTrue(group.contains(hand), hand)
+        }
     }
 
     /// The manager's two hands into MSAL's caches: who a registration lists, and MSAL's

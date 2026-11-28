@@ -1,0 +1,244 @@
+import XCTest
+import AuthKit
+@testable import PrivilegedAccessKit
+
+// Fix 6 of the session-ended fixes: a role activation from the Mac menu bar app (CAE-PLAN.md,
+// section 6). The session check runs immediately before it is sent, and an end it hears
+// stops it; and it is sent through `PrivilegedAccessService.activate` once, so a claims
+// challenge gets one interactive request with the claims and one more send, never more.
+// These run the activation through the real service, over stubbed HTTP, with the session
+// check's own type (`MenuBarSession`) and the Mac app's steps stood in for.
+
+@MainActor
+final class MenuBarActivationTests: XCTestCase {
+
+    private var auth: RecordingAuth!
+    private var service: PrivilegedAccessService!
+
+    private let roleDef = "7698a772-787b-4ac8-901f-60d6b08affd2"
+    private var role: EligibleAccess {
+        EligibleAccess(id: "s1", kind: .directoryRole(roleDefinitionId: roleDef, directoryScopeId: "/"),
+                       displayName: "Cloud Device Administrator", eligibilityEndsAt: nil)
+    }
+    private var claimsHeader: [String: String] {
+        let json = #"{"access_token":{"nbf":{"essential":true,"value":"1764032400"}}}"#
+        return ["WWW-Authenticate": "Bearer error=\"insufficient_claims\", claims=\"" + Data(json.utf8).base64EncodedString() + "\""]
+    }
+    private let activated = StubProtocol.Reply(status: 201, body: #"{"id":"r1","status":"Provisioned"}"#)
+
+    override func setUp() {
+        super.setUp()
+        StubProtocol.reset()
+        auth = RecordingAuth()
+        service = PrivilegedAccessService(auth: auth, session: StubProtocol.session())
+    }
+
+    override func tearDown() { StubProtocol.reset(); super.tearDown() }
+
+    private var posts: Int { StubProtocol.lock.withLock { StubProtocol.requests.filter { $0.method == "POST" }.count } }
+
+    /// The Mac app's steps, and what each was asked.
+    final class Mac {
+        var answer: SessionStanding = .current
+        var delay: Duration?
+        var asked = 0
+        /// How many activations had been sent when the check was asked.
+        var postsWhenAsked: [Int] = []
+        var ended = 0
+        var erased = 0
+        var said: [String] = []
+    }
+
+    private func session(_ mac: Mac, limit: Duration = .seconds(5)) -> MenuBarSession {
+        let name = "MenuBarActivationTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        let record = SessionEndRecord(defaults: defaults)
+        let ledger = SharedSessionLedger()
+        let box = Box(mac)
+        return MenuBarSession(
+            record: record, ledger: ledger, limit: limit,
+            steps: MenuBarSession.Steps(
+                check: {
+                    let (answer, delay) = await MainActor.run { () -> (SessionStanding, Duration?) in
+                        box.mac.asked += 1
+                        box.mac.postsWhenAsked.append(StubProtocol.lock.withLock { StubProtocol.requests.filter { $0.method == "POST" }.count })
+                        return (box.mac.answer, box.mac.delay)
+                    }
+                    if let delay {
+                        do { try await Task.sleep(for: delay) } catch { return .unknown }
+                    }
+                    // Kept where it was heard, as the sign-in manager keeps it.
+                    if answer.endsTheSession { record.keep(answer, endingSession: ledger.ended) }
+                    return answer
+                },
+                endSession: { box.mac.ended += 1 },
+                erase: { box.mac.erased += 1 },
+                say: { box.mac.said.append($0) }))
+    }
+
+    private func activate(_ mac: Mac, limit: Duration = .seconds(5), signIn: () async throws -> Void = {}) async -> String {
+        let check = session(mac, limit: limit)
+        return await MenuBarActivation.activate(role, justification: "INC-1", duration: "PT1H", through: service,
+                                                signIn: signIn, check: { await check.beforeWrite() })
+    }
+
+    // MARK: - the check before the activation
+
+    func testTheCheckRunsImmediatelyBeforeTheActivationIsSent() async {
+        StubProtocol.replies = ["roleAssignmentScheduleRequests": [activated]]
+        let mac = Mac()
+        let line = await activate(mac)
+        XCTAssertEqual(line, "Cloud Device Administrator is active.")
+        XCTAssertEqual(mac.asked, 1)
+        XCTAssertEqual(mac.postsWhenAsked, [0], "asked before anything was sent")
+        XCTAssertEqual(posts, 1)
+    }
+
+    func testAnEndedAnswerEndsTheSessionWithTheReasonAndSendsNoActivation() async {
+        StubProtocol.replies = ["roleAssignmentScheduleRequests": [activated]]
+        let mac = Mac()
+        mac.answer = .ended
+        let line = await activate(mac)
+        XCTAssertEqual(posts, 0, "nothing sent")
+        XCTAssertTrue(line.contains("nothing was activated"))
+        XCTAssertEqual(mac.ended, 1)
+        XCTAssertEqual(mac.erased, 0)
+        XCTAssertEqual(mac.said, [SessionStanding.endedSentence])
+    }
+
+    func testADisabledAccountIsErasedAndNothingIsSent() async {
+        StubProtocol.replies = ["roleAssignmentScheduleRequests": [activated]]
+        let mac = Mac()
+        mac.answer = .disabled
+        _ = await activate(mac)
+        XCTAssertEqual(posts, 0)
+        XCTAssertEqual(mac.erased, 1)
+        XCTAssertEqual(mac.said, [SessionStanding.disabled.sentence!])
+    }
+
+    func testARemovedAccountIsErasedAndNothingIsSent() async {
+        StubProtocol.replies = ["roleAssignmentScheduleRequests": [activated]]
+        let mac = Mac()
+        mac.answer = .removed
+        _ = await activate(mac)
+        XCTAssertEqual(posts, 0)
+        XCTAssertEqual(mac.erased, 1)
+        XCTAssertEqual(mac.said, [SessionStanding.removed.sentence!])
+    }
+
+    func testAnAnswerThatMeansNothingLetsTheActivationGo() async {
+        StubProtocol.replies = ["roleAssignmentScheduleRequests": [activated]]
+        let mac = Mac()
+        mac.answer = .unknown
+        let line = await activate(mac)
+        XCTAssertEqual(line, "Cloud Device Administrator is active.")
+        XCTAssertEqual(posts, 1)
+        XCTAssertEqual(mac.ended + mac.erased, 0)
+        XCTAssertTrue(mac.said.isEmpty)
+    }
+
+    func testACheckThatDoesNotAnswerInTimeLetsTheActivationGo() async {
+        StubProtocol.replies = ["roleAssignmentScheduleRequests": [activated]]
+        let mac = Mac()
+        mac.answer = .ended
+        mac.delay = .seconds(30)
+        let started = ContinuousClock.now
+        let line = await activate(mac, limit: .milliseconds(100))
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
+        XCTAssertEqual(line, "Cloud Device Administrator is active.")
+        XCTAssertEqual(posts, 1)
+        XCTAssertEqual(mac.ended + mac.erased, 0)
+    }
+
+    func testASignInThatDidNotFinishSendsNothingAndAsksNothing() async {
+        StubProtocol.replies = ["roleAssignmentScheduleRequests": [activated]]
+        let mac = Mac()
+        _ = await activate(mac, signIn: { throw AuthError.userCancelled })
+        XCTAssertEqual(posts, 0)
+        XCTAssertEqual(mac.asked, 0)
+    }
+
+    func testASessionEndedAtTheActivationsSignInSaysSo() async {
+        let mac = Mac()
+        let line = await activate(mac, signIn: { throw AuthError.sessionEnded })
+        XCTAssertEqual(line, SessionStanding.endedSentence + " Nothing was activated.")
+        XCTAssertEqual(posts, 0)
+    }
+
+    // MARK: - never auto-retry a write
+
+    func testAChallengeAfterTheOneRetryIsShownAndTheActivationIsNotSentAgain() async {
+        // Microsoft keeps asking. Before fix 6 the Mac answered each with another sign-in
+        // and sent the whole activation again, with no limit.
+        StubProtocol.replies = ["roleAssignmentScheduleRequests": Array(repeating: .init(status: 401, body: "{}", headers: claimsHeader), count: 6)
+                                + [activated]]
+        let mac = Mac()
+        let line = await activate(mac)
+        XCTAssertEqual(posts, 2, "sent once, and once more after the sign-in with the claims")
+        XCTAssertEqual(auth.calls.filter { $0.claims != nil }.count, 1, "one interactive request with the claims")
+        XCTAssertTrue(auth.calls.filter { $0.claims != nil }.allSatisfy(\.interactive))
+        XCTAssertTrue(line.contains("Microsoft still asked for one, so TenantKeep stopped. Nothing was activated."), line)
+        XCTAssertEqual(mac.asked, 1, "checked once, before the first send")
+    }
+
+    func testAChallengeAnsweredByTheRetryActivates() async {
+        StubProtocol.replies = ["roleAssignmentScheduleRequests": [.init(status: 401, body: "{}", headers: claimsHeader), activated]]
+        let line = await activate(Mac())
+        XCTAssertEqual(line, "Cloud Device Administrator is active.")
+        XCTAssertEqual(posts, 2)
+    }
+
+    func testAnActivationsSignInThatDidNotFinishSaysWhyNotATicketNumber() async {
+        // The service's own sign-in for the request did not finish, so nothing was sent.
+        for why in [AuthError.userCancelled, .interactionRequired, .noAccount, .underlying("x")] {
+            StubProtocol.reset()
+            StubProtocol.replies = ["roleAssignmentScheduleRequests": [activated]]
+            auth.failures = [PrivilegedAccessGraph.activateScopes[0]: why]
+            let line = await activate(Mac())
+            XCTAssertEqual(posts, 0, "\(why)")
+            XCTAssertFalse(line.contains("ticket number"), "\(why): " + line)
+            XCTAssertTrue(line.contains("nothing was activated"), "\(why): " + line)
+        }
+    }
+
+    // MARK: - what the Roles view says
+
+    func testTheRolesReadSaysWhatHappened() {
+        XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: PrivilegedAccessError.sessionEnded(scopes: ["x"])),
+                       SessionStanding.endedSentence, "a refused refresh is the ended session, not a permission to turn on")
+        XCTAssertNil(MenuBarActivation.eligibleReadLine(for: PrivilegedAccessError.noEligibleAccess), "nothing eligible is an empty list")
+        XCTAssertTrue(MenuBarActivation.eligibleReadLine(for: PrivilegedAccessError.consentRequired)!.contains("Turn on role activation"))
+        XCTAssertFalse(MenuBarActivation.eligibleReadLine(for: PrivilegedAccessError.notAuthorized)!.contains("Turn on role activation"))
+        XCTAssertFalse(MenuBarActivation.eligibleReadLine(for: PrivilegedAccessError.transport)!.contains("Turn on role activation"))
+    }
+
+    func testARefusedRefreshOnTheRolesReadIsTheEndedSentence() async {
+        // Through the real read: both surfaces' silent token requests meet a refused refresh.
+        auth.failures = [PrivilegedAccessGraph.roleReadScope: .sessionEnded, PrivilegedAccessGraph.groupReadScope: .sessionEnded]
+        do {
+            _ = try await service.eligibleAccess()
+            XCTFail("expected the read to fail")
+        } catch {
+            XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: error), SessionStanding.endedSentence)
+        }
+    }
+
+    func testTheWordsFollowTheRules() {
+        let lines = [MenuBarActivation.ticketNumberLine]
+            + [PrivilegedAccessError.transport, .sessionEnded(scopes: []), .signInDidNotFinish(.userCancelled),
+               .signInDidNotFinish(.noAccount), .signInDidNotFinish(.interactionRequired), .notAuthorized].map(MenuBarActivation.line(for:))
+            + [PrivilegedAccessError.consentRequired, .notAuthorized, .transport, .decodeFailure].compactMap(MenuBarActivation.eligibleReadLine(for:))
+        for line in lines {
+            XCTAssertFalse(line.contains("\u{2014}"), "no em dash: " + line)
+            XCTAssertFalse(line.contains("!"), "no exclamation mark: " + line)
+        }
+    }
+}
+
+/// Carries the main-actor stand-in into the check's `@Sendable` closure, which touches it
+/// only on the main actor.
+private final class Box: @unchecked Sendable {
+    let mac: MenuBarActivationTests.Mac
+    init(_ mac: MenuBarActivationTests.Mac) { self.mac = mac }
+}

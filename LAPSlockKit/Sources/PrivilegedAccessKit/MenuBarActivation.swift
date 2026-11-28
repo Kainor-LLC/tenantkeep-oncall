@@ -1,0 +1,108 @@
+import Foundation
+import AuthKit
+
+// A role activation from the Mac menu bar app, and what its Roles view says. Here rather
+// than in the Mac app, which has no test bundle, so a test runs it (fix 6 of the
+// session-ended fixes, CAE-PLAN.md, section 6).
+//
+// Two things changed. The session check runs immediately before the activation is sent,
+// and an end it hears stops it (`MenuBarSession.beforeWrite`). And the activation is sent
+// through `PrivilegedAccessService.activate` once: that makes the one interactive request
+// with the claims of a challenge and sends the activation at most once more. Until fix 6
+// the Mac answered a challenge that survived that retry with another interactive request
+// and the whole activation again, with no limit, so a write could be sent over and over
+// (CLAUDE.md: never auto-retry a write).
+
+public enum MenuBarActivation {
+    /// Activates `access` and says what happened.
+    ///
+    /// - `signIn`: the activation registration's first use on this Mac is one sign-in; after
+    ///   that it is silent. Nothing is sent when it does not finish.
+    /// - `check`: the session check, immediately before the activation is sent.
+    public static func activate(
+        _ access: EligibleAccess,
+        justification: String,
+        duration: String,
+        through privileged: any PrivilegedAccessProviding,
+        signIn: () async throws -> Void,
+        check: () async -> MenuBarSession.WriteCheck,
+        isolation: isolated (any Actor)? = #isolation
+    ) async -> String {
+        do {
+            try await signIn()
+        } catch AuthError.sessionEnded {
+            return SessionStanding.endedSentence + " Nothing was activated."
+        } catch {
+            return "Role activation needs one more sign-in, to the app your organization approved for it, and it didn't complete. An Entra administrator can approve one at tenantkeep.app/consent."
+        }
+        switch await check() {
+        case .go:
+            break
+        case .sessionEnded:
+            return "Microsoft ended this sign-in, so nothing was activated."
+        case .signInOpen:
+            return "Microsoft's sign-in is open. Finish it, then activate again. Nothing was activated."
+        }
+        do {
+            switch try await privileged.activate(access, justification: justification, ticketNumber: nil,
+                                                 duration: duration, policy: nil) {
+            case .activated:                return (access.displayName ?? "The role") + " is active."
+            case .provisioning:             return "Being applied. It becomes active on its own."
+            case .pendingApproval:          return "Sent for approval."
+            case .requested(_, let status): return "Requested. PIM says " + status + "."
+            case .refused(let status):      return "PIM refused: " + status + "."
+            }
+        } catch let error as PrivilegedAccessError {
+            return line(for: error)
+        } catch {
+            return ticketNumberLine
+        }
+    }
+
+    /// What an activation that was refused says. Each says nothing was activated, or why.
+    static func line(for error: PrivilegedAccessError) -> String {
+        switch error {
+        case .claimsChallenge(let challenge) where challenge.asksForAuthenticationContext:
+            // The service signed in again with the claims and sent it once more.
+            return "Microsoft requires you to verify your identity in this session before granting privileged access, and the sign-in did not meet your organization's requirement. Nothing was activated."
+        case .claimsChallenge:
+            return "TenantKeep asked Microsoft for a new sign-in and sent the activation once more, and Microsoft still asked for one, so TenantKeep stopped. Nothing was activated. Sign out and sign in again, or ask an administrator."
+        case .signInDidNotFinish(.sessionEnded), .sessionEnded:
+            return SessionStanding.endedSentence + " Nothing was activated."
+        case .signInDidNotFinish(.userCancelled):
+            return "The Microsoft sign-in was closed before it finished, so nothing was activated."
+        case .signInDidNotFinish(.noAccount):
+            return "You're signed out, so nothing was activated."
+        case .signInDidNotFinish:
+            return "The sign-in this needed didn't finish, so nothing was activated. Check your connection and try again."
+        case .transport:
+            return "Couldn't reach Microsoft. Check the connection and try again. Nothing was activated."
+        default:
+            return ticketNumberLine
+        }
+    }
+
+    static let ticketNumberLine = "Couldn't activate. Your policy may need a ticket number; use the iPhone or iPad app for that."
+
+    /// What the Roles view says when reading what can be activated failed, and nil when
+    /// there is nothing to say: nothing eligible is a list with nothing in it. A read's
+    /// claims challenge is not here: the view offers Sign in again for it
+    /// (`SignInRenewalOffer`). Until fix 6 every failure said to turn on role activation on
+    /// the phone, a refused refresh included (fix 3's last review, R2-3).
+    public static func eligibleReadLine(for error: Error) -> String? {
+        switch error as? PrivilegedAccessError {
+        case .noEligibleAccess?:
+            return nil
+        case .sessionEnded?:
+            return SessionStanding.endedSentence
+        case .consentRequired?:
+            return "Couldn't read eligible roles. Turn on role activation in the iPhone or iPad app once, in this tenant."
+        case .notAuthorized?:
+            return "Microsoft refused to list your eligible roles. The most likely reason is that role activation's permissions have not been approved for your organization. They need an Entra administrator."
+        case .transport?:
+            return "Couldn't reach Microsoft to read eligible roles. Check your connection."
+        default:
+            return "Couldn't read eligible roles."
+        }
+    }
+}

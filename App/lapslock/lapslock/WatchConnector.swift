@@ -382,9 +382,24 @@ enum WatchHandlers {
                     await WatchConnector.notifyFinishOnPhone("Activating " + name + " needs a fresh sign-in step. Open TenantKeep to finish.")
                     return WatchReply(outcome: .finishOnPhone, message: "Microsoft wants a fresh sign-in. Finish on your iPhone.")
                 } catch {
-                    return WatchReply(outcome: .failed, message: "Couldn't activate " + name + ". Your policy may need a ticket number; use your iPhone.")
+                    return activationFailed(error, name: name)
                 }
             })
+    }
+
+    /// What the wrist is told when an activation failed, other than a claims challenge.
+    /// A sign-in that did not finish said "Your policy may need a ticket number" until fix 6
+    /// (fix 3's last review, R2-3): nothing was sent then, and a ticket number would not
+    /// help. Every other failure says what it said before.
+    static func activationFailed(_ error: Error, name: String) -> WatchReply {
+        switch error as? PrivilegedAccessError {
+        case .signInDidNotFinish(.sessionEnded)?, .sessionEnded?:
+            return WatchReply(outcome: .failed, message: "Microsoft ended your sign-in, so nothing was activated. Open TenantKeep on your iPhone to sign in again.")
+        case .signInDidNotFinish?:
+            return WatchReply(outcome: .failed, message: "The sign-in this needed didn't finish, so " + name + " was not activated. Activate it on your iPhone.")
+        default:
+            return WatchReply(outcome: .failed, message: "Couldn't activate " + name + ". Your policy may need a ticket number; use your iPhone.")
+        }
     }
 
     static func summary(_ approval: PendingApproval) -> WatchGlance.Approval {

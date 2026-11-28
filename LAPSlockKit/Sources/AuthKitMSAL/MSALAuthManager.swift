@@ -799,30 +799,17 @@ public actor MSALAuthManager: AuthManaging {
     /// name and a sign-in address, no credential. Seen on a phone after an organization's
     /// wipe, 2026-11-24. Nothing of the person is to stay, so the group is emptied. Nothing
     /// else lives there: the app's other items and Microsoft's Intune App SDK's are in
-    /// other groups.
+    /// other groups. The rule, and the data protection keychain both queries are confined
+    /// to (which on a Mac keeps the delete off the login keychain), are `CacheGroupErase`'s.
     private func emptyCacheGroup() -> Bool {
-        let own = "." + (Bundle.main.bundleIdentifier ?? "com.kainor.lapslock")
-        let everything: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecMatchLimit as String: kSecMatchLimitAll,
-            kSecReturnAttributes as String: true
-        ]
-        var found: CFTypeRef?
-        let listed = SecItemCopyMatching(everything as CFDictionary, &found)
-        // Nothing in the Keychain at all is a group with nothing in it.
-        if listed == errSecItemNotFound { return true }
-        guard listed == errSecSuccess, let items = found as? [[String: Any]] else { return false }
-        // The group's full name carries the team's prefix, which is read off an item in it.
-        let groups = Set(items.compactMap { $0[kSecAttrAccessGroup as String] as? String }.filter { $0.hasSuffix(own) })
-        var emptied = true
-        for group in groups {
-            let deleted = SecItemDelete([
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrAccessGroup as String: group
-            ] as CFDictionary)
-            if deleted != errSecSuccess && deleted != errSecItemNotFound { emptied = false }
-        }
-        return emptied
+        CacheGroupErase.run(
+            bundleIdentifier: Bundle.main.bundleIdentifier ?? "com.kainor.lapslock",
+            list: { query in
+                var found: CFTypeRef?
+                let status = SecItemCopyMatching(query as CFDictionary, &found)
+                return (status, found as? [[String: Any]])
+            },
+            delete: { SecItemDelete($0 as CFDictionary) })
     }
 
     private func clearSession() {
