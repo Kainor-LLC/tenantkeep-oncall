@@ -49,10 +49,14 @@ final class DeviceActionsModel {
 
     private(set) var target: DeviceActionTarget
     private let provider: any DeviceActionsProviding
+    /// The app lock asked again before a retire or wipe. A stand-in only in the app's tests.
+    private let authenticate: @Sendable (BiometricPurpose) async -> BiometricGateOutcome
 
-    init(target: DeviceActionTarget, provider: any DeviceActionsProviding) {
+    init(target: DeviceActionTarget, provider: any DeviceActionsProviding,
+         authenticate: (@Sendable (BiometricPurpose) async -> BiometricGateOutcome)? = nil) {
         self.target = target
         self.provider = provider
+        self.authenticate = authenticate ?? { await BiometricGate().authenticate(for: $0) }
     }
 
     /// Every action, less retire and wipe when the organization switched those off.
@@ -146,7 +150,11 @@ final class DeviceActionsModel {
         typedName = ""
         errorMessage = nil
         note = nil
-        switch await BiometricGate().authenticate(for: .deviceAction(title: kind.title, device: target.deviceName)) {
+        // A retire or wipe waiting on a sign-in step is dropped here, as a person's actions
+        // drop theirs: its Continue sign-in during this countdown would send it beside this
+        // one, or leave this one unsent with no word (Q9's review).
+        pendingChallenge = nil
+        switch await authenticate(.deviceAction(title: kind.title, device: target.deviceName)) {
         case .authenticated:
             break
         case .unavailable(let reason):
@@ -226,10 +234,14 @@ final class DeviceActionsModel {
 
     /// The person's tap after a challenge, never automatic. Five minutes after the
     /// confirmation it sends nothing and says to start again, from the confirmation.
+    /// Nothing is resumed while an undo countdown runs or another action is being sent.
     func continueSignIn() async {
-        guard let pending = pendingChallenge else { return }
+        guard working == nil, undoing == nil, let pending = pendingChallenge else { return }
         working = pending.kind
         pendingChallenge = nil
+        // The sign-in step's sentence goes, so a resume that is sent shows only its note.
+        errorMessage = nil
+        note = nil
         defer { working = nil }
         await handle(await provider.resume(pending.kind, on: target, satisfying: pending.challenge, confirmedAt: pending.confirmedAt),
                      kind: pending.kind, confirmedAt: pending.confirmedAt)
@@ -382,7 +394,7 @@ struct DeviceActionsSections: View {
                     Label("Continue sign-in and send: " + (model.pendingChallenge?.kind.title ?? "the action"), systemImage: "person.crop.circle.badge.checkmark")
                         .font(.footnote.weight(.medium))
                 }
-                .disabled(model.working != nil)
+                .disabled(model.working != nil || model.undoing != nil)
             }
             if let entry = model.lastEntry {
                 Text("Last from this app: " + entry.actionTitle + ", " + entry.outcome + ", " + relative(entry.at))

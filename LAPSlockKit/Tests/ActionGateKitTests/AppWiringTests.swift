@@ -430,8 +430,8 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(watch.contains("async let eligible = activationEnabled && !privilegedOff ? (try? privileged.eligibleAccess()) : nil"))
 
         let app = try appSource("LAPSlockApp.swift")
-        XCTAssertEqual(app.components(separatedBy: "privilegedSheet: AppModule.privilegedAccess.isEnabled ? {").count - 1, 2,
-                       "the device screen's sheet and Settings' sheet")
+        XCTAssertEqual(app.components(separatedBy: "privilegedSheet: AppModule.privilegedAccess.isEnabled ? {").count - 1, 3,
+                       "the device screen's sheet, Settings' sheet and People's sheet")
         XCTAssertFalse(app.contains("privilegedSheet: {"), "no sheet offered unconditionally")
         XCTAssertTrue(app.contains("requestPrivilegedConsent: AppModule.privilegedAccess.isEnabled"))
     }

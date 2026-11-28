@@ -25,6 +25,9 @@ final class UserActionsModel {
     private(set) var note: String?
     private(set) var errorMessage: String?
     private(set) var eligibleForActivation: [EligibleAccess] = []
+    /// The action `note`, `errorMessage` and `eligibleForActivation` are about, so the
+    /// leaver checklist can show them beside that step and no other.
+    private(set) var messageKind: UserActionKind?
     /// A write that stopped for a sign-in step, with the moment the person confirmed it:
     /// the resume is sent only within `ResumeWindow` of then (V2.1-PLAN.md, item 5, D3).
     private(set) var pendingChallenge: (kind: UserActionKind, challenge: ClaimsChallenge, confirmedAt: Date)?
@@ -130,6 +133,33 @@ final class UserActionsModel {
     /// Said beside the step, and in Actions, when a write meets a sign-in step.
     static let challengeLine = "Microsoft wants a fresh sign-in step before changing this person's account."
 
+    /// The note and the error beside a checklist step: the model's own, when they are about
+    /// that step's action. A dropped sign-in step says so here, where before the step went
+    /// back to Run with nothing said (Q9's review).
+    func note(for step: LeaverStep) -> String? {
+        guard let kind = step.action, messageKind == kind else { return nil }
+        return note
+    }
+
+    func error(for step: LeaverStep) -> String? {
+        guard let kind = step.action, messageKind == kind else { return nil }
+        return errorMessage
+    }
+
+    /// The step was refused because a role is not active, and a role can be activated:
+    /// the checklist offers the same Activate your role as Actions.
+    func offersActivation(for step: LeaverStep) -> Bool {
+        guard let kind = step.action, messageKind == kind else { return false }
+        return !eligibleForActivation.isEmpty
+    }
+
+    /// Skip, from the checklist. A sign-in step waiting on the skipped step is dropped, so
+    /// a skipped step is never sent from a Continue sign-in found later.
+    func skip(_ step: LeaverStep) {
+        skipped.insert(step)
+        if let kind = step.action, pendingChallenge?.kind == kind { clearMessages() }
+    }
+
     func summary() -> String {
         LeaverSummary.text(
             person: target,
@@ -196,6 +226,7 @@ final class UserActionsModel {
         guard typedUPNMatches else { return }
         typedUPN = ""
         clearMessages()
+        messageKind = kind
         guard await faceID(for: .userAction(title: kind.title, person: target.label)) else { return }
         // Confirmed: the address typed back and Face ID passed. The undo window follows.
         let confirmedAt = Date()
@@ -234,8 +265,9 @@ final class UserActionsModel {
     /// Leaving the app drops a waiting sign-in step. The tap that sends should follow the
     /// confirmation it belongs to, not be found on the screen later with nothing asked.
     func abandonChallenge() {
-        guard pendingChallenge != nil else { return }
+        guard let pending = pendingChallenge else { return }
         pendingChallenge = nil
+        messageKind = pending.kind
         errorMessage = "Not sent. Start the action again when you are ready."
     }
 
@@ -248,6 +280,8 @@ final class UserActionsModel {
             await wipe(challenge: pending.challenge, confirmedAt: pending.confirmedAt)
         } else {
             working = pending.kind
+            // The sign-in step's sentence goes, so a resume that is sent shows only its note.
+            clearMessages()
             defer { working = nil }
             handle(await provider.resume(pending.kind, on: target, satisfying: pending.challenge, confirmedAt: pending.confirmedAt),
                    kind: pending.kind, confirmedAt: pending.confirmedAt)
@@ -283,6 +317,7 @@ final class UserActionsModel {
     private func issuePass(confirmedByFaceID: Bool = false) async {
         guard working == nil else { return }
         clearMessages()
+        messageKind = .issueTemporaryAccessPass
         if let gate = await provider.checkRoles(.issueTemporaryAccessPass, on: target) {
             handle(gate, kind: .issueTemporaryAccessPass)
             return
@@ -401,11 +436,13 @@ final class UserActionsModel {
         errorMessage = nil
         eligibleForActivation = []
         pendingChallenge = nil
+        messageKind = nil
     }
 
     /// `confirmedAt` is kept with a challenge. Only a write's outcome carries one; a
     /// challenge handed in without it could never be resumed, so it is kept as long past.
     private func handle(_ outcome: ActionOutcome, kind: UserActionKind, confirmedAt: Date? = nil) {
+        messageKind = kind
         switch outcome {
         case .requested:
             results[kind] = .done(kind.successCopy)
@@ -598,7 +635,7 @@ struct PersonActionsView: View {
                 HStack(spacing: 8) { ProgressView(); Text("Finding their devices").font(.footnote).foregroundStyle(.secondary) }
             } else if !model.devices.isEmpty, let makeDeviceActions {
                 ForEach(model.devices) { device in
-                    LeaverDeviceRow(device: device, make: makeDeviceActions) { outcome in
+                    LeaverDeviceRow(device: device, make: makeDeviceActions, activate: activate) { outcome in
                         model.deviceOutcomes[device.label] = outcome
                     }
                 }
@@ -642,10 +679,21 @@ struct PersonActionsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(step.title).font(.body.weight(.medium))
                 Text(step.detail).font(.caption).foregroundStyle(.secondary)
-                if control == .continueSignIn {
+                if let note = model.note(for: step) {
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
+                if let error = model.error(for: step) {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                } else if control == .continueSignIn {
                     Text(UserActionsModel.challengeLine).font(.caption).foregroundStyle(.red)
                 } else if case .failed(let why) = status {
                     Text(why).font(.caption).foregroundStyle(.red)
+                }
+                if model.offersActivation(for: step), let activate {
+                    Button { activate() } label: {
+                        Label("Activate your role", systemImage: "person.badge.key").font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.borderless)
                 }
             }
             Spacer()
@@ -654,7 +702,7 @@ struct PersonActionsView: View {
                 case .run:
                     Menu {
                         Button(kind.title) { model.tapped(kind) }
-                        Button("Skip") { model.skipped.insert(step) }
+                        Button("Skip") { model.skip(step) }
                     } label: {
                         Text(model.working == kind ? "Working" : "Run")
                     }
@@ -666,10 +714,17 @@ struct PersonActionsView: View {
                 case .continueSignIn:
                     // The person's tap, never automatic, and only within five minutes of the
                     // confirmation; after that it sends nothing and the step asks again.
-                    Button("Continue sign-in") { Task { await model.continueSignIn() } }
-                        .buttonStyle(.borderless)
-                        .disabled(model.working != nil || model.undoing != nil)
-                        .accessibilityLabel("Continue sign-in and send: " + kind.title)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        Button("Continue sign-in") { Task { await model.continueSignIn() } }
+                            .buttonStyle(.borderless)
+                            .disabled(model.working != nil || model.undoing != nil)
+                            .accessibilityLabel("Continue sign-in and send: " + kind.title)
+                        // Skip stays offered while the sign-in step waits; it drops the wait.
+                        Button("Skip") { model.skip(step) }
+                            .buttonStyle(.borderless)
+                            .disabled(model.working != nil || model.undoing != nil)
+                            .accessibilityLabel("Skip: " + step.title)
+                    }
                 case .none:
                     EmptyView()
                 }
@@ -758,13 +813,17 @@ struct LeaverDeviceRow: View {
     let device: UserDevice
     @StateModel private var model: DeviceActionsModel
     let report: (LeaverDeviceOutcome) -> Void
+    /// Opens the PIM activation sheet, as on the device screen. Nil where it is not offered.
+    var activate: (() -> Void)?
     @State private var appeared = Date()
     @Environment(\.awayTenant) private var awayTenant
     @Environment(\.scenePhase) private var scenePhase
 
-    init(device: UserDevice, make: @escaping (DeviceActionTarget) -> DeviceActionsModel, report: @escaping (LeaverDeviceOutcome) -> Void) {
+    init(device: UserDevice, make: @escaping (DeviceActionTarget) -> DeviceActionsModel, activate: (() -> Void)? = nil,
+         report: @escaping (LeaverDeviceOutcome) -> Void) {
         self.device = device
         self.report = report
+        self.activate = activate
         let platform: DeviceActionTarget.Platform = {
             let os = (device.operatingSystem ?? "").lowercased()
             if os.contains("windows") { return .windows }
@@ -817,13 +876,20 @@ struct LeaverDeviceRow: View {
             }
             if let note = model.note { Text(note).font(.caption).foregroundStyle(.secondary) }
             if let error = model.errorMessage { Text(error).font(.caption).foregroundStyle(.red) }
+            if !model.eligibleForActivation.isEmpty, let activate {
+                Button { activate() } label: {
+                    Label("Activate your role", systemImage: "person.badge.key").font(.caption.weight(.medium))
+                }
+                .buttonStyle(.borderless)
+            }
             // A retire or wipe that met a sign-in step resumes from here, as on the device
             // screen: the person's tap, within five minutes of the confirmation (D3).
             if let pending = model.pendingChallenge {
                 Button("Continue sign-in and send: " + pending.kind.title) { Task { await model.continueSignIn() } }
                     .buttonStyle(.borderless)
                     .font(.caption.weight(.medium))
-                    .disabled(model.working != nil)
+                    // Not while a countdown runs: the other action's confirmation dropped it.
+                    .disabled(model.working != nil || model.undoing != nil)
                     .accessibilityLabel("Continue sign-in and send: " + pending.kind.title + " " + device.label)
             }
         }

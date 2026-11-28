@@ -70,7 +70,8 @@ struct PersonColumn: View {
                 PersonActionsPage(
                     make: { makeUserActions(target) },
                     mode: page == .leaver ? .leaver : .actions,
-                    makeDeviceActions: people.makeDeviceActions)
+                    makeDeviceActions: people.makeDeviceActions,
+                    privilegedSheet: people.privilegedSheet)
             }
         case .groups:
             if let makeGroups = people.makeGroups {
@@ -97,9 +98,20 @@ private struct PersonActionsPage: View {
     let make: () -> UserActionsModel
     @State var mode: PersonActionsView.Mode
     let makeDeviceActions: ((DeviceActionTarget) -> DeviceActionsModel)?
+    let privilegedSheet: (() -> PrivilegedAccessView)?
+    var settings: AppSettings = .shared
+    @State private var showingPrivilegedSheet = false
 
     var body: some View {
-        PersonActionsView(make: make, mode: $mode, makeDeviceActions: makeDeviceActions)
+        // "Activate your role" is offered only when PIM activation is turned on, as on the
+        // device screen: before this it was never wired here, in Actions or the checklist.
+        PersonActionsView(make: make, mode: $mode,
+                          activate: privilegedSheet != nil && settings.privilegedActivationEnabled
+                              ? { showingPrivilegedSheet = true } : nil,
+                          makeDeviceActions: makeDeviceActions)
+            .sheet(isPresented: $showingPrivilegedSheet) {
+                if let privilegedSheet { privilegedSheet() }
+            }
     }
 }
 

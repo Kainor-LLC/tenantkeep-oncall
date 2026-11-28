@@ -2249,7 +2249,12 @@ struct AppRootView: View {
                             : nil,
                         makeGroups: AppSettings.shared.groupWritesEffective
                             ? { member in PersonGroupsModel(member: member, provider: session.groupWrites, policy: AppSettings.shared.groupWritePolicy) }
-                            : nil
+                            : nil,
+                        // As on the device screen: not offered when the organization turned
+                        // Privileged Access off.
+                        privilegedSheet: AppModule.privilegedAccess.isEnabled ? {
+                            privilegedAccessView(deviceName: nil, embedded: false)
+                        } : nil
                     ),
                     tenantPulse: TenantPulseColumns(
                         makeModel: { TenantPulseModel(provider: session.tenantPulse) },

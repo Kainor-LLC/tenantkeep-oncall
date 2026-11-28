@@ -144,6 +144,9 @@ struct PeopleColumns {
     var snapshot: ((UserActionTarget) async -> PersonSnapshot)? = nil
     /// The selected person's groups; nil when group changes are off.
     var makeGroups: ((GroupMember) -> PersonGroupsModel)? = nil
+    /// The PIM activation sheet behind "Activate your role" in Actions and the leaver
+    /// checklist, as on the device screen. Nil when Privileged Access is off, and in demo.
+    var privilegedSheet: (() -> PrivilegedAccessView)? = nil
 }
 
 /// What the Tenant pulse module needs from the root, built once per session.
