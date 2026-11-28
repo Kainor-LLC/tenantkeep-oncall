@@ -579,4 +579,167 @@ final class DevicePartialListTests: XCTestCase {
         model.query = "5CG98"
         XCTAssertFalse(model.offersToLoadTheRest)
     }
+
+    // MARK: Q16: a refused link, and a failed refresh of a whole list
+
+    /// Each read of the first page hands out a next-page link of its own, as Graph's
+    /// skiptokens are. `refused` says which of them Graph refuses, every time it is asked.
+    private func tenantWithFreshLinks(refused: @escaping (String) -> (status: Int, body: String)?) -> (URLRequest, Int) -> (status: Int, body: String) {
+        { request, seen in
+            let address = request.url?.absoluteString.removingPercentEncoding ?? ""
+            if address.contains("$filter") { return (200, #"{"value":[]}"#) }
+            if let range = address.range(of: "$skiptoken=") {
+                let token = String(address[range.upperBound...])
+                return refused(token) ?? (200, lastDevicePage)
+            }
+            let first = #"{"value":[{"id":"m1","deviceName":"LT-FIELD-207","operatingSystem":"Windows","azureADDeviceId":"e1","serialNumber":"5CG1234ABC"}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$skiptoken=walk"#
+            return (200, first + String(seen) + #""}"#)
+        }
+    }
+
+    private static let badRequest = (status: 400, body: #"{"error":{"code":"BadRequest","message":"Invalid skip token"}}"#)
+
+    /// Which pages were read after `before`, as first page or by their skiptoken.
+    private func pagesRead(after before: Int) -> [String] {
+        PartialGraph.addresses.dropFirst(before).filter { !$0.contains("$filter") }.map { address in
+            address.range(of: "$skiptoken=").map { String(address[$0.upperBound...]) } ?? "first"
+        }
+    }
+
+    /// (a): the fill's next-page link refused with a lasting 400. Try again reads the tenant
+    /// again from the first page, as People does, and does not ask for the dead link again.
+    func testTryAgainAfterTheFillsLinkIsRefusedReadsFromTheFirstPage() async {
+        PartialGraph.reset(tenantWithFreshLinks { $0 == "walk1" ? Self.badRequest : nil })
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+        XCTAssertEqual(model.failedRead, .fill)
+        XCTAssertNotNil(model.problemOverRows)
+        XCTAssertTrue(model.nextLinkRefused)
+
+        let before = PartialGraph.requests.count
+        await model.tryAgain()
+        XCTAssertEqual(pagesRead(after: before), ["first", "walk2"], "the first page again, then its own next page; not the refused link")
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertEqual(model.devices.map(\.id), ["m1", "m2"])
+        XCTAssertNil(model.problemOverRows)
+        XCTAssertFalse(model.nextLinkRefused)
+    }
+
+    /// (a): Load the rest, offered for part of a serial after the refused link, reads from
+    /// the first page too.
+    func testLoadTheRestAfterARefusedLinkReadsFromTheFirstPage() async {
+        PartialGraph.reset(tenantWithFreshLinks { $0 == "walk1" ? (404, "{}") : nil })
+        await model.load()
+        await settle { !model.isFilling }
+        model.query = "5CG98"
+        XCTAssertTrue(model.offersToLoadTheRest)
+
+        let before = PartialGraph.requests.count
+        await model.loadTheRest()
+        XCTAssertEqual(pagesRead(after: before), ["first", "walk2"])
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertFalse(model.offersToLoadTheRest)
+    }
+
+    /// (a): a page asked for by hand whose link is refused: Try again reads from the first
+    /// page rather than asking for that link again.
+    func testTryAgainAfterARefusedPageByHandReadsFromTheFirstPage() async {
+        // The fill's ask for walk1 is refused for a role, the page by hand's for the link.
+        PartialGraph.reset(tenantWithFreshLinks { [counter = Counter()] token in
+            guard token == "walk1" else { return nil }
+            return counter.next() == 1 ? (403, "{}") : Self.badRequest
+        })
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertFalse(model.nextLinkRefused, "a role refused is not the link refused")
+        await model.loadMore()
+        XCTAssertEqual(model.failedRead, .nextPage)
+        XCTAssertTrue(model.nextLinkRefused)
+
+        let before = PartialGraph.requests.count
+        await model.tryAgain()
+        XCTAssertEqual(pagesRead(after: before), ["first", "walk2"], "not walk1 again")
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertNil(model.problemOverRows)
+    }
+
+    /// A passing failure is still carried on from its link: a 408 is a timeout.
+    func testATimedOutLinkIsStillCarriedOnFrom() async {
+        PartialGraph.reset(tenantWithFreshLinks { [counter = Counter()] token in
+            token == "walk1" && counter.next() == 1 ? (408, "{}") : nil
+        })
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertFalse(model.nextLinkRefused)
+        let before = PartialGraph.requests.count
+        await model.tryAgain()
+        XCTAssertEqual(pagesRead(after: before), ["walk1"])
+        XCTAssertEqual(model.fill, .complete)
+    }
+
+    /// (b): a refresh of the whole tenant whose later page fails. The list on screen is the
+    /// whole tenant from before it, so search does not say "Not every device is loaded" or
+    /// offer to load the rest; it says the refresh failed and the list is from before it.
+    func testAFailedRefreshOfAWholeListSaysTheListIsFromBeforeIt() async {
+        PartialGraph.reset(tenantWithFreshLinks { $0 == "walk2" ? (403, "{}") : nil })
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .complete)
+
+        await model.load()
+        XCTAssertEqual(model.fill, .refreshFailed)
+        XCTAssertEqual(model.devices.map(\.id), ["m1", "m2"], "the list from before stays")
+        XCTAssertEqual(model.problemOverRows, DeviceListModel.notAuthorizedLine)
+        XCTAssertEqual(model.endOfListNote, "The refresh didn't finish, so this is the list from before it. The top of the list says why.")
+
+        model.query = "5CG98"
+        XCTAssertFalse(model.offersToLoadTheRest, "the whole tenant is here")
+        XCTAssertEqual(model.partialSearchNote, DeviceListModel.refreshFailedNote)
+        XCTAssertFalse(model.partialSearchNote?.contains("Not every device") ?? false)
+        await settle { model.visibleDevices.map(\.id) == ["m2"] }
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(PartialGraph.count("$filter"), 0, "the list is whole, so Intune is not asked")
+
+        let before = PartialGraph.requests.count
+        await model.tryAgain()
+        XCTAssertEqual(pagesRead(after: before), ["first", "walk3"], "Try again refreshes")
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertNil(model.partialSearchNote)
+    }
+
+    /// (b): the same when the refresh's first page fails.
+    func testARefreshOfAWholeListWhoseFirstPageFailsSaysTheListIsFromBeforeIt() async {
+        PartialGraph.reset { request, seen in
+            let address = request.url?.absoluteString.removingPercentEncoding ?? ""
+            if address.contains("$skiptoken=") { return (200, lastDevicePage) }
+            if seen == 2 { return (403, "{}") }
+            return (200, firstDevicePage)
+        }
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .complete)
+        await model.load()
+        XCTAssertEqual(model.fill, .refreshFailed)
+        XCTAssertEqual(model.partialSearchNote, DeviceListModel.refreshFailedNote)
+    }
+
+    /// A failed refresh of a list that was not whole still says devices are missing, which
+    /// is true.
+    func testAFailedRefreshOfAPartialListStillSaysNotEveryDeviceIsLoaded() async {
+        PartialGraph.reset(tenantWithFreshLinks { _ in (403, "{}") })
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+        await model.load()
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+        XCTAssertTrue(model.partialSearchNote?.hasPrefix("Not every device is loaded") ?? false, model.partialSearchNote ?? "nil")
+    }
+}
+
+/// Counts calls, for a stand-in that answers differently the first time.
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func next() -> Int { lock.withLock { value += 1; return value } }
 }

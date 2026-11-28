@@ -86,8 +86,21 @@ final class DeviceListModel {
         /// Stopped at the cap or on an error, with pages remaining. Manual load-more
         /// still works, and search must say it is incomplete.
         case incomplete(loaded: Int)
+        /// A refresh of a list that was the whole tenant failed. The list on screen is still
+        /// the whole tenant as it was before the refresh, so search says that rather than
+        /// that devices are missing (Q16). Try again reads the tenant again.
+        case refreshFailed
     }
     private(set) var fill: FillState = .idle
+    /// Whether the list a refresh started over was the whole tenant, so a refresh that fails
+    /// leaves `refreshFailed` rather than `incomplete`. Kept across a refresh started while
+    /// another was still reading.
+    @ObservationIgnored private var refreshingWholeList = false
+    /// Graph refused the inventory's next-page link for itself, with a lasting 4xx, so asking
+    /// for it again would fail the same way: carrying on reads the tenant again from the
+    /// first page, with the list on screen kept until the new one is complete, as People
+    /// does (Q16).
+    private(set) var nextLinkRefused = false
     @ObservationIgnored private var fillTask: Task<Void, Never>?
 
     /// True while the background fill is paging. Manual paging is a no-op meanwhile: two
@@ -96,7 +109,7 @@ final class DeviceListModel {
     var isFilling: Bool {
         switch fill {
         case .filling, .refreshing: return true
-        case .idle, .complete, .incomplete: return false
+        case .idle, .complete, .incomplete, .refreshFailed: return false
         }
     }
 
@@ -274,7 +287,8 @@ final class DeviceListModel {
     private func lookUp(_ query: String) {
         switch fill {
         case .filling, .refreshing, .incomplete: break
-        case .idle, .complete: return
+        // A failed refresh of the whole tenant leaves the whole tenant on screen.
+        case .idle, .complete, .refreshFailed: return
         }
         guard query.trimmingCharacters(in: .whitespacesAndNewlines).count >= 3, lookedUpQuery != query else { return }
         lookedUpQuery = query
@@ -391,10 +405,19 @@ final class DeviceListModel {
     /// last row of the whole list and nobody would see it.
     func load() async {
         let refreshing = !devices.isEmpty
+        if refreshing {
+            switch fill {
+            case .complete, .refreshFailed: refreshingWholeList = true
+            // A refresh started over one still reading: the list on screen is the same one.
+            case .refreshing: break
+            case .idle, .filling, .incomplete: refreshingWholeList = false
+            }
+        }
         // A refresh replaces the cache underneath any running fill, so stop it first.
         fillTask?.cancel()
         isLoading = true
         errorMessage = nil
+        nextLinkRefused = false
         let started = Date()
         defer { isLoading = false }
         do {
@@ -420,6 +443,9 @@ final class DeviceListModel {
             }
         } catch {
             failedRead = .firstPage
+            // A refresh's first page failing is the refresh failing, with the list from
+            // before it on screen. The fill it stopped above is not running any more.
+            if refreshing { fill = refreshingWholeList ? .refreshFailed : .incomplete(loaded: devices.count) }
             errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? Self.describe(error)
             await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
         }
@@ -429,7 +455,7 @@ final class DeviceListModel {
     func tryAgain() async {
         switch failedRead {
         case .firstPage: await load()
-        case .nextPage:  await loadMore()
+        case .nextPage:  if nextLinkRefused { await load() } else { await loadMore() }
         case .fill:      await resumeFill()
         }
     }
@@ -443,6 +469,27 @@ final class DeviceListModel {
         return DeviceSearch.looksLikePartOfASerial(query)
     }
 
+    /// Beneath search results: while the fill is running, after it stopped short, or after a
+    /// refresh of the whole tenant failed, one line saying so. After that refresh the list
+    /// is whole, from before it, and the line says so rather than "Not every device is
+    /// loaded" (Q16).
+    var partialSearchNote: String? {
+        switch fill {
+        case .filling(let loaded):
+            return "Still loading devices, \(loaded) so far. Results update as they arrive."
+        case .refreshing(let loaded):
+            return "Refreshing the device list, \(loaded) read so far. These results are from before the refresh."
+        case .incomplete(let loaded):
+            return "Not every device is loaded (\(loaded) so far). Search also asks Microsoft for an exact device name, serial number or sign-in address, or a device name that starts with what you type."
+        case .refreshFailed:
+            return Self.refreshFailedNote
+        case .idle, .complete:
+            return nil
+        }
+    }
+
+    static let refreshFailedNote = "The refresh didn't finish, so this is the list from before it, which had every device."
+
     static let serialNote = "Not every device is loaded, and Intune finds a serial number only when all of it is typed. Load the rest to search every serial number."
 
     /// Load the rest, from a search for part of a serial: the fill carries on from where it
@@ -454,9 +501,14 @@ final class DeviceListModel {
     }
 
     /// The background fill stopped on a failure: it starts again from where it stopped,
-    /// with what is loaded kept, and returns when it stops again.
+    /// with what is loaded kept, and returns when it stops again. When Graph refused the
+    /// next-page link itself, the tenant is read again from the first page instead.
     func resumeFill() async {
         guard hasMore, !isFilling, !isLoadingMore else { return }
+        if nextLinkRefused {
+            await load()
+            return
+        }
         errorMessage = nil
         startFill(refreshing: false)
         await fillTask?.value
@@ -515,11 +567,14 @@ final class DeviceListModel {
                 // so after a revoke with the list open nobody met Sign in again. Recorded,
                 // because a fill that keeps failing on one tenant is worth seeing in a
                 // diagnostics report.
-                fill = .incomplete(loaded: devices.count)
+                // A failed refresh of the whole tenant leaves the whole tenant on screen, from
+                // before the refresh: the list says that, not that devices are missing (Q16).
+                fill = refreshing && refreshingWholeList ? .refreshFailed : .incomplete(loaded: devices.count)
                 // A refresh's later page is the refresh failing: Try again and Sign in again
                 // read the tenant again from the first page. Carrying on its walk into the
                 // list from before it would mix the two (fix 3's first review, R1-12).
                 failedRead = refreshing ? .firstPage : .fill
+                if !refreshing { nextLinkRefused = error.refusesTheLink }
                 errorMessage = signInAgain.readFailed(error) { [weak self] in
                     if refreshing { await self?.load() } else { await self?.resumeFill() }
                 } ?? Self.describe(error)
@@ -548,6 +603,7 @@ final class DeviceListModel {
         do {
             let page = try await inventory.loadNextPage()
             receive(page?.devices ?? [])
+            nextLinkRefused = false
             hasMore = try await inventory.hasMore()
             // A manual page after the fill stopped keeps the indicator honest.
             fill = hasMore ? .incomplete(loaded: devices.count) : .complete
@@ -558,6 +614,9 @@ final class DeviceListModel {
         } catch {
             // A claims challenge offers Sign in again, as the first page does (fix 3).
             failedRead = .nextPage
+            // A link Graph refused for itself is not asked for again: Try again reads the
+            // tenant again from the first page (Q16).
+            nextLinkRefused = (error as? InventoryError)?.refusesTheLink ?? false
             errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.loadMore() } ?? Self.describe(error)
             await Self.record(.deviceListNextPage, Self.outcome(for: error), since: started)
         }
@@ -801,19 +860,7 @@ struct DeviceListView: View {
         .selectionDisabled()
     }
 
-    /// While the fill is running or after it stopped short, one line saying so.
-    private var partialSearchNote: String? {
-        switch model.fill {
-        case .filling(let loaded):
-            return "Still loading devices, \(loaded) so far. Results update as they arrive."
-        case .refreshing(let loaded):
-            return "Refreshing the device list, \(loaded) read so far. These results are from before the refresh."
-        case .incomplete(let loaded):
-            return "Not every device is loaded (\(loaded) so far). Search also asks Microsoft for an exact device name, serial number or sign-in address, or a device name that starts with what you type."
-        case .idle, .complete:
-            return nil
-        }
-    }
+    private var partialSearchNote: String? { model.partialSearchNote }
 
     /// A pinned or recent group. Renders nothing when empty, so a fresh install shows no
     /// scaffolding for lists that do not exist yet.
@@ -922,6 +969,13 @@ struct DeviceListView: View {
                 Text(model.isLookingUp
                      ? "Asking Intune directly for an exact match."
                      : "Not every device is loaded yet. Clear the search and load more, then search again.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            case .refreshFailed:
+                Text("No devices match \"\(model.query)\"")
+                    .font(.subheadline.weight(.medium))
+                Text(DeviceListModel.refreshFailedNote)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

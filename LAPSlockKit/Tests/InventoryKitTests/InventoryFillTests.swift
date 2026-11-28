@@ -230,6 +230,23 @@ final class InventoryFillTests: XCTestCase {
         }
     }
 
+    /// Which failures mean Graph refused the next-page link itself, so carrying on reads
+    /// from the first page (Q16): a lasting 4xx, not a timeout, a role, throttling or a
+    /// challenge.
+    func test_aLastingFourHundredRefusesTheLinkAndNothingElseDoes() {
+        for status in [400, 404, 410, 422, 499] {
+            XCTAssertTrue(InventoryError.transport(status: status).refusesTheLink, String(status))
+        }
+        let others: [InventoryError] = [
+            .transport(status: 408), .transport(status: -1), .transport(status: 302), .transport(status: 500),
+            .notAuthorized, .consentRequired, .throttled(retryAfter: 5), .serviceUnavailable(status: 503),
+            .decodeFailure, .cancelled
+        ]
+        for error in others {
+            XCTAssertFalse(error.refusesTheLink, String(describing: error))
+        }
+    }
+
     func test_theDefaultCapIsFiftyThousandDevices() {
         // In devices, not pages, so the page size cannot quietly change it. Pinned so that
         // a change is a deliberate decision with this test in front of it.

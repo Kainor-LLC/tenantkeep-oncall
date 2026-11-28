@@ -111,6 +111,16 @@ public enum InventoryFill {
 
 
 extension InventoryError {
+    /// A refusal of the request rather than of the person: a 400, 404 or other 4xx that is
+    /// not a timeout, as for a next-page link Graph no longer takes. Asking for that link
+    /// again fails the same way, so carrying on reads the tenant again from the first page,
+    /// as People does. A role (401, 403), throttling (429) and a claims challenge have their
+    /// own cases, and a 408 is a timeout, which passes.
+    public var refusesTheLink: Bool {
+        if case .transport(let status) = self { return (400..<500).contains(status) && status != 408 }
+        return false
+    }
+
     /// Whether a fill should ask for the page again: throttling, a dropped connection or a
     /// 5xx. A refusal (consent, a role, a malformed request) is not going to change.
     var fillRetryProblem: FillRetry.Problem? {
