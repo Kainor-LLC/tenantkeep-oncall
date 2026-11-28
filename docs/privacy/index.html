@@ -355,7 +355,7 @@
     it at any time in Entra ID, Enterprise applications. Nothing is read before approval, and nothing is
     read after removal.</p>
     <p><strong>What our service reads.</strong> Read-only access, granted by your organization's approval,
-    to exactly this: sign-in log entries for the break-glass accounts your administrator names, and no one
+    to exactly this: sign-in log entries, interactive and non-interactive, for the break-glass accounts your administrator names, and no one
     else's; directory audit entries about Conditional Access policies; security incidents in Microsoft
     Defender XDR; and, when a phone registers, your organization's name, the registering administrator's
     active roles, and the directory entries of the break-glass accounts named, to find their object IDs.
@@ -366,7 +366,7 @@
     <p><strong>What our service keeps.</strong> For your organization: your tenant ID and name, whether the
     approval is in place, the Microsoft object IDs of the break-glass accounts you named, and, for each
     kind of alert, the time and identifiers of the last events already seen, so nothing is announced
-    twice. For a security incident its severity is kept beside its identifier, so that a raised severity
+    twice, with interactive and non-interactive sign-ins kept apart. For a security incident its severity is kept beside its identifier, so that a raised severity
     can be announced. For each registered phone: its Apple push token, which of Apple's two push services
     that token belongs to, its public encryption key, and when it last checked in. It does not keep who
     registered a phone: the administrator's sign-in is checked when the phone registers, and nothing from

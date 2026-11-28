@@ -62,8 +62,11 @@ public sealed class GraphReader
 
     TokenCredential For(string tenantId) => credentials.GetOrAdd(tenantId, credentialFor);
 
-    public async Task<JsonDocument> GetAsync(string tenantId, string pathAndQuery, CancellationToken ct) =>
-        await RequestAsync(http, (await TokenAsync(For(tenantId), ct)).Token, pathAndQuery, ct);
+    /// <summary>The two Microsoft Graph versions a read may name. Every read is v1.0 but the non-interactive sign-ins, which only beta has.</summary>
+    internal const string V1 = "v1.0", Beta = "beta";
+
+    public async Task<JsonDocument> GetAsync(string tenantId, string pathAndQuery, CancellationToken ct, string version = V1) =>
+        await RequestAsync(http, (await TokenAsync(For(tenantId), ct)).Token, pathAndQuery, ct, version);
 
     /// <summary>The token for one organization. Its own method so a test can run its failures without a network.</summary>
     internal static async Task<AccessToken> TokenAsync(TokenCredential credential, CancellationToken ct)
@@ -85,9 +88,9 @@ public sealed class GraphReader
     }
 
     /// <summary>The read itself, with a token in hand. Its own method so a test can run it against an answer of its choosing.</summary>
-    internal static async Task<JsonDocument> RequestAsync(HttpClient http, string token, string pathAndQuery, CancellationToken ct)
+    internal static async Task<JsonDocument> RequestAsync(HttpClient http, string token, string pathAndQuery, CancellationToken ct, string version = V1)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, "https://graph.microsoft.com/v1.0" + pathAndQuery);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://graph.microsoft.com/" + version + pathAndQuery);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         using var response = await http.SendAsync(request, ct);
         if (!response.IsSuccessStatusCode) throw new GraphException(response.StatusCode);

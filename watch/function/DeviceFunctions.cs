@@ -38,7 +38,7 @@ public sealed partial class DeviceFunctions(WatchOptions options, PhoneToken tok
     /// What a registration writes to its organization's row: the name, and from an
     /// administrator who may configure, the break-glass accounts. Whether the accounts changed.
     /// The same accounts in another order are not a change: each change starts the sign-in
-    /// baseline again (second review, R2-13, 2026-11-24).
+    /// baselines again, interactive and non-interactive (second review, R2-13, 2026-11-24).
     /// </summary>
     internal static bool Apply(TenantRecord tenant, string label, IReadOnlyCollection<string>? breakGlass)
     {
@@ -47,6 +47,8 @@ public sealed partial class DeviceFunctions(WatchOptions options, PhoneToken tok
         tenant.BreakGlassIds = string.Join(',', breakGlass.OrderBy(id => id, StringComparer.OrdinalIgnoreCase));
         tenant.SignInCursor = null;
         tenant.SeenSignInIds = "";
+        tenant.NonInteractiveCursor = null;
+        tenant.SeenNonInteractiveIds = "";
         return true;
     }
 

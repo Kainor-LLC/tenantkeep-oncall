@@ -560,16 +560,16 @@ public class WatchTests
             Assert.Equal((false, false), await TenantWatch.ReadAsync(TenantWatch.SignIns, SignInRead(fine, live), failed, live));
 
         var lines = new Lines();
-        TenantWatch.LogRun(lines, organizations: 1, alerts: 0, failures: 1, failed, new TenantWatch.Skipped(), [], new TenantWatch.Outcomes());
+        TenantWatch.LogRun(lines, organizations: 1, alerts: 0, failures: 1, failed, new TenantWatch.Skipped(), [], new TenantWatch.Outcomes(), new TenantWatch.Found());
         var line = Assert.Single(lines.Written);
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=directoryAudits 429 x1, incidents body x1, signIns timeout x1 skipped=none notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=directoryAudits 429 x1, incidents body x1, signIns timeout x1 skipped=none notSent=none outcomes=none found=none", line);
 
         // Get-WatchRuns.ps1 finds runs by their start and leaves out quiet ones by "alerts=0 failures=0".
         Assert.StartsWith("TenantWatch organizations", line);
         Assert.DoesNotContain("alerts=0 failures=0", line);
         var quiet = new Lines();
-        TenantWatch.LogRun(quiet, 1, 0, 0, new TenantWatch.Failed(), new TenantWatch.Skipped(), [], new TenantWatch.Outcomes());
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none", Assert.Single(quiet.Written));
+        TenantWatch.LogRun(quiet, 1, 0, 0, new TenantWatch.Failed(), new TenantWatch.Skipped(), [], new TenantWatch.Outcomes(), new TenantWatch.Found());
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none found=none", Assert.Single(quiet.Written));
     }
 
     [Fact]
@@ -729,21 +729,69 @@ public class WatchTests
             ValueTask.FromResult(GetToken(requestContext, cancellationToken));
     }
 
-    /// <summary>Microsoft Graph and the relay, answering by the host and path asked for; one path may never answer.</summary>
-    sealed class Routing(Func<string, HttpResponseMessage> answer, string? neverAnswers) : HttpMessageHandler
+    /// <summary>
+    /// Microsoft Graph and the relay, answering by the host and path asked for; one path may
+    /// never answer. A sign-in log, when given, answers the two sign-in reads by what each
+    /// request asks for, and every request is kept in <paramref name="asked"/> with its body.
+    /// </summary>
+    sealed class Routing(Func<string, HttpResponseMessage> answer, string? neverAnswers, SignInLog? signIns = null, List<(Uri Uri, string Body)>? asked = null) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var path = request.RequestUri!.Host + request.RequestUri.AbsolutePath;
+            if (asked is not null)
+            {
+                var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(ct);
+                lock (asked) asked.Add((request.RequestUri, body));
+            }
             if (neverAnswers is not null && path.EndsWith(neverAnswers, StringComparison.Ordinal)) await Task.Delay(Timeout.Infinite, ct);
+            if (signIns is not null && path.EndsWith("/auditLogs/signIns", StringComparison.Ordinal) && signIns.Answer(request.RequestUri) is { } page)
+                return page;
             return answer(path);
+        }
+    }
+
+    /// <summary>
+    /// A stand-in sign-in log, answering as Microsoft Graph does: v1.0 gives interactive
+    /// sign-ins only; beta gives the non-interactive ones only when the filter asks for them
+    /// by signInEventTypes. Either way only the accounts the filter names. A version may
+    /// instead answer with a status of the test's choosing.
+    /// </summary>
+    sealed class SignInLog
+    {
+        public List<(string Id, string UserId, bool NonInteractive, DateTimeOffset At)> Entries { get; } = [];
+        public int? BetaAnswers { get; set; }
+        public int? V1Answers { get; set; }
+
+        public HttpResponseMessage? Answer(Uri uri)
+        {
+            var beta = uri.AbsolutePath.StartsWith("/beta/", StringComparison.Ordinal);
+            if (!beta && !uri.AbsolutePath.StartsWith("/v1.0/", StringComparison.Ordinal)) return null;
+            if ((beta ? BetaAnswers : V1Answers) is { } status) return Reply(status, "");
+            var filter = Uri.UnescapeDataString(uri.Query);
+            var nonInteractive = beta && filter.Contains("signInEventTypes/any(t: t eq 'nonInteractiveUser')", StringComparison.Ordinal);
+            var rows = Entries.Where(e => e.NonInteractive == nonInteractive && filter.Contains($"userId eq '{e.UserId}'", StringComparison.Ordinal))
+                .Select(e => $$"""{"id":"{{e.Id}}","createdDateTime":"{{e.At:O}}"}""");
+            return Reply(200, "{\"value\":[" + string.Join(',', rows) + "]}");
         }
     }
 
     static HttpResponseMessage Reply(int status, string body = """{"value":[]}""") =>
         new((System.Net.HttpStatusCode)status) { Content = new StringContent(body) };
 
-    static bool Is(string path, string read) => path.EndsWith("/" + read, StringComparison.Ordinal);
+    /// <summary>
+    /// Whether a path is a read's. "signIns" is the interactive read, on v1.0, and
+    /// "nonInteractiveSignIns" the non-interactive one, on beta: the same path otherwise.
+    /// </summary>
+    static bool Is(string path, string read) => read switch
+    {
+        TenantWatch.SignIns => path.EndsWith("/v1.0/auditLogs/signIns", StringComparison.Ordinal),
+        TenantWatch.NonInteractiveSignIns => path.EndsWith("/beta/auditLogs/signIns", StringComparison.Ordinal),
+        _ => path.EndsWith("/" + read, StringComparison.Ordinal),
+    };
+
+    /// <summary>The break-glass account every organization in <see cref="RunAsync"/> names.</summary>
+    const string Named = "99999999-9999-4999-8999-999999999999";
 
     /// <summary>A break-glass sign-in the run has not seen, so the run has an alert to send.</summary>
     static HttpResponseMessage OneSignIn() =>
@@ -758,22 +806,26 @@ public class WatchTests
     /// <paramref name="organizationCredential"/>, or one that always grants a token.
     /// <paramref name="earlierRoute"/> sends alerts the earlier way, before
     /// RELAY_SERVICE_AUDIENCE is set: an entitlement from the entitlement service in the body.
+    /// <paramref name="signIns"/> answers the sign-in reads; <paramref name="asked"/> keeps every
+    /// request; <paramref name="opened"/> gets each alert the relay was handed, opened as the
+    /// phone opens it. <paramref name="seed"/> false runs over the tables as a run before left them.
     /// </summary>
     static async Task RunAsync(Lines lines, string[] organizations, Func<string, HttpResponseMessage> answer, bool slow = false,
         Table? tenants = null, Table? devices = null, Exception? noRelayToken = null, string? neverAnswers = null,
         TimeSpan? clientLimit = null, CancellationToken host = default, string? phoneKey = null,
-        Azure.Core.TokenCredential? organizationCredential = null, bool earlierRoute = false)
+        Azure.Core.TokenCredential? organizationCredential = null, bool earlierRoute = false,
+        SignInLog? signIns = null, List<(Uri Uri, string Body)>? asked = null, List<JsonElement>? opened = null, bool seed = true)
     {
         tenants ??= new Table();
         devices ??= new Table();
         using var phone = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
         var minuteAgo = DateTimeOffset.UtcNow.AddMinutes(-1);
-        foreach (var organization in organizations)
+        foreach (var organization in seed ? organizations : [])
         {
             tenants.Held.Add(new TenantRecord
             {
-                RowKey = organization, Label = "Organization", BreakGlassIds = "99999999-9999-4999-8999-999999999999", ETag = new Azure.ETag("read"),
-                SignInCursor = minuteAgo, PolicyCursor = minuteAgo, IncidentCursor = minuteAgo, State = "ok", LastRun = minuteAgo,
+                RowKey = organization, Label = "Organization", BreakGlassIds = Named, ETag = new Azure.ETag("read"),
+                SignInCursor = minuteAgo, NonInteractiveCursor = minuteAgo, PolicyCursor = minuteAgo, IncidentCursor = minuteAgo, State = "ok", LastRun = minuteAgo,
             });
             var address = new string('c', 64);
             devices.Held.Add(new DeviceRecord
@@ -788,12 +840,24 @@ public class WatchTests
             RelayUrl = "https://relay.invalid/relay", EntitlementUrl = "https://entitlement.invalid/", RelayServiceAudience = earlierRoute ? null : "api://relay",
             AlertsApiAudience = "unused",
         };
-        using var http = new HttpClient(new Routing(answer, neverAnswers)) { Timeout = clientLimit ?? TimeSpan.FromSeconds(20) };
+        var requests = asked ?? (opened is null ? null : []);
+        using var http = new HttpClient(new Routing(answer, neverAnswers, signIns, requests)) { Timeout = clientLimit ?? TimeSpan.FromSeconds(20) };
         using var senderKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
         Azure.Core.TokenCredential relay = noRelayToken is null ? new Granting() : new Refusing(noRelayToken);
         var watch = new TenantWatch(new WatchStore(tenants, devices), new GraphReader(_ => organizationCredential ?? new Granting(), http),
             new AlertSender(options, relay, http, senderKey), lines);
         await watch.RunAsync(slow, host);
+        if (opened is null || requests is null) return;
+        foreach (var (uri, body) in requests.Where(r => r.Uri.Host + r.Uri.AbsolutePath == RelayRoute))
+        {
+            using var sent = JsonDocument.Parse(body);
+            var envelope = sent.RootElement.GetProperty("envelope");
+            var deviceToken = Encoding.ASCII.GetBytes(sent.RootElement.GetProperty("deviceToken").GetString()!);
+            var opening = Hpke.SetupAuthRecipient(Base64Url.Decode(envelope.GetProperty("enc").GetString()!), phone, Hpke.PublicBytes(senderKey),
+                Encoding.ASCII.GetBytes("TenantKeep relay v1"), 2);
+            using var alert = JsonDocument.Parse(opening.Open(deviceToken, Base64Url.Decode(envelope.GetProperty("ct").GetString()!)));
+            opened.Add(alert.RootElement.Clone());
+        }
     }
 
     /// <summary>The one line a run wrote.</summary>
@@ -811,8 +875,8 @@ public class WatchTests
     public async Task ARunsOwnLineSaysASignInReadThatGotNoAnswer()
     {
         // As on the four runs that took 20 seconds, with the client's limit made short.
-        var line = await LineAsync([Org], _ => Reply(200), neverAnswers: "/signIns", clientLimit: TimeSpan.FromMilliseconds(200));
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=signIns timeout x1 skipped=none notSent=none outcomes=none", line);
+        var line = await LineAsync([Org], _ => Reply(200), neverAnswers: "/v1.0/auditLogs/signIns", clientLimit: TimeSpan.FromMilliseconds(200));
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=signIns timeout x1 skipped=none notSent=none outcomes=none found=none", line);
         // Get-WatchRuns.ps1 keeps it: it starts as a run's line does, and is not a quiet run's.
         Assert.StartsWith("TenantWatch organizations", line);
         Assert.DoesNotContain("alerts=0 failures=0", line);
@@ -826,7 +890,7 @@ public class WatchTests
             : Is(path, "directoryAudits") ? Reply(429)
             : Is(path, "incidents") ? Reply(200, "<html>Bad Gateway</html>")
             : Reply(200), slow: true);
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=directoryAudits 429 x1, incidents body x1, signIns 503 x1 skipped=none notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=directoryAudits 429 x1, incidents body x1, signIns 503 x1 skipped=none notSent=none outcomes=none found=none", line);
     }
 
     // Decided 2026-11-24, after item 8: an incidents read answered 403, by an organization
@@ -840,7 +904,7 @@ public class WatchTests
         var tenants = new Table();
         var before = DateTimeOffset.UtcNow;
         var line = await LineAsync([Org], path => Is(path, "incidents") ? Reply(403, "") : Reply(200), slow: true, tenants: tenants);
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=incidents 403 x1 notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=incidents 403 x1 notSent=none outcomes=none found=none", line);
 
         var organization = Assert.Single(tenants.Held.OfType<TenantRecord>());
         Assert.Equal("ok", organization.State);
@@ -858,7 +922,7 @@ public class WatchTests
         foreach (var slow in new[] { true, false })
         {
             var quiet = await LineAsync([Org], _ => Reply(200), slow: slow);
-            Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none", quiet);
+            Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none found=none", quiet);
             Assert.Contains("alerts=0 failures=0", quiet);
         }
     }
@@ -873,7 +937,7 @@ public class WatchTests
             Is(path, "incidents") ? Reply(403, "")
             : Is(path, "directoryAudits") ? Reply(429)
             : Reply(200), slow: true, tenants: tenants);
-        Assert.Equal("TenantWatch organizations=2 alerts=0 failures=2 failed=directoryAudits 429 x2 skipped=incidents 403 x2 notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=2 alerts=0 failures=2 failed=directoryAudits 429 x2 skipped=incidents 403 x2 notSent=none outcomes=none found=none", line);
         // The failure sets the state, and the skip beside it neither hides it nor adds to it.
         Assert.Equal(["error", "error"], tenants.Held.OfType<TenantRecord>().Select(t => t.State));
     }
@@ -888,7 +952,7 @@ public class WatchTests
             WriteFails = row => row == Org ? new Azure.RequestFailedException(503, "busy") : new Azure.RequestFailedException(412, "changed"),
         };
         var line = await LineAsync([Org, OtherOrg], _ => Reply(200), tenants: tenants);
-        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=2 failed=store 412 x1, store 503 x1 skipped=none notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=2 failed=store 412 x1, store 503 x1 skipped=none notSent=none outcomes=none found=none", line);
     }
 
     [Fact]
@@ -898,7 +962,7 @@ public class WatchTests
         // stops there. The second organization's phones cannot be read.
         var devices = new Table { QueryFails = partition => partition == OtherOrg ? new Azure.RequestFailedException(503, "busy") : null };
         var line = await LineAsync([Org, OtherOrg], path => Is(path, "signIns") ? throw new NotSupportedException("unexpected") : Reply(200), devices: devices);
-        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=2 failed=signIns other x1, store 503 x1 skipped=none notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=2 failed=signIns other x1, store 503 x1 skipped=none notSent=none outcomes=none found=none", line);
     }
 
     [Fact]
@@ -906,16 +970,16 @@ public class WatchTests
     {
         Func<string, HttpResponseMessage> answer = path => Is(path, "signIns") ? OneSignIn() : path == RelayRoute ? Reply(202, "") : Reply(200);
         // With a token for the relay, the alert goes.
-        Assert.Equal("TenantWatch organizations=1 alerts=1 failures=0 failed=none skipped=none notSent=none outcomes=202 production x1; newest 202 production",
+        Assert.Equal("TenantWatch organizations=1 alerts=1 failures=0 failed=none skipped=none notSent=none outcomes=202 production x1; newest 202 production found=signIns x1",
             await LineAsync([Org], answer));
         // Without one, it is never sent.
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=send token x1 skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=send token x1 skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production found=signIns x1",
             await LineAsync([Org], answer, noRelayToken: new Azure.Identity.AuthenticationFailedException("no token")));
         // A relay that does not answer, at the first try or the second, is the relay's 0 and no step's failure.
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production found=signIns x1",
             await LineAsync([Org], answer, neverAnswers: "/relay/service", clientLimit: TimeSpan.FromMilliseconds(200)));
         // A phone's key that is not a point on the curve: the alert cannot be sealed, so it is never sent.
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=send other x1 skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=send other x1 skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production found=signIns x1",
             await LineAsync([Org], answer, phoneKey: Base64Url.Encode([4, .. Enumerable.Repeat((byte)1, 64)])));
     }
 
@@ -935,13 +999,13 @@ public class WatchTests
     public async Task AFailedDropOfAnAddressAppleRefusedIsTheStoresNotTheSends()
     {
         // The drop works: the alert Apple refused is one failure, one 502 and one outcome.
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=502x1 outcomes=502 BadDeviceToken production x1; newest 502 BadDeviceToken production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=502x1 outcomes=502 BadDeviceToken production x1; newest 502 BadDeviceToken production found=signIns x1",
             await LineAsync([Org], AppleRefuses(502, BadDeviceToken)));
 
         // The drop fails: the alert is counted as before, with the relay's answer and no 0,
         // and the drop is a second failure, the store's.
         var devices = new Table { DeleteFails = _ => new Azure.RequestFailedException(500, "busy") };
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=2 failed=store 500 x1 skipped=none notSent=502x1 outcomes=502 BadDeviceToken production x1; newest 502 BadDeviceToken production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=2 failed=store 500 x1 skipped=none notSent=502x1 outcomes=502 BadDeviceToken production x1; newest 502 BadDeviceToken production found=signIns x1",
             await LineAsync([Org], AppleRefuses(502, BadDeviceToken), devices: devices));
     }
 
@@ -949,13 +1013,13 @@ public class WatchTests
     public async Task AFailedDropOfAnAddressForAnAppThatIsGoneIsTheStoresAndTheAlertIsCountedOnce()
     {
         // The drop works: Apple's own 410 is no failure and no alert that did not go.
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=410 device_unregistered production x1; newest 410 device_unregistered production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=410 device_unregistered production x1; newest 410 device_unregistered production found=signIns x1",
             await LineAsync([Org], AppleRefuses(410, Unregistered)));
 
         // The drop fails: that is the run's one failure, so failed= never stands beside
         // failures=0, and the alert is still counted once, as the relay answered it.
         var devices = new Table { DeleteFails = _ => new Azure.RequestFailedException(500, "busy") };
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=store 500 x1 skipped=none notSent=none outcomes=410 device_unregistered production x1; newest 410 device_unregistered production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=store 500 x1 skipped=none notSent=none outcomes=410 device_unregistered production x1; newest 410 device_unregistered production found=signIns x1",
             await LineAsync([Org], AppleRefuses(410, Unregistered), devices: devices));
     }
 
@@ -996,7 +1060,7 @@ public class WatchTests
         }, slow: true, tenants: tenants, organizationCredential: gone);
 
         // One read listed, on a fifth minute that would otherwise have made three.
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=signIns notInTenant x1 skipped=none notSent=none outcomes=none", line);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=signIns notInTenant x1 skipped=none notSent=none outcomes=none found=none", line);
         // Entra was asked once, for the sign-in read, and Microsoft Graph never.
         Assert.Equal(1, gone.Asked);
         Assert.Empty(asked);
@@ -1057,14 +1121,14 @@ public class WatchTests
         };
 
         // The relay refuses the alert: its answer, and nothing under failed=.
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=403x1 outcomes=403 production x1; newest 403 production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=403x1 outcomes=403 production x1; newest 403 production found=signIns x1",
             await LineAsync([Org], Route(() => Reply(200, """{"token":"an-entitlement"}"""), () => Reply(403, "")), earlierRoute: true));
         Assert.Contains(EarlierRelay, asked);
 
         // The entitlement service refuses, at the first try and the second: a 0, as a relay
         // that does not answer is, and nothing under failed=. The relay is never asked.
         asked.Clear();
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production found=signIns x1",
             await LineAsync([Org], Route(() => Reply(403, ""), () => Reply(202, "")), earlierRoute: true));
         Assert.Equal(2, asked.Count(p => p == Entitlement));
         Assert.DoesNotContain(EarlierRelay, asked);
@@ -1072,8 +1136,164 @@ public class WatchTests
         // An entitlement answer not of the shape expected is the one way the entitlement
         // service shows under send, and as "body", never a status.
         asked.Clear();
-        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=send body x1 skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production",
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=send body x1 skipped=none notSent=0x1 outcomes=0 production x1; newest 0 production found=signIns x1",
             await LineAsync([Org], Route(() => Reply(200, "{}"), () => Reply(202, "")), earlierRoute: true));
         Assert.DoesNotContain(EarlierRelay, asked);
+    }
+
+    // V2.1-PLAN.md, item 5, decision D2: a stolen refresh token used on a break-glass account
+    // is a non-interactive sign-in, which the v1.0 sign-in log does not return. The watcher
+    // reads those too, through beta's signInEventTypes filter, on the same minute.
+
+    static readonly Func<string, HttpResponseMessage> Relaying = path => path == RelayRoute ? Reply(202, "") : Reply(200);
+
+    [Fact]
+    public async Task ANonInteractiveSignInByANamedAccountAlertsAndSaysSo()
+    {
+        var log = new SignInLog();
+        log.Entries.Add(("sign-in-other", "88888888-8888-4888-8888-888888888888", true, DateTimeOffset.UtcNow));
+        var opened = new List<JsonElement>();
+
+        // Another account's non-interactive sign-in: not asked for, so no alert.
+        var lines = new Lines();
+        await RunAsync(lines, [Org], Relaying, signIns: log, opened: opened);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none found=none", Assert.Single(lines.Written));
+        Assert.Empty(opened);
+
+        // The named account's: an alert, which says it was non-interactive.
+        log.Entries.Add(("sign-in-named", Named, true, DateTimeOffset.UtcNow));
+        lines = new Lines();
+        await RunAsync(lines, [Org], Relaying, signIns: log, opened: opened);
+        Assert.Equal("TenantWatch organizations=1 alerts=1 failures=0 failed=none skipped=none notSent=none outcomes=202 production x1; newest 202 production found=nonInteractiveSignIns x1", Assert.Single(lines.Written));
+        var alert = Assert.Single(opened);
+        Assert.Equal("breakGlassSignIn", alert.GetProperty("kind").GetString());
+        Assert.Equal("Non-interactive break-glass sign-in", alert.GetProperty("title").GetString());
+        Assert.Equal("Organization: non-interactive break-glass sign-in", alert.GetProperty("body").GetString());
+        Assert.Equal("tenantkeep://people", alert.GetProperty("link").GetString());
+    }
+
+    [Fact]
+    public async Task AnInteractiveSignInSaysItWasInteractive()
+    {
+        var log = new SignInLog();
+        log.Entries.Add(("sign-in-named", Named, false, DateTimeOffset.UtcNow));
+        var opened = new List<JsonElement>();
+        await RunAsync(new Lines(), [Org], Relaying, signIns: log, opened: opened);
+        var alert = Assert.Single(opened);
+        Assert.Equal("Break-glass sign-in", alert.GetProperty("title").GetString());
+        Assert.Equal("Organization: interactive break-glass sign-in", alert.GetProperty("body").GetString());
+        Assert.Equal("Organization: 2 non-interactive break-glass sign-ins", TenantWatch.BreakGlassAlert("Organization", 2, nonInteractive: true).Body);
+    }
+
+    // The run line says what each kind of read found, so the day the filter is checked, and
+    // the days after publishing, the line alone tells a non-interactive sign-in from an
+    // interactive one (first review of D2, R1-1).
+    [Fact]
+    public async Task TheRunLineCountsEachKindOfSignInOnItsOwn()
+    {
+        var log = new SignInLog();
+        log.Entries.Add(("sign-in-a", Named, false, DateTimeOffset.UtcNow));
+        log.Entries.Add(("sign-in-b", Named, true, DateTimeOffset.UtcNow));
+        log.Entries.Add(("sign-in-c", Named, true, DateTimeOffset.UtcNow));
+        var opened = new List<JsonElement>();
+        var lines = new Lines();
+        await RunAsync(lines, [Org], Relaying, signIns: log, opened: opened);
+        Assert.Equal("TenantWatch organizations=1 alerts=2 failures=0 failed=none skipped=none notSent=none outcomes=202 production x2; newest 202 production found=nonInteractiveSignIns x2, signIns x1",
+            Assert.Single(lines.Written));
+        Assert.Equal(["Organization: interactive break-glass sign-in", "Organization: 2 non-interactive break-glass sign-ins"],
+            opened.Select(a => a.GetProperty("body").GetString() ?? "").ToArray());
+    }
+
+    [Fact]
+    public async Task TheNonInteractiveReadIsBetaWithTheEventTypeFilterForTheNamedAccountsOnly()
+    {
+        var asked = new List<(Uri Uri, string Body)>();
+        await RunAsync(new Lines(), [Org], Relaying, signIns: new SignInLog(), asked: asked);
+        var reads = asked.Where(r => r.Uri.AbsolutePath.EndsWith("/auditLogs/signIns", StringComparison.Ordinal)).Select(r => r.Uri).ToList();
+        Assert.Equal(2, reads.Count);
+        var interactive = Assert.Single(reads, u => u.AbsolutePath == "/v1.0/auditLogs/signIns");
+        var nonInteractive = Assert.Single(reads, u => u.AbsolutePath == "/beta/auditLogs/signIns");
+        Assert.Equal("graph.microsoft.com", nonInteractive.Host);
+        var filter = Uri.UnescapeDataString(nonInteractive.Query);
+        Assert.StartsWith("?$select=id,createdDateTime&$top=100&$filter=(userId eq '" + Named + "') and createdDateTime ge ", filter);
+        Assert.EndsWith(" and signInEventTypes/any(t: t eq 'nonInteractiveUser')", filter);
+        Assert.DoesNotContain("signInEventTypes", Uri.UnescapeDataString(interactive.Query));
+    }
+
+    [Fact]
+    public async Task ANonInteractiveSignInAlreadySeenDoesNotAlertAgain()
+    {
+        var log = new SignInLog();
+        log.Entries.Add(("sign-in-named", Named, true, DateTimeOffset.UtcNow));
+        var tenants = new Table();
+        var devices = new Table();
+        var first = new Lines();
+        await RunAsync(first, [Org], Relaying, tenants: tenants, devices: devices, signIns: log);
+        Assert.Contains(" alerts=1 ", Assert.Single(first.Written));
+        var organization = Assert.Single(tenants.Held.OfType<TenantRecord>());
+        Assert.Equal("sign-in-named", organization.SeenNonInteractiveIds);
+        Assert.Equal("", organization.SeenSignInIds);
+
+        // The next minute reads the same entry again, inside the fifteen minutes it looks
+        // back, and says nothing; a new one alerts.
+        var second = new Lines();
+        await RunAsync(second, [Org], Relaying, tenants: tenants, devices: devices, signIns: log, seed: false);
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none found=none", Assert.Single(second.Written));
+        log.Entries.Add(("sign-in-named-2", Named, true, DateTimeOffset.UtcNow));
+        var third = new Lines();
+        await RunAsync(third, [Org], Relaying, tenants: tenants, devices: devices, signIns: log, seed: false);
+        Assert.Contains(" alerts=1 ", Assert.Single(third.Written));
+    }
+
+    [Fact]
+    public async Task AFailedNonInteractiveReadLeavesTheInteractiveReadsAlert()
+    {
+        foreach (var (status, said) in new[] { (429, "429"), (503, "503") })
+        {
+            var log = new SignInLog { BetaAnswers = status };
+            log.Entries.Add(("sign-in-named", Named, false, DateTimeOffset.UtcNow));
+            var tenants = new Table();
+            var opened = new List<JsonElement>();
+            var lines = new Lines();
+            await RunAsync(lines, [Org], Relaying, tenants: tenants, signIns: log, opened: opened);
+            Assert.Equal($"TenantWatch organizations=1 alerts=1 failures=1 failed=nonInteractiveSignIns {said} x1 skipped=none notSent=none outcomes=202 production x1; newest 202 production found=signIns x1",
+                Assert.Single(lines.Written));
+            Assert.Equal("Organization: interactive break-glass sign-in", Assert.Single(opened).GetProperty("body").GetString());
+            // The interactive cursor moved; the non-interactive one stayed, so nothing is lost.
+            var organization = Assert.Single(tenants.Held.OfType<TenantRecord>());
+            Assert.Equal("sign-in-named", organization.SeenSignInIds);
+            Assert.Equal("", organization.SeenNonInteractiveIds);
+            Assert.Equal("error", organization.State);
+        }
+
+        // A non-interactive read that gets no answer is a timeout, and the interactive alert still goes.
+        var hung = new SignInLog();
+        hung.Entries.Add(("sign-in-named", Named, false, DateTimeOffset.UtcNow));
+        var timedOut = new Lines();
+        await RunAsync(timedOut, [Org], Relaying, signIns: hung, neverAnswers: "/beta/auditLogs/signIns", clientLimit: TimeSpan.FromMilliseconds(200));
+        Assert.Equal("TenantWatch organizations=1 alerts=1 failures=1 failed=nonInteractiveSignIns timeout x1 skipped=none notSent=none outcomes=202 production x1; newest 202 production found=signIns x1",
+            Assert.Single(timedOut.Written));
+    }
+
+    [Fact]
+    public void ANewListOfAccountsStartsBothSignInBaselinesAgain()
+    {
+        var tenant = new TenantRecord
+        {
+            BreakGlassIds = "a", SignInCursor = DateTimeOffset.UtcNow, SeenSignInIds = "x",
+            NonInteractiveCursor = DateTimeOffset.UtcNow, SeenNonInteractiveIds = "y",
+        };
+        Assert.True(DeviceFunctions.Apply(tenant, "Organization", ["b"]));
+        Assert.Null(tenant.NonInteractiveCursor);
+        Assert.Equal("", tenant.SeenNonInteractiveIds);
+
+        // A run written over that registration keeps the new baseline; one over a row whose
+        // accounts did not change keeps the run's non-interactive cursor.
+        var ran = new TenantRecord { NonInteractiveCursor = DateTimeOffset.UnixEpoch, SeenNonInteractiveIds = "z" };
+        TenantWatch.Reapply(TenantWatch.Snapshot(ran), ranForBreakGlass: "a", to: tenant);
+        Assert.Null(tenant.NonInteractiveCursor);
+        TenantWatch.Reapply(TenantWatch.Snapshot(ran), ranForBreakGlass: "b", to: tenant);
+        Assert.Equal(DateTimeOffset.UnixEpoch, tenant.NonInteractiveCursor);
+        Assert.Equal("z", tenant.SeenNonInteractiveIds);
     }
 }

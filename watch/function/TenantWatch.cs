@@ -36,6 +36,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         var outcomes = new Outcomes();
         var whatFailed = new Failed();
         var whatSkipped = new Skipped();
+        var whatFound = new Found();
         var secondTries = new Budget(10);
         foreach (var tenant in await store.TenantsAsync(ct))
         {
@@ -44,7 +45,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             // registered key that cannot be used once stopped everyone later in the list.
             try
             {
-                var (watched, sent, failed) = await WatchOneAsync(tenant, slow, notSent, outcomes, whatFailed, whatSkipped, secondTries, ct);
+                var (watched, sent, failed) = await WatchOneAsync(tenant, slow, notSent, outcomes, whatFailed, whatSkipped, whatFound, secondTries, ct);
                 if (watched) organizations++;
                 alerts += sent;
                 failures += failed;
@@ -62,22 +63,25 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         // nothing else says why a phone was not reached. `outcomes` says the same for every
         // alert, with Apple's word for a refusal and which of Apple's services the address is
         // for. `failed` says which read or step failed and how, in fixed words. `skipped` says
-        // which reads were skipped on purpose, in the same words, and is no failure.
-        LogRun(log, organizations, alerts, failures, whatFailed, whatSkipped, notSent, outcomes);
+        // which reads were skipped on purpose, in the same words, and is no failure. `found`
+        // says how many new sign-ins each break-glass read found, so a non-interactive one is
+        // told apart from an interactive one.
+        LogRun(log, organizations, alerts, failures, whatFailed, whatSkipped, notSent, outcomes, whatFound);
     }
 
     /// <summary>
     /// The run's one line. Get-WatchRuns.ps1 finds it by its start, "TenantWatch
     /// organizations", leaves out a quiet run by "alerts=0 failures=0", and counts a run that
     /// skipped a read by " skipped=" without " skipped=none", so none of these may change.
+    /// "found=" comes last, so it moves none of them.
     /// </summary>
-    internal static void LogRun(ILogger log, int organizations, int alerts, int failures, Failed failed, Skipped skipped, Dictionary<int, int> notSent, Outcomes outcomes) =>
-        log.LogInformation("TenantWatch organizations={Organizations} alerts={Alerts} failures={Failures} failed={Failed} skipped={Skipped} notSent={NotSent} outcomes={Outcomes}",
-            organizations, alerts, failures, failed.ToString(), skipped.ToString(), NotSent(notSent), outcomes.ToString());
+    internal static void LogRun(ILogger log, int organizations, int alerts, int failures, Failed failed, Skipped skipped, Dictionary<int, int> notSent, Outcomes outcomes, Found found) =>
+        log.LogInformation("TenantWatch organizations={Organizations} alerts={Alerts} failures={Failures} failed={Failed} skipped={Skipped} notSent={NotSent} outcomes={Outcomes} found={Found}",
+            organizations, alerts, failures, failed.ToString(), skipped.ToString(), NotSent(notSent), outcomes.ToString(), found.ToString());
 
     // The reads and steps, as the run line names them. Fixed words: nothing on the line comes
     // from an organization, an account, a phone or an exception's message.
-    internal const string SignIns = "signIns", DirectoryAudits = "directoryAudits", Incidents = "incidents", Store = "store", Send = "send";
+    internal const string SignIns = "signIns", NonInteractiveSignIns = "nonInteractiveSignIns", DirectoryAudits = "directoryAudits", Incidents = "incidents", Store = "store", Send = "send";
 
     /// <summary>
     /// What failed in a run, as the read or step, the kind of failure and how many:
@@ -120,6 +124,22 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             var what = read + " " + answer;
             counts[what] = counts.GetValueOrDefault(what) + 1;
         }
+
+        public override string ToString() =>
+            counts.Count == 0 ? "none" : string.Join(", ", counts.Select(c => $"{c.Key} x{c.Value}"));
+    }
+
+    /// <summary>
+    /// The new break-glass sign-ins a run found, by the read that found them and how many,
+    /// in the words <see cref="Failed"/> uses: "nonInteractiveSignIns x3, signIns x1", or
+    /// "none". Counted whether or not the alert then reached a phone, so the line says what
+    /// each kind of read found even when alerts= is the same.
+    /// </summary>
+    internal sealed class Found
+    {
+        readonly SortedDictionary<string, int> counts = new(StringComparer.Ordinal);
+
+        public void Add(string read, int count) => counts[read] = counts.GetValueOrDefault(read) + count;
 
         public override string ToString() =>
             counts.Count == 0 ? "none" : string.Join(", ", counts.Select(c => $"{c.Key} x{c.Value}"));
@@ -233,7 +253,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         }
     }
 
-    async Task<(bool Watched, int Alerts, int Failures)> WatchOneAsync(TenantRecord tenant, bool slow, Dictionary<int, int> notSent, Outcomes outcomes, Failed whatFailed, Skipped whatSkipped, Budget secondTries, CancellationToken ct)
+    async Task<(bool Watched, int Alerts, int Failures)> WatchOneAsync(TenantRecord tenant, bool slow, Dictionary<int, int> notSent, Outcomes outcomes, Failed whatFailed, Skipped whatSkipped, Found whatFound, Budget secondTries, CancellationToken ct)
     {
         // No more phones than an organization may register, so no organization's alerts can
         // hold the run, or the relay's one ceiling, for long (second review, R2-5).
@@ -252,13 +272,28 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         }
 
         if (tenant.BreakGlass.Length > 0)
+        {
             await Check(SignIns, async () =>
             {
-                if (await NewBreakGlassAsync(tenant, ct) is > 0 and var n)
-                    pending.Add(("breakGlassSignIn", "Break-glass sign-in",
-                        n == 1 ? $"{tenant.Label}: break-glass sign-in" : $"{tenant.Label}: {n} break-glass sign-ins",
-                        "tenantkeep://people", true));
+                if (await NewBreakGlassAsync(tenant, nonInteractive: false, ct) is > 0 and var n)
+                {
+                    whatFound.Add(SignIns, n);
+                    pending.Add(BreakGlassAlert(tenant.Label, n, nonInteractive: false));
+                }
             });
+            // Its own read, after the interactive one: a failure or a throttle here is
+            // counted under its own name and leaves the interactive read's alert in place.
+            // Not asked once Entra has said the app is not in the tenant.
+            if (!notInTenant)
+                await Check(NonInteractiveSignIns, async () =>
+                {
+                    if (await NewBreakGlassAsync(tenant, nonInteractive: true, ct) is > 0 and var n)
+                    {
+                        whatFound.Add(NonInteractiveSignIns, n);
+                        pending.Add(BreakGlassAlert(tenant.Label, n, nonInteractive: true));
+                    }
+                });
+        }
         if (slow && !notInTenant)
         {
             await Check(DirectoryAudits, async () =>
@@ -366,6 +401,8 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         RowKey = ran.RowKey,
         SignInCursor = ran.SignInCursor,
         SeenSignInIds = ran.SeenSignInIds,
+        NonInteractiveCursor = ran.NonInteractiveCursor,
+        SeenNonInteractiveIds = ran.SeenNonInteractiveIds,
         PolicyCursor = ran.PolicyCursor,
         SeenPolicyIds = ran.SeenPolicyIds,
         IncidentCursor = ran.IncidentCursor,
@@ -377,7 +414,8 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
 
     /// <summary>
     /// A run's outcome applied to a row someone else wrote meanwhile. The name and the
-    /// break-glass accounts stay as they are now. The sign-in cursor is the run's only if
+    /// break-glass accounts stay as they are now. The sign-in cursors, interactive and
+    /// non-interactive, are the run's only if
     /// the accounts are the ones it checked: a registration that changed them started that
     /// baseline again, and the run's cursor belongs to the accounts before.
     /// </summary>
@@ -387,6 +425,8 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         {
             to.SignInCursor = outcome.SignInCursor;
             to.SeenSignInIds = outcome.SeenSignInIds;
+            to.NonInteractiveCursor = outcome.NonInteractiveCursor;
+            to.SeenNonInteractiveIds = outcome.SeenNonInteractiveIds;
         }
         to.PolicyCursor = outcome.PolicyCursor;
         to.SeenPolicyIds = outcome.SeenPolicyIds;
@@ -404,17 +444,52 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         return high > 0 ? $"{label}: {severities.Count} incidents, {high} high severity" : $"{label}: {severities.Count} new incidents";
     }
 
-    /// <summary>Sign-ins by the named break-glass accounts not seen before.</summary>
-    async Task<int> NewBreakGlassAsync(TenantRecord tenant, CancellationToken ct)
+    /// <summary>
+    /// A break-glass alert, saying which kind of sign-in it was. The relay's kind is
+    /// breakGlassSignIn for both, the one the phone knows; the title and body say the rest,
+    /// and the phone shows them as given (RELAY-API.md, section 5.3).
+    /// </summary>
+    internal static (string Kind, string Title, string Body, string Link, bool Urgent) BreakGlassAlert(string label, int count, bool nonInteractive)
     {
-        var (since, baseline) = Since(tenant.SignInCursor);
-        var users = string.Join(" or ", tenant.BreakGlass.Select(id => $"userId eq '{id}'"));
+        var how = nonInteractive ? "non-interactive" : "interactive";
+        return ("breakGlassSignIn", nonInteractive ? "Non-interactive break-glass sign-in" : "Break-glass sign-in",
+            count == 1 ? $"{label}: {how} break-glass sign-in" : $"{label}: {count} {how} break-glass sign-ins",
+            "tenantkeep://people", true);
+    }
+
+    /// <summary>
+    /// The interactive read: v1.0, which returns interactive sign-ins only. The
+    /// non-interactive read: beta, the only version with the signInEventTypes filter, so a
+    /// refresh token used on a break-glass account is seen too (V2.1-PLAN.md, item 5, D2).
+    /// Both need only AuditLog.Read.All and Directory.Read.All, which TenantKeep Watch holds.
+    /// </summary>
+    internal static (string Version, string PathAndQuery) BreakGlassRequest(string[] accounts, DateTimeOffset since, bool nonInteractive)
+    {
+        var users = string.Join(" or ", accounts.Select(id => $"userId eq '{id}'"));
         var filter = $"({users}) and createdDateTime ge {since.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}";
-        using var page = await graph.GetAsync(tenant.TenantId,
-            "/auditLogs/signIns?$select=id,createdDateTime&$top=100&$filter=" + Uri.EscapeDataString(filter), ct);
-        var (fresh, newest, seen) = Fresh(page, "createdDateTime", tenant.SignInCursor, tenant.SeenSignInIds);
-        tenant.SignInCursor = newest;
-        tenant.SeenSignInIds = seen;
+        if (nonInteractive) filter += " and signInEventTypes/any(t: t eq 'nonInteractiveUser')";
+        return (nonInteractive ? GraphReader.Beta : GraphReader.V1,
+            "/auditLogs/signIns?$select=id,createdDateTime&$top=100&$filter=" + Uri.EscapeDataString(filter));
+    }
+
+    /// <summary>Sign-ins of one kind by the named break-glass accounts not seen before, each kind with its own cursor.</summary>
+    async Task<int> NewBreakGlassAsync(TenantRecord tenant, bool nonInteractive, CancellationToken ct)
+    {
+        var cursor = nonInteractive ? tenant.NonInteractiveCursor : tenant.SignInCursor;
+        var (since, baseline) = Since(cursor);
+        var (version, pathAndQuery) = BreakGlassRequest(tenant.BreakGlass, since, nonInteractive);
+        using var page = await graph.GetAsync(tenant.TenantId, pathAndQuery, ct, version);
+        var (fresh, newest, seen) = Fresh(page, "createdDateTime", cursor, nonInteractive ? tenant.SeenNonInteractiveIds : tenant.SeenSignInIds);
+        if (nonInteractive)
+        {
+            tenant.NonInteractiveCursor = newest;
+            tenant.SeenNonInteractiveIds = seen;
+        }
+        else
+        {
+            tenant.SignInCursor = newest;
+            tenant.SeenSignInIds = seen;
+        }
         return baseline ? 0 : fresh;
     }
 

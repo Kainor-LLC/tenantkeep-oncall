@@ -26,6 +26,13 @@ public sealed class TenantRecord : ITableEntity
     public DateTimeOffset? SignInCursor { get; set; }
     /// <summary>The ids of the sign-ins already seen in the overlap window, comma separated.</summary>
     public string SeenSignInIds { get; set; } = "";
+    /// <summary>
+    /// The newest non-interactive sign-in time seen, from the beta sign-in log. Its own
+    /// cursor, so a failed read of one kind never moves the other's. Null until its baseline.
+    /// </summary>
+    public DateTimeOffset? NonInteractiveCursor { get; set; }
+    /// <summary>The ids of the non-interactive sign-ins already seen in the overlap window, comma separated.</summary>
+    public string SeenNonInteractiveIds { get; set; } = "";
     /// <summary>The newest Conditional Access audit time seen. Null until that check's baseline.</summary>
     public DateTimeOffset? PolicyCursor { get; set; }
     public string SeenPolicyIds { get; set; } = "";

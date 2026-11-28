@@ -112,7 +112,10 @@ pwsh ./watch/infra/Get-WatchRuns.ps1
 
 `failed=` says which read or step failed in the run, and how, as counts: `signIns timeout x1`
 is one read of the sign-in log that got no answer within the client's 20 seconds. The reads
-are `signIns` (the break-glass sign-ins), `directoryAudits` (Conditional Access changes) and
+are `signIns` (the break-glass accounts' interactive sign-ins, from `GET /v1.0/auditLogs/signIns`),
+`nonInteractiveSignIns` (their non-interactive sign-ins, from `GET /beta/auditLogs/signIns`
+filtered by `signInEventTypes/any(t: t eq 'nonInteractiveUser')`, read each minute after the
+interactive one, whose failure does not stop it), `directoryAudits` (Conditional Access changes) and
 `incidents`. The steps are `store`, the service's own tables, and `send`, an alert that
 could not be handed to the relay, such as when there was no token for the relay, or whose
 second try failed that way after the relay had answered the first. A `send` failure counts
@@ -143,7 +146,7 @@ organization without Microsoft Defender XDR, or one that approved less than that
 needs. `incidents 403 x2` is two organizations so answered in one run. A skip is not a
 failure: it is not counted in `failures=`, is never listed in `failed=`, and leaves the
 organization's state as its other reads leave it. When Entra answers the sign-in read
-`notInTenant`, the run does not go on to that organization's other two reads, and does not
+`notInTenant`, the run does not go on to that organization's other reads, and does not
 list them under `skipped=`: `failed=signIns notInTenant` already says why.
 `Get-WatchRuns.ps1` does not list a run whose only news is a skip, because an organization
 without Defender would add one every fifth minute; it prints how many runs in the window
@@ -165,7 +168,17 @@ in your hand. `BadDeviceToken` is an address that is not valid for the service i
 registered for: an old address, or a development build's address registered as production
 or the reverse. The service drops such an address after the one refusal, as it does an
 address Apple answers 410 for, and a phone still in use registers again at its next
-check-in. `RegisterDevice refused reason=Expired` is a phone whose Microsoft
+check-in.
+
+`found=` comes last on the line and says how many new break-glass sign-ins each read found,
+by the read's name, or `none`: `found=nonInteractiveSignIns x2, signIns x1` is two
+non-interactive sign-ins and one interactive one, which are two alerts to each phone, one
+for each kind. It counts what was found whether or not the alert reached a phone, so a
+non-interactive sign-in shows here even when `alerts=` says nothing about its kind. A
+read's first run, which only sets its starting point, finds nothing. Being last, it moves
+none of the parts `Get-WatchRuns.ps1` looks for.
+
+`RegisterDevice refused reason=Expired` is a phone whose Microsoft
 sign-in the service would not accept, which the phone shows as "answered 401". The reason
 is the kind of refusal only (Expired, InvalidAudience, InvalidIssuer, noScope, noToken).
 The log keeps no place. Azure Application Insights works out a city and country from the

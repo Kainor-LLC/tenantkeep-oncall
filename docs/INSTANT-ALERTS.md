@@ -8,13 +8,13 @@ TenantKeep On-Call's own notifications are made on the phone, when iOS lets the 
 
 | Alert | Checked | Opens |
 |---|---|---|
-| A sign-in by an account the organization names as a break-glass account | Every minute | People |
+| A sign-in by an account the organization names as a break-glass account, interactive or non-interactive (a refresh token used without a prompt, for one) | Every minute | People |
 | A Conditional Access policy added, changed or deleted | Every five minutes | Conditional Access |
 | A security incident that is new, or rose in severity, at medium or above, and still open | Every five minutes | Security |
 
 Microsoft writes sign-ins and audit entries to its logs a few minutes after they happen, so an alert usually arrives two to six minutes after the event.
 
-An alert names the kind of event and the organization, for example "Contoso: break-glass sign-in". It never names a person, a policy or an incident. Tapping it opens the module, where the app reads the detail itself, from Microsoft, as the administrator.
+An alert names the kind of event and the organization, for example "Contoso: interactive break-glass sign-in" or "Contoso: non-interactive break-glass sign-in". It never names a person, a policy or an incident. Tapping it opens the module, where the app reads the detail itself, from Microsoft, as the administrator.
 
 ## 2. Turning It On
 
@@ -32,11 +32,11 @@ TenantKeep Watch is a multi-tenant Entra application, separate from the On-Call 
 
 | Permission | Why |
 |---|---|
-| `AuditLog.Read.All` | Sign-ins of the named break-glass accounts; Conditional Access entries in the directory audit log |
+| `AuditLog.Read.All` | Sign-ins of the named break-glass accounts, interactive and non-interactive; Conditional Access entries in the directory audit log |
 | `Directory.Read.All` | Reading sign-ins as an application needs it; resolving the named accounts' object IDs; the organization's name; the registering administrator's active roles |
 | `SecurityIncident.Read.All` | Security incidents |
 
-Each sign-in query is limited to the accounts the organization named. The service cannot change anything: it has no write permission. It cannot read local administrator passwords, BitLocker recovery keys, mail, files or messages, because those permissions are never requested. Adding a permission is a published change to this page.
+Each sign-in query is limited to the accounts the organization named. Every minute the service makes two: interactive sign-ins from the v1.0 sign-in log (`GET /v1.0/auditLogs/signIns`), and non-interactive ones from the beta sign-in log (`GET /beta/auditLogs/signIns` with `signInEventTypes/any(t: t eq 'nonInteractiveUser')` in its filter), the only version that returns them. Both need only `AuditLog.Read.All` and `Directory.Read.All`. Microsoft can change a beta endpoint, so a failure of the second read is counted on its own and does not stop the first. The service cannot change anything: it has no write permission. It cannot read local administrator passwords, BitLocker recovery keys, mail, files or messages, because those permissions are never requested. Adding a permission is a published change to this page.
 
 TenantKeep Watch signs in to Microsoft with a federated credential bound to the service's own Azure managed identity. There is no client secret or certificate to steal.
 
@@ -74,7 +74,7 @@ An organization can have 20 phones registered. A new phone beyond that is answer
 
 ## 5. What the Service Keeps
 
-For each organization: its tenant ID; its name, which alerts carry; the object IDs of the named break-glass accounts; whether the approval is in place; and, for each kind of alert, the time and identifiers of the last events seen, so nothing is announced twice. For a security incident its severity is kept beside its identifier, so a raised severity can be announced.
+For each organization: its tenant ID; its name, which alerts carry; the object IDs of the named break-glass accounts; whether the approval is in place; and, for each kind of alert, the time and identifiers of the last events seen, so nothing is announced twice. Interactive and non-interactive sign-ins are kept apart, each with its own. For a security incident its severity is kept beside its identifier, so a raised severity can be announced.
 
 For each phone: its push token, which of Apple's two push services the token belongs to (`environment`), its public key, and when it last checked in. Not who registered it: the administrator's token is checked at registration, and nothing from it is kept but the organization. The break-glass addresses the phone sends are used once, to find the accounts' object IDs, and are not kept.
 
