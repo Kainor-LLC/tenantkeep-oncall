@@ -8,8 +8,9 @@ import PlatformSecurity
 // requests waiting for the signed-in admin's decision, newest first. Detail column: one
 // request with who, what, for how long, their justification and ticket, and Approve or Deny
 // with a justification of your own. Each decision is a write through the gate, confirmed
-// first, with Face ID too when the organization asks for strict confirmation. The Apple
-// Watch will ask the phone to do exactly this, through the same model.
+// first. Under the organization's strict confirmation a denial asks for Face ID too, and an
+// approval asks for the requester's name typed back, Face ID and the ten-second undo window
+// (V2.1-PLAN.md, item 5, D4). The Apple Watch sends no approval under strict.
 
 @MainActor
 @Observable
@@ -25,10 +26,23 @@ final class ApprovalsModel {
     /// Sign in again, for a list Microsoft refused with a claims challenge.
     let signInAgain = SignInAgain()
 
-    private let provider: any ApprovalsProviding
+    /// Approve under strict, its first step: the sheet asking for the requester's name, by
+    /// the request's id.
+    var typingName: String?
+    var typedName = ""
+    /// The ten seconds between an approval confirmed under strict and its send, by the
+    /// request's id.
+    private(set) var undoing: String?
+    private(set) var undoRemaining = 0
+    @ObservationIgnored private var countdown: UndoCountdown?
 
-    init(provider: any ApprovalsProviding) {
+    private let provider: any ApprovalsProviding
+    /// Face ID, or the app lock's fallback. A test hands in its own.
+    private let authenticate: @Sendable (BiometricPurpose) async -> BiometricGateOutcome
+
+    init(provider: any ApprovalsProviding, authenticate: (@Sendable (BiometricPurpose) async -> BiometricGateOutcome)? = nil) {
         self.provider = provider
+        self.authenticate = authenticate ?? { await BiometricGate().authenticate(for: $0) }
     }
 
     func approval(_ id: String) -> PendingApproval? {
@@ -51,6 +65,12 @@ final class ApprovalsModel {
 
     var strict: Bool { ManagedConfigStore.shared.config.confirmationLevel == .strict }
 
+    /// What a decision asks for, read from the organization's policy at the moment of asking,
+    /// as the other writes read it (V2.1-PLAN.md, item 5, D4).
+    func requirements(_ decision: ApprovalDecision) -> [ConfirmationRequirement] {
+        decision.requirements(strict: ManagedConfigStore.read().confirmationLevel == .strict)
+    }
+
     /// The decision sheet opened: my stage is found now, so the tap sends at once, and a
     /// request that no longer needs me says so before a reason is typed.
     func prepare(_ approval: PendingApproval) async {
@@ -58,18 +78,87 @@ final class ApprovalsModel {
         if let error = await provider.prepare(approval) { failures[approval.id] = error.message }
     }
 
-    /// Sends the decision. Face ID first under strict confirmation. Returns true when sent.
+    /// The tap on Approve or Deny. True when the confirmation sheet opens. An approval under
+    /// strict opens the sheet asking for the requester's name instead, and this is false.
+    func tapped(_ approval: PendingApproval, _ decision: ApprovalDecision) -> Bool {
+        guard deciding == nil, undoing == nil, pending.contains(where: { $0.id == approval.id }) else { return false }
+        guard requirements(decision).contains(.typedName) else { return true }
+        typedName = ""
+        typingName = approval.id
+        return false
+    }
+
+    /// The name typed back matches the requester's, ignoring case and the spaces around it.
+    func typedNameMatches(_ approval: PendingApproval) -> Bool {
+        typedName.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(approval.requester) == .orderedSame
+    }
+
+    /// An approval under strict, after the requester's name is typed back: Face ID even if
+    /// the app lock just passed, then ten seconds in which one tap undoes it, then the one
+    /// send through the gate. Returns true when sent.
+    @discardableResult
+    func typedNameConfirmed(_ approval: PendingApproval, justification: String) async -> Bool {
+        // One confirmation, one send: the sheet's button stays on screen while it closes.
+        guard typingName == approval.id, deciding == nil, undoing == nil else { return false }
+        typingName = nil
+        guard typedNameMatches(approval) else { return false }
+        typedName = ""
+        failures[approval.id] = nil
+        notes[approval.id] = nil
+        guard await confirmedItIsYou(approval, .approve) else { return false }
+        let countdown = UndoCountdown(key: approval.id, seconds: DeviceActionsModel.undoSeconds)
+        self.countdown = countdown
+        undoing = approval.id
+        let proceed = await countdown.run { @MainActor [weak self] left in self?.undoRemaining = left }
+        undoing = nil
+        self.countdown = nil
+        guard proceed else {
+            notes[approval.id] = "Approval cancelled. Nothing was sent."
+            return false
+        }
+        return await send(approval, .approve, justification: justification)
+    }
+
+    func undo() {
+        guard let countdown else { return }
+        Task { await countdown.undo() }
+    }
+
+    /// Ends the wait and sends, for an approver who is sure.
+    func sendNow() {
+        guard let countdown else { return }
+        Task { await countdown.sendNow() }
+    }
+
+    /// The confirmation sheet's button. Face ID first under strict confirmation. An approval
+    /// under strict is never sent from here: it asks for the name typed back and the undo
+    /// window, through `typedNameConfirmed`. Returns true when sent.
     @discardableResult
     func decide(_ approval: PendingApproval, _ decision: ApprovalDecision, justification: String) async -> Bool {
-        guard deciding == nil else { return false }
+        guard deciding == nil, undoing == nil else { return false }
         failures[approval.id] = nil
-        if strict {
-            switch await BiometricGate().authenticate(for: .approval(approve: decision == .approve, requester: approval.requester)) {
-            case .authenticated: break
-            case .unavailable(let reason): failures[approval.id] = reason; return false
-            default: failures[approval.id] = "Not confirmed. Nothing was sent."; return false
-            }
+        let needs = requirements(decision)
+        guard !needs.contains(.typedName) else {
+            failures[approval.id] = "Your organization asks for the requester's name typed back first. Nothing was sent."
+            return false
         }
+        if needs.contains(.appLockReprompt) {
+            guard await confirmedItIsYou(approval, decision) else { return false }
+        }
+        return await send(approval, decision, justification: justification)
+    }
+
+    private func confirmedItIsYou(_ approval: PendingApproval, _ decision: ApprovalDecision) async -> Bool {
+        switch await authenticate(.approval(approve: decision == .approve, requester: approval.requester)) {
+        case .authenticated: return true
+        case .unavailable(let reason): failures[approval.id] = reason
+        default: failures[approval.id] = "Not confirmed. Nothing was sent."
+        }
+        return false
+    }
+
+    private func send(_ approval: PendingApproval, _ decision: ApprovalDecision, justification: String) async -> Bool {
+        guard deciding == nil else { return false }
         deciding = approval.id
         defer { deciding = nil }
         let outcome = await provider.decide(approval, decision, justification: justification.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -143,7 +232,7 @@ struct ApprovalsListView: View {
 // MARK: - detail column
 
 struct ApprovalDetailView: View {
-    let model: ApprovalsModel
+    @Bindable var model: ApprovalsModel
     let approval: PendingApproval
     @Environment(\.confirmMethod) private var confirm
     @State private var justification = ""
@@ -184,26 +273,30 @@ struct ApprovalDetailView: View {
                         .focused($reasonFocused)
                     HStack(spacing: 12) {
                         Button {
-                            confirming = .approve
+                            if model.tapped(approval, .approve) { confirming = .approve }
                         } label: {
                             Text("Approve").frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
                         Button(role: .destructive) {
-                            confirming = .deny
+                            if model.tapped(approval, .deny) { confirming = .deny }
                         } label: {
                             Text("Deny").frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
                     }
-                    .disabled(!justificationOK || model.deciding != nil)
+                    .disabled(!justificationOK || model.deciding != nil || model.undoing != nil)
+                    if model.undoing == approval.id {
+                        UndoBar(title: "Approve " + approval.requester, spokenAction: "Approve",
+                                remaining: model.undoRemaining, sendNow: { model.sendNow() }, undo: { model.undo() })
+                    }
                     if model.deciding == approval.id {
                         HStack(spacing: 8) { ProgressView(); Text("Sending").font(.footnote).foregroundStyle(.secondary) }
                     }
                 } header: {
                     Text("Your Decision")
                 } footer: {
-                    Text("A reason of at least three characters is required, as in the portal. " + (model.strict ? "Your organization also asks for \(confirm.name)." : ""))
+                    Text("A reason of at least three characters is required, as in the portal. " + (model.strict ? "Your organization also asks for \(confirm.name), and to approve, for the requester's name typed back and ten seconds in which you can undo." : ""))
                 }
             }
         }
@@ -218,6 +311,14 @@ struct ApprovalDetailView: View {
             }
         }
         .task(id: approval.id) { await model.prepare(approval) }
+        .sheet(isPresented: Binding(get: { model.typingName == approval.id }, set: { if !$0 { model.typingName = nil } })) {
+            ApproveTypedNameSheet(model: model, approval: approval, justification: justification)
+        }
+        // An approval is sent only while its Undo is on screen.
+        .onDisappear {
+            let id = approval.id
+            Task { await PendingActions.shared.cancel(id) }
+        }
         .confirmationDialog(confirming.map { $0.title + " " + approval.requester + "?" } ?? "",
                             isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
                             titleVisibility: .visible) {
@@ -231,5 +332,54 @@ struct ApprovalDetailView: View {
             Text(confirmationMessage(approval.requester + " for " + approval.targetLabel + (approval.durationText.map { ", " + $0 } ?? "") + ".",
                                      awayTenant: awayTenant))
         }
+    }
+}
+
+/// An approval under strict, its first step: what approving does, and the requester's name
+/// typed back before Face ID and the undo window.
+struct ApproveTypedNameSheet: View {
+    @Bindable var model: ApprovalsModel
+    let approval: PendingApproval
+    let justification: String
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.confirmMethod) private var confirm
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(approval.requester + " can activate " + approval.targetLabel + (approval.durationText.map { " for " + $0 } ?? "") + " once every approver has agreed.")
+                    AwayTenantNote()
+                } header: {
+                    Text("Approve " + approval.requester)
+                }
+                Section {
+                    TextField(approval.requester, text: $model.typedName)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .focused($focused)
+                } header: {
+                    Text("Type the Requester's Name to Continue")
+                } footer: {
+                    Text("Your organization asks for this. Then \(confirm.name), then ten seconds in which you can undo, or send right away.")
+                }
+            }
+            .navigationTitle("Approve")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Continue") {
+                        Task { await model.typedNameConfirmed(approval, justification: justification) }
+                    }
+                    .disabled(!model.typedNameMatches(approval))
+                }
+            }
+            .onAppear { focused = true }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

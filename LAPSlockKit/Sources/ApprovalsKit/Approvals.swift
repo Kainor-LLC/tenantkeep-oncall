@@ -103,6 +103,19 @@ public enum ApprovalDecision: String, Sendable, Equatable {
     case deny = "Deny"
 
     public var title: String { self == .approve ? "Approve" : "Deny" }
+
+    /// What the screen collects before the decision is sent, in order (V2.1-PLAN.md, item 5,
+    /// D4). Without strict, the confirmation sheet. Under the organization's strict
+    /// confirmation, an approval asks for what a write of that weight asks for: the
+    /// requester's name typed back, the app lock again and the ten-second undo window. A
+    /// denial takes nothing away from anyone, so it stays the sheet and the app lock.
+    public func requirements(strict: Bool) -> [ConfirmationRequirement] {
+        guard strict else { return [.confirmSheet] }
+        switch self {
+        case .approve: return ActionTier.destructive.requirements
+        case .deny:    return [.confirmSheet, .appLockReprompt]
+        }
+    }
 }
 
 public enum ApprovalsError: Error, Sendable, Equatable, SignInRenewalCarrying {

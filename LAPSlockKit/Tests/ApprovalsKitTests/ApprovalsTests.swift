@@ -28,6 +28,16 @@ final class ApprovalsTests: XCTestCase {
         XCTAssertEqual(action.request.scopes, ["RoleAssignmentSchedule.ReadWrite.Directory"])
     }
 
+    /// D4: under strict, Approve asks for the typed name, the app lock and the undo window;
+    /// Deny asks for the app lock only; without strict, both are the sheet.
+    func testUnderStrictApprovingAsksForWhatADestructiveWriteAsksFor() {
+        XCTAssertEqual(ApprovalDecision.approve.requirements(strict: true),
+                       [.typedName, .appLockReprompt, .undoWindow(seconds: UndoWindow.standardSeconds)])
+        XCTAssertEqual(ApprovalDecision.deny.requirements(strict: true), [.confirmSheet, .appLockReprompt])
+        XCTAssertEqual(ApprovalDecision.approve.requirements(strict: false), [.confirmSheet])
+        XCTAssertEqual(ApprovalDecision.deny.requirements(strict: false), [.confirmSheet])
+    }
+
     func testAGroupDecisionIsAV1PatchOnTheStage() {
         let approval = DemoApprovalsProvider.samples()[1]
         let action = ApprovalsService.action(approval, .deny, justification: "not on the rota",

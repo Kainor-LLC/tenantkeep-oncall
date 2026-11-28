@@ -257,6 +257,10 @@ enum WatchHandlers {
 
     static let privilegedAccessOffMessage = "Your organization has turned off Privileged Access in TenantKeep."
 
+    /// Approve from the wrist under strict: not sent (V2.1-PLAN.md, item 5, D4).
+    static let strictApproveOnPhoneMessage = "Not sent. Your organization asks you to approve on your iPhone."
+    static let strictApproveOnPhoneNotice = "Your organization asks for the requester's name, Face ID and ten seconds to undo before an approval. Approve it in TenantKeep on your iPhone."
+
     /// Fixed for the session, so the demo role's countdown counts down across refreshes.
     @MainActor static let demoRoleEnds = Date().addingTimeInterval(2 * 3600 + 14 * 60)
 
@@ -417,9 +421,15 @@ enum WatchHandlers {
             return WatchReply(outcome: .failed, message: privilegedAccessOffMessage)
         }
         // A strict organization asks for Face ID before a decision is sent, as the phone's
-        // own screen does. The wrist cannot give it, so the phone finishes. Here, in the
-        // one function both the foreground and the background handlers call.
+        // own screen does, and for an approval the requester's name typed back and the undo
+        // window too (V2.1-PLAN.md, item 5, D4). The wrist can give none of them, so nothing
+        // is sent from here. Here, in the one function both the foreground and the
+        // background handlers call.
         if ManagedConfigStore.read().confirmationLevel == .strict {
+            if approve {
+                await WatchConnector.notifyFinishOnPhone(strictApproveOnPhoneNotice)
+                return WatchReply(outcome: .finishOnPhone, message: strictApproveOnPhoneMessage)
+            }
             await WatchConnector.notifyFinishOnPhone("Your organization asks for Face ID before an approval. Open TenantKeep to finish.")
             return WatchReply(outcome: .finishOnPhone, message: "Your organization asks for Face ID first. Finish on your iPhone.")
         }
