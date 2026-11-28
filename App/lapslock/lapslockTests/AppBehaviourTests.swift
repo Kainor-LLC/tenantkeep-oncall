@@ -883,6 +883,20 @@ extension BreakGlassListClearingTests {
         XCTAssertFalse(RelayCoordinator.reminderBody.contains("If Settings,"), "not the phone's")
     }
 
+    /// The Turn Off question says what turning off does not do: a registration an earlier
+    /// build made while working in a customer is not removed, since no customer token is
+    /// used (D1), and ends within 30 days (Q13).
+    func testTheTurnOffQuestionSaysACustomerRegistrationEndsWithin30Days() {
+        let line = RelaySettingsSection.turnOffQuestion
+        XCTAssertTrue(line.hasPrefix("This phone is removed from Kainor's alert service and its alert key is deleted."), line)
+        XCTAssertTrue(line.contains("earlier version of TenantKeep"), line)
+        XCTAssertTrue(line.contains("customer's organization"), line)
+        XCTAssertTrue(line.contains("is not removed now"), line)
+        XCTAssertTrue(line.contains("within 30 days"), line)
+        XCTAssertFalse(line.contains("\u{2014}"), "no em dashes: " + line)
+        XCTAssertFalse(line.contains("!"), line)
+    }
+
     // MARK: - said from the screen's next opening after a revoke (fix 10)
 
     /// Acting on Microsoft's end removes the person's sign-in on TenantKeep Alerts with every

@@ -1082,6 +1082,10 @@ struct RelaySettingsSection: View {
         let by = date.map { ", by " + $0.formatted(date: .long, time: .omitted) + " at the latest" } ?? ""
         return "Kainor's alert service still has this phone. It is removed when TenantKeep can tell the service while you are signed in, or by the service itself 30 days after this phone last checked in" + by + ", whichever comes first."
     }
+    /// What the Turn Off question says. A registration an earlier build made while working
+    /// in a customer is not removed by turning off, since no customer token is used (D1):
+    /// the service ends it by its own rule, 30 days after the phone last checked in there.
+    static let turnOffQuestion = "This phone is removed from Kainor's alert service and its alert key is deleted. If an earlier version of TenantKeep turned Instant alerts on while you were working in a customer's organization, that registration is not removed now. The service ends it within 30 days, since this phone no longer checks in for a customer."
     let isPro: Bool
     let isDemo: Bool
     @State private var confirmingOn = false
@@ -1139,7 +1143,7 @@ struct RelaySettingsSection: View {
                     Button("Turn off", role: .destructive) { Task { await relay.turnOff() } }
                     Button("Keep on", role: .cancel) {}
                 } message: {
-                    Text("This phone is removed from Kainor's alert service and its alert key is deleted.")
+                    Text(Self.turnOffQuestion)
                 }
                 statusRows
             }

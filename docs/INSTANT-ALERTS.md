@@ -84,7 +84,7 @@ It does not keep the sign-ins, audit entries or incidents it reads. Each is exam
 
 | Data | Deleted |
 |---|---|
-| A phone | When Instant alerts are turned off on it or its administrator signs out; when Apple answers that its push token is no longer valid; or 30 days after it last checked in |
+| A phone | When Instant alerts are turned off on it or its administrator signs out; when Apple answers that its push token is no longer valid; or 30 days after it last checked in. A registration an earlier build made for a customer's organization (section 2) is not removed by turning off or signing out: it ends 30 days after the phone last checked in for that customer, and from 2.1 the phone never checks in for a customer |
 | Everything for an organization | Within two days of the organization removing TenantKeep Watch from Entra ID: once Entra ID has reported the removal for a full day, at the next daily cleanup. And at the first daily cleanup after its last phone is removed, since an organization with no phones is no longer watched |
 
 The service runs in Microsoft Azure, Central US. Its sub-processors are Microsoft (Azure) and Apple (Apple Push Notification service, which sees the push token and an encrypted alert it cannot read).
@@ -97,7 +97,7 @@ An alert the relay does not take for a passing reason (no answer, a rate limit, 
 
 ## 7. Stopping It
 
-- **One phone:** turn Instant alerts off in the app. The phone is removed from the service and its key is deleted.
+- **One phone:** turn Instant alerts off in the app. The phone is removed from the service and its key is deleted. If an earlier build turned them on while the app was working in a customer's organization, that registration is not removed then, since the phone sends nothing for a customer's organization; the service ends it within 30 days, as the phone no longer checks in there. The Turn Off question says so.
 - **The whole organization:** delete TenantKeep Watch in Microsoft Entra ID, Enterprise applications. The service can no longer read anything from that moment, and deletes what it holds within two days.
 
 ## 8. Verify This Yourself
@@ -115,4 +115,5 @@ An alert the relay does not take for a passing reason (no answer, a rate limit, 
 - 2026-11-24, from 2.1: an administrator who may change the break-glass list can clear it from the app (section 4). Removing the organization's last account asks first, then sends an empty list once, only while the person who confirmed it still has Instant alerts on, and only with a token issued in that organization. Before, the app sent no list when it had none, so the service kept the old list and it could not be cleared from the app. No change to what the service does, reads or keeps.
 - 2026-11-23: section 5 corrected to what the service stores. It never stored the registering administrator's object ID, though this page said so; it stores which of Apple's push services a token belongs to, and an incident's severity beside its identifier, which this page did not say. An organization that removes TenantKeep Watch is deleted within two days, not one: the service waits a full day so that a passing error deletes nothing. A phone whose push token Apple rejects is deleted at the next alert. No change to what the service reads.
 - 2026-11-28, from 2.1: a provider's Instant alerts act on their own organization only (section 2). Before, a provider working in a customer's organization in the app registered the phone, checked in, removed it and sent break-glass accounts for that customer, with a token issued there. A phone registered for a customer that way by an earlier build stays registered there, and keeps receiving that customer's alerts while Instant alerts are on, until the service removes it 30 days after it last checked in for that customer, since the phone no longer sends anything for a customer's organization, turning off included. No change to what the service does, reads or keeps.
+- 2026-11-28, from 2.1: the app's Turn Off question, section 5's table and section 7 say that a registration an earlier build made while working in a customer's organization is not removed by turning Instant alerts off, and ends within 30 days. Before, they said the phone was removed, which was not true of those. No change to what the service does, reads or keeps.
 - 2026-11-28, from 2.1: a refused daily check-in (section 4) no longer turns Instant alerts from On to an error while the service still holds the phone; the app says why under the switch. Before, a check-in refused for a passing reason showed an error on a phone the service still alerted. No change to what the service does, reads or keeps.
