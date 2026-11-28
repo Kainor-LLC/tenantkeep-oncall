@@ -58,6 +58,25 @@ private final class ScreenAuth: AuthManaging, @unchecked Sendable {
 private let revokedClaims = #"{"access_token":{"nbf":{"essential":true,"value":"1764032400"}}}"#
 private let policyClaims = #"{"access_token":{"acrs":{"essential":true,"value":"c1"}}}"#
 
+/// How many times something ran.
+private final class Tally { var value = 0 }
+
+/// The person's own organization, for the refusals the sign-in manager reads.
+private let msalHome = "11111111-1111-4111-8111-111111111111"
+
+/// MSAL 1.9.0's key names, as `MSALError.m` defines them.
+private let msalKeys = SessionStanding.AnswerKeys(
+    domain: "MSALErrorDomain", codes: "MSALSTSErrorCodesKey", description: "MSALErrorDescriptionKey",
+    oauthError: "MSALOAuthErrorKey", subError: "MSALOAuthSubErrorKey")
+
+/// A refresh token Entra refused, as MSAL hands it back.
+private func msalRefusal(subError: String? = nil, codes: [Int]? = nil) -> NSError {
+    var info: [String: Any] = ["MSALErrorDescriptionKey": "User interaction is required", "MSALOAuthErrorKey": "invalid_grant"]
+    if let subError { info["MSALOAuthSubErrorKey"] = subError }
+    if let codes { info["MSALSTSErrorCodesKey"] = codes.map { NSNumber(value: $0) } }
+    return NSError(domain: "MSALErrorDomain", code: -50002, userInfo: info)
+}
+
 /// Microsoft Graph, stood in for: each request gets the next answer, devices when none is left.
 private final class Graph: URLProtocol {
     enum Answer {
@@ -899,45 +918,90 @@ final class PrivilegedAccessSaysWhatHappenedTests: XCTestCase {
         }
     }
 
+    /// A window's root, keeping Microsoft's answers in settings of the test's own, showing
+    /// the session `ledger` has going on, in front, with the erase stood in for.
+    private func liveWindow(_ ledger: SharedSessionLedger) -> (root: AppRootModel, kept: SessionEndRecord, erasures: Tally) {
+        let name = "PrivilegedAccessSaysWhatHappenedTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        let kept = SessionEndRecord(defaults: defaults)
+        let root = AppRootModel(sessionEnds: kept, ledger: ledger)
+        let erasures = Tally()
+        root.eraseStandIn = { erasures.value += 1; return true }
+        root.inFrontStandIn = { true }
+        root.beginShowing(person)
+        return (root, kept, erasures)
+    }
+
+    private let person = AdminAccount(id: "acct", tenantId: msalHome, username: "tech@example.com", objectId: "oid-1")
+
+    /// What the read's sign-in manager does when Entra refuses its refresh token: keeps the
+    /// answer, read by the session check's rules, and ends the session (fix 5a).
+    private func refusalHeard(_ refusal: NSError, into kept: SessionEndRecord, ledger: SharedSessionLedger) {
+        _ = kept.hear(refusal, keys: msalKeys, askedIn: msalHome, home: msalHome,
+                      ask: ledger.ask(through: .roleActivation, interactive: false), ledger: ledger)
+        ledger.endSession()
+    }
+
     /// Finding 8: what can be activated, read after Microsoft refused the refresh, said
-    /// "Permission not granted yet". It says the session ended and offers to sign in again,
-    /// which asks once for the read's scopes and reads it once more.
-    func testARefusedRefreshSaysTheSessionEndedAndSignInAgainReadsOnceMore() async throws {
-        auth.refusedRefresh = [PrivilegedAccessGraph.roleReadScope, PrivilegedAccessGraph.groupReadScope]
+    /// "Permission not granted yet". It says the session ended. Fix 8: it offered Sign in
+    /// again, one interactive request for the read's scopes from a sign-in manager that acts
+    /// as nobody by then, which could only answer "You're signed out". It offers what the
+    /// session check gives instead: the window ends, the sign-in screen says why, and a
+    /// disabled or deleted account is erased. No sign-in is asked for.
+    func testARefusedRefreshOffersWhatTheSessionCheckGivesAndNoSignInAgain() async throws {
+        for (refusal, standing, erased) in [(msalRefusal(subError: "bad_token"), SessionStanding.ended, 0),
+                                            (msalRefusal(codes: [50057]), .disabled, 1),
+                                            (msalRefusal(codes: [50034]), .removed, 1)] {
+            auth = ScreenAuth()
+            service = PrivilegedAccessService(auth: auth, session: Graph.session())
+            auth.refusedRefresh = [PrivilegedAccessGraph.roleReadScope, PrivilegedAccessGraph.groupReadScope]
+            let ledger = SharedSessionLedger()
+            let window = liveWindow(ledger)
+            refusalHeard(refusal, into: window.kept, ledger: ledger)
+
+            let state = ActivateFormState()
+            await state.load(reads, defaultJustification: "On-call work")
+            let failure = try XCTUnwrap(state.failure)
+            XCTAssertEqual(failure.title, "Microsoft ended your sign-in")
+            XCTAssertEqual(failure.explanation, SessionStanding.endedSentence)
+            XCTAssertFalse(failure.isConsent, "not a missing permission")
+            XCTAssertFalse(failure.isSignInRenewal, "no Sign in again")
+            XCTAssertFalse(state.signInAgain.offer.isOffered, "no Sign in again")
+            XCTAssertTrue(state.offersSignInAfterEnd, "what the session check gives")
+            XCTAssertNotEqual(failure.title, PrivilegedFailure(.consentRequired).title)
+
+            let asksBefore = auth.asks.count
+            await state.signInAfterEnd(using: { await window.root.signInAfterSessionEnded() })
+            XCTAssertEqual(window.root.mode, .signedOut, "the window ends: \(standing)")
+            XCTAssertEqual(window.root.signInError, try XCTUnwrap(standing.sentence), "and says why")
+            XCTAssertEqual(window.erasures.value, erased, "erased only for a disabled or deleted account: \(standing)")
+            XCTAssertNil(window.kept.pending, "acted on, once")
+            XCTAssertEqual(auth.asks.count, asksBefore, "no sign-in, no read again")
+        }
+    }
+
+    /// A claims challenge on the same read is not an ended session: it still offers Sign in
+    /// again, and not what the session check gives.
+    func testAClaimsChallengeStillOffersSignInAgain() async throws {
+        Graph.reset([.challenged(revokedClaims), .challenged(revokedClaims)])
         let state = ActivateFormState()
         await state.load(reads, defaultJustification: "On-call work")
         let failure = try XCTUnwrap(state.failure)
-        XCTAssertEqual(failure.title, "Microsoft ended your sign-in")
-        XCTAssertEqual(failure.explanation, SessionStanding.endedSentence)
-        XCTAssertEqual(failure.endedScopes, [PrivilegedAccessGraph.roleReadScope])
-        XCTAssertFalse(failure.isConsent, "not a missing permission")
-        XCTAssertFalse(failure.isSignInRenewal)
-        XCTAssertNotEqual(failure.title, PrivilegedFailure(.consentRequired).title)
+        XCTAssertTrue(failure.isSignInRenewal)
+        XCTAssertNil(failure.endedScopes)
+        XCTAssertTrue(state.signInAgain.offer.isOffered, "Sign in again")
+        XCTAssertFalse(state.offersSignInAfterEnd)
 
-        var asked: [[String]] = []
+        var signIns = 0
+        await state.signInAfterEnd(using: { signIns += 1 })
+        XCTAssertEqual(signIns, 0, "the ended session's control does nothing for a challenge")
+
         Graph.reset([roleList, roleList])
-        await state.signInAfterEnd(try XCTUnwrap(failure.endedScopes), using: { scopes in
-            asked.append(scopes)
-            self.auth.refusedRefresh = []
-            return nil
-        }, then: { await state.load(self.reads, defaultJustification: "On-call work") })
-        XCTAssertEqual(asked, [[PrivilegedAccessGraph.roleReadScope]])
+        await state.signInAgain.signIn()
+        XCTAssertEqual(auth.withClaims.count, 1, "one interactive request with the claims")
         XCTAssertNil(state.failure)
         XCTAssertEqual(state.eligible.map(\.id), ["s1"])
-    }
-
-    /// A sign-in that does not finish says why and reads nothing.
-    func testASignInAgainThatDoesNotFinishSaysWhyAndReadsNothing() async {
-        auth.refusedRefresh = [PrivilegedAccessGraph.roleReadScope, PrivilegedAccessGraph.groupReadScope]
-        let state = ActivateFormState()
-        await state.load(reads, defaultJustification: "On-call work")
-        var reads = 0
-        await state.signInAfterEnd([PrivilegedAccessGraph.roleReadScope], using: { _ in
-            SignInRenewal.describe(signInFailure: AuthError.userCancelled)
-        }, then: { reads += 1 })
-        XCTAssertEqual(state.signInAfterEndNote, SignInRenewal.describe(signInFailure: AuthError.userCancelled))
-        XCTAssertEqual(reads, 0)
-        XCTAssertFalse(state.isSigningInAfterEnd)
     }
 
     /// Check again, after Microsoft refused the refresh: the session ended, said beside the
@@ -953,6 +1017,12 @@ final class PrivilegedAccessSaysWhatHappenedTests: XCTestCase {
         XCTAssertEqual(state.recheckEndedScopes, [role.activateScope])
         XCTAssertEqual(state.outcome, .pendingApproval(requestId: "r1"), "what is known about the request stays")
         XCTAssertFalse(state.recheckSignIn.offer.metChallenge)
+        // What the session check gives, not Sign in again (fix 8).
+        XCTAssertFalse(state.recheckSignIn.offer.isOffered)
+        XCTAssertTrue(state.offersSignInAfterEnd)
+        var taps = 0
+        await state.signInAfterEnd(using: { taps += 1 })
+        XCTAssertEqual(taps, 1, "the window's control")
     }
 
     /// Activate, the write: the one retry's sign-in finished and the policy still refused.

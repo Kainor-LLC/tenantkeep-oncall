@@ -179,6 +179,44 @@ final class SessionEndActedOnInFrontTests: XCTestCase {
         }
     }
 
+    // MARK: - a screen's control after an ended session (fix 8, from fix 5b's review, R2-4)
+
+    /// The control the BitLocker list and Privileged Access offer beside the ended sentence,
+    /// tapped while the window is still live. An end waiting is acted on: the window ends,
+    /// says why, and a disabled account is erased.
+    func testTheControlAfterAnEndActsOnTheEndWaiting() async throws {
+        for (refusal, standing, erased) in [(refused(subError: "bad_token"), SessionStanding.ended, 0),
+                                            (refused(codes: [50057]), .disabled, 1)] {
+            let (kept, _) = record()
+            let ledger = SharedSessionLedger()
+            let (root, erasures) = signedIn(keeping: kept, ledger: ledger)
+            heard(refusal, into: kept, ledger: ledger)
+            ledger.endSession()   // where the refusal was heard
+            await root.signInAfterSessionEnded()
+            XCTAssertEqual(root.mode, .signedOut, "\(standing)")
+            XCTAssertEqual(root.signInError, try XCTUnwrap(standing.sentence))
+            XCTAssertEqual(erasures.count, erased, "\(standing)")
+            XCTAssertNil(kept.pending, "acted on")
+        }
+    }
+
+    /// The same tap, with the end acted on already in another window: this window's session
+    /// ends and says why, with nothing erased again. Never the sign-in screen's sign-in over
+    /// a live session, which acted on nothing here and left the window live, showing a
+    /// session that had ended (fix 5b's review, R2-4).
+    func testTheControlAfterAnEndActedOnElsewhereEndsThisWindowAndSignsNobodyIn() async throws {
+        let (kept, _) = record()
+        let ledger = SharedSessionLedger()
+        let (root, erasures) = signedIn(keeping: kept, ledger: ledger)
+        heard(refused(codes: [50057]), into: kept, ledger: ledger)
+        ledger.endSession()
+        kept.actedOn(try XCTUnwrap(kept.claim()))   // another window took it and erased
+        await root.signInAfterSessionEnded()
+        XCTAssertEqual(root.mode, .signedOut, "the window does not stay live")
+        XCTAssertEqual(root.signInError, SessionStanding.disabled.sentence, "and says why")
+        XCTAssertEqual(erasures.count, 0, "nothing erased twice")
+    }
+
     // MARK: - not in front (R1-1)
 
     /// Nothing is acted on, taken, or erased from the background: the window's session ends,

@@ -42,10 +42,12 @@ struct PrivilegedAccessView: View {
     /// Re-reads a request PIM already created, for the "Check again" button. Optional so a
     /// preview or a caller that cannot re-check simply does not offer one.
     var recheck: ((String, EligibleAccess) async -> Result<ActivationOutcome, PrivilegedAccessError>)?
-    /// Sign in again after Microsoft ended the session a read met: one interactive request
-    /// for those scopes, returning why it did not finish, nil when it did. Nil where nobody
-    /// can sign in, which then offers nothing.
-    var signInAgain: (([String]) async -> String?)?
+    /// After Microsoft ended the session a read met: what the session check gives, the
+    /// window's `signInAfterSessionEnded()`. The window ends, the sign-in screen says why, and
+    /// a disabled or deleted account is erased. Nil where nobody can sign in, which then
+    /// offers nothing. It was one interactive request for the read's scopes, which could only
+    /// answer `noAccount`, since the session had ended where the refusal was heard (fix 8).
+    var signInAfterEnd: (() async -> Void)?
     /// True when this is a column of the module shell rather than a sheet. A column has no
     /// Cancel or Done, the shell's navigation bar is already there, and a nested
     /// NavigationStack inside a collapsed split view is the one thing SwiftUI refuses.
@@ -368,35 +370,23 @@ struct PrivilegedAccessView: View {
                     .foregroundStyle(.secondary)
                 // The status read met a claims challenge: sign in, then check once more.
                 SignInAgainButton(signIn: s.recheckSignIn)
-                // Microsoft ended the session: sign in again, then check once more.
-                if let scopes = s.recheckEndedScopes {
-                    endedSignInButton(scopes) { await s.recheck(requestId, for: access, reads) }
-                }
+                // Microsoft ended the session: what the session check gives.
+                if s.recheckEndedScopes != nil { endedSignInButton }
             }
         }
     }
 
-    /// Sign in again, after Microsoft ended the session a read met: one interactive request
-    /// for that read's scopes, then the read once more. Nothing where nobody can sign in.
+    /// After Microsoft ended the session a read met: the sign-in, as the session check gives
+    /// it, as the BitLocker list offers it (fix 5b). Not Sign in again, which asked for the
+    /// read's scopes from a sign-in manager that acts as nobody (fix 8). Nothing where nobody
+    /// can sign in.
     @ViewBuilder
-    private func endedSignInButton(_ scopes: [String], then read: @escaping @MainActor () async -> Void) -> some View {
-        if let signInAgain {
-            Button {
-                Task { await s.signInAfterEnd(scopes, using: signInAgain, then: read) }
-            } label: {
-                HStack {
-                    if s.isSigningInAfterEnd { ProgressView().padding(.trailing, 6) }
-                    Text(s.isSigningInAfterEnd ? "Signing in…" : "Sign in again")
-                }
+    private var endedSignInButton: some View {
+        if let signInAfterEnd {
+            Button("Sign in") {
+                Task { await s.signInAfterEnd(using: signInAfterEnd) }
             }
-            .disabled(s.isSigningInAfterEnd)
-            .accessibilityLabel(s.isSigningInAfterEnd ? "Signing in" : "Sign in again")
-            .accessibilityHint(s.isSigningInAfterEnd
-                               ? "Microsoft's sign-in is open. This reads again when it finishes."
-                               : "Opens Microsoft's sign-in for your account, then reads this again.")
-            if let note = s.signInAfterEndNote {
-                Text(note).font(.footnote).foregroundStyle(.secondary)
-            }
+            .accessibilityHint("Goes to the sign-in screen, which says why, then opens Microsoft's sign-in.")
         }
     }
 
@@ -437,10 +427,8 @@ struct PrivilegedAccessView: View {
                 SignInAgainButton(signIn: s.signInAgain)
             }
             // Reading what can be activated met a refused refresh: Microsoft ended the
-            // session. Sign in again, then read it once more.
-            if let scopes = problem.endedScopes {
-                endedSignInButton(scopes) { await load() }
-            }
+            // session. What the session check gives.
+            if problem.endedScopes != nil { endedSignInButton }
         } header: {
             Text("Couldn't Activate")
         }
@@ -512,12 +500,9 @@ final class ActivateFormState {
     /// Sign in again, for a request's status read, and what the screen says about it.
     let recheckSignIn = SignInAgain()
     var recheckSignInLine: String?
-    /// The status read met a refused refresh: its scopes, for Sign in again.
+    /// The status read met a refused refresh: its scopes. Set, the form offers what the
+    /// session check gives.
     private(set) var recheckEndedScopes: [String]?
-    /// Sign in again after Microsoft ended the session is with Microsoft, and why the last
-    /// one did not finish.
-    private(set) var isSigningInAfterEnd = false
-    private(set) var signInAfterEndNote: String?
     /// Set when the eligible access was first read, so a return to the column shows what
     /// was there rather than reading it again. Pull to refresh reads it again.
     var hasLoaded = false
@@ -530,7 +515,6 @@ final class ActivateFormState {
         hasLoaded = true
         phase = .loading
         failure = nil
-        signInAfterEndNote = nil
         switch await reads.eligible() {
         case .success(let access):
             signInAgain.readAnswered()
@@ -583,7 +567,6 @@ final class ActivateFormState {
         isChecking = true
         lastCheckFailed = false
         recheckEndedScopes = nil
-        signInAfterEndNote = nil
         switch await recheck(requestId, access) {
         case .success(let updated):
             outcome = updated
@@ -602,21 +585,17 @@ final class ActivateFormState {
         isChecking = false
     }
 
-    /// Sign in again after Microsoft ended the session a read met: one interactive request
-    /// for `scopes`, then `read` once more. A sign-in that did not finish says why and reads
-    /// nothing; a second tap while one is with Microsoft asks nothing.
-    func signInAfterEnd(_ scopes: [String], using signIn: ([String]) async -> String?,
-                        then read: @MainActor () async -> Void) async {
-        guard !isSigningInAfterEnd else { return }
-        isSigningInAfterEnd = true
-        signInAfterEndNote = nil
-        let note = await signIn(scopes)
-        isSigningInAfterEnd = false
-        if let note {
-            signInAfterEndNote = note
-            return
-        }
-        await read()
+    /// Whether a read here met Microsoft's end of the session, what can be activated or a
+    /// request's status, so the form offers what the session check gives. Never Sign in
+    /// again, which is for a claims challenge (fix 8).
+    var offersSignInAfterEnd: Bool { failure?.endedScopes != nil || recheckEndedScopes != nil }
+
+    /// The control beside the ended sentence: `signIn` is the window's
+    /// `signInAfterSessionEnded()`, which acts on the recorded end and never signs in over a
+    /// live session. Nothing when no read here met the end.
+    func signInAfterEnd(using signIn: () async -> Void) async {
+        guard offersSignInAfterEnd else { return }
+        await signIn()
     }
 }
 

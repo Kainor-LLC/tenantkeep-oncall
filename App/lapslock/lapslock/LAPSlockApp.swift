@@ -1678,20 +1678,24 @@ final class AppRootModel {
         }
     }
 
-    /// Sign in again, after a Privileged Access read met a refused refresh: one interactive
-    /// request for that read's scopes, through the session's own auth, so the same
-    /// registration, person and organization (fix 3, CAE-PLAN.md, section 6). The token is
-    /// not used here; the read that follows asks for one silently. Returns why it did not
-    /// finish, nil when it did. On a phone with Microsoft Authenticator the sign-in may hand
-    /// back the ended session (finding 3); asking for credentials then is fix 5's.
-    func signInAgainForPrivilegedAccess(_ scopes: [String]) async -> String? {
-        guard let session = liveSession else { return SignInRenewal.describe(signInFailure: AuthError.noAccount) }
-        do {
-            _ = try await session.pinnedAuth.token(scopes: scopes, allowInteractive: true)
-            return nil
-        } catch {
-            return SignInRenewal.describe(signInFailure: error)
+    /// The control a screen offers beside the ended sentence, after one of its reads met
+    /// Microsoft's end of the session (`AuthError.sessionEnded`): what the session check
+    /// gives, for the BitLocker list and Privileged Access alike (fix 5b; fix 8).
+    ///
+    /// The request that heard the refusal has ended the session and kept Microsoft's answer
+    /// (fix 5a), so the window's sign-in manager acts as nobody: a sign-in for the read's
+    /// scopes could only answer `noAccount`. While this window is still live, the tap acts on
+    /// the recorded end, with the person's account, so app protection hears of the sign-out
+    /// before an erase, or, acted on already, ends this window's session and says why. It
+    /// never starts an interactive sign-in over a live session (fix 5b's review, R2-4). Signed
+    /// out, it is the sign-in screen's sign-in, which says why first when nothing has yet.
+    func signInAfterSessionEnded() async {
+        guard case .live(let account) = mode else {
+            await signIn()
+            return
         }
+        if await actOnRecordedEnd(for: account) { return }
+        await sessionEndedInProcess()
     }
 
     /// A failed activation reaches the support report, for the same reason a failed tenant
@@ -2051,8 +2055,9 @@ struct AppRootView: View {
                                     isPro: root.isPro,
                                     bitLockerApprovalLink: { await root.bitLockerApprovalURL() },
                                     // After Microsoft ended the session: what the session
-                                    // check gives, the sign-in screen's sign-in (fix 5b).
-                                    signInAfterEnd: { await root.signIn() }
+                                    // check gives, never a sign-in over a live session
+                                    // (fix 5b; fix 8, from fix 5b's review, R2-4).
+                                    signInAfterEnd: { await root.signInAfterSessionEnded() }
                                 ),
                                 // Not offered when the organization turned Privileged Access off,
                                 // which also takes "Activate your role" off the device screen.
@@ -2185,7 +2190,8 @@ struct AppRootView: View {
             recheck: { requestId, access in
                 await root.recheckPrivilegedRequest(requestId, for: access)
             },
-            signInAgain: { await root.signInAgainForPrivilegedAccess($0) },
+            // After Microsoft ended the session: what the session check gives (fix 8).
+            signInAfterEnd: { await root.signInAfterSessionEnded() },
             isEmbedded: embedded
         )
     }
