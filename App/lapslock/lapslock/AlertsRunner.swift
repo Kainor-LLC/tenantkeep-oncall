@@ -531,6 +531,27 @@ final class SessionAuth {
         return Self.windowToErase(among: open, for: objectId)
     }
 
+    /// For an organization's wipe with no window (third review, S4): every sign-in on every
+    /// registration and the sign-in cache's Keychain group, through the manager the
+    /// background check restored or, with none, a new one. Every manager shares the one
+    /// cache, so either empties it. False when no manager could be made.
+    func forgetEveryoneWithoutWindow() async -> Bool {
+        await Self.forgetEveryone(restored: restored, letGo: { self.restored = nil },
+                                  make: { try? MSALAuthManager(config: .vendorDefault) },
+                                  forget: { await $0.forgetEveryone() })
+    }
+
+    /// The choice, apart from the sign-in library so a test runs it: the restored manager,
+    /// else a new one, let go of before it forgets, and answered by its own `forget`.
+    static func forgetEveryone<Manager: AnyObject>(
+        restored: Manager?, letGo: @MainActor () -> Void, make: @MainActor () -> Manager?,
+        forget: @MainActor (Manager) async -> Bool
+    ) async -> Bool {
+        guard let manager = restored ?? make() else { return false }
+        letGo()
+        return await forget(manager)
+    }
+
     /// Which window the wipe erases through, apart from the sign-in library so a test runs
     /// it: the first that still exists and is signed in as `objectId`, else the first that
     /// still exists.

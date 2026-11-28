@@ -88,6 +88,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         willFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         // Intune app protection. Microsoft's SDK reads its policy delegate before this returns.
+        // The wipe first, so one in a launch with no window is answered too: through a window
+        // that still exists, the one signed in as the person Intune names first, and with
+        // none, without one (third review, S4). Until then it was set only when a window
+        // built its sign-in manager, and a wipe with no window erased nothing.
+        AppProtection.shared.wipe = { objectId in await OrganizationWipe.handle(objectId) }
         AppProtection.shared.start()
         return true
     }
@@ -203,6 +208,74 @@ struct OrganizationErase {
         await heldInMemory()
         if !filesAndSettings() { complete = false }
         return complete
+    }
+
+    /// The erase over the app's own stores, with `signIns` for the sign-in step: a window's
+    /// manager, or with no window `SessionAuth`'s. One list for both, so a store added to a
+    /// wipe is added to both (third review, S4).
+    static func appsOwn(signIns: @escaping @MainActor () async -> Bool) -> OrganizationErase {
+        over(alerts: RelayCoordinator.shared, signIns: signIns, meter: RevealMeters.live, licence: Entitlements.live,
+             tenants: TenantStores.live, preferences: AlertsRunner.preferencesStore, shiftLog: FileShiftLog.shared,
+             searches: SavedSearchLibrary.shared, filesAndSettings: { AppProtection.eraseFilesAndSettings() })
+    }
+
+    /// The erase over the stores given, the app's own or a test's.
+    static func over(
+        alerts: RelayCoordinator, signIns: @escaping @MainActor () async -> Bool, meter: RevealMeter,
+        licence: EntitlementManager, tenants: any TenantStoring, preferences: any NotificationPreferencesStoring,
+        shiftLog: FileShiftLog, searches: SavedSearchLibrary, filesAndSettings: @escaping @MainActor () -> Bool
+    ) -> OrganizationErase {
+        OrganizationErase(
+            // Instant alerts first: unregistering needs the sign-in that goes next.
+            alertKey: { await alerts.turnOff() },
+            // Every sign-in on every registration, with no Microsoft page. Not complete while
+            // any registration still lists someone or the sign-in cache's Keychain group could
+            // not be emptied, nor with no sign-in system to empty it.
+            signIns: signIns,
+            // The rest of the Keychain: the reveal count, the licence record, the customer
+            // organizations, and the notification choices with the break-glass accounts.
+            revealMeter: { meter.resetLedger() },
+            entitlement: { licence.remove() },
+            tenants: { (try? tenants.clear()) != nil },
+            preferences: { (try? preferences.clear()) != nil },
+            // What is held in memory over a file, so nothing writes itself back.
+            heldInMemory: {
+                await shiftLog.clearAll()
+                searches.clear()
+            },
+            // Then the files and settings themselves.
+            filesAndSettings: filesAndSettings)
+    }
+}
+
+/// Intune's selective wipe, whichever launch it arrives in (third review, S4).
+///
+/// Through a window that still exists, that window's erase, which also ends every window's
+/// session. With none, as in a launch for the alerts check, a notification or the watch, the
+/// same stores are erased without one: the sign-ins through the manager the check restored,
+/// or a new one, since every manager shares the sign-in cache. Before this, a wipe with no
+/// window answered false and left the Keychain as it was, and nothing recorded that a wipe
+/// had been asked for. Nothing records it now either: the erase is done in the launch that
+/// was asked.
+@MainActor
+enum OrganizationWipe {
+    /// What Microsoft's SDK is answered with: complete only as `OrganizationErase.run` says.
+    static func handle(_ objectId: String) async -> Bool {
+        await run(for: objectId,
+                  window: { await SessionAuth.shared.windowToErase(for: $0) },
+                  erase: { await $0.eraseForOrganization() },
+                  withoutWindow: { .appsOwn(signIns: { await SessionAuth.shared.forgetEveryoneWithoutWindow() }) })
+    }
+
+    /// The choice, apart from the app's windows and stores so a test runs it.
+    static func run<Window: AnyObject>(
+        for objectId: String,
+        window: @MainActor (String) async -> Window?,
+        erase: @MainActor (Window) async -> Bool,
+        withoutWindow: @MainActor () -> OrganizationErase
+    ) async -> Bool {
+        if let window = await window(objectId) { return await erase(window) }
+        return await withoutWindow().run()
     }
 }
 
@@ -1175,14 +1248,8 @@ final class AppRootModel {
             return AppProtectionToken(accessToken: token, username: signedIn.account.username,
                                       objectId: objectId, tenantId: signedIn.account.tenantId)
         }
-        // Through any window that still exists, the one signed in as the person Intune
-        // names first. It held the root of the window prepared last, weakly, so with that
-        // window closed a wipe erased nothing and answered false (fix 5a's third review,
-        // R3-5). The erase is the whole app's: every window's session ends with it.
-        AppProtection.shared.wipe = { objectId in
-            guard let window = await SessionAuth.shared.windowToErase(for: objectId) else { return false }
-            return await window.eraseForOrganization()
-        }
+        // The wipe is not set here: it is the app's, set at launch before any window exists
+        // (`AppDelegate`, `OrganizationWipe`; third review, S4).
     }
 
     /// Intune ordered the organization's data off this device (a selective wipe).
@@ -1206,27 +1273,9 @@ final class AppRootModel {
             return complete
         }
         #endif
-        let complete = await OrganizationErase(
-            // Instant alerts first: unregistering needs the sign-in that goes next.
-            alertKey: { await RelayCoordinator.shared.turnOff() },
-            // Every sign-in on every registration, with no Microsoft page. Not complete while
-            // any registration still lists someone or the sign-in cache's Keychain group could
-            // not be emptied, nor with no sign-in system to empty it.
-            signIns: { await self.auth?.forgetEveryone() == true },
-            // The rest of the Keychain: the reveal count, the licence record, the customer
-            // organizations, and the notification choices with the break-glass accounts.
-            revealMeter: { RevealMeters.live.resetLedger() },
-            entitlement: { Entitlements.live.remove() },
-            tenants: { (try? TenantStores.live.clear()) != nil },
-            preferences: { (try? AlertsRunner.preferencesStore.clear()) != nil },
-            // What is held in memory over a file, so nothing writes itself back.
-            heldInMemory: {
-                await FileShiftLog.shared.clearAll()
-                self.savedSearches.clear()
-            },
-            // Then the files and settings themselves.
-            filesAndSettings: { AppProtection.eraseFilesAndSettings() }
-        ).run()
+        // The app's own stores, in `OrganizationErase.over`'s order, with this window's
+        // sign-in manager for the sign-ins.
+        let complete = await OrganizationErase.appsOwn(signIns: { await self.auth?.forgetEveryone() == true }).run()
         endSession()
         return complete
     }

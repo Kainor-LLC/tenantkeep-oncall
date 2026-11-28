@@ -96,7 +96,9 @@ token for that one service and for nothing else.
   key, the shift log, saved searches, its files and its settings, all but one: a note that
   Microsoft ended a sign-in on this phone, if it did, which names no person and no
   organization. It tells Kainor's alert service the phone has left first, and shows no
-  Microsoft sign-out page.
+  Microsoft sign-out page. A wipe that arrives while no window is open, as in a launch for
+  the background check, removes the same things; the alert service may not be told then,
+  and removes the phone 30 days after it last checked in.
 
 Settings, General shows whether a policy is applied and what it is doing to notifications
 and the watch.

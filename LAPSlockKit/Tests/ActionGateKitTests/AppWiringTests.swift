@@ -293,33 +293,41 @@ final class AppWiringTests: XCTestCase {
     func testAnOrganizationsWipeRemovesEverythingAndWaitsOnNobody() throws {
         let app = try appSource("LAPSlockApp.swift")
         let erase = body(of: "func eraseForOrganization() async -> Bool {", in: app)
-        let alerts = try XCTUnwrap(erase.range(of: "await RelayCoordinator.shared.turnOff()"))
-        let signIns = try XCTUnwrap(erase.range(of: "await self.auth?.forgetEveryone()"))
+        // The stores and their order are `OrganizationErase.over`'s, shared with the erase
+        // that needs no window (third review, S4).
+        let over = body(of: "static func over(", in: app)
+        let alerts = try XCTUnwrap(over.range(of: "alertKey: { await alerts.turnOff() }"))
+        let signIns = try XCTUnwrap(over.range(of: "signIns: signIns,"))
         XCTAssertLessThan(alerts.lowerBound, signIns.lowerBound, "unregistering needs the sign-in that goes next")
         // An erase that left a sign-in restorable, or the sign-in cache's Keychain group
         // not emptied, does not tell Intune it is complete. How the steps fold into
         // complete is run by the app's OrganizationEraseTests (third review, S5); this
         // only reads which store each step is given.
-        XCTAssertTrue(erase.contains("signIns: { await self.auth?.forgetEveryone() == true }"))
-        for store in ["alertKey: { await RelayCoordinator.shared.turnOff() }",
-                      "revealMeter: { RevealMeters.live.resetLedger() }",
-                      "entitlement: { Entitlements.live.remove() }",
-                      "tenants: { (try? TenantStores.live.clear()) != nil }",
-                      "preferences: { (try? AlertsRunner.preferencesStore.clear()) != nil }",
-                      "await FileShiftLog.shared.clearAll()", "savedSearches.clear()",
-                      "filesAndSettings: { AppProtection.eraseFilesAndSettings() }", "endSession()"] {
-            XCTAssertTrue(erase.contains(store), store)
+        XCTAssertTrue(erase.contains("OrganizationErase.appsOwn(signIns: { await self.auth?.forgetEveryone() == true }).run()"))
+        XCTAssertTrue(erase.contains("endSession()"))
+        let appsOwn = body(of: "static func appsOwn(signIns: @escaping @MainActor () async -> Bool) -> OrganizationErase {", in: app)
+        for store in ["alerts: RelayCoordinator.shared", "meter: RevealMeters.live", "licence: Entitlements.live",
+                      "tenants: TenantStores.live", "preferences: AlertsRunner.preferencesStore",
+                      "shiftLog: FileShiftLog.shared", "searches: SavedSearchLibrary.shared",
+                      "filesAndSettings: { AppProtection.eraseFilesAndSettings() }"] {
+            XCTAssertTrue(appsOwn.contains(store), store)
         }
         XCTAssertFalse(erase.contains("auth.signOut("), "Microsoft's sign-out page waits on a person")
         XCTAssertFalse(erase.contains("signingOut("), "the SDK ends the enrolment itself during a wipe")
         XCTAssertTrue(body(of: "func signOut() async {", in: app).contains("endSession()"), "sign-out and a wipe end the session the same way")
-        // Through a window that still exists, chosen by `SessionAuth.windowToErase`, which the
-        // app's WipeThroughAnyWindowTests run (fix 5b, from fix 5a's third review, R3-5).
+        // Set at launch, before any window, and through a window that still exists, chosen
+        // by `SessionAuth.windowToErase`, or with none without one. Which is chosen is run by
+        // the app's OrganizationEraseTests (third review, S4).
+        let launch = body(of: "willFinishLaunchingWithOptions launchOptions:", in: app)
+        let wipeSet = try XCTUnwrap(launch.range(of: "AppProtection.shared.wipe = { objectId in await OrganizationWipe.handle(objectId) }"))
+        let started = try XCTUnwrap(launch.range(of: "AppProtection.shared.start()"))
+        XCTAssertLessThan(wipeSet.lowerBound, started.lowerBound, "the wipe is set before the SDK starts")
+        let handle = body(of: "static func handle(_ objectId: String) async -> Bool {", in: app)
+        XCTAssertTrue(handle.contains("window: { await SessionAuth.shared.windowToErase(for: $0) },"))
+        XCTAssertTrue(handle.contains("erase: { await $0.eraseForOrganization() },"))
+        XCTAssertTrue(handle.contains("withoutWindow: { .appsOwn(signIns: { await SessionAuth.shared.forgetEveryoneWithoutWindow() }) })"))
         let connect = body(of: "private func connectAppProtection() {", in: app)
-        XCTAssertTrue(connect.contains("AppProtection.shared.wipe = { objectId in"))
-        XCTAssertTrue(connect.contains("guard let window = await SessionAuth.shared.windowToErase(for: objectId) else { return false }"))
-        XCTAssertTrue(connect.contains("return await window.eraseForOrganization()"))
-        XCTAssertFalse(connect.contains("[weak self] _ in"), "not the window prepared last")
+        XCTAssertFalse(connect.contains("AppProtection.shared.wipe ="), "the wipe is the app's, not a window's")
 
         // Microsoft's SDK is answered only once the data is gone, and never by blocking the
         // main thread on work the main thread must do.
