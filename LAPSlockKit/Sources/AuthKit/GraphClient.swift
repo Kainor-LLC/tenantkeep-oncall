@@ -23,8 +23,9 @@ import Foundation
 //     times, and so is a POST that only reads and says so (`readOnly`). A 503 or 504 on
 //     either is retried once. A write is never retried by this client; whoever owns the
 //     write decides. One 429 slows every read this client sends to the same workload (the
-//     path's first segment: deviceManagement, auditLogs, security...) until its wait is
-//     over, and no read to another workload.
+//     path's first segment: deviceManagement, auditLogs, security..., with advanced hunting
+//     apart from the rest of security) until its wait is over, and no read to another
+//     workload.
 //   * Every failing response records its request-id in GraphResponseTracer, because that
 //     id is the first thing Microsoft support asks for.
 //   * The session is ephemeral: no disk cache, no cookies. Nothing the networking layer
@@ -310,12 +311,21 @@ public final class GraphClient: Sendable {
     /// The workload a request belongs to, for the hold after a 429: the first segment of
     /// its path after the version, lowercased, without any function call or query on it.
     /// `/deviceManagement/managedDevices/{id}` is `devicemanagement`, `/auditLogs/signIns`
-    /// is `auditlogs`.
+    /// is `auditlogs`. One exception: advanced hunting (`/security/runHuntingQuery`, or the
+    /// same action under its qualified name) is `security.hunting`, its own workload, so a
+    /// 429 from a hunting query holds no incidents or Secure Score read (S2 review R1-1).
     static func workload(of path: String) -> String {
-        let first = path.split(separator: "/", omittingEmptySubsequences: true).first ?? ""
-        let bare = first.prefix { $0 != "(" && $0 != "?" }
-        return bare.lowercased()
+        let segments = path.split(separator: "/", omittingEmptySubsequences: true)
+            .map { $0.prefix { $0 != "(" && $0 != "?" }.lowercased() }
+        let first = segments.first ?? ""
+        if first == "security", segments.count > 1, segments[1].hasSuffix("runhuntingquery") {
+            return Self.huntingWorkload
+        }
+        return first
     }
+
+    /// The workload advanced hunting is held under after a 429.
+    static let huntingWorkload = "security.hunting"
 
     /// Ephemeral: no disk cache, no cookie store. Same shape as the sessions the existing
     /// Kits build, written once here.

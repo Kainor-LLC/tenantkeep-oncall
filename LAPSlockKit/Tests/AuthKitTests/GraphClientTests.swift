@@ -484,7 +484,8 @@ final class GraphClientTests: XCTestCase {
             ("/roleManagement/directory/roleEligibilitySchedules/filterByCurrentUser(on='principal')", "rolemanagement"),
             ("/security/incidents", "security"),
             ("/security/incidents/i1", "security"),
-            ("/security/runHuntingQuery", "security"),
+            ("/security/runHuntingQuery", "security.hunting"),
+            ("/security/microsoft.graph.security.runHuntingQuery", "security.hunting"),
             ("/security/secureScores", "security"),
             ("/servicePrincipals", "serviceprincipals"),
             ("/servicePrincipals/s1/oauth2PermissionGrants", "serviceprincipals"),
@@ -527,26 +528,64 @@ final class GraphClientTests: XCTestCase {
 
     func test_aReadToTheSameWorkloadWaitsOutTheHold() async throws {
         StubProtocol.replies = [
-            "runHuntingQuery": [.init(status: 429, body: "", headers: ["Retry-After": "30"])],
-            "incidents": [.init(status: 200, body: policyBody)],
+            "incidents": [.init(status: 429, body: "", headers: ["Retry-After": "30"])],
+            "secureScores": [.init(status: 200, body: policyBody)],
         ]
-        await assertThrows(.throttled(retryAfter: 30)) { try await client.send(hunting()) }
-        _ = try await client.send(get("/security/incidents"))
-        XCTAssertEqual(sleeps.recorded.count, 1, "the incidents read waits out what is left of hunting's 429")
+        await assertThrows(.throttled(retryAfter: 30)) { try await client.send(get("/security/incidents")) }
+        _ = try await client.send(get("/security/secureScores"))
+        XCTAssertEqual(sleeps.recorded.count, 1, "the Secure Score read waits out what is left of the incidents 429")
         XCTAssertGreaterThan(sleeps.recorded.first ?? 0, 29)
         XCTAssertLessThanOrEqual(sleeps.recorded.first ?? 0, 30)
     }
 
     func test_aHoldWithinAWorkloadIsAtMostTheLongestHold() async throws {
         StubProtocol.replies = [
-            "runHuntingQuery": [.init(status: 429, body: "", headers: ["Retry-After": "300"])],
-            "incidents": [.init(status: 200, body: policyBody)],
+            "incidents": [.init(status: 429, body: "", headers: ["Retry-After": "300"])],
+            "secureScores": [.init(status: 200, body: policyBody)],
         ]
-        await assertThrows(.throttled(retryAfter: 300)) { try await client.send(hunting()) }
-        _ = try await client.send(get("/security/incidents"))
+        await assertThrows(.throttled(retryAfter: 300)) { try await client.send(get("/security/incidents")) }
+        _ = try await client.send(get("/security/secureScores"))
         XCTAssertEqual(sleeps.recorded.count, 1)
         XCTAssertGreaterThan(sleeps.recorded.first ?? 0, GraphClient.longestHold - 1)
         XCTAssertLessThanOrEqual(sleeps.recorded.first ?? 0, GraphClient.longestHold)
+    }
+
+    /// Advanced hunting is its own workload (S2 review R1-1): its 429 holds neither the
+    /// incidents read nor the Secure Score read, though both are under /security.
+    func test_a429FromHuntingNeverDelaysIncidentsOrSecureScore() async throws {
+        StubProtocol.replies = [
+            "runHuntingQuery": [.init(status: 429, body: "", headers: ["Retry-After": "30"])],
+            "incidents": [.init(status: 200, body: policyBody)],
+            "secureScores": [.init(status: 200, body: policyBody)],
+        ]
+        await assertThrows(.throttled(retryAfter: 30)) { try await client.send(hunting()) }
+        _ = try await client.send(get("/security/incidents"))
+        _ = try await client.send(get("/security/secureScores"))
+        XCTAssertEqual(sleeps.recorded, [], "incidents and Secure Score go at once after hunting's 429")
+    }
+
+    /// And the other way: a 429 on incidents holds no hunting query.
+    func test_a429FromIncidentsNeverDelaysHunting() async throws {
+        StubProtocol.replies = [
+            "incidents": [.init(status: 429, body: "", headers: ["Retry-After": "30"])],
+            "runHuntingQuery": [.init(status: 200, body: policyBody)],
+        ]
+        await assertThrows(.throttled(retryAfter: 30)) { try await client.send(get("/security/incidents")) }
+        _ = try await client.send(hunting())
+        XCTAssertEqual(sleeps.recorded, [], "a hunting query goes at once after the incidents 429")
+    }
+
+    /// A second hunting query still waits out the first one's 429.
+    func test_a429FromHuntingHoldsTheNextHuntingQuery() async throws {
+        StubProtocol.replies = [
+            "runHuntingQuery": [.init(status: 429, body: "", headers: ["Retry-After": "30"]),
+                                .init(status: 200, body: policyBody)],
+        ]
+        await assertThrows(.throttled(retryAfter: 30)) { try await client.send(hunting()) }
+        _ = try await client.send(hunting())
+        XCTAssertEqual(sleeps.recorded.count, 1, "the next hunting query waits out what is left of the hold")
+        XCTAssertGreaterThan(sleeps.recorded.first ?? 0, 29)
+        XCTAssertLessThanOrEqual(sleeps.recorded.first ?? 0, 30)
     }
 
     /// A write is not sent again and never waits on a hold. Its 429 holds reads to its own
