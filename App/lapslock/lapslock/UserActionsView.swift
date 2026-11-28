@@ -25,7 +25,9 @@ final class UserActionsModel {
     private(set) var note: String?
     private(set) var errorMessage: String?
     private(set) var eligibleForActivation: [EligibleAccess] = []
-    private(set) var pendingChallenge: (kind: UserActionKind, challenge: ClaimsChallenge)?
+    /// A write that stopped for a sign-in step, with the moment the person confirmed it:
+    /// the resume is sent only within `ResumeWindow` of then (V2.1-PLAN.md, item 5, D3).
+    private(set) var pendingChallenge: (kind: UserActionKind, challenge: ClaimsChallenge, confirmedAt: Date)?
     private(set) var lastEntry: ShiftLogEntry?
     private(set) var wipeResult: AuthenticationWipeResult?
     var confirming: UserActionKind?
@@ -144,13 +146,14 @@ final class UserActionsModel {
         // before this runs, and it calls its button once.
         guard working == nil, undoing == nil else { return }
         confirming = nil
+        let confirmedAt = Date()
         Task {
             if kind == .issueTemporaryAccessPass {
                 await issuePass()
             } else if kind == .authenticationWipe {
-                await wipe(challenge: nil)
+                await wipe(challenge: nil, confirmedAt: confirmedAt)
             } else {
-                await run(kind)
+                await run(kind, confirmedAt: confirmedAt)
             }
         }
     }
@@ -169,6 +172,8 @@ final class UserActionsModel {
         typedUPN = ""
         clearMessages()
         guard await faceID(for: .userAction(title: kind.title, person: target.label)) else { return }
+        // Confirmed: the address typed back and Face ID passed. The undo window follows.
+        let confirmedAt = Date()
         let countdown = UndoCountdown(key: target.userId, seconds: DeviceActionsModel.undoSeconds)
         self.countdown = countdown
         undoing = kind
@@ -179,11 +184,11 @@ final class UserActionsModel {
             // A strict policy moves the pass up to this tier. It still has its own path:
             // the service refuses it through `run`. Face ID was just asked above.
             if kind == .authenticationWipe {
-                await wipe(challenge: nil)
+                await wipe(challenge: nil, confirmedAt: confirmedAt)
             } else if kind == .issueTemporaryAccessPass {
                 await issuePass(confirmedByFaceID: true)
             } else {
-                await run(kind)
+                await run(kind, confirmedAt: confirmedAt)
             }
         } else {
             note = kind.title + " cancelled. Nothing was sent."
@@ -209,37 +214,41 @@ final class UserActionsModel {
         errorMessage = "Not sent. Start the action again when you are ready."
     }
 
+    /// The person's tap after a challenge, never automatic. Five minutes after the
+    /// confirmation it sends nothing and says to start again, from the confirmation.
     func continueSignIn() async {
         guard let pending = pendingChallenge else { return }
         pendingChallenge = nil
         if pending.kind == .authenticationWipe {
-            await wipe(challenge: pending.challenge)
+            await wipe(challenge: pending.challenge, confirmedAt: pending.confirmedAt)
         } else {
             working = pending.kind
             defer { working = nil }
-            handle(await provider.resume(pending.kind, on: target, satisfying: pending.challenge), kind: pending.kind)
+            handle(await provider.resume(pending.kind, on: target, satisfying: pending.challenge, confirmedAt: pending.confirmedAt),
+                   kind: pending.kind, confirmedAt: pending.confirmedAt)
             lastEntry = await provider.lastLogEntry(userId: target.userId)
         }
     }
 
-    private func run(_ kind: UserActionKind) async {
+    /// `confirmedAt` is the moment the person confirmed it, kept with a challenge it meets.
+    private func run(_ kind: UserActionKind, confirmedAt: Date) async {
         guard working == nil else { return }
         working = kind
         clearMessages()
         defer { working = nil }
-        handle(await provider.run(kind, on: target), kind: kind)
+        handle(await provider.run(kind, on: target), kind: kind, confirmedAt: confirmedAt)
         lastEntry = await provider.lastLogEntry(userId: target.userId)
     }
 
-    private func wipe(challenge: ClaimsChallenge?) async {
+    private func wipe(challenge: ClaimsChallenge?, confirmedAt: Date) async {
         guard working == nil else { return }
         working = .authenticationWipe
         clearMessages()
         defer { working = nil }
-        let result = await provider.authenticationWipe(target, satisfying: challenge)
+        let result = await provider.authenticationWipe(target, satisfying: challenge, confirmedAt: confirmedAt)
         wipeResult = result
         if let outcome = result.outcome {
-            handle(outcome, kind: .authenticationWipe)
+            handle(outcome, kind: .authenticationWipe, confirmedAt: confirmedAt)
         }
         lastEntry = await provider.lastLogEntry(userId: target.userId)
     }
@@ -369,7 +378,9 @@ final class UserActionsModel {
         pendingChallenge = nil
     }
 
-    private func handle(_ outcome: ActionOutcome, kind: UserActionKind) {
+    /// `confirmedAt` is kept with a challenge. Only a write's outcome carries one; a
+    /// challenge handed in without it could never be resumed, so it is kept as long past.
+    private func handle(_ outcome: ActionOutcome, kind: UserActionKind, confirmedAt: Date? = nil) {
         switch outcome {
         case .requested:
             results[kind] = .done(kind.successCopy)
@@ -391,7 +402,7 @@ final class UserActionsModel {
                 : "Your account can't do this yet. Activate an eligible role, then try again."
             results[kind] = .failed("not authorized")
         case .challenged(let challenge):
-            pendingChallenge = (kind, challenge)
+            pendingChallenge = (kind, challenge, confirmedAt ?? .distantPast)
             errorMessage = "Microsoft wants a fresh sign-in step before changing this person's account."
         case .failed(let failure):
             errorMessage = failure.description

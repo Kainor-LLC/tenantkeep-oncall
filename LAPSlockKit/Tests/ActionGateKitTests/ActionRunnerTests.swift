@@ -215,11 +215,11 @@ final class ActionRunnerTests: XCTestCase {
         StubProtocol.replies = ["rebootNow": [.init(status: 204, body: "", headers: ["request-id": "req-2"]), challengeReply]]
         let r = runner(gate: StubGate(active: nil))
         let challenge = ClaimsChallenge(json: claims)!
-        let first = await r.resume(restart(), satisfying: challenge)
+        let first = await r.resume(restart(), satisfying: challenge, confirmedAt: Date(timeIntervalSince1970: 1_800_000_000))
         XCTAssertEqual(first, .requested(requestId: "req-2"))
         XCTAssertEqual(auth.calls.last?.claims, claims)
         XCTAssertEqual(auth.calls.last?.interactive, true)
-        let second = await r.resume(restart(), satisfying: challenge)
+        let second = await r.resume(restart(), satisfying: challenge, confirmedAt: Date(timeIntervalSince1970: 1_800_000_000))
         guard case .failed(.refused) = second else { return XCTFail("a second challenge must stop, got \(second)") }
         XCTAssertEqual(StubProtocol.requests.count, 2)
     }

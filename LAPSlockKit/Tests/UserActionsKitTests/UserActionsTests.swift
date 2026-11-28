@@ -75,7 +75,7 @@ final class UserActionsTests: XCTestCase {
 
     func test_demoWipeRemovesAllButThePassword() async {
         let demo = DemoUserActionsProvider(latency: .milliseconds(1))
-        let result = await demo.authenticationWipe(jane, satisfying: nil)
+        let result = await demo.authenticationWipe(jane, satisfying: nil, confirmedAt: Date())
         XCTAssertEqual(result.removed.count, 4)
         XCTAssertEqual(result.kept, ["Password"])
         let last = await demo.lastLogEntry(userId: "u-1")

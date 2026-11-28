@@ -382,7 +382,9 @@ public enum DeviceActionsError: Error, Sendable, Equatable, SignInRenewalCarryin
 public protocol DeviceActionsProviding: Sendable {
     func record(managedDeviceId: String) async throws -> DeviceRecord
     func run(_ kind: DeviceActionKind, on target: DeviceActionTarget) async -> ActionOutcome
-    func resume(_ kind: DeviceActionKind, on target: DeviceActionTarget, satisfying challenge: ClaimsChallenge) async -> ActionOutcome
+    /// The write once more after `.challenged`, on the person's tap, sent only while
+    /// `ResumeWindow` is open from `confirmedAt`, the moment they confirmed it.
+    func resume(_ kind: DeviceActionKind, on target: DeviceActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome
     /// The last shift log line for this device, for the screen.
     func lastLogEntry(managedDeviceId: String) async -> ShiftLogEntry?
     /// The role check on its own, for the confirmation as it opens, so "activate first"
@@ -432,8 +434,8 @@ public actor DeviceActionsService: DeviceActionsProviding {
         return await runner.run(kind.action(for: target))
     }
 
-    public func resume(_ kind: DeviceActionKind, on target: DeviceActionTarget, satisfying challenge: ClaimsChallenge) async -> ActionOutcome {
-        await runner.resume(kind.action(for: target), satisfying: challenge)
+    public func resume(_ kind: DeviceActionKind, on target: DeviceActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
+        await runner.resume(kind.action(for: target), satisfying: challenge, confirmedAt: confirmedAt)
     }
 
     public func checkRoles(_ kind: DeviceActionKind, on target: DeviceActionTarget) async -> ActionOutcome? {
@@ -487,8 +489,9 @@ public actor DemoDeviceActionsProvider: DeviceActionsProviding {
         return .requested(requestId: requestId)
     }
 
-    public func resume(_ kind: DeviceActionKind, on target: DeviceActionTarget, satisfying challenge: ClaimsChallenge) async -> ActionOutcome {
-        await run(kind, on: target)
+    public func resume(_ kind: DeviceActionKind, on target: DeviceActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
+        guard ResumeWindow.isOpen(confirmedAt: confirmedAt, now: Date()) else { return .failed(.confirmationExpired) }
+        return await run(kind, on: target)
     }
 
     public func lastLogEntry(managedDeviceId: String) async -> ShiftLogEntry? {

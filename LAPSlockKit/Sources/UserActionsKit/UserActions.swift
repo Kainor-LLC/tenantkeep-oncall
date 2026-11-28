@@ -469,9 +469,13 @@ public enum LeaverSummary {
 
 public protocol UserActionsProviding: Sendable {
     func run(_ kind: UserActionKind, on target: UserActionTarget) async -> ActionOutcome
-    func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge) async -> ActionOutcome
+    /// The write once more after `.challenged`, on the person's tap, sent only while
+    /// `ResumeWindow` is open from `confirmedAt`, the moment they confirmed it.
+    func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome
     func methods(of target: UserActionTarget) async throws -> [AuthenticationMethodRef]
-    func authenticationWipe(_ target: UserActionTarget, satisfying challenge: ClaimsChallenge?) async -> AuthenticationWipeResult
+    /// `confirmedAt` is the moment the person confirmed the wipe. With a challenge, the wipe
+    /// is a resume and starts only while `ResumeWindow` is open from then.
+    func authenticationWipe(_ target: UserActionTarget, satisfying challenge: ClaimsChallenge?, confirmedAt: Date) async -> AuthenticationWipeResult
     /// The role check for the TAP, which is issued elsewhere.
     func checkRoles(_ kind: UserActionKind, on target: UserActionTarget) async -> ActionOutcome?
     func logOffGate(_ kind: UserActionKind, on target: UserActionTarget, outcome: ActionOutcome) async
@@ -503,9 +507,9 @@ public actor UserActionsService: UserActionsProviding {
         return await runner.run(action)
     }
 
-    public func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge) async -> ActionOutcome {
+    public func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
         guard let action = kind.action(for: target) else { return .failed(.refused(reason: "Nothing to resume.")) }
-        return await runner.resume(action, satisfying: challenge)
+        return await runner.resume(action, satisfying: challenge, confirmedAt: confirmedAt)
     }
 
     struct MethodRecord: Decodable, Sendable {
@@ -532,8 +536,17 @@ public actor UserActionsService: UserActionsProviding {
     /// The role is checked once, before anything is listed, for the whole change, not again
     /// before every DELETE (OPTIMIZATION-PLAN.md, step G, DEV-8 b). Each DELETE is still
     /// sent once and logged, and the first refusal stops the rest.
-    public func authenticationWipe(_ target: UserActionTarget, satisfying challenge: ClaimsChallenge?) async -> AuthenticationWipeResult {
+    ///
+    /// A resumed wipe whose confirmation has run out lists nothing and sends nothing. The
+    /// window is asked again by the first removal, after its sign-in; the removals after it
+    /// follow at once, as one change, and are not stopped part way.
+    public func authenticationWipe(_ target: UserActionTarget, satisfying challenge: ClaimsChallenge?, confirmedAt: Date) async -> AuthenticationWipeResult {
         var result = AuthenticationWipeResult()
+        if challenge != nil, await !runner.resumeWindowIsOpen(confirmedAt: confirmedAt) {
+            await runner.log(UserActionKind.authenticationWipe.marker(for: target), outcome: .failed(.confirmationExpired), requestId: nil)
+            result.outcome = .failed(.confirmationExpired)
+            return result
+        }
         if let gate = await runner.checkRoles(UserActionKind.authenticationWipe.marker(for: target)) {
             result.outcome = gate
             return result
@@ -558,9 +571,13 @@ public actor UserActionsService: UserActionsProviding {
             }
             let outcome: ActionOutcome
             if let challenge, !answered {
-                outcome = await runner.resume(action, satisfying: challenge)
+                outcome = await runner.resume(action, satisfying: challenge, confirmedAt: confirmedAt)
                 switch outcome {
                 case .failed(.cancelled), .challenged: break
+                case .failed(.confirmationExpired):
+                    // Ran out during the sign-in: nothing was sent, and nothing after it is.
+                    result.outcome = outcome
+                    return result
                 default: answered = true
                 }
             } else {
@@ -687,8 +704,9 @@ public actor DemoUserActionsProvider: UserActionsProviding {
                               methodCount: PersonSnapshot.countMethods(Self.demoMethods), deviceCount: 2)
     }
 
-    public func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge) async -> ActionOutcome {
-        await run(kind, on: target)
+    public func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
+        guard ResumeWindow.isOpen(confirmedAt: confirmedAt, now: Date()) else { return .failed(.confirmationExpired) }
+        return await run(kind, on: target)
     }
 
     public static let demoMethods = [
@@ -704,9 +722,13 @@ public actor DemoUserActionsProvider: UserActionsProviding {
         return Self.demoMethods
     }
 
-    public func authenticationWipe(_ target: UserActionTarget, satisfying challenge: ClaimsChallenge?) async -> AuthenticationWipeResult {
+    public func authenticationWipe(_ target: UserActionTarget, satisfying challenge: ClaimsChallenge?, confirmedAt: Date) async -> AuthenticationWipeResult {
         try? await Task.sleep(for: latency)
         var result = AuthenticationWipeResult()
+        if challenge != nil, !ResumeWindow.isOpen(confirmedAt: confirmedAt, now: Date()) {
+            result.outcome = .failed(.confirmationExpired)
+            return result
+        }
         for method in Self.demoMethods {
             if method.collection == nil { result.kept.append(method.label) } else { result.removed.append(method.label) }
         }

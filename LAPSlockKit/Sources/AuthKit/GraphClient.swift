@@ -336,6 +336,13 @@ public final class GraphClient: Sendable {
         try await perform(url: url(for: request), request: request, validate: false)
     }
 
+    /// The same, asked once more after the token is in hand and before anything is sent:
+    /// false means the request is not sent, and this throws `cancelled`. For a resumed
+    /// write, whose sign-in can outlast the time its confirmation is good for.
+    public func sendUnvalidated(_ request: GraphRequest, sendingOnlyIf stillValid: @escaping @Sendable () -> Bool) async throws -> GraphResponse {
+        try await perform(url: url(for: request), request: request, validate: false, token: nil, stillValid: stillValid).response
+    }
+
     /// One call decoded into a model with the Graph date rules applied.
     public func decode<T: Decodable>(_ type: T.Type, from request: GraphRequest) async throws -> T {
         let response = try await send(request)
@@ -414,7 +421,8 @@ public final class GraphClient: Sendable {
     /// Sends one request, with a token already held for it or a fresh one, and hands back
     /// the token it used so a paged walk can use it again.
     private func perform(
-        url: URL, request: GraphRequest, validate: Bool = true, token held: String?
+        url: URL, request: GraphRequest, validate: Bool = true, token held: String?,
+        stillValid: (@Sendable () -> Bool)? = nil
     ) async throws -> (response: GraphResponse, token: String) {
         let started = Date()
         var retries = 0
@@ -429,6 +437,7 @@ public final class GraphClient: Sendable {
             } else {
                 token = try await self.token(for: request)
             }
+            if let stillValid, !stillValid() { throw GraphError.cancelled }
             // A read waits out a 429 another request already met, once, before going.
             if request.isRetryable {
                 let pause = await throttle.remaining()

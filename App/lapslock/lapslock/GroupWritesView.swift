@@ -46,7 +46,9 @@ final class PersonGroupsModel {
     private(set) var working: String?
     private(set) var note: String?
     private(set) var errorMessage: String?
-    private(set) var pendingChallenge: (action: WriteAction, pending: Pending, challenge: ClaimsChallenge)?
+    /// A change that stopped for a sign-in step, with the moment the person confirmed it:
+    /// the resume is sent only within `ResumeWindow` of then (V2.1-PLAN.md, item 5, D3).
+    private(set) var pendingChallenge: (action: WriteAction, pending: Pending, challenge: ClaimsChallenge, confirmedAt: Date)?
     private(set) var lastEntry: ShiftLogEntry?
     /// The role check made when the review sheet opened, for the change it shows. Nil
     /// while it runs and when it says go ahead.
@@ -202,7 +204,8 @@ final class PersonGroupsModel {
             typedName = ""
             typing = pending
         } else {
-            Task { await send(pending) }
+            let confirmedAt = Date()
+            Task { await send(pending, confirmedAt: confirmedAt) }
         }
     }
 
@@ -221,6 +224,8 @@ final class PersonGroupsModel {
         case .unavailable(let reason): errorMessage = reason; return
         default: errorMessage = "Not confirmed. Nothing was sent."; return
         }
+        // Confirmed: the name typed back and Face ID passed. The undo window follows.
+        let confirmedAt = Date()
         let countdown = UndoCountdown(key: pendingKey, seconds: DeviceActionsModel.undoSeconds)
         self.countdown = countdown
         undoing = pending
@@ -228,7 +233,7 @@ final class PersonGroupsModel {
         undoing = nil
         self.countdown = nil
         if proceed {
-            await send(pending)
+            await send(pending, confirmedAt: confirmedAt)
         } else {
             note = pending.kind.title + " cancelled. Nothing was sent."
         }
@@ -252,25 +257,29 @@ final class PersonGroupsModel {
         errorMessage = "Not sent. Start the action again when you are ready."
     }
 
+    /// The person's tap after a challenge, never automatic. Five minutes after the
+    /// confirmation it sends nothing and says to start again, from the confirmation.
     func continueSignIn() async {
         guard let waiting = pendingChallenge else { return }
         pendingChallenge = nil
         working = waiting.pending.group.id
         defer { working = nil }
-        handle(await provider.resume(waiting.action, satisfying: waiting.challenge), waiting.pending, waiting.action)
+        handle(await provider.resume(waiting.action, satisfying: waiting.challenge, confirmedAt: waiting.confirmedAt),
+               waiting.pending, waiting.action, confirmedAt: waiting.confirmedAt)
         lastEntry = await provider.lastLogEntry(userId: member.userId)
     }
 
-    private func send(_ pending: Pending) async {
+    /// `confirmedAt` is the moment the person confirmed it, kept with a challenge it meets.
+    private func send(_ pending: Pending, confirmedAt: Date) async {
         guard working == nil else { return }
         working = pending.group.id
         defer { working = nil }
         let action = pending.kind.action(group: pending.group, member: member, decision: pending.decision, strict: strict)
-        handle(await provider.run(action), pending, action)
+        handle(await provider.run(action), pending, action, confirmedAt: confirmedAt)
         lastEntry = await provider.lastLogEntry(userId: member.userId)
     }
 
-    private func handle(_ outcome: ActionOutcome, _ pending: Pending, _ action: WriteAction) {
+    private func handle(_ outcome: ActionOutcome, _ pending: Pending, _ action: WriteAction, confirmedAt: Date) {
         switch outcome {
         case .requested:
             note = action.successCopy + (pending.kind == .add ? " Access can take a few minutes to follow." : "")
@@ -286,7 +295,7 @@ final class PersonGroupsModel {
         case .notAuthorized:
             errorMessage = "Your account can't change this group. Groups Administrator, scoped to the group's administrative unit, or ownership of the group, is needed."
         case .challenged(let challenge):
-            pendingChallenge = (action, pending, challenge)
+            pendingChallenge = (action, pending, challenge, confirmedAt)
             errorMessage = "Microsoft wants a fresh sign-in step before changing this group."
         case .failed(let failure):
             errorMessage = failure.description

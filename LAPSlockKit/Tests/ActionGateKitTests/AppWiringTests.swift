@@ -68,12 +68,12 @@ final class AppWiringTests: XCTestCase {
     /// Nothing sends while something is being sent.
     func testEverySendBeginsByCheckingNothingElseIsInFlight() throws {
         let device = try appSource("DeviceActionsView.swift")
-        XCTAssertEqual(firstStatement(of: "func run(_ kind: DeviceActionKind) async {", in: device), "guard working == nil else { return }")
+        XCTAssertEqual(firstStatement(of: "func run(_ kind: DeviceActionKind, confirmedAt: Date) async {", in: device), "guard working == nil else { return }")
         let user = try appSource("UserActionsView.swift")
-        XCTAssertEqual(firstStatement(of: "private func run(_ kind: UserActionKind) async {", in: user), "guard working == nil else { return }")
-        XCTAssertEqual(firstStatement(of: "private func wipe(challenge: ClaimsChallenge?) async {", in: user), "guard working == nil else { return }")
+        XCTAssertEqual(firstStatement(of: "private func run(_ kind: UserActionKind, confirmedAt: Date) async {", in: user), "guard working == nil else { return }")
+        XCTAssertEqual(firstStatement(of: "private func wipe(challenge: ClaimsChallenge?, confirmedAt: Date) async {", in: user), "guard working == nil else { return }")
         let groups = try appSource("GroupWritesView.swift")
-        XCTAssertEqual(firstStatement(of: "private func send(_ pending: Pending) async {", in: groups), "guard working == nil else { return }")
+        XCTAssertEqual(firstStatement(of: "private func send(_ pending: Pending, confirmedAt: Date) async {", in: groups), "guard working == nil else { return }")
     }
 
     // MARK: - the organization's switch

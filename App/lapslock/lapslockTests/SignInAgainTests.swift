@@ -377,7 +377,7 @@ private actor ChallengedRecord: DeviceActionsProviding {
         actionsSent += 1
         return .failed(.consentRequired)
     }
-    func resume(_ kind: DeviceActionKind, on target: DeviceActionTarget, satisfying challenge: ClaimsChallenge) async -> ActionOutcome {
+    func resume(_ kind: DeviceActionKind, on target: DeviceActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
         actionsSent += 1
         return .failed(.consentRequired)
     }
@@ -772,7 +772,7 @@ private final class RevokedGroups: GroupWritesProviding {
         revoke.wrote()
         return .failed(.consentRequired)
     }
-    func resume(_ action: WriteAction, satisfying challenge: ClaimsChallenge) async -> ActionOutcome {
+    func resume(_ action: WriteAction, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
         revoke.wrote()
         return .failed(.consentRequired)
     }
@@ -797,13 +797,13 @@ private final class RevokedUserActions: UserActionsProviding {
         revoke.wrote()
         return .failed(.consentRequired)
     }
-    func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge) async -> ActionOutcome {
+    func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
         revoke.wrote()
         return .failed(.consentRequired)
     }
-    func authenticationWipe(_ target: UserActionTarget, satisfying challenge: ClaimsChallenge?) async -> AuthenticationWipeResult {
+    func authenticationWipe(_ target: UserActionTarget, satisfying challenge: ClaimsChallenge?, confirmedAt: Date) async -> AuthenticationWipeResult {
         revoke.wrote()
-        return await demo.authenticationWipe(target, satisfying: challenge)
+        return await demo.authenticationWipe(target, satisfying: challenge, confirmedAt: confirmedAt)
     }
     func methods(of target: UserActionTarget) async throws -> [AuthenticationMethodRef] { try await demo.methods(of: target) }
     func checkRoles(_ kind: UserActionKind, on target: UserActionTarget) async -> ActionOutcome? { nil }

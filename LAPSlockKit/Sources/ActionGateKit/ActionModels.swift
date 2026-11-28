@@ -134,6 +134,9 @@ public enum ActionFailure: Sendable, Equatable {
     /// A change made of several requests, some of which did not go through. The detail
     /// says which did and which did not. Only the sign-in method wipe has parts.
     case incomplete(String)
+    /// A resume after a sign-in step, more than `ResumeWindow.seconds` after the person
+    /// confirmed the write. Nothing was sent; the write starts again from its confirmation.
+    case confirmationExpired
 
     /// Whether the request may have been carried out although it failed: a 5xx can come
     /// back after Microsoft acted, and a connection can drop after the request left the
@@ -161,7 +164,22 @@ public enum ActionFailure: Sendable, Equatable {
         case .cancelled:                  return "Cancelled."
         case .refused(let reason):        return reason
         case .incomplete(let detail):     return detail
+        case .confirmationExpired:        return "Not sent. Your confirmation ran out after five minutes. Start the action again to confirm it."
         }
+    }
+}
+
+/// How long a write stays good to send after the person confirmed it, when it stopped for
+/// a sign-in step and is resumed (V2.1-PLAN.md, item 5, D3). Measured from the
+/// confirmation, never from the challenge or the sign-in, and whether or not the app stayed
+/// in front. After it, the resume sends nothing and the write starts again from its
+/// confirmation, with every gate its tier asks for.
+public enum ResumeWindow {
+    public static let seconds: TimeInterval = 5 * 60
+
+    /// Whether a write confirmed at `confirmedAt` may still be sent at `now`.
+    public static func isOpen(confirmedAt: Date, now: Date) -> Bool {
+        now.timeIntervalSince(confirmedAt) <= seconds
     }
 }
 

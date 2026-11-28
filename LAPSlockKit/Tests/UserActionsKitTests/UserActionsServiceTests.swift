@@ -119,7 +119,7 @@ final class UserActionsServiceTests: XCTestCase {
         ]
         let gate = holdsTheRole
         let log = InMemoryShiftLog()
-        let result = await service(gate, log: log).authenticationWipe(jane, satisfying: nil)
+        let result = await service(gate, log: log).authenticationWipe(jane, satisfying: nil, confirmedAt: Date())
         XCTAssertEqual(result.outcome, .requested(requestId: nil))
         XCTAssertEqual(result.removed.count, 3)
         XCTAssertEqual(result.kept, ["Password"])
@@ -137,7 +137,7 @@ final class UserActionsServiceTests: XCTestCase {
             "DELETE|fido2Methods/f1": [.init(status: 204, body: "")],
         ]
         let gate = holdsTheRole
-        let result = await service(gate, log: InMemoryShiftLog()).authenticationWipe(jane, satisfying: nil)
+        let result = await service(gate, log: InMemoryShiftLog()).authenticationWipe(jane, satisfying: nil, confirmedAt: Date())
         XCTAssertEqual(result.removed.count, 1)
         if case .notAuthorized = result.outcome {} else { XCTFail("expected the refusal, got \(String(describing: result.outcome))") }
         XCTAssertEqual(StubProtocol.count("DELETE|"), 2, "nothing is sent after the refusal")
@@ -153,7 +153,7 @@ final class UserActionsServiceTests: XCTestCase {
             "DELETE|phoneMethods/p1": [.init(status: 400, body: #"{"error":{"code":"invalidRequest"}}"#)],
             "DELETE|fido2Methods/f1": [.init(status: 204, body: "")],
         ]
-        let result = await service(holdsTheRole, log: InMemoryShiftLog()).authenticationWipe(jane, satisfying: nil)
+        let result = await service(holdsTheRole, log: InMemoryShiftLog()).authenticationWipe(jane, satisfying: nil, confirmedAt: Date())
         XCTAssertEqual(result.removed.count, 2)
         XCTAssertEqual(result.failed.count, 1)
         XCTAssertEqual(result.uncertain, [])
@@ -172,7 +172,7 @@ final class UserActionsServiceTests: XCTestCase {
             "DELETE|phoneMethods/p1": [.init(status: 503, body: "{}")],
             "DELETE|fido2Methods/f1": [.init(status: 503, body: "{}")],
         ]
-        let result = await service(holdsTheRole, log: InMemoryShiftLog()).authenticationWipe(jane, satisfying: nil)
+        let result = await service(holdsTheRole, log: InMemoryShiftLog()).authenticationWipe(jane, satisfying: nil, confirmedAt: Date())
         XCTAssertEqual(result.removed, [])
         XCTAssertEqual(result.uncertain.count, 3)
         guard case .failed(.incomplete(let detail)) = result.outcome else {
@@ -199,7 +199,7 @@ final class UserActionsServiceTests: XCTestCase {
         ]
         let auth = ClaimsCountingAuth()
         let challenge = try XCTUnwrap(ClaimsChallenge(json: UserActionClaims.freshMFA))
-        let result = await service(auth: auth, log: InMemoryShiftLog()).authenticationWipe(jane, satisfying: challenge)
+        let result = await service(auth: auth, log: InMemoryShiftLog()).authenticationWipe(jane, satisfying: challenge, confirmedAt: Date())
         XCTAssertEqual(auth.claimsCalls, 1, "one sign-in answers the challenge for the change")
         XCTAssertEqual(StubProtocol.count("DELETE|"), 3)
         XCTAssertEqual(result.outcome, .requested(requestId: nil))
@@ -215,9 +215,103 @@ final class UserActionsServiceTests: XCTestCase {
         let auth = ClaimsCountingAuth()
         auth.cancelCall = 1
         let challenge = try XCTUnwrap(ClaimsChallenge(json: UserActionClaims.freshMFA))
-        let result = await service(auth: auth, log: InMemoryShiftLog()).authenticationWipe(jane, satisfying: challenge)
+        let result = await service(auth: auth, log: InMemoryShiftLog()).authenticationWipe(jane, satisfying: challenge, confirmedAt: Date())
         XCTAssertEqual(auth.claimsCalls, 1, "not asked again for the next method")
         XCTAssertEqual(StubProtocol.count("DELETE|"), 0)
         XCTAssertEqual(result.outcome, .failed(.cancelled))
     }
+
+    // MARK: - a resumed wipe stays good for five minutes from its confirmation (D3)
+
+    private let confirmedAt = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func service(auth: any AuthManaging, log: InMemoryShiftLog, now: @escaping @Sendable () -> Date) -> UserActionsService {
+        let graph = GraphClient(auth: auth, session: StubProtocol.session(), retryPolicy: .none, tracer: GraphResponseTracer(), sleep: { _ in })
+        let runner = ActionRunner(graph: graph, gate: holdsTheRole, log: log, tenantId: { [tenant] in tenant }, now: now)
+        return UserActionsService(graph: graph, runner: runner, log: log, tenantId: { [tenant] in tenant })
+    }
+
+    private func everyMethodRemovable() {
+        StubProtocol.replies = [
+            "GET|/authentication/methods": [.init(status: 200, body: methods)],
+            "DELETE|microsoftAuthenticatorMethods/m1": [.init(status: 204, body: "")],
+            "DELETE|phoneMethods/p1": [.init(status: 204, body: "")],
+            "DELETE|fido2Methods/f1": [.init(status: 204, body: "")],
+        ]
+    }
+
+    func test_aResumedWipeAtFourMinutesFiftyRemovesEveryMethod() async throws {
+        everyMethodRemovable()
+        let auth = ClaimsCountingAuth()
+        let challenge = try XCTUnwrap(ClaimsChallenge(json: UserActionClaims.freshMFA))
+        let at = confirmedAt.addingTimeInterval(4 * 60 + 50)
+        let result = await service(auth: auth, log: InMemoryShiftLog(), now: { at })
+            .authenticationWipe(jane, satisfying: challenge, confirmedAt: confirmedAt)
+        XCTAssertEqual(result.outcome, .requested(requestId: nil))
+        XCTAssertEqual(StubProtocol.count("DELETE|"), 3)
+    }
+
+    func test_aResumedWipeAtFiveMinutesTenListsNothingSendsNothingAndIsLoggedNotSent() async throws {
+        everyMethodRemovable()
+        let auth = ClaimsCountingAuth()
+        let log = InMemoryShiftLog()
+        let challenge = try XCTUnwrap(ClaimsChallenge(json: UserActionClaims.freshMFA))
+        let at = confirmedAt.addingTimeInterval(5 * 60 + 10)
+        let result = await service(auth: auth, log: log, now: { at })
+            .authenticationWipe(jane, satisfying: challenge, confirmedAt: confirmedAt)
+        XCTAssertEqual(result.outcome, .failed(.confirmationExpired))
+        XCTAssertEqual(StubProtocol.count(""), 0, "not even the methods are read")
+        XCTAssertEqual(auth.claimsCalls, 0, "no sign-in opened")
+        let entries = await log.entries(tenantId: tenant)
+        XCTAssertEqual(entries.first?.outcome, "not sent: confirmation expired")
+        XCTAssertEqual(entries.first?.targetId, jane.userId)
+    }
+
+    /// The first removal's sign-in took the wipe past five minutes: that removal is not
+    /// sent, and neither is any after it.
+    func test_aWipeWhoseSignInRunsPastFiveMinutesRemovesNothing() async throws {
+        everyMethodRemovable()
+        let clock = WipeClock(confirmedAt.addingTimeInterval(4 * 60 + 50))
+        let auth = SlowSignIn(clock: clock, takes: 20)
+        let challenge = try XCTUnwrap(ClaimsChallenge(json: UserActionClaims.freshMFA))
+        let result = await service(auth: auth, log: InMemoryShiftLog(), now: { clock.now })
+            .authenticationWipe(jane, satisfying: challenge, confirmedAt: confirmedAt)
+        XCTAssertEqual(result.outcome, .failed(.confirmationExpired))
+        XCTAssertEqual(StubProtocol.count("DELETE|"), 0)
+        XCTAssertTrue(result.removed.isEmpty)
+    }
+
+    /// A first run carries no challenge, and its confirmation time is not a deadline.
+    func test_aFirstWipeIsNotAResumeAndHasNoDeadline() async {
+        everyMethodRemovable()
+        let at = confirmedAt.addingTimeInterval(60 * 60)
+        let result = await service(auth: RecordingAuth(), log: InMemoryShiftLog(), now: { at })
+            .authenticationWipe(jane, satisfying: nil, confirmedAt: confirmedAt)
+        XCTAssertEqual(result.outcome, .requested(requestId: nil))
+        XCTAssertEqual(StubProtocol.count("DELETE|"), 3)
+    }
+}
+
+private final class WipeClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+    init(_ start: Date) { current = start }
+    var now: Date { lock.withLock { current } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+}
+
+/// The sign-in a claims challenge asks for takes `takes` seconds on the clock.
+private final class SlowSignIn: AuthManaging, @unchecked Sendable {
+    let clock: WipeClock
+    let takes: TimeInterval
+    init(clock: WipeClock, takes: TimeInterval) { self.clock = clock; self.takes = takes }
+    var currentAccount: AdminAccount? { get async { AdminAccount(id: "a.t", tenantId: "t", username: "admin@example.com", objectId: "a") } }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { "token" }
+    func token(scopes: [String], claims: String?, allowInteractive: Bool) async throws -> String {
+        if let claims, !claims.isEmpty { clock.advance(takes) }
+        return "token"
+    }
+    func signIn() async throws -> AdminAccount { account() }
+    func signOut(account: AdminAccount) async throws {}
+    private func account() -> AdminAccount { AdminAccount(id: "a.t", tenantId: "t", username: "admin@example.com", objectId: "a") }
 }

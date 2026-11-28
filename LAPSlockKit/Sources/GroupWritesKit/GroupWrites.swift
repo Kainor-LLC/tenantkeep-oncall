@@ -329,7 +329,9 @@ public protocol GroupWritesProviding: Sendable {
     func context(administrativeUnit: String) async -> GroupWriteContext
     func facts(for group: DirectoryGroup, in context: GroupWriteContext) async -> GroupFacts
     func run(_ action: WriteAction) async -> ActionOutcome
-    func resume(_ action: WriteAction, satisfying challenge: ClaimsChallenge) async -> ActionOutcome
+    /// The change once more after `.challenged`, on the person's tap, sent only while
+    /// `ResumeWindow` is open from `confirmedAt`, the moment they confirmed it.
+    func resume(_ action: WriteAction, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome
     func lastLogEntry(userId: String) async -> ShiftLogEntry?
     /// The role check on its own, for the review sheet as it opens, so "activate first"
     /// comes before the typed name and Face ID. The check just before sending stays.
@@ -508,8 +510,8 @@ public actor GroupWritesService: GroupWritesProviding {
         return outcome
     }
 
-    public func resume(_ action: WriteAction, satisfying challenge: ClaimsChallenge) async -> ActionOutcome {
-        await runner.resume(action, satisfying: challenge)
+    public func resume(_ action: WriteAction, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
+        await runner.resume(action, satisfying: challenge, confirmedAt: confirmedAt)
     }
 
     public func checkRoles(_ action: WriteAction) async -> ActionOutcome? {
@@ -596,8 +598,9 @@ public actor DemoGroupWritesProvider: GroupWritesProviding {
         return .requested(requestId: "demo")
     }
 
-    public func resume(_ action: WriteAction, satisfying challenge: ClaimsChallenge) async -> ActionOutcome {
-        await run(action)
+    public func resume(_ action: WriteAction, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
+        guard ResumeWindow.isOpen(confirmedAt: confirmedAt, now: Date()) else { return .failed(.confirmationExpired) }
+        return await run(action)
     }
 
     public func lastLogEntry(userId: String) async -> ShiftLogEntry? {

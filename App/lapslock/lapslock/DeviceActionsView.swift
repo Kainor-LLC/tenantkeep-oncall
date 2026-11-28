@@ -34,7 +34,9 @@ final class DeviceActionsModel {
     private(set) var note: String?
     private(set) var errorMessage: String?
     private(set) var eligibleForActivation: [EligibleAccess] = []
-    private(set) var pendingChallenge: (kind: DeviceActionKind, challenge: ClaimsChallenge)?
+    /// A write that stopped for a sign-in step, with the moment the person confirmed it:
+    /// the resume is sent only within `ResumeWindow` of then (V2.1-PLAN.md, item 5, D3).
+    private(set) var pendingChallenge: (kind: DeviceActionKind, challenge: ClaimsChallenge, confirmedAt: Date)?
     private(set) var lastEntry: ShiftLogEntry?
     var confirming: DeviceActionKind?
     /// The destructive tier's first step: the sheet asking for the device name.
@@ -98,7 +100,9 @@ final class DeviceActionsModel {
         let strict = ManagedConfigStore.read().confirmationLevel == .strict
         switch kind.tier.effective(strict: strict) {
         case .none:
-            Task { await run(kind) }
+            // The tap is the confirmation.
+            let confirmedAt = Date()
+            Task { await run(kind, confirmedAt: confirmedAt) }
         case .confirm:
             confirming = kind
             checkRolesAhead(kind)
@@ -152,6 +156,8 @@ final class DeviceActionsModel {
             errorMessage = "Not confirmed. Nothing was sent."
             return
         }
+        // Confirmed: the name typed back and the app lock passed. The undo window follows.
+        let confirmedAt = Date()
         let countdown = UndoCountdown(key: target.managedDeviceId, seconds: Self.undoSeconds)
         self.countdown = countdown
         undoing = kind
@@ -159,7 +165,7 @@ final class DeviceActionsModel {
         undoing = nil
         self.countdown = nil
         if proceed {
-            await run(kind)
+            await run(kind, confirmedAt: confirmedAt)
         } else {
             note = kind.title + " cancelled. Nothing was sent."
         }
@@ -193,10 +199,12 @@ final class DeviceActionsModel {
         // before this runs, and it calls its button once.
         guard working == nil, undoing == nil else { return }
         confirming = nil
-        Task { await run(kind) }
+        let confirmedAt = Date()
+        Task { await run(kind, confirmedAt: confirmedAt) }
     }
 
-    func run(_ kind: DeviceActionKind) async {
+    /// `confirmedAt` is the moment the person confirmed it, kept with a challenge it meets.
+    func run(_ kind: DeviceActionKind, confirmedAt: Date) async {
         guard working == nil else { return }
         working = kind
         note = nil
@@ -204,7 +212,7 @@ final class DeviceActionsModel {
         eligibleForActivation = []
         pendingChallenge = nil
         defer { working = nil }
-        await handle(await provider.run(kind, on: target), kind: kind)
+        await handle(await provider.run(kind, on: target), kind: kind, confirmedAt: confirmedAt)
     }
 
 
@@ -216,16 +224,18 @@ final class DeviceActionsModel {
         errorMessage = "Not sent. Start the action again when you are ready."
     }
 
-    /// The person's tap after a challenge, never automatic.
+    /// The person's tap after a challenge, never automatic. Five minutes after the
+    /// confirmation it sends nothing and says to start again, from the confirmation.
     func continueSignIn() async {
         guard let pending = pendingChallenge else { return }
         working = pending.kind
         pendingChallenge = nil
         defer { working = nil }
-        await handle(await provider.resume(pending.kind, on: target, satisfying: pending.challenge), kind: pending.kind)
+        await handle(await provider.resume(pending.kind, on: target, satisfying: pending.challenge, confirmedAt: pending.confirmedAt),
+                     kind: pending.kind, confirmedAt: pending.confirmedAt)
     }
 
-    private func handle(_ outcome: ActionOutcome, kind: DeviceActionKind) async {
+    private func handle(_ outcome: ActionOutcome, kind: DeviceActionKind, confirmedAt: Date) async {
         switch outcome {
         case .requested:
             note = kind.successCopy
@@ -240,7 +250,7 @@ final class DeviceActionsModel {
                 ? "Your account can't do this. It needs a role such as Intune Administrator."
                 : "Your account can't do this yet. Activate an eligible role, then try again."
         case .challenged(let challenge):
-            pendingChallenge = (kind, challenge)
+            pendingChallenge = (kind, challenge, confirmedAt)
             errorMessage = "Your organization requires another sign-in step for this action."
         case .failed(let failure):
             errorMessage = failure.description

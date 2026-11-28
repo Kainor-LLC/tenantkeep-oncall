@@ -62,17 +62,32 @@ public actor ActionRunner {
 
     /// After `.challenged`, and only on the person's tap: one more send with the claims,
     /// interactive so the tenant's MFA or authentication context can be satisfied.
-    public func resume(_ action: WriteAction, satisfying challenge: ClaimsChallenge) async -> ActionOutcome {
+    ///
+    /// `confirmedAt` is the moment the person confirmed the write. It is sent only while
+    /// `ResumeWindow` is open from then: asked before the sign-in, so no prompt opens for a
+    /// confirmation that has run out, and again once the sign-in is done, just before the
+    /// request leaves, so a slow sign-in cannot carry it past. Otherwise nothing is sent,
+    /// the shift log says so, and the outcome is `confirmationExpired`.
+    public func resume(_ action: WriteAction, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
+        guard ResumeWindow.isOpen(confirmedAt: confirmedAt, now: now()) else {
+            return await record(action, .failed(.confirmationExpired), requestId: nil)
+        }
         var request = action.request
         request.claims = challenge.json
         request.allowInteractive = true
-        let outcome = await send(action, request: request)
+        let outcome = await send(action, request: request, confirmedAt: confirmedAt)
         // A second challenge means re-authentication did not satisfy it, and asking again
         // would loop behind a prompt the person cannot escape.
         if case .challenged = outcome {
             return await record(action, .failed(.refused(reason: "Your organization asked for another sign-in step and it did not clear. Try again from the portal.")), requestId: nil)
         }
         return outcome
+    }
+
+    /// Whether a write confirmed at `confirmedAt` may still be resumed, on this runner's
+    /// clock, for a change that reads before its first resumed send (the sign-in method wipe).
+    public func resumeWindowIsOpen(confirmedAt: Date) -> Bool {
+        ResumeWindow.isOpen(confirmedAt: confirmedAt, now: now())
     }
 
     // MARK: - for the one write that does not pass through here
@@ -118,16 +133,28 @@ public actor ActionRunner {
 
     // MARK: - send
 
-    private func send(_ action: WriteAction, request: GraphRequest) async -> ActionOutcome {
+    private func send(_ action: WriteAction, request: GraphRequest, confirmedAt: Date? = nil) async -> ActionOutcome {
         // `readOnly` gives a POST a read's retries in the Graph client. A write carrying it
         // could be sent twice, so it is never sent at all.
         guard !request.readOnly else {
             return await record(action, .failed(.refused(reason: "A write cannot be marked as a read.")), requestId: nil)
         }
         let response: GraphResponse
+        let expired = ExpiredFlag()
         do {
-            response = try await graph.sendUnvalidated(request)
+            if let confirmedAt {
+                response = try await graph.sendUnvalidated(request, sendingOnlyIf: { [now] in
+                    if ResumeWindow.isOpen(confirmedAt: confirmedAt, now: now()) { return true }
+                    expired.set()
+                    return false
+                })
+            } else {
+                response = try await graph.sendUnvalidated(request)
+            }
         } catch let error as GraphError {
+            if expired.isSet {
+                return await record(action, .failed(.confirmationExpired), requestId: nil)
+            }
             return await record(action, .failed(Self.failure(for: error)), requestId: nil)
         } catch {
             return await record(action, .failed(.transport(status: -1)), requestId: nil)
@@ -199,6 +226,7 @@ public actor ActionRunner {
             case .cancelled:          return "cancelled"
             case .refused:            return "refused"
             case .incomplete:         return "incomplete"
+            case .confirmationExpired: return "not sent: confirmation expired"
             }
         }
     }
@@ -239,6 +267,15 @@ public actor ActionRunner {
               let error = json["error"] as? [String: Any] else { return nil }
         return error["message"] as? String
     }
+}
+
+/// Set by the check made after a resumed write's sign-in, so the log can tell a
+/// confirmation that ran out from a sign-in the person cancelled.
+private final class ExpiredFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.withLock { value = true } }
+    var isSet: Bool { lock.withLock { value } }
 }
 
 extension GraphError {
