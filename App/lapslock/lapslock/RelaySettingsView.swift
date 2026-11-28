@@ -109,6 +109,11 @@ struct RelayDependencies {
         let detail = NotificationDetail.forExtension(policy: AppProtection.shared.notificationDetail, organizationOff: withhold)
         if detail != NotificationDetail.current() { detail.store() }
     }
+    /// Whether iOS will show this app's notifications, as `refreshPermission` reads it. The
+    /// app's asks iOS; a test says.
+    var notificationSettings: @MainActor () async -> UNAuthorizationStatus = {
+        await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+    }
 
     static func live() -> RelayDependencies {
         let prefix = (Bundle.main.object(forInfoDictionaryKey: "TKAppIdentifierPrefix") as? String).flatMap { $0.isEmpty || $0.contains("$(") ? nil : $0 }
@@ -193,6 +198,12 @@ final class RelayCoordinator {
     }
     @ObservationIgnored private var planAllows = false
     @ObservationIgnored private var checkingIn = false
+    /// Why the last quiet check-in was refused while the service still holds the phone, said
+    /// under On, which it leaves as it is: no role active, a break-glass account the service
+    /// would not take, or an approval it could not confirm (Q11). No other check-in is made
+    /// in this launch, as none was when a refusal turned the status from On. Cleared when a
+    /// registration is accepted, and at a turn-off.
+    private(set) var checkInRefusal: String?
     /// True once Apple has given this phone its push address in this launch. The address
     /// kept with the key is there to open what arrives, and it outlives the app: the
     /// Keychain survives a reinstall, and iOS gives the reinstalled app a new address.
@@ -269,7 +280,18 @@ final class RelayCoordinator {
             followOrganization()
             return
         }
+        guard keepsItsAddress else { return }
         dependencies.push(true)
+    }
+
+    /// Whether this phone asks Apple for its push address without being asked to turn on:
+    /// only while this install holds a registration the service answered, and the
+    /// organization has not turned Notifications off. Not on the alert key alone: the key
+    /// outlives a reinstall, and a turn-off whose delete failed leaves it, and a push
+    /// address asked for then registered the phone with Apple again and, after a reinstall,
+    /// could turn a push failure into a switch showing On (Q11).
+    private var keepsItsAddress: Bool {
+        phone.isOn && savedAnswer() != nil && !turnedOffByOrganization
     }
 
     /// The organization turned Notifications off in TenantKeep (`modules.disabled`), and
@@ -367,6 +389,47 @@ final class RelayCoordinator {
         return savedAnswer() == nil
     }
 
+    /// How long after the last accepted check-in a 409 means the registration is gone. The
+    /// service deletes every phone of an organization that has removed TenantKeep Watch once
+    /// that has held for a day, and its cleanup runs once a day (watch/function/Housekeeping.cs),
+    /// so within two days. Sooner, a 409 can be a passing error reading the organization.
+    static let serviceDropsAnUnapprovedOrganization: TimeInterval = 2 * 86_400
+
+    /// Whether the service may still hold this phone's registration, as its push address is
+    /// now, after a quiet check-in it refused with `answer`. A refusal writes nothing, but
+    /// the service removes a phone by two rules: 30 days and its cleanup after the last
+    /// check-in, and, for an organization that removed TenantKeep Watch, within two days,
+    /// which a 409 is the phone's only sign of. With no check-in recorded, Apple gave a new
+    /// address not registered since, which the service does not hold. Unlike
+    /// `serviceHasRemovedThePhone`, an unknown check-in counts as gone here: it decides what
+    /// the screen says, not whether a key may be deleted.
+    private func stillHeld(refusedWith answer: InstantAlertsAnswer) -> Bool {
+        guard let last = defaults.object(forKey: Self.checkInKey) as? Date else { return false }
+        if case .needsApproval = answer {
+            return Date().timeIntervalSince(last) <= Self.serviceDropsAnUnapprovedOrganization
+        }
+        return Date() < last.addingTimeInterval(Self.serviceKeepsAPhone)
+    }
+
+    /// The line under On for a quiet check-in the service refused, by why. Nil for an answer
+    /// that is not kept quiet. A 429 is never sent to a phone the service holds (a phone
+    /// already registered can always check in, watch/function/DeviceFunctions.cs), so it
+    /// means the service holds none, and it is shown as Update shows it.
+    static func checkInRefusalLine(_ answer: InstantAlertsAnswer) -> String? {
+        let refused = "Kainor's alert service refused this phone's daily check-in. "
+        let removal = " The service removes a phone it has not heard from in 30 days."
+        switch answer {
+        case .notPermitted:
+            return refused + "Your account has no active Global Administrator, Security Administrator, Security Operator, Security Reader or Global Reader role. If yours is eligible in PIM, activate it, then tap Update." + removal
+        case .accountNotFound:
+            return refused + "A break-glass account set under Notifications isn't in your own organization. Check the addresses, then tap Update." + removal
+        case .needsApproval:
+            return refused + "It couldn't confirm that your organization still approves TenantKeep Watch. Tap Update to check again. If TenantKeep Watch was removed in Microsoft Entra ID, Update shows the approval page."
+        case .registered, .tooManyPhones, .failed:
+            return nil
+        }
+    }
+
     /// From launch: every change to the app's settings, where iOS and the app channel put the
     /// organization's, is looked at by `organizationSettingsChanged`. The extension is told
     /// the switch as it stands now.
@@ -425,13 +488,14 @@ final class RelayCoordinator {
     /// since the last look, in Settings say, the push address is asked for again: iOS
     /// would not give one before.
     func refreshPermission() async {
-        let answer = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        let answer = await dependencies.notificationSettings()
         notificationsAllowed = answer == .authorized || answer == .provisional || answer == .ephemeral
         guard notificationsAllowed else { return }
         if status == .problem(Self.notificationsOffMessage) {
             // Turning on stopped at this question, and it has now been answered: carry on.
             await turnOn()
-        } else if phone.isOn, !addressConfirmed {
+        } else if keepsItsAddress, !addressConfirmed {
+            // Not while the organization has Notifications off (Q11).
             dependencies.push(true)
         }
     }
@@ -600,6 +664,7 @@ final class RelayCoordinator {
         let keyGone = (try? phone.turnOff()) != nil
         addressConfirmed = false
         checkInNeedsSignIn = false
+        checkInRefusal = nil
         offWaitsForSignIn = false
         dependencies.push(false)
         defaults.removeObject(forKey: Self.stateKey)
@@ -618,6 +683,9 @@ final class RelayCoordinator {
     /// the last check-in, registers again quietly, so the service keeps a live address and
     /// does not delete the phone after 30 days.
     func registered(token: Data) {
+        // While the organization has Notifications off, the address and the check-in date
+        // are left as they are: the turn-off that waits reads that date (Q11).
+        guard !turnedOffByOrganization else { return }
         // The address goes with the service this build's addresses come from, not the one
         // kept from whichever build first turned Instant alerts on.
         guard phone.isOn, let changed = try? phone.setDeviceToken(token, environment: Self.environment) else { return }
@@ -641,7 +709,7 @@ final class RelayCoordinator {
 
     private func checkInIfDue() {
         let last = defaults.object(forKey: Self.checkInKey) as? Date ?? .distantPast
-        guard planAllows, !turnedOffByOrganization, !checkingIn, isRegistered, addressConfirmed, Date().timeIntervalSince(last) > 86_400,
+        guard planAllows, !turnedOffByOrganization, !checkingIn, checkInRefusal == nil, isRegistered, addressConfirmed, Date().timeIntervalSince(last) > 86_400,
               let setup, let code = try? phone.pairingCode() else { return }
         checkingIn = true
         Task {
@@ -655,7 +723,9 @@ final class RelayCoordinator {
         pushRefusal = reason
         // While turning on, the wait for the address ends on this and reports it.
         if case .working = status { return }
-        if phone.isOn, !isRegistered { status = .problem(Self.refused(reason)) }
+        // Not from Off: a key left by a reinstall showed the switch On, with a push error,
+        // for something not turned on in this install (second review, 6d).
+        if phone.isOn, status != .off, !isRegistered { status = .problem(Self.refused(reason)) }
     }
 
     /// The push address, once Apple has given one in this launch: up to twenty seconds
@@ -730,8 +800,18 @@ final class RelayCoordinator {
             if !quiet { status = .problem("Couldn't reach Kainor's alert service. Check your connection and try again.") }
             return
         }
+        // A quiet check-in the service refused with 403, 400 or 409 leaves an On phone On,
+        // with a line under it that says why and what to do, while the service may still
+        // hold the phone (`stillHeld`). The next launch checks in again, and the reminder set
+        // by the last accepted check-in still comes. Once the registration counts as gone,
+        // the refusal is shown as Update shows it (Q11, second review 6a).
+        if quiet, isRegistered, let line = Self.checkInRefusalLine(answer), stillHeld(refusedWith: answer) {
+            checkInRefusal = line
+            return
+        }
         switch answer {
         case .registered(let tenantId, let label, let senderKey, let count, let canConfigure):
+            checkInRefusal = nil
             // The service has the waiting clear, if this carried it: it is not sent again.
             registrationTaken(carriedClear: breakGlass.carriesClear, answeredFor: tenantId, setup: setup)
             do {
@@ -1081,6 +1161,12 @@ struct RelaySettingsSection: View {
                 // After Microsoft ended a session: signing in to TenantKeep again does not
                 // sign in to Instant alerts, so the daily check-in cannot (fix 5b).
                 Label(RelayCoordinator.checkInNeedsSignInMessage, systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(.red)
+            }
+            if let refusal = relay.checkInRefusal {
+                // A quiet check-in the service refused while it may still hold the phone: the
+                // switch stays On, and this says why (Q11).
+                Label(refusal, systemImage: "exclamationmark.triangle")
                     .font(.footnote).foregroundStyle(.red)
             }
             Button("Update") { Task { await relay.update() } }
