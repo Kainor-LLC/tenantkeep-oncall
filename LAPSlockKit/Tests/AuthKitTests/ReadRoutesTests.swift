@@ -236,7 +236,7 @@ final class ReadRoutesTests: XCTestCase {
 
         // Only a customer on the list is settled this way. Everyone else switches as before.
         let switching = try function("public func setActiveTenant(_ tenantId: String?) async throws {", in: source)
-        XCTAssertTrue(switching.contains("if waits(pin.expected) {"))
+        XCTAssertTrue(switching.contains("if waits(target.expected) {"))
         XCTAssertEqual(source.components(separatedBy: "settleReadRoute(for: ").count - 1, 1, "entering a customer is the only caller")
     }
 

@@ -140,6 +140,9 @@ public actor MSALAuthManager: AuthManaging {
     /// already pointed at a customer's directory.
     private var activeTenant: TenantPin?
 
+    /// Every switch and return home goes through this, so the last one asked for wins.
+    private let tenantSwitch = TenantSwitch()
+
     /// The tenant this manager will request tokens for, and will refuse tokens from any
     /// other. §3.3.
     private var operatingPin: TenantPin? {
@@ -958,6 +961,9 @@ public actor MSALAuthManager: AuthManaging {
     /// would leave the app pointed at a directory the user cannot read, turning one clear
     /// failure here into a confusing failure on every subsequent screen.
     ///
+    /// The last switch asked for wins. One that answers after a later switch or a return
+    /// home was asked for commits nothing and throws `userCancelled`.
+    ///
     /// Expect `consentRequired` for a customer tenant whose administrator has not yet
     /// approved LAPSlock. That is not a bug and not something an MSP can self-serve: app
     /// consent is per-tenant, so the customer's admin has to grant it. `AdminConsentLink`
@@ -966,7 +972,7 @@ public actor MSALAuthManager: AuthManaging {
         guard let account = pinnedAccount else { throw AuthError.noAccount }
 
         guard let tenantId else {
-            activeTenant = nil
+            tenantSwitch.goHome { activeTenant = nil }
             return
         }
 
@@ -974,27 +980,25 @@ public actor MSALAuthManager: AuthManaging {
             throw AuthError.underlying("not a tenant id")
         }
 
-        // Already there. Do not spend a token acquisition confirming it.
-        if pin.expected == operatingPin?.expected { return }
-
-        // A customer that has not moved to the read registration is settled first, with
-        // both registrations named outright, and committed only once one of them answers.
-        if waits(pin.expected) {
-            try await settleReadRoute(for: pin, account: account)
-            // Settling waits on Microsoft, and the person can have signed out meanwhile.
-            guard pinnedAccount?.id == account.id else { throw AuthError.noAccount }
-            activeTenant = pin
-            return
-        }
-
-        let previous = activeTenant
-        activeTenant = pin
-        do {
-            _ = try await token(scopes: Self.baseScopes, allowInteractive: true)
-        } catch {
-            activeTenant = previous
-            throw error
-        }
+        // Validated first and committed after, for every tenant, so the tenant operated in
+        // is always one that has answered. "Already there" is that tenant, and asks nothing.
+        // A switch that answers after a later switch or a return home was asked for
+        // commits nothing. The order is `TenantSwitch.move`'s, in AuthKit, where a test
+        // runs it.
+        try await tenantSwitch.move(
+            to: pin,
+            current: operatingPin,
+            validate: { target in
+                // A customer that has not moved to the read registration is settled, with
+                // both registrations named outright, and answers once one of them does.
+                if waits(target.expected) {
+                    try await settleReadRoute(for: target, account: account)
+                } else {
+                    _ = try await token(scopes: Self.baseScopes, allowInteractive: true, account: account, pin: target)
+                }
+            },
+            sessionStands: { pinnedAccount?.id == account.id },
+            commit: { activeTenant = $0 })
     }
 
     // MARK: - continuation wrappers
