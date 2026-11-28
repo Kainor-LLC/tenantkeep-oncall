@@ -71,12 +71,101 @@ public struct ManagedConfiguration: Sendable, Equatable {
 
     /// The settings from both channels. An enrolled device gets them from iOS; a phone that
     /// is not enrolled gets them through Microsoft's Intune App SDK once an app protection
-    /// policy applies. Where both set a key, the app channel's value is used: it is the one
-    /// addressed to the person signed in.
+    /// policy applies. Both belong to the organization, and the configuration can only take
+    /// things away or require more care, so each channel is read on its own and, where both
+    /// set a key, the stricter of the two is used: modules either turns off stay off, strict
+    /// over standard, the app lock required over not, the watch kept empty over allowed,
+    /// the narrower group-change scope, and every break-glass account either lists. Where
+    /// the two name different tenants the device channel's pin is used, and where they name
+    /// a different administrative unit or prefix group changes are off; each clash is
+    /// reported. A bad value in one channel is reported and leaves the other's good one.
     public static func parse(device: [String: Any]?, appChannel: [String: Any]?) -> ManagedConfiguration {
-        var merged = device ?? [:]
-        for (key, value) in appChannel ?? [:] { merged[key] = value }
-        return parse(merged)
+        combine(device: parse(device, from: .device), app: parse(appChannel, from: .app))
+    }
+
+    /// Where a setting came from, as an administrator names it in Intune.
+    public enum Channel: Sendable {
+        /// iOS's managed configuration, for an enrolled device.
+        case device
+        /// Intune's app channel, for a phone with an app protection policy.
+        case app
+
+        public var label: String {
+            switch self {
+            case .device: return "managed devices policy"
+            case .app:    return "managed apps policy"
+            }
+        }
+    }
+
+    /// Keys both channels set to values that cannot both hold, in the order they are listed.
+    public private(set) var clashes: [String] = []
+
+    /// The keys in the order they are parsed and listed.
+    static let keyOrder = ["modules.disabled", "confirmation.level", "groupWrite.scope", "groupWrite.administrativeUnit",
+                           "groupWrite.prefix", "tenant.pin", "appLock.required", "breakGlass.upns", "watch.allowed"]
+
+    static func parse(_ dictionary: [String: Any]?, from channel: Channel) -> ManagedConfiguration {
+        var config = parse(dictionary)
+        config.problems = config.problems.map { $0 + " (" + channel.label + ")" }
+        return config
+    }
+
+    /// Why a clash matters, in one line. Fixed words and a key name from `keyOrder` only,
+    /// so it can go in the support report: neither tenant ID is in it.
+    static func clashLine(_ key: String) -> String {
+        let both = key + ": the " + Channel.device.label + " and the " + Channel.app.label + " set different values"
+        return key == "tenant.pin" ? both + ", so the " + Channel.device.label + "'s is used" : both + ", so group changes are off"
+    }
+
+    static func combine(device: ManagedConfiguration, app: ManagedConfiguration) -> ManagedConfiguration {
+        var config = ManagedConfiguration()
+        var applied = Set(device.appliedKeys).union(app.appliedKeys)
+        // The channels that set a key, device first.
+        func setting(_ key: String) -> [ManagedConfiguration] {
+            [device, app].filter { $0.appliedKeys.contains(key) }
+        }
+
+        // A channel that leaves a key out has its default, which is never the stricter.
+        config.disabledIds = device.disabledIds.union(app.disabledIds)
+        config.confirmationLevel = device.confirmationLevel == .strict || app.confirmationLevel == .strict ? .strict : .standard
+        config.appLockRequired = device.appLockRequired || app.appLockRequired
+
+        let watch = setting("watch.allowed").map(\.watchAllowed)
+        config.watchAllowed = !watch.isEmpty && watch.allSatisfy { $0 }
+
+        let narrowestFirst: [GroupWriteScope] = [.none, .tagged, .all]
+        let scopes = setting("groupWrite.scope").map(\.groupWriteScope)
+        if let narrowest = narrowestFirst.first(where: scopes.contains) { config.groupWriteScope = narrowest }
+
+        var upns: [String] = []
+        for upn in device.breakGlassUPNs + app.breakGlassUPNs where !upns.contains(upn) { upns.append(upn) }
+        config.breakGlassUPNs = upns
+
+        config.tenantPin = device.tenantPin ?? app.tenantPin
+        if let one = device.tenantPin, let other = app.tenantPin, one != other { config.clashes.append("tenant.pin") }
+
+        let units = setting("groupWrite.administrativeUnit").map(\.groupWriteAdministrativeUnit)
+        if let first = units.first { config.groupWriteAdministrativeUnit = first }
+        if Set(units).count > 1 { config.clashes.append("groupWrite.administrativeUnit") }
+
+        config.groupWritePrefix = device.groupWritePrefix ?? app.groupWritePrefix
+        if let one = device.groupWritePrefix, let other = app.groupWritePrefix, one != other { config.clashes.append("groupWrite.prefix") }
+
+        if config.clashes.contains(where: { $0.hasPrefix("groupWrite.") }) {
+            config.groupWriteScope = .none
+            applied.insert("groupWrite.scope")
+        }
+        config.clashes = keyOrder.filter(config.clashes.contains)
+
+        config.appliedKeys = keyOrder.filter(applied.contains)
+        config.problems = device.problems + app.problems + config.clashes.map(clashLine)
+        return config
+    }
+
+    /// Lines for the support report: the clashes, in fixed words. Empty when there are none.
+    public var reportLines: [String] {
+        clashes.isEmpty ? [] : ["Managed configuration"] + clashes.map { "  " + Self.clashLine($0) }
     }
 
     /// The families TenantKeep's keys belong to. A key from Intune's app channel counts as
@@ -197,8 +286,7 @@ public struct ManagedConfiguration: Sendable, Equatable {
             }
         }
 
-        let known: Set<String> = ["modules.disabled", "confirmation.level", "groupWrite.scope", "groupWrite.administrativeUnit",
-                                  "groupWrite.prefix", "tenant.pin", "appLock.required", "breakGlass.upns", "watch.allowed"]
+        let known = Set(keyOrder)
         // Intune adds its own tokens ({{userprincipalname}} and the like) under keys the
         // admin names; anything else unknown is listed so a typo is visible.
         for key in dictionary.keys.sorted() where !known.contains(key) && !key.hasPrefix("IntuneMAM") {

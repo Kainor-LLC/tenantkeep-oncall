@@ -61,7 +61,21 @@ applies to the person (see [APP-PROTECTION.md](APP-PROTECTION.md)). In Intune th
 configuration policy for **managed apps**, targeted at the custom app `com.kainor.lapslock`,
 with the same key names and values under General configuration settings.
 
-Both channels feed one configuration. Where both set a key, the app channel's value is used.
+Both channels feed one configuration. Each is read on its own, a key only one of them sets is
+used as it is, and where both set a key the stricter value is used, so neither policy can
+loosen what the other set: `modules.disabled` turns off every module either lists, `strict`
+wins over `standard`, `appLock.required` is on if either says `true`, `watch.allowed` is off
+if either says `false`, `groupWrite.scope` is the narrower of the two (`none`, then `tagged`,
+then `all`), and `breakGlass.upns` watches every account either lists. A value one policy
+gets wrong is listed as a problem and leaves the other policy's value in force.
+
+Three keys cannot be combined that way. Where the two policies set `tenant.pin` to different
+tenants, the managed devices policy's pin is used. Where they set `groupWrite.administrativeUnit`
+or `groupWrite.prefix` differently, group changes are off. Either clash is listed under
+Settings, Managed by Your Organization, naming both policies, and in the diagnostic report,
+which names the key and not its values. Every problem the app lists says which of the two
+policies it came from.
+
 Settings that arrive this way arrive after sign-in, when Intune answers. Most apply at once.
 `tenant.pin` is checked when the app opens and at sign-in, so from the app channel it takes
 effect the next time the app is opened, not in the session that fetched it.

@@ -1,6 +1,7 @@
 import SwiftUI
 import AuthKit
 import DiagnosticsKit
+import ManagedConfigKit
 
 /// The diagnostics report: gather, read, then email or share.
 struct SettingsDiagnosticsPage: View {
@@ -132,6 +133,12 @@ struct SettingsDiagnosticsPage: View {
         // and allowlisted values only; there is no free text for a description to hide in.
         if let detail = await lastAuthFailure?() {
             text += "\n\nLast sign-in or token failure\n  \(detail.reportFragment)"
+        }
+        // Where the organization's two configuration channels disagree. Fixed words and a
+        // key name only: no value, so neither tenant ID enters the report.
+        let clashes = ManagedConfigStore.read().reportLines
+        if !clashes.isEmpty {
+            text += "\n\n" + clashes.joined(separator: "\n")
         }
         report = text
     }

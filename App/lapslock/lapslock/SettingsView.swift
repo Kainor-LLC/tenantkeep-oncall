@@ -413,7 +413,7 @@ struct SettingsView: View {
         } header: {
             Text("Managed by Your Organization")
         } footer: {
-            Text("These settings come from your organization's Intune app configuration policy and can't be changed here. A setting with a warning was not understood and is being ignored; tell whoever manages the policy.")
+            Text("These settings come from your organization's Intune app configuration policy and can't be changed here. A setting with a warning was not understood and is being ignored, or was set differently by two of its policies; tell whoever manages the policy.")
         }
     }
 

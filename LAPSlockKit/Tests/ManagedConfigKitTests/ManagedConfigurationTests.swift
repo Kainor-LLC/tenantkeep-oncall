@@ -149,14 +149,15 @@ final class ManagedConfigurationTests: XCTestCase {
         XCTAssertEqual(Set(flat.keys), ["confirmation.levl", "appLock.required"])
         let config = ManagedConfiguration.parse(device: nil, appChannel: flat)
         XCTAssertTrue(config.appLockRequired)
-        XCTAssertEqual(config.problems, ["confirmation.levl: not a TenantKeep setting"])
+        XCTAssertEqual(config.problems, ["confirmation.levl: not a TenantKeep setting (managed apps policy)"])
         XCTAssertTrue(ManagedConfiguration.flatten(nil).isEmpty)
         XCTAssertTrue(ManagedConfiguration.flatten([]).isEmpty)
     }
 
-    /// Both channels feed one configuration. Where both set a key, the app channel's value
-    /// is the one used; each fills what the other left out; neither alone still works.
-    func test_theAppChannelIsReadOverTheDeviceChannel() {
+    /// Both channels feed one configuration. Each fills what the other left out; neither
+    /// alone still works. Where both set a key the stricter is used, which the channel
+    /// tests in ChannelCombineTests go through key by key.
+    func test_bothChannelsFeedOneConfiguration() {
         let both = ManagedConfiguration.parse(
             device: ["confirmation.level": "standard", "appLock.required": true],
             appChannel: ["confirmation.level": "strict", "tenant.pin": "4470DC21-A4B7-4729-A232-56D4C0EEDF73"])
