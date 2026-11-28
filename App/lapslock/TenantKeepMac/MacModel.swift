@@ -96,6 +96,8 @@ final class MacModel {
     private(set) var results: [ManagedDeviceSummary] = []
     private(set) var devicesLoading = false
     private(set) var devicesError: String?
+    /// The read stopped on a failure with devices still to read (`MenuBarDeviceList`).
+    private(set) var devicesUnfinished = false
 
     // Roles
     private(set) var eligible: [EligibleAccess] = []
@@ -126,7 +128,8 @@ final class MacModel {
     /// Counts the sessions this model has let go of. A read still out when one ends puts
     /// nothing of it back on screen.
     @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var inventory: (any DeviceInventoryProviding)?
+    /// The session's device list, and where Try again carries on from (Q17).
+    @ObservationIgnored private var deviceList: MenuBarDeviceList?
     @ObservationIgnored private var pulse: (any TenantPulseProviding)?
     @ObservationIgnored private var privileged: PrivilegedAccessService?
     /// The one device load running. A second request for one waits for it instead of
@@ -304,7 +307,7 @@ final class MacModel {
         mode = .signedOut
         account = nil
         activationRouteSettled = false
-        inventory = nil
+        deviceList = nil
         pulse = nil
         privileged = nil
         devicesWanted = false
@@ -312,6 +315,7 @@ final class MacModel {
         results = []
         query = ""
         devicesError = nil
+        devicesUnfinished = false
         eligible = []
         rolesError = nil
         degraded = []
@@ -372,7 +376,7 @@ final class MacModel {
     func enterDemo() {
         mode = .demo
         account = AdminAccount(id: "demo", tenantId: "demo", username: "demo@demo.example", objectId: "demo")
-        inventory = DemoInventoryProvider(latency: .milliseconds(200), pageSize: 200)
+        deviceList = MenuBarDeviceList(inventory: DemoInventoryProvider(latency: .milliseconds(200), pageSize: 200))
         pulse = DemoTenantPulseProvider()
         privileged = nil
         sessionCheckedAt = Date()
@@ -396,7 +400,8 @@ final class MacModel {
         activationRouteSettled = false
         signInOffers = [:]
         signInNotes = [:]
-        inventory = DeviceInventoryService(auth: auth, pageSize: 1000)
+        // A thousand a page: a 20,000-device tenant in 20 requests.
+        deviceList = MenuBarDeviceList(inventory: DeviceInventoryService(auth: auth, pageSize: 1000))
         pulse = TenantPulseService(graph: GraphClient(auth: auth))
         privileged = PrivilegedAccessService(auth: auth)
         startStatusRefresh()
@@ -496,39 +501,60 @@ final class MacModel {
         sessionProblem = problem
     }
 
-    func loadDevices() async {
+    /// Reads the devices. From the first page by default, as Refresh and the first opening
+    /// of Devices do; `fromTheStart: false` is Try again and Load the rest, which carry on
+    /// from where a failed read stopped (Q17, `MenuBarDeviceList`).
+    func loadDevices(fromTheStart: Bool = true) async {
         if let deviceLoad { return await deviceLoad.value }
-        guard let inventory else { return }
+        guard let deviceList else { return }
         let started = generation
         let load = Task { [weak self] in
             guard let self else { return }
             devicesLoading = true
             defer { devicesLoading = false }
+            // Each page is merged into the sorted list, not the whole list sorted again. A
+            // session let go of meanwhile stops the read, and nothing of it is shown.
+            let shown: ([ManagedDeviceSummary]) -> Bool = { loaded in
+                guard self.generation == started else { return false }
+                self.devices = loaded
+                self.updateResults()
+                return true
+            }
             do {
-                await inventory.reset()
-                // A thousand a page: a 20,000-device tenant in 20 requests. Each page is
-                // merged into the sorted list, not the whole list sorted again.
-                var loaded = try await inventory.loadFirstPage().devices.sorted(by: DeviceSearch.inNameOrder)
-                guard generation == started else { return }
-                devices = loaded
-                updateResults()
-                while try await inventory.hasMore() {
-                    guard let page = try await inventory.loadNextPage() else { break }
-                    guard generation == started else { return }
-                    loaded = DeviceSearch.merged(loaded, adding: page.devices)
-                    devices = loaded
-                    updateResults()
+                if fromTheStart {
+                    try await deviceList.refresh(onPage: shown)
+                } else {
+                    try await deviceList.carryOn(onPage: shown)
                 }
+                guard generation == started else { return }
+                devicesUnfinished = deviceList.unfinished
                 devicesError = nil
                 readAnswered(.devices)
             } catch {
                 guard generation == started else { return }
+                devicesUnfinished = deviceList.unfinished
                 devicesError = readFailed(.devices, error) ?? MenuBarDeviceLine.describe(error)
             }
         }
         deviceLoad = load
         await load.value
         deviceLoad = nil
+    }
+
+    /// Try again beneath a failed read, and Load the rest: carries on from where the read
+    /// stopped, or from the first page when that is what failed or Graph refused the link.
+    func carryOnLoadingDevices() async {
+        await loadDevices(fromTheStart: false)
+    }
+
+    /// Try again, Load the rest and the reading line beneath the device list
+    /// (`MenuBarDeviceList.controls`): neither read again is offered once the read met a
+    /// claims challenge, as on the iPhone.
+    var deviceControls: MenuBarDeviceList.Controls {
+        MenuBarDeviceList.controls(
+            failed: devicesError != nil, query: query, unfinished: devicesUnfinished,
+            loading: devicesLoading, hasDevices: !devices.isEmpty,
+            metChallenge: offer(.devices).metChallenge)
     }
 
     /// Whether the organization turned Privileged Access off, read when asked.
@@ -672,7 +698,8 @@ extension MacModel {
         guard failure == nil else { return }
         for each in [read] + waiting {
             switch each {
-            case .devices: await loadDevices()
+            // Carries on from where the refused read stopped, as Try again does.
+            case .devices: await loadDevices(fromTheStart: false)
             case .roles:   await loadRoles()
             case .pulse:   await loadPulse()
             }

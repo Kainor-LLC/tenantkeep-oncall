@@ -115,6 +115,7 @@ struct MacDevicesView: View {
     @State private var expanded: String?
 
     var body: some View {
+        let controls = model.deviceControls
         VStack(alignment: .leading, spacing: 6) {
             TextField("Device, person, serial or model", text: $model.query)
                 .task { await model.devicesTabOpened() }
@@ -124,6 +125,22 @@ struct MacDevicesView: View {
             } else if let error = model.devicesError {
                 Text(error).font(.caption).foregroundStyle(.orange)
                 MacSignInAgain(model: model, read: .devices)
+                // Carries on from where the read stopped (Q17). Not once the read met a
+                // claims challenge, as on the iPhone: Sign in again reads again itself.
+                if controls.tryAgain {
+                    Button("Try again") { Task { await model.carryOnLoadingDevices() } }
+                        .font(.caption)
+                        .accessibilityHint("Carries on reading the device list.")
+                }
+            }
+            if controls.reading {
+                ProgressView("Reading devices").controlSize(.small)
+            }
+            if controls.loadTheRest {
+                Text(MenuBarDeviceList.serialNote).font(.caption).foregroundStyle(.secondary)
+                Button("Load the rest") { Task { await model.carryOnLoadingDevices() } }
+                    .font(.caption)
+                    .accessibilityHint("Loads every device not loaded yet, so a search for part of a serial number covers the whole tenant.")
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
