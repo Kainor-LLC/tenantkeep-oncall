@@ -33,7 +33,10 @@ final class TenantSwitchTests: XCTestCase {
         var operating: TenantPin? { active ?? home }
 
         func hold() { holdsValidation = true }
-        func signOut() { signedIn = false; active = nil }
+        /// As the manager's sign-out, end of session and erase do.
+        func signOut() { signedIn = false; rule.startOver { active = nil } }
+        /// As the manager's sign-in and restore do, for the same person.
+        func signIn() { signedIn = true; rule.startOver { active = nil } }
 
         /// Answers the oldest validation still out.
         func answer(_ result: Result<Void, Error>) {
@@ -129,9 +132,7 @@ final class TenantSwitchTests: XCTestCase {
         do {
             try await switching.value
             XCTFail("going home replaced the switch")
-        } catch let error as AuthError {
-            XCTAssertEqual(error, .userCancelled)
-        }
+        } catch is TenantSwitch.Replaced {}
         let after = await session.operating
         XCTAssertEqual(after, home, "home was asked for last")
     }
@@ -152,9 +153,7 @@ final class TenantSwitchTests: XCTestCase {
         do {
             try await earlier.value
             XCTFail("the later switch replaced it")
-        } catch let error as AuthError {
-            XCTAssertEqual(error, .userCancelled)
-        }
+        } catch is TenantSwitch.Replaced {}
         let after = await session.operating
         XCTAssertEqual(after, other)
     }
@@ -172,9 +171,7 @@ final class TenantSwitchTests: XCTestCase {
         do {
             try await switching.value
             XCTFail("staying put replaced the switch")
-        } catch let error as AuthError {
-            XCTAssertEqual(error, .userCancelled)
-        }
+        } catch is TenantSwitch.Replaced {}
         let after = await session.operating
         XCTAssertEqual(after, home)
     }
@@ -239,6 +236,58 @@ final class TenantSwitchTests: XCTestCase {
         }
         let active = await session.active
         XCTAssertNil(active, "a switch for a session that ended does not set a tenant")
+    }
+
+    /// Q1b: a sign-out and a sign-in as the same person while a switch is out. The person
+    /// stands signed in when it answers, and it still commits nothing: the sign-in started
+    /// the session again in their own organization, and that was asked for last.
+    func testASwitchOutAcrossASignOutAndSignInCommitsNothing() async throws {
+        let session = Session(home: home)
+        await session.hold()
+        let switching = Task { try await session.switchTo(customer) }
+        await untilPending(session, 1)
+        await session.signOut()
+        await session.signIn()
+
+        await session.answer(.success(()))
+        do {
+            try await switching.value
+            XCTFail("the sign-out and sign-in replaced the switch")
+        } catch is TenantSwitch.Replaced {}
+        let after = await session.operating
+        XCTAssertEqual(after, home, "the session started again in the person's own organization")
+    }
+
+    /// Q1b: a restore, or a sign-in with no sign-out before it, replaces a switch the same way.
+    func testASwitchOutAcrossARestoreCommitsNothing() async throws {
+        let session = Session(home: home)
+        try await session.switchTo(customer)
+        await session.hold()
+        let switching = Task { try await session.switchTo(other) }
+        await untilPending(session, 1)
+        await session.signIn()
+
+        await session.answer(.success(()))
+        do {
+            try await switching.value
+            XCTFail("the restore replaced the switch")
+        } catch is TenantSwitch.Replaced {}
+        let after = await session.operating
+        XCTAssertEqual(after, home)
+    }
+
+    /// A tripwire, not proof: the manager resets the tenant through the rule wherever a
+    /// session starts or ends, so each of those is a request. The tests above are what
+    /// prove the rule.
+    func testTheManagerStartsOverThroughTheRule() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("Sources/AuthKitMSAL/MSALAuthManager.swift"), encoding: .utf8)
+        XCTAssertEqual(source.components(separatedBy: "activeTenant = nil").count - 1,
+                       source.components(separatedBy: "{ activeTenant = nil }").count - 1,
+                       "every reset of the tenant goes through the rule")
+        XCTAssertEqual(source.components(separatedBy: "tenantSwitch.startOver { activeTenant = nil }").count - 1, 5,
+                       "sign-in, restore (twice), the session's end, and sign-out with the erase")
     }
 
     /// A tripwire, not proof: the manager runs the rule above and sets the tenant nowhere

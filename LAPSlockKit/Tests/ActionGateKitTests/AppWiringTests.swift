@@ -38,7 +38,7 @@ final class AppWiringTests: XCTestCase {
     /// a suspension, the new tenant's shell is built on the old tenant's session and keeps
     /// it: customer A's devices under customer B's name.
     func testATenantSwitchChangesTheSessionAndTheTenantTogether() throws {
-        let function = body(of: "func switchTenant(to tenantId: String?) async -> AuthError? {", in: try appSource("LAPSlockApp.swift"))
+        let function = body(of: "func switchTenant(to tenantId: String?) async -> SwitchAnswer {", in: try appSource("LAPSlockApp.swift"))
         let session = try XCTUnwrap(function.range(of: "liveSession = LiveSession("))
         let tenant = try XCTUnwrap(function.range(of: "operatingTenantId = tenant"))
         let between = session.lowerBound < tenant.lowerBound
@@ -380,7 +380,7 @@ final class AppWiringTests: XCTestCase {
     /// reads it before it decides where the customer's writes start.
     func testWhatIsWaitingIsReadPerOrganization() throws {
         let app = try appSource("LAPSlockApp.swift")
-        let switching = body(of: "func switchTenant(to tenantId: String?) async -> AuthError? {", in: app)
+        let switching = body(of: "func switchTenant(to tenantId: String?) async -> SwitchAnswer {", in: app)
         let read = try XCTUnwrap(switching.range(of: "await refreshUpdateWaiting(from: session.auth)"))
         let writes = try XCTUnwrap(switching.range(of: "WriteRoutes.startingRoute(for: tenant, beforeTheSplit: readsThroughOriginalRegistration)"))
         XCTAssertLessThan(read.lowerBound, writes.lowerBound)

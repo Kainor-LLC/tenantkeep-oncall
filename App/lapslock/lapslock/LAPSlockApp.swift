@@ -279,6 +279,25 @@ enum OrganizationWipe {
     }
 }
 
+/// Runs each piece of work after the one queued before it has finished, on the main actor.
+/// A tenant switch's tail uses it (Q1b): each tail reads the manager's tenant when its turn
+/// comes, so the last one queued, which follows the last switch to commit, decides.
+@MainActor
+final class OneAtATime {
+    private var last: Task<Void, Never>?
+
+    /// Returns what `work` returned, once it has run.
+    func run<Value: Sendable>(_ work: @escaping @MainActor () async -> Value) async -> Value {
+        let previous = last
+        let task = Task { @MainActor in
+            await previous?.value
+            return await work()
+        }
+        last = Task { @MainActor in _ = await task.value }
+        return await task.value
+    }
+}
+
 /// A notification observer that is removed when its owner goes, as a window's root model
 /// does when an iPad window closes.
 final class ObserverToken {
@@ -665,43 +684,57 @@ final class AppRootModel {
         }
     }
 
-    /// Switches organization, or returns home when nil. Returns nil on success.
+    /// Switches organization, or returns home when nil.
     ///
     /// Tenant-scoped state is discarded on success for the same reason it is on sign-out
     /// (§7): a device list or a revealed credential from one organization must not survive
     /// into another. `setActiveTenant` validates before committing, so on failure nothing
-    /// has changed and nothing needs clearing.
-    func switchTenant(to tenantId: String?) async -> AuthError? {
-        guard let session = liveSession else { return .noAccount }
+    /// has changed and nothing needs clearing. A switch replaced by a later request
+    /// answers `.replaced`, and the later request's own outcome is what shows (Q1b).
+    func switchTenant(to tenantId: String?) async -> SwitchAnswer {
+        guard let session = liveSession else { return .failed(.noAccount) }
         do {
             try await session.auth.setActiveTenant(tenantId)
-        } catch let error as AuthError {
-            await recordTenantSwitchFailure(error)
-            return error
         } catch {
-            await recordTenantSwitchFailure(.underlying("tenant switch failed"))
-            return .underlying("tenant switch failed")
+            let answer = SwitchAnswer(error: error)
+            if case .failed(let failure) = answer { await recordTenantSwitchFailure(failure) }
+            return answer
         }
 
-        // A new session rather than a reset of each service: every module's cache goes with
-        // the old one, including caches a later module adds and nobody remembers to reset.
-        // The module shell is keyed by the operating tenant, so every screen model is
-        // rebuilt from the new session as well.
-        let tenant = await session.auth.operatingTenantId ?? session.tenantId
-        // Per organization: a customer that has not moved to the read-only app keeps the
-        // earlier sign-in, and one that has moved does not.
-        await refreshUpdateWaiting(from: session.auth)
-        await auth?.setCombinedWrites(
-            WriteRoutes.startingRoute(for: tenant, beforeTheSplit: readsThroughOriginalRegistration), inTenant: tenant)
-        // These two change together, with no suspension between them. The shell is keyed on
-        // the operating tenant and builds every module's model from the session it finds at
-        // that moment: an await here lets it build the new tenant's shell on the old
-        // tenant's session, and keep it. A test holds the two lines together.
-        liveSession = LiveSession(auth: session.auth, tenantId: tenant, home: session.home)
-        operatingTenantId = tenant
-        Task { await settleAllWriteRoutes() }
-        return nil
+        // One at a time, each after the switch it follows has committed (Q1b). A switch or
+        // a return home that commits while this one awaits below queues its own behind
+        // this, and reads the manager's tenant afresh, so the last to run leaves the app's
+        // session in the tenant the manager is in, whatever order the three callers (the
+        // picker, a tapped alert, a saved search) asked in.
+        return await switchTails.run { [self] in
+            // A new session rather than a reset of each service: every module's cache goes
+            // with the old one, including caches a later module adds and nobody remembers
+            // to reset. The module shell is keyed by the operating tenant, so every screen
+            // model is rebuilt from the new session as well.
+            let tenant = await session.auth.operatingTenantId ?? session.tenantId
+            // Per organization: a customer that has not moved to the read-only app keeps
+            // the earlier sign-in, and one that has moved does not.
+            await refreshUpdateWaiting(from: session.auth)
+            await auth?.setCombinedWrites(
+                WriteRoutes.startingRoute(for: tenant, beforeTheSplit: readsThroughOriginalRegistration), inTenant: tenant)
+            // Signed out, or somebody else signed in, while this waited: no session to build,
+            // and what replaced the switch is what shows.
+            guard let now = liveSession, now.auth === session.auth, now.home.id == session.home.id else { return .replaced }
+            // These two change together, with no suspension between them. The shell is keyed
+            // on the operating tenant and builds every module's model from the session it
+            // finds at that moment: an await here lets it build the new tenant's shell on
+            // the old tenant's session, and keep it. A test holds the two lines together.
+            liveSession = LiveSession(auth: session.auth, tenantId: tenant, home: session.home)
+            operatingTenantId = tenant
+            Task { await settleAllWriteRoutes() }
+            // A later switch committed before this tail's turn came: the session is where
+            // that one went, so an alert or a search asked for here is not opened in it.
+            return SwitchAnswer.afterTail(asked: tenantId ?? session.home.tenantId, builtIn: tenant)
+        }
     }
+
+    /// The app's side of each committed switch, run one at a time.
+    @ObservationIgnored private let switchTails = OneAtATime()
 
     /// The ONE calendar-shaped trigger for the scheduled refresh, contract section 7.3.
     /// Called from launch and from nothing a user does. The manager's 24-hour floor turns
@@ -1410,11 +1443,16 @@ final class AppRootModel {
                 alertFailure = "This alert is about " + label + ". Switching organizations needs the MSP plan, so it was not opened here."
                 return
             }
-            if let error = await switchTenant(to: target == home ? nil : target) {
+            switch await switchTenant(to: target == home ? nil : target) {
+            case .switched:
+                alertNotice = "Switched to " + label + " for this alert"
+            case .replaced:
+                // Something asked for later decides where the session is, and says so itself.
+                return
+            case .failed(let error):
                 alertFailure = SwitchFailure(auth: error, typed: label).title + ". The alert was not opened."
                 return
             }
-            alertNotice = "Switched to " + label + " for this alert"
         }
         openRoute = route
     }
@@ -1484,11 +1522,16 @@ final class AppRootModel {
         let current = (operatingTenantId ?? signedInTenantId)?.lowercased()
         let wanted = target.tenantId.lowercased()
         if wanted != current {
-            if let error = await switchTenant(to: wanted == home ? nil : wanted) {
+            switch await switchTenant(to: wanted == home ? nil : wanted) {
+            case .switched:
+                alertNotice = "Switched to " + target.label
+            case .replaced:
+                // Something asked for later decides where the session is, and says so itself.
+                return
+            case .failed(let error):
                 searchFailure = SwitchFailure(auth: error, typed: target.label).title + ". The search was not opened."
                 return
             }
-            alertNotice = "Switched to " + target.label
         }
         pendingSearch = search
     }
@@ -2020,7 +2063,7 @@ struct AppRootView: View {
                             saved: [TenantReference(tenantId: AppRootModel.DemoCustomer.fabrikam.rawValue,
                                                     label: AppRootModel.DemoCustomer.fabrikam.label)],
                             resolve: { _ in .failure(.notFound) },
-                            switchTo: { root.switchDemoCustomer(to: $0) },
+                            switchTo: { root.switchDemoCustomer(to: $0).map(SwitchAnswer.failed) ?? .switched },
                             remember: { _ in },
                             forget: { _ in },
                             consentURL: { _ in nil },

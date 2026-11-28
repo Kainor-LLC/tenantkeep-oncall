@@ -300,8 +300,9 @@ public actor MSALAuthManager: AuthManaging {
         askedRead = []
         probedRead = []
         // A new account starts in its own tenant. Carrying a previous session's customer
-        // tenant across a sign-in would be both confusing and wrong.
-        self.activeTenant = nil
+        // tenant across a sign-in would be both confusing and wrong. A switch still out
+        // commits nothing after it (Q1b).
+        tenantSwitch.startOver { activeTenant = nil }
         // This install signs in through the read registration from now on, whatever is
         // removed later (`SessionRestore`).
         readRoutes.recordMove()
@@ -400,8 +401,9 @@ public actor MSALAuthManager: AuthManaging {
         readRoutes.keep(onlyFor: account.tenantId, person: account.id, at: .restore)
         // A restored session starts in the account's own tenant. An MSP's customer selection
         // is deliberately not carried across a launch, operating in someone else's tenant
-        // should be a decision made now, not one inherited from last week.
-        activeTenant = nil
+        // should be a decision made now, not one inherited from last week. A switch still
+        // out commits nothing after it (Q1b).
+        tenantSwitch.startOver { activeTenant = nil }
 
         // Microsoft is asked first whether the session still stands, with the cached token
         // skipped. A session it has ended must not come back on a token cached before the
@@ -419,7 +421,7 @@ public actor MSALAuthManager: AuthManaging {
         } catch {
             restoreProblem = error as? AuthError
             pinnedAccount = nil
-            activeTenant = nil
+            tenantSwitch.startOver { activeTenant = nil }
             sessionOnOriginal = false
             return nil
         }
@@ -782,7 +784,8 @@ public actor MSALAuthManager: AuthManaging {
             end: {
                 ledger.endSession()
                 pinnedAccount = nil
-                activeTenant = nil
+                // A switch still out commits nothing after the end (Q1b).
+                tenantSwitch.startOver { activeTenant = nil }
                 sessionOnOriginal = false
                 combinedWrites = [:]
                 askedRead = []
@@ -869,7 +872,9 @@ public actor MSALAuthManager: AuthManaging {
     private func clearSession() {
         ledger.endSession()
         pinnedAccount = nil
-        activeTenant = nil
+        // Sign-out and the erase: a switch still out commits nothing after them, even once
+        // the same person has signed in again (Q1b).
+        tenantSwitch.startOver { activeTenant = nil }
         sessionOnOriginal = false
         forgetReadRoutes()
         combinedWrites = [:]
@@ -961,8 +966,9 @@ public actor MSALAuthManager: AuthManaging {
     /// would leave the app pointed at a directory the user cannot read, turning one clear
     /// failure here into a confusing failure on every subsequent screen.
     ///
-    /// The last switch asked for wins. One that answers after a later switch or a return
-    /// home was asked for commits nothing and throws `userCancelled`.
+    /// The last switch asked for wins. One that answers after a later switch, a return
+    /// home, a sign-in, a sign-out, a restore or the session's end commits nothing and
+    /// throws `TenantSwitch.Replaced`.
     ///
     /// Expect `consentRequired` for a customer tenant whose administrator has not yet
     /// approved LAPSlock. That is not a bug and not something an MSP can self-serve: app

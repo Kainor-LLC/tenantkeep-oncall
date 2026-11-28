@@ -27,8 +27,8 @@ struct TenantSwitcherView: View {
 
     /// Resolves a domain or GUID. Returns the tenant ID.
     let resolve: (String) async -> Result<String, TenantDirectoryError>
-    /// Switches to a tenant, or back home when nil. Returns nil on success.
-    let switchTo: (String?) async -> AuthError?
+    /// Switches to a tenant, or back home when nil.
+    let switchTo: (String?) async -> SwitchAnswer
     let remember: (TenantReference) -> Void
     let forget: (String) -> Void
     /// Builds the per-tenant admin consent URL.
@@ -248,16 +248,54 @@ struct TenantSwitcherView: View {
         failure = nil
         defer { isWorking = false }
 
-        if let error = await switchTo(tenantId) {
+        let answer = await switchTo(tenantId)
+        if let shown = answer.failure(typed: label) {
             pendingConsentTenant = tenantId
-            failure = SwitchFailure(auth: error, typed: label)
+            failure = shown
             return
         }
 
-        if rememberOnSuccess, let tenantId {
+        if answer == .switched, rememberOnSuccess, let tenantId {
             remember(TenantReference(tenantId: tenantId, label: label))
         }
+        // Switched, or replaced by something asked for later, which decides where the
+        // session is and says so itself.
         dismiss()
+    }
+}
+
+/// How a switch ended, for whoever asked for it.
+enum SwitchAnswer: Equatable {
+    case switched
+    /// A later switch, a return home, a sign-in, a sign-out, a restore or the session's
+    /// end was asked for while this one was out (Q1b). Not a failure: nothing is said
+    /// about it, and the request that replaced it is what shows.
+    case replaced
+    case failed(AuthError)
+
+    /// What `setActiveTenant` threw.
+    init(error: any Error) {
+        if error is TenantSwitch.Replaced {
+            self = .replaced
+        } else if let error = error as? AuthError {
+            self = .failed(error)
+        } else {
+            self = .failed(.underlying("tenant switch failed"))
+        }
+    }
+
+    /// A switch's tail built the app's session in `builtIn`, the tenant the manager was in
+    /// when its turn came. Anywhere but `asked`, a later switch committed first and took
+    /// this one's place.
+    static func afterTail(asked: String, builtIn: String) -> SwitchAnswer {
+        asked.lowercased() == builtIn.lowercased() ? .switched : .replaced
+    }
+
+    /// What the picker shows: nothing unless the switch failed. A replaced switch shows no
+    /// failure and no hint that an approval may be missing.
+    func failure(typed: String) -> SwitchFailure? {
+        guard case .failed(let error) = self else { return nil }
+        return SwitchFailure(auth: error, typed: typed)
     }
 }
 
