@@ -175,9 +175,9 @@ final class WatchConnector: NSObject {
     private func headlessHandlers() async -> Handlers? {
         if let headless { return headless }
         guard let manager = await SessionAuth.shared.restoredManager(),
-              let account = await manager.currentAccount else { return nil }
-        if let pin = ManagedConfigStore.read().tenantPin, account.tenantId.lowercased() != pin { return nil }
-        let tenant = await manager.operatingTenantId ?? account.tenantId
+              let start = await Self.headlessStart(on: manager, pin: ManagedConfigStore.read().tenantPin) else { return nil }
+        let account = start.account
+        let tenant = start.tenant
         let session = AppRootModel.LiveSession(auth: manager, tenantId: tenant, home: account)
         headlessSession = session.urlSession
         let domain = account.username.split(separator: "@").last.map(String.init)
@@ -187,6 +187,26 @@ final class WatchConnector: NSObject {
             activationEnabled: AppSettings.shared.privilegedActivationEnabled)
         headless = built
         return built
+    }
+
+    /// Who a request that woke the app acts as, and in which organization, with the write
+    /// routes the phone gives a session it restores: the organization's choice of action
+    /// app as last read or set in Settings, and the one app for every action for an install
+    /// from before the split whose approvals have not been read (`WriteRoutes.startingRoute`).
+    /// A manager restored only for the wrist started with none, so every write asked for
+    /// its own registration, which an organization that approved only TenantKeep Actions
+    /// never approved (AUTH-5, the watch half). Nil when nobody is signed in or the account
+    /// is outside the tenant pin. Apart from the sign-in library so a test runs it.
+    static func headlessStart<Auth: WriteRouteSetting>(
+        on auth: Auth, pin: String?
+    ) async -> (account: AdminAccount, tenant: String)? {
+        guard let account = await auth.currentAccount else { return nil }
+        if let pin, account.tenantId.lowercased() != pin { return nil }
+        let tenant = await auth.operatingTenantId ?? account.tenantId
+        let beforeTheSplit = await auth.pendingReadUpdate != nil
+        await auth.setCombinedWrites(
+            WriteRoutes.startingRoute(for: tenant, beforeTheSplit: beforeTheSplit), inTenant: tenant)
+        return (account, tenant)
     }
 
     /// For a step the wrist cannot do, such as a fresh MFA prompt: the phone says so where
@@ -201,6 +221,15 @@ final class WatchConnector: NSObject {
         try? await UNUserNotificationCenter.current().add(request)
     }
 }
+
+/// What `WatchConnector.headlessStart` needs of the sign-in manager, so a test can stand in
+/// for it: who is signed in, where, whether reads still wait to move, and the write routes.
+nonisolated protocol WriteRouteSetting: AuthManaging {
+    var pendingReadUpdate: ReadUpdate? { get async }
+    func setCombinedWrites(_ registrations: Set<AppRegistration>, inTenant tenantId: String) async
+}
+
+extension MSALAuthManager: WriteRouteSetting {}
 
 /// Carries WatchConnectivity's reply handler across to the main actor. It is called once.
 private final class ReplyBox: @unchecked Sendable {
