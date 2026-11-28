@@ -105,6 +105,31 @@ final class UserActionsModel {
         return .pending
     }
 
+    /// What a leaver checklist step that runs a user action offers. A step whose own write
+    /// stopped for a sign-in step offers Continue sign-in, which resumes that write under
+    /// the five-minute rule (D3); before this the step went back to Run with no message,
+    /// and Run met the same challenge again (second review, Can Wait). A done step offers
+    /// nothing, so a challenge met elsewhere never sends it again.
+    enum LeaverControl: Equatable {
+        case none, run, retry, undoSkip, continueSignIn
+    }
+
+    func leaverControl(for step: LeaverStep) -> LeaverControl {
+        guard let kind = step.action else { return .none }
+        let status = status(of: step)
+        switch status {
+        case .done:    return .none
+        case .skipped: return .undoSkip
+        case .pending, .failed:
+            if pendingChallenge?.kind == kind { return .continueSignIn }
+            if case .failed = status { return .retry }
+            return .run
+        }
+    }
+
+    /// Said beside the step, and in Actions, when a write meets a sign-in step.
+    static let challengeLine = "Microsoft wants a fresh sign-in step before changing this person's account."
+
     func summary() -> String {
         LeaverSummary.text(
             person: target,
@@ -403,7 +428,7 @@ final class UserActionsModel {
             results[kind] = .failed("not authorized")
         case .challenged(let challenge):
             pendingChallenge = (kind, challenge, confirmedAt ?? .distantPast)
-            errorMessage = "Microsoft wants a fresh sign-in step before changing this person's account."
+            errorMessage = Self.challengeLine
         case .failed(let failure):
             errorMessage = failure.description
             results[kind] = .failed(failure.description)
@@ -611,18 +636,22 @@ struct PersonActionsView: View {
 
     private func leaverActionRow(_ step: LeaverStep) -> some View {
         let status = model.status(of: step)
+        let control = model.leaverControl(for: step)
         return HStack(alignment: .top, spacing: 12) {
             statusIcon(status)
             VStack(alignment: .leading, spacing: 2) {
                 Text(step.title).font(.body.weight(.medium))
                 Text(step.detail).font(.caption).foregroundStyle(.secondary)
-                if case .failed(let why) = status {
+                if control == .continueSignIn {
+                    Text(UserActionsModel.challengeLine).font(.caption).foregroundStyle(.red)
+                } else if case .failed(let why) = status {
                     Text(why).font(.caption).foregroundStyle(.red)
                 }
             }
             Spacer()
             if let kind = step.action {
-                if case .pending = status {
+                switch control {
+                case .run:
                     Menu {
                         Button(kind.title) { model.tapped(kind) }
                         Button("Skip") { model.skipped.insert(step) }
@@ -630,10 +659,19 @@ struct PersonActionsView: View {
                         Text(model.working == kind ? "Working" : "Run")
                     }
                     .disabled(model.working != nil || model.undoing != nil)
-                } else if case .skipped = status {
+                case .undoSkip:
                     Button("Undo skip") { model.skipped.remove(step) }.buttonStyle(.borderless)
-                } else if case .failed = status {
+                case .retry:
                     Button("Retry") { model.tapped(kind) }.buttonStyle(.borderless)
+                case .continueSignIn:
+                    // The person's tap, never automatic, and only within five minutes of the
+                    // confirmation; after that it sends nothing and the step asks again.
+                    Button("Continue sign-in") { Task { await model.continueSignIn() } }
+                        .buttonStyle(.borderless)
+                        .disabled(model.working != nil || model.undoing != nil)
+                        .accessibilityLabel("Continue sign-in and send: " + kind.title)
+                case .none:
+                    EmptyView()
                 }
             }
         }
@@ -722,6 +760,7 @@ struct LeaverDeviceRow: View {
     let report: (LeaverDeviceOutcome) -> Void
     @State private var appeared = Date()
     @Environment(\.awayTenant) private var awayTenant
+    @Environment(\.scenePhase) private var scenePhase
 
     init(device: UserDevice, make: @escaping (DeviceActionTarget) -> DeviceActionsModel, report: @escaping (LeaverDeviceOutcome) -> Void) {
         self.device = device
@@ -778,9 +817,22 @@ struct LeaverDeviceRow: View {
             }
             if let note = model.note { Text(note).font(.caption).foregroundStyle(.secondary) }
             if let error = model.errorMessage { Text(error).font(.caption).foregroundStyle(.red) }
+            // A retire or wipe that met a sign-in step resumes from here, as on the device
+            // screen: the person's tap, within five minutes of the confirmation (D3).
+            if let pending = model.pendingChallenge {
+                Button("Continue sign-in and send: " + pending.kind.title) { Task { await model.continueSignIn() } }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .disabled(model.working != nil)
+                    .accessibilityLabel("Continue sign-in and send: " + pending.kind.title + " " + device.label)
+            }
         }
         .padding(.vertical, 4)
         .task { await model.load() }
+        // Leaving the app drops a waiting sign-in step, as the device screen does.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { model.abandonChallenge() }
+        }
         .onChange(of: model.lastEntry) { _, entry in
             // Only a retire or wipe made from this checklist counts, not the device's history.
             guard let entry, entry.at >= appeared,
