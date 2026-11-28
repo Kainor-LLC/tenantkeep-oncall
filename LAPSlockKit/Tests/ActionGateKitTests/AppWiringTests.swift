@@ -239,12 +239,13 @@ final class AppWiringTests: XCTestCase {
         let refused = try XCTUnwrap(signIn.range(of: "guard !policy.disabled else { turnedOffByOrganization = true; return }"))
         let asked = try XCTUnwrap(signIn.range(of: "try await auth.signIn()"))
         XCTAssertLessThan(refused.lowerBound, asked.lowerBound, "a switched-off app does not ask anyone to sign in")
-        XCTAssertTrue(signIn.contains("await enter(auth, signed, policy: policy)"), "the tenant pin is checked before going live")
+        XCTAssertTrue(signIn.contains("await enter(auth, signed, policy: policy, justSignedIn: true)"), "the tenant pin is checked before going live")
         XCTAssertFalse(signIn.contains("goLive("), "sign-in never goes live around the pin")
 
-        let enter = body(of: "private func enter(_ auth: MSALAuthManager, _ signed: AdminAccount, policy: Policy) async {", in: mac)
+        let enter = body(of: "justSignedIn: Bool = false) async {", in: mac)
         XCTAssertTrue(enter.contains("guard policy.allows(tenant: signed.tenantId) else {"))
         XCTAssertTrue(enter.contains("try? await auth.signOut(account: signed)"))
+        XCTAssertTrue(enter.contains("try? await auth.refuseSignIn(account: signed)"), "a refused sign-in, fix 7")
         XCTAssertTrue(body(of: "func refreshStatus() async {", in: mac).contains("await applyPolicy()"), "read again while it runs")
         XCTAssertEqual(mac.components(separatedBy: "goLive(auth, ").count - 1, 1, "one way in, and it is through the pin")
     }

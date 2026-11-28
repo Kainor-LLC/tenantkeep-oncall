@@ -91,6 +91,10 @@ public actor MSALAuthManager: AuthManaging {
     /// to act on the next time it is in front (`SessionEndRecord`, fix 5a).
     private let sessionEnds: SessionEndRecord
 
+    /// The person the last sign-in from the sign-in screen signed in, and what the record
+    /// held before it: for `refuseSignIn`, when the organization refuses that sign-in (fix 7).
+    private var lastSignIn: (person: String, before: SessionEndRecord.BeforeSignIn)?
+
     /// How every silent request is sent and its answer read, waited for or not
     /// (`SilentRequest`, in AuthKit, where a test runs it).
     private var silentRequests: SilentRequest {
@@ -268,6 +272,7 @@ public actor MSALAuthManager: AuthManaging {
     public func signIn() async throws -> AdminAccount {
         // Always the read registration. A person who signs in today has no session on the
         // original one to fall back to, and should not acquire one.
+        lastSignIn = nil
         let app = try application(for: .read)
         let webParams = try await MainActorUI.webviewParameters()
         let params = MSALInteractiveTokenParameters(scopes: Self.baseScopes, webviewParameters: webParams)
@@ -282,7 +287,7 @@ public actor MSALAuthManager: AuthManaging {
         self.sessionOnOriginal = false
         // Signed in with credentials: the next sign-in here asks as usual, and the first
         // through each other registration still asks for credentials.
-        sessionEnds.signedIn(askedFor: prompt)
+        lastSignIn = (account.id, sessionEnds.signedIn(askedFor: prompt))
         // The customers still waiting to move stay with the person who began the list, so
         // a sign-in the session needed (a sign-in frequency policy, a changed password, a
         // revoke) does not undo the move. Anyone else starts with none, and so does a list
@@ -765,6 +770,18 @@ public actor MSALAuthManager: AuthManaging {
             remove: { removeCached($0, from: $1) },
             atMicrosoft: { try await signOutAtMicrosoft(account, through: primary) },
             end: { if pinnedAccount?.id == account.id { clearSession() } })
+    }
+
+    /// The sign-in that just succeeded is refused by the organization (the managed
+    /// configuration's tenant pin): signed out as `signOut` does, every account from every
+    /// registration, and then what Microsoft's end keeps is put back as it was before that
+    /// sign-in, so the next one still asks for credentials if this one did (fix 7). The
+    /// rule is `SessionEndRecord.signInRefused`'s, in AuthKit. For a session restored at
+    /// launch, which no sign-in here began, it is `signOut`.
+    public func refuseSignIn(account: AdminAccount) async throws {
+        let before = lastSignIn?.person == account.id ? lastSignIn?.before : nil
+        lastSignIn = nil
+        try await sessionEnds.signInRefused(before) { try await signOut(account: account) }
     }
 
     /// Microsoft's own sign-out, through the registration the session lives on. Nothing

@@ -145,6 +145,84 @@ final class SignInAfterAnEndTests: XCTestCase {
         XCTAssertEqual(prompts(kept), [.credentials, .credentials])
     }
 
+    // MARK: - a sign-in the organization refuses (fix 7)
+
+    private struct SignOutFailed: Error {}
+
+    /// A sign-in refused by the tenant pin is signed straight back out. It has not followed
+    /// Microsoft's end and its sign-out is not the person's: the record holds what it held
+    /// before that sign-in, so the next sign-in asks for credentials on the read
+    /// registration and on the first sign-in through each other one. Before fix 7 the
+    /// sign-in removed the answer and its sign-out the second value, and the next sign-in
+    /// asked as usual.
+    func testASignInRefusedByThePinLeavesTheRecordAsItWas() async throws {
+        for start in ["waiting", "acted on", "signed in since", "nothing"] {
+            let (kept, defaults, name) = record()
+            if start != "nothing" { kept.keep(.ended) }
+            if start == "acted on" || start == "signed in since" { kept.actedOn(try XCTUnwrap(kept.claim())) }
+            if start == "signed in since" { kept.signedIn(askedFor: kept.promptAtSignIn) }
+            let promptsBefore = prompts(kept)
+            let storedBefore = (defaults.persistentDomain(forName: name) ?? [:]) as NSDictionary
+
+            let before = kept.signedIn(askedFor: kept.promptAtSignIn)
+            var signOuts = 0
+            await kept.signInRefused(before) { signOuts += 1; kept.signedOut() }
+
+            XCTAssertEqual(signOuts, 1, start)
+            XCTAssertEqual(prompts(kept), promptsBefore, start)
+            XCTAssertEqual((defaults.persistentDomain(forName: name) ?? [:]) as NSDictionary, storedBefore, start)
+        }
+        let (kept, _, _) = record()
+        kept.keep(.ended)
+        let before = kept.signedIn(askedFor: kept.promptAtSignIn)
+        await kept.signInRefused(before) { kept.signedOut() }
+        XCTAssertEqual(prompts(kept), [.credentials, .credentials], "after an end, the next sign-in asks for credentials")
+        XCTAssertEqual(kept.last, .ended)
+    }
+
+    /// The same when the sign-out throws: it has still removed what it could, and the
+    /// record is put back all the same.
+    func testASignInRefusedWhoseSignOutThrowsIsPutBackToo() async throws {
+        let (kept, _, _) = record()
+        kept.keep(.disabled)
+        kept.actedOn(try XCTUnwrap(kept.claim()))
+        let before = kept.signedIn(askedFor: kept.promptAtSignIn)
+        do {
+            try await kept.signInRefused(before) { kept.signedOut(); throw SignOutFailed() }
+            XCTFail("the sign-out's error reaches the caller")
+        } catch is SignOutFailed {}
+        XCTAssertEqual(prompts(kept), [.credentials, .credentials])
+        XCTAssertEqual(kept.last, .disabled)
+        XCTAssertNil(kept.pending, "acted on already: never pending again, never erased twice")
+    }
+
+    /// An answer Microsoft gave while the refused sign-in was being signed out is kept as it
+    /// came, not replaced by what was there before.
+    func testAnAnswerKeptDuringTheRefusalStays() async {
+        let (kept, _, _) = record()
+        let before = kept.signedIn(askedFor: kept.promptAtSignIn)
+        await kept.signInRefused(before) { kept.signedOut(); kept.keep(.removed) }
+        XCTAssertEqual(kept.pending, .removed)
+        XCTAssertEqual(prompts(kept), [.credentials, .credentials])
+    }
+
+    /// After an end, a refused sign-in and then the person's own: theirs asks for
+    /// credentials, and the person's sign-out after it ends the session that followed the
+    /// end, as fix 5b left it. Before fix 7 their sign-in asked as usual.
+    func testThePersonsOwnSignInAndSignOutAfterARefusal() async {
+        let (kept, defaults, name) = record()
+        kept.keep(.ended)
+        await kept.signInRefused(kept.signedIn(askedFor: kept.promptAtSignIn)) { kept.signedOut() }
+
+        let theirs = kept.promptAtSignIn
+        XCTAssertEqual(theirs, .credentials, "the person the end was for is asked for credentials")
+        kept.signedIn(askedFor: theirs)
+        XCTAssertEqual(prompts(kept), [.usual, .credentials])
+        kept.signedOut()
+        XCTAssertEqual(prompts(kept), [.usual, .usual])
+        XCTAssertTrue((defaults.persistentDomain(forName: name) ?? [:]).isEmpty, "nothing kept")
+    }
+
     // MARK: - a relaunch and an erase
 
     /// It is read from what fix 5a keeps, so a relaunch finds it: before the sign-in, and

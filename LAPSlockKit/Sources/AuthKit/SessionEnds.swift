@@ -113,12 +113,52 @@ public final class SessionEndRecord: @unchecked Sendable {
     /// What stays says that the session going on began after Microsoft's end, for the first
     /// sign-in through each other registration. A sign-in that asked as usual changes
     /// nothing, so an answer kept while it was open still asks next time.
-    public func signedIn(askedFor prompt: SignInPrompt) {
-        guard prompt == .credentials else { return }
+    ///
+    /// Returns what was kept before it, so a sign-in the organization refuses can put it
+    /// back (`signInRefused`, fix 7).
+    @discardableResult
+    public func signedIn(askedFor prompt: SignInPrompt) -> BeforeSignIn {
         lock.withLock {
-            guard let defaults, stored != nil else { return }
+            let before = BeforeSignIn(answer: defaults?.string(forKey: Self.answerKey),
+                                      actedOn: defaults?.object(forKey: Self.actedOnKey) as? Bool)
+            guard prompt == .credentials, let defaults, stored != nil else { return before }
             defaults.removeObject(forKey: Self.answerKey)
             defaults.set(true, forKey: Self.actedOnKey)
+            return before
+        }
+    }
+
+    /// The record's two values as the sign-in from the sign-in screen found them, before it
+    /// changed them (`signedIn(askedFor:)`). Nothing about the person.
+    public struct BeforeSignIn: Sendable, Equatable {
+        fileprivate let answer: String?
+        fileprivate let actedOn: Bool?
+    }
+
+    /// The sign-in that left `before` succeeded and was refused by the organization (the
+    /// managed configuration's tenant pin), and is signed straight back out by `signOut`.
+    /// A refused sign-in has not followed Microsoft's end, and its sign-out is not the
+    /// person's: once `signOut` has run, or thrown, the record holds what it held before
+    /// that sign-in, so the next sign-in asks as it would have asked for this one (fix 7).
+    /// An answer kept since the sign-in stays as it is.
+    public func signInRefused(_ before: BeforeSignIn?, signOut: () async throws -> Void) async rethrows {
+        defer { putBack(before) }
+        try await signOut()
+    }
+
+    private func putBack(_ before: BeforeSignIn?) {
+        lock.withLock {
+            guard let before, let defaults, stored == nil else { return }
+            if let answer = before.answer {
+                defaults.set(answer, forKey: Self.answerKey)
+            } else {
+                defaults.removeObject(forKey: Self.answerKey)
+            }
+            if let actedOn = before.actedOn {
+                defaults.set(actedOn, forKey: Self.actedOnKey)
+            } else {
+                defaults.removeObject(forKey: Self.actedOnKey)
+            }
         }
     }
 
