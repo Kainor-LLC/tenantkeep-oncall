@@ -40,12 +40,16 @@ private final class StubProtocol: URLProtocol {
     }
     nonisolated(unsafe) static var replies: [String: [Reply]] = [:]
     nonisolated(unsafe) static var requests: [URLRequest] = []
+    /// Runs as each request arrives, with how many have arrived: for something that happens
+    /// while a walk is out, such as the session ending.
+    nonisolated(unsafe) static var onRequest: ((Int) -> Void)?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         Self.requests.append(request)
+        Self.onRequest?(Self.requests.count)
         let path = request.url?.absoluteString ?? ""
         let key = Self.replies.keys.first { path.lowercased().contains($0.lowercased()) }
         let reply = key.flatMap { k -> Reply? in
@@ -65,7 +69,7 @@ private final class StubProtocol: URLProtocol {
 
     override func stopLoading() {}
 
-    static func reset() { replies = [:]; requests = [] }
+    static func reset() { replies = [:]; requests = []; onRequest = nil }
 
     static func session() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
@@ -110,6 +114,7 @@ final class GraphClientTests: XCTestCase {
     private var tracer: GraphResponseTracer!
     private var records: RecordBox!
     private var client: GraphClient!
+    private var ledger: SharedSessionLedger!
 
     private let scopes = ["Policy.Read.All"]
 
@@ -120,6 +125,7 @@ final class GraphClientTests: XCTestCase {
         sleeps = SleepLog()
         tracer = GraphResponseTracer()
         records = RecordBox()
+        ledger = SharedSessionLedger()
         client = GraphClient(
             auth: auth,
             session: StubProtocol.session(),
@@ -127,7 +133,8 @@ final class GraphClientTests: XCTestCase {
             observer: records.observer(),
             tracer: tracer,
             sleep: sleeps.sleeper(),
-            jitter: { _ in 0 })
+            jitter: { _ in 0 },
+            ledger: ledger)
     }
 
     override func tearDown() {
@@ -666,6 +673,58 @@ final class GraphClientTests: XCTestCase {
         XCTAssertTrue(page.truncated)
         XCTAssertEqual(page.nextLink?.absoluteString.contains("skiptoken=abc"), true)
         XCTAssertEqual(StubProtocol.requests.count, 1)
+    }
+
+    // Third review W1: a walk out when the session ends sends no further page with its token.
+    func test_aWalkStopsBetweenPagesOnceItsSessionHasEnded() async {
+        let first = #"{"value":[{"id":"p1","displayName":"A"}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies?$skiptoken=abc"}"#
+        let second = #"{"value":[{"id":"p2","displayName":"B"}]}"#
+        StubProtocol.replies = ["policies": [.init(status: 200, body: first), .init(status: 200, body: second)]]
+        let ledger = self.ledger!
+        StubProtocol.onRequest = { count in if count == 1 { ledger.endSession() } }
+        await assertThrows(.consentRequired) { try await client.collection(Policy.self, from: policies()) }
+        XCTAssertEqual(StubProtocol.requests.count, 1, "no page after the end")
+        XCTAssertEqual(auth.calls.count, 1, "nor a token asked for one")
+    }
+
+    /// A session begun after the end, the same person's included, is not the walk's.
+    func test_aWalkDoesNotCarryOnIntoASessionBegunAfterItsOwnEnded() async {
+        let first = #"{"value":[{"id":"p1","displayName":"A"}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies?$skiptoken=abc"}"#
+        let second = #"{"value":[{"id":"p2","displayName":"B"}]}"#
+        StubProtocol.replies = ["policies": [.init(status: 200, body: first), .init(status: 200, body: second)]]
+        let ledger = self.ledger!
+        let person = auth.account.id
+        StubProtocol.onRequest = { count in
+            if count == 1 { ledger.endSession(); _ = ledger.began(for: person, holder: UUID()) }
+        }
+        await assertThrows(.consentRequired) { try await client.collection(Policy.self, from: policies()) }
+        XCTAssertEqual(StubProtocol.requests.count, 1)
+    }
+
+    /// A walk that continues from a next-page link checks the same way.
+    func test_aWalkFromANextLinkStopsOnceItsSessionHasEnded() async {
+        let start = URL(string: "https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies?$skiptoken=abc")!
+        let second = #"{"value":[{"id":"p2","displayName":"B"}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies?$skiptoken=def"}"#
+        let third = #"{"value":[{"id":"p3","displayName":"C"}]}"#
+        StubProtocol.replies = ["policies": [.init(status: 200, body: second), .init(status: 200, body: third)]]
+        let ledger = self.ledger!
+        StubProtocol.onRequest = { count in if count == 1 { ledger.endSession() } }
+        await assertThrows(.consentRequired) { try await client.collection(Policy.self, at: start, like: policies()) }
+        XCTAssertEqual(StubProtocol.requests.count, 1)
+    }
+
+    /// A sign-in that begins in another window while the walk is out ends nothing: the walk
+    /// carries on, as before.
+    func test_aWalkInAStandingSessionCarriesOn() async throws {
+        let first = #"{"value":[{"id":"p1","displayName":"A"}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies?$skiptoken=abc"}"#
+        let second = #"{"value":[{"id":"p2","displayName":"B"}]}"#
+        StubProtocol.replies = ["policies": [.init(status: 200, body: first), .init(status: 200, body: second)]]
+        let ledger = self.ledger!
+        let person = auth.account.id
+        StubProtocol.onRequest = { count in if count == 1 { _ = ledger.began(for: person, holder: UUID()) } }
+        let page = try await client.collection(Policy.self, from: policies())
+        XCTAssertEqual(page.items.map(\.id), ["p1", "p2"])
+        XCTAssertEqual(StubProtocol.requests.count, 2)
     }
 
     func test_aNextLinkToAnotherHostIsNeverFollowed() async {

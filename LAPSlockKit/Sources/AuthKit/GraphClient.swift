@@ -253,6 +253,7 @@ public final class GraphClient: Sendable {
     private let tracer: GraphResponseTracer
     private let sleep: Sleeper
     private let jitter: Jitter
+    private let ledger: SharedSessionLedger
     private let throttle = Throttle()
 
     /// - Parameters:
@@ -262,6 +263,8 @@ public final class GraphClient: Sendable {
     ///     the diagnostics recorder; the Kits never see it.
     ///   - sleep: injected by tests so a 429 retry does not actually wait.
     ///   - jitter: injected by tests so a wait is exact.
+    ///   - ledger: whose sessions a paged walk checks between pages. The process's one;
+    ///     a test passes its own.
     public init(
         auth: any AuthManaging,
         base: URL = GraphClient.defaultBase,
@@ -270,7 +273,8 @@ public final class GraphClient: Sendable {
         observer: Observer? = nil,
         tracer: GraphResponseTracer = .shared,
         sleep: @escaping Sleeper = GraphClient.systemSleep,
-        jitter: @escaping Jitter = GraphClient.systemJitter
+        jitter: @escaping Jitter = GraphClient.systemJitter,
+        ledger: SharedSessionLedger = .process
     ) {
         self.auth = auth
         self.base = base
@@ -280,6 +284,7 @@ public final class GraphClient: Sendable {
         self.tracer = tracer
         self.sleep = sleep
         self.jitter = jitter
+        self.ledger = ledger
     }
 
     /// When this client was last told to slow down, per workload. Every retryable request
@@ -385,6 +390,13 @@ public final class GraphClient: Sendable {
     /// One token for the whole walk, not one per page: MSAL hands out a token with at least
     /// five minutes left, and asking again for every page queued each one behind the
     /// Keychain lookups of every other request in flight.
+    ///
+    /// So the walk asks the ledger before each page after the first whether the session it
+    /// began in still stands. Once that session has ended (a sign-out, Microsoft's end, an
+    /// erase, in any window), no further page goes out with its token, and the walk throws
+    /// `consentRequired`, which is what a token request throws once the session has ended
+    /// (`AuthError.sessionEnded` and `noAccount`, read as before). A session begun since,
+    /// even the same person's, is not the walk's. Third review W1, 2026-11-28.
     public func collection<T: Decodable & Sendable>(
         _ type: T.Type,
         at start: URL,
@@ -395,8 +407,10 @@ public final class GraphClient: Sendable {
         var next: URL? = start
         var pages = 0
         var token: String?
+        let session = ledger.ended
         while let pageURL = next, pages < max(1, maxPages) {
             guard Self.isPageLink(pageURL, on: base) else { throw GraphError.decodeFailure }
+            if pages > 0, ledger.ended != session { throw GraphError.consentRequired }
             let sent = try await perform(url: pageURL, request: request, token: token)
             token = sent.token
             let response = sent.response
