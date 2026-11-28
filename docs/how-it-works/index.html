@@ -134,6 +134,12 @@
         else your tenant enforces. TenantKeep On-Call has no account system and no password of its own. The first
         sign-in requests read-only permissions and nothing more; anything heavier is asked for later,
         only if you use the feature that needs it.</p>
+        <p>While the app is open it asks Microsoft every ten minutes whether your sign-in still
+        stands, and again when it opens, when it comes back to the front, and when it checks for
+        alerts in the background. Each ask is a token refresh at <code>login.microsoftonline.com</code>,
+        so your organization's sign-in log shows about six non-interactive sign-ins an hour through
+        the read-only app while it is open. That is how a revoked session or a blocked account ends
+        on the phone within minutes instead of when a token runs out.</p>
       </li>
       <li>
         <h3>Find the device</h3>
