@@ -420,6 +420,158 @@ final class GraphClientTests: XCTestCase {
         XCTAssertEqual(sleeps.recorded, [6])
     }
 
+    // MARK: throttling per workload (third review, S2)
+
+    private func get(_ path: String) -> GraphRequest {
+        GraphRequest(path: path, scopes: scopes)
+    }
+
+    private func hunting() -> GraphRequest {
+        GraphRequest(method: .post, path: "/security/runHuntingQuery", body: Data("{}".utf8),
+                     scopes: ["ThreatHunting.Read.All"], readOnly: true)
+    }
+
+    /// Every path the app sends today, through this client or its own session, and the
+    /// workload it is held under after a 429.
+    func test_theWorkloadIsThePathsFirstSegment() {
+        let expected: [(String, String)] = [
+            ("/admin/serviceAnnouncement/healthOverviews", "admin"),
+            ("/admin/serviceAnnouncement/issues", "admin"),
+            ("/admin/serviceAnnouncement/messages", "admin"),
+            ("/applications", "applications"),
+            ("/auditLogs/directoryAudits", "auditlogs"),
+            ("/auditLogs/signIns", "auditlogs"),
+            ("/deviceAppManagement/vppTokens", "deviceappmanagement"),
+            ("/deviceManagement/applePushNotificationCertificate", "devicemanagement"),
+            ("/deviceManagement/managedDevices", "devicemanagement"),
+            ("/deviceManagement/managedDevices/d1", "devicemanagement"),
+            ("/deviceManagement/managedDevices/d1/retrieveDeviceLocalAdminAccountDetail", "devicemanagement"),
+            ("/deviceManagement/managedDevices/d1/retrieveMacOSManagedDeviceLocalAdminAccountDetail", "devicemanagement"),
+            ("/deviceManagement/managedDevices/d1/rotateLocalAdminPassword", "devicemanagement"),
+            ("/directory/administrativeUnits", "directory"),
+            ("/directory/administrativeUnits/a1/members/microsoft.graph.group", "directory"),
+            ("/directory/deviceLocalCredentials/e1", "directory"),
+            ("/directoryObjects/getByIds", "directoryobjects"),
+            ("/directoryRoleTemplates", "directoryroletemplates"),
+            ("/groups", "groups"),
+            ("/groups/g1/appRoleAssignments", "groups"),
+            ("/groups/g1/members/$count", "groups"),
+            ("/groups/g1/members/$ref", "groups"),
+            ("/groups/g1/members/u1/$ref", "groups"),
+            ("/identity/conditionalAccess/namedLocations", "identity"),
+            ("/identity/conditionalAccess/policies", "identity"),
+            ("/identityGovernance/privilegedAccess/group/assignmentApprovals/r1/stages/s1", "identitygovernance"),
+            ("/identityGovernance/privilegedAccess/group/assignmentScheduleRequests", "identitygovernance"),
+            ("/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/filterByCurrentUser(on='approver')", "identitygovernance"),
+            ("/identityGovernance/privilegedAccess/group/eligibilitySchedules", "identitygovernance"),
+            ("/identityGovernance/privilegedAccess/group/eligibilitySchedules/filterByCurrentUser(on='principal')", "identitygovernance"),
+            ("/identityProtection/riskyUsers/u1", "identityprotection"),
+            ("/informationProtection/bitlocker/recoveryKeys", "informationprotection"),
+            ("/informationProtection/bitlocker/recoveryKeys/k1", "informationprotection"),
+            ("/me/ownedObjects/microsoft.graph.group", "me"),
+            ("/policies/roleManagementPolicies", "policies"),
+            ("/roleManagement/directory/roleAssignmentApprovals/r1/steps/s1", "rolemanagement"),
+            ("/roleManagement/directory/roleAssignmentScheduleInstances/filterByCurrentUser(on='principal')", "rolemanagement"),
+            ("/roleManagement/directory/roleAssignmentScheduleRequests", "rolemanagement"),
+            ("/roleManagement/directory/roleAssignmentScheduleRequests/filterByCurrentUser(on='approver')", "rolemanagement"),
+            ("/roleManagement/directory/roleEligibilitySchedules/filterByCurrentUser(on='principal')", "rolemanagement"),
+            ("/security/incidents", "security"),
+            ("/security/incidents/i1", "security"),
+            ("/security/runHuntingQuery", "security"),
+            ("/security/secureScores", "security"),
+            ("/servicePrincipals", "serviceprincipals"),
+            ("/servicePrincipals/s1/oauth2PermissionGrants", "serviceprincipals"),
+            ("/users", "users"),
+            ("/users/u1", "users"),
+            ("/users/u1/authentication/methods", "users"),
+            ("/users/u1/authentication/temporaryAccessPassMethods", "users"),
+            ("/users/u1/managedDevices", "users"),
+            ("/users/u1/memberOf/microsoft.graph.group", "users"),
+            ("/users/u1/revokeSignInSessions", "users"),
+        ]
+        for (path, workload) in expected {
+            XCTAssertEqual(GraphClient.workload(of: path), workload, path)
+            XCTAssertEqual(GraphClient.workload(of: GraphRequest(path: path, scopes: scopes).path), workload, path)
+        }
+        XCTAssertEqual(GraphClient.workload(of: "users/u1"), "users", "a path written without its slash")
+        XCTAssertEqual(GraphClient.workload(of: "/DeviceManagement/managedDevices"), "devicemanagement", "case does not split a workload")
+    }
+
+    func test_a429FromHuntingNeverDelaysAReadOfTheSignInLog() async throws {
+        StubProtocol.replies = [
+            "runHuntingQuery": [.init(status: 429, body: "", headers: ["Retry-After": "30"])],
+            "signIns": [.init(status: 200, body: policyBody)],
+        ]
+        await assertThrows(.throttled(retryAfter: 30)) { try await client.send(hunting()) }
+        let response = try await client.send(get("/auditLogs/signIns"))
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(sleeps.recorded, [], "the sign-in log is another workload and goes at once")
+    }
+
+    func test_a429FromAnIntuneFillNeverDelaysADirectoryRead() async throws {
+        StubProtocol.replies = [
+            "managedDevices": [.init(status: 429, body: "", headers: ["Retry-After": "45"])],
+            "/users": [.init(status: 200, body: policyBody)],
+        ]
+        await assertThrows(.throttled(retryAfter: 45)) { try await client.send(get("/deviceManagement/managedDevices")) }
+        _ = try await client.send(get("/users"))
+        XCTAssertEqual(sleeps.recorded, [])
+    }
+
+    func test_aReadToTheSameWorkloadWaitsOutTheHold() async throws {
+        StubProtocol.replies = [
+            "runHuntingQuery": [.init(status: 429, body: "", headers: ["Retry-After": "30"])],
+            "incidents": [.init(status: 200, body: policyBody)],
+        ]
+        await assertThrows(.throttled(retryAfter: 30)) { try await client.send(hunting()) }
+        _ = try await client.send(get("/security/incidents"))
+        XCTAssertEqual(sleeps.recorded.count, 1, "the incidents read waits out what is left of hunting's 429")
+        XCTAssertGreaterThan(sleeps.recorded.first ?? 0, 29)
+        XCTAssertLessThanOrEqual(sleeps.recorded.first ?? 0, 30)
+    }
+
+    func test_aHoldWithinAWorkloadIsAtMostTheLongestHold() async throws {
+        StubProtocol.replies = [
+            "runHuntingQuery": [.init(status: 429, body: "", headers: ["Retry-After": "300"])],
+            "incidents": [.init(status: 200, body: policyBody)],
+        ]
+        await assertThrows(.throttled(retryAfter: 300)) { try await client.send(hunting()) }
+        _ = try await client.send(get("/security/incidents"))
+        XCTAssertEqual(sleeps.recorded.count, 1)
+        XCTAssertGreaterThan(sleeps.recorded.first ?? 0, GraphClient.longestHold - 1)
+        XCTAssertLessThanOrEqual(sleeps.recorded.first ?? 0, GraphClient.longestHold)
+    }
+
+    /// A write is not sent again and never waits on a hold. Its 429 holds reads to its own
+    /// workload, as it held every read before, and no other workload's.
+    func test_aWrites429HoldsOnlyItsOwnWorkload() async throws {
+        StubProtocol.replies = [
+            "revokeSignInSessions": [.init(status: 429, body: "", headers: ["Retry-After": "3"])],
+            "/users/u1/managedDevices": [.init(status: 200, body: policyBody)],
+            "/identity/": [.init(status: 200, body: policyBody)],
+        ]
+        let write = GraphRequest(method: .post, path: "/users/u1/revokeSignInSessions", body: Data("{}".utf8),
+                                 scopes: ["User.RevokeSessions.All"])
+        await assertThrows(.throttled(retryAfter: 3)) { try await client.send(write) }
+        XCTAssertEqual(StubProtocol.requests.count, 1, "the write is not sent again")
+        _ = try await client.send(policies())
+        XCTAssertEqual(sleeps.recorded, [], "Conditional Access is another workload")
+        _ = try await client.send(get("/users/u1/managedDevices"))
+        XCTAssertEqual(sleeps.recorded.count, 1, "a read of users waits out the write's 429")
+        XCTAssertLessThanOrEqual(sleeps.recorded.first ?? 0, 3)
+    }
+
+    func test_aWriteNeverWaitsOnItsOwnWorkloadsHold() async throws {
+        StubProtocol.replies = ["policies": [
+            .init(status: 429, body: "", headers: ["Retry-After": "30"]),
+            .init(status: 204, body: ""),
+        ]]
+        await assertThrows(.throttled(retryAfter: 30)) { try await client.send(policies()) }
+        let write = GraphRequest(method: .post, path: "/identity/conditionalAccess/policies", body: Data("{}".utf8), scopes: scopes)
+        _ = try await client.send(write)
+        XCTAssertEqual(sleeps.recorded, [], "the write went when it was sent")
+    }
+
     // MARK: diagnostics
 
     func test_aFailureRecordsTheRequestIdInTheTracer() async {

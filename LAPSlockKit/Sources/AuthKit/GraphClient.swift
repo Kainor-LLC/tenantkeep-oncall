@@ -22,7 +22,9 @@ import Foundation
 //   * 429 is retried for GET only, honouring Retry-After up to a cap, a bounded number of
 //     times, and so is a POST that only reads and says so (`readOnly`). A 503 or 504 on
 //     either is retried once. A write is never retried by this client; whoever owns the
-//     write decides. One 429 slows every read this client sends until its wait is over.
+//     write decides. One 429 slows every read this client sends to the same workload (the
+//     path's first segment: deviceManagement, auditLogs, security...) until its wait is
+//     over, and no read to another workload.
 //   * Every failing response records its request-id in GraphResponseTracer, because that
 //     id is the first thing Microsoft support asks for.
 //   * The session is ephemeral: no disk cache, no cookies. Nothing the networking layer
@@ -280,21 +282,34 @@ public final class GraphClient: Sendable {
         self.jitter = jitter
     }
 
-    /// When this client was last told to slow down. Every retryable request waits it out
-    /// before going, so a burst of reads after a 429 waits once together instead of each
-    /// meeting its own 429. Writes never wait on it: they go when the admin confirmed.
+    /// When this client was last told to slow down, per workload. Every retryable request
+    /// waits out its own workload's hold before going, so a burst of reads after a 429 waits
+    /// once together instead of each meeting its own 429. Graph throttles each service on
+    /// its own, so advanced hunting's 429 never holds a read of the sign-in log. Writes never
+    /// wait on it: they go when the admin confirmed. Before the third review (S2,
+    /// 2026-11-28) there was one hold for every workload.
     private actor Throttle {
-        private var until: Date?
+        private var until: [String: Date] = [:]
 
-        func hold(for seconds: TimeInterval, from now: Date = Date()) {
+        func hold(_ workload: String, for seconds: TimeInterval, from now: Date = Date()) {
             let end = now.addingTimeInterval(seconds)
-            if until.map({ end > $0 }) ?? true { until = end }
+            if until[workload].map({ end > $0 }) ?? true { until[workload] = end }
         }
 
-        func remaining(at now: Date = Date()) -> TimeInterval {
-            guard let until else { return 0 }
-            return max(0, until.timeIntervalSince(now))
+        func remaining(_ workload: String, at now: Date = Date()) -> TimeInterval {
+            guard let end = until[workload] else { return 0 }
+            return max(0, end.timeIntervalSince(now))
         }
+    }
+
+    /// The workload a request belongs to, for the hold after a 429: the first segment of
+    /// its path after the version, lowercased, without any function call or query on it.
+    /// `/deviceManagement/managedDevices/{id}` is `devicemanagement`, `/auditLogs/signIns`
+    /// is `auditlogs`.
+    static func workload(of path: String) -> String {
+        let first = path.split(separator: "/", omittingEmptySubsequences: true).first ?? ""
+        let bare = first.prefix { $0 != "(" && $0 != "?" }
+        return bare.lowercased()
     }
 
     /// Ephemeral: no disk cache, no cookie store. Same shape as the sessions the existing
@@ -438,9 +453,11 @@ public final class GraphClient: Sendable {
                 token = try await self.token(for: request)
             }
             if let stillValid, !stillValid() { throw GraphError.cancelled }
-            // A read waits out a 429 another request already met, once, before going.
+            // A read waits out a 429 another request to the same workload already met, once,
+            // before going.
+            let workload = Self.workload(of: request.path)
             if request.isRetryable {
-                let pause = await throttle.remaining()
+                let pause = await throttle.remaining(workload)
                 if pause > 0 { try await sleep(pause + jitter(pause)) }
             }
             while true {
@@ -477,10 +494,12 @@ public final class GraphClient: Sendable {
                 }
 
                 if http.statusCode == 429 {
-                    // Every read this client sends waits this out, not only this one, for as
-                    // long as Graph asked, up to a minute.
+                    // Every read this client sends to this workload waits this out, not only
+                    // this one, for as long as Graph asked, up to a minute. A write's 429
+                    // holds its workload's reads the same way; the write itself is not sent
+                    // again.
                     let asked = Self.retryAfter(http) ?? retryPolicy.defaultWait
-                    await throttle.hold(for: min(asked, Self.longestHold))
+                    await throttle.hold(workload, for: min(asked, Self.longestHold))
                     // Asked again only when Graph's wait is one this client keeps: never
                     // sooner than Graph said. A longer one goes back to the caller with
                     // Graph's number, and a fill decides from it (FillRetry). Before the
@@ -598,7 +617,8 @@ public final class GraphClient: Sendable {
     /// may already have reached Microsoft, so it is "no answer", which says the request may
     /// have arrived. Before the second review (R2-21, 2026-11-24) a write cut off by a
     /// sign-out or a switch of organization was shown and logged as cancelled.
-    /// The longest every read is held back after a 429: a minute, as a fill's own wait.
+    /// The longest a workload's reads are held back after a 429: a minute, as a fill's own
+    /// wait.
     static let longestHold: TimeInterval = 60
 
     static func cutOff(_ request: GraphRequest) -> GraphError {
