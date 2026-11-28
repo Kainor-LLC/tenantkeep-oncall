@@ -1450,6 +1450,15 @@ final class AppRootModel {
                              deniedMessage: "Your organization hasn't approved permission for TenantKeep to read the sign-in log, Conditional Access policies and basic user details. An Entra administrator needs to grant it.")
     }
 
+    /// Requests `User.Read.All` alone, through the read registration, from the quiet offer
+    /// under People's search results (Connor, 2026-11-28, "Quiet offer"): the one request
+    /// that reads a second mail address could not get its token. Only an administrator can
+    /// approve it, so the refusal says that calmly.
+    func requestSecondAddressConsent() async -> String? {
+        await requestConsent(scopes: SignInTriageScopes.secondAddressApproval,
+                             deniedMessage: "Only an Entra administrator can approve this. Searching by name and sign-in address works as before.")
+    }
+
     /// Requests the Security module's one read scope, the first time it is opened.
     func requestHuntingConsent() async -> String? {
         await requestConsent(scopes: [HuntingScopes.hunting],
@@ -2097,6 +2106,7 @@ struct AppRootView: View {
                         makeModel: { SignInTriageModel(provider: session.signInTriage) },
                         makeDirectory: { PeopleDirectoryModel(provider: session.signInTriage) },
                         requestConsent: { await root.requestSignInTriageConsent() },
+                        requestSecondAddressConsent: { await root.requestSecondAddressConsent() },
                         makeUserActions: AppSettings.shared.userActionsEffective
                             ? { target in UserActionsModel(target: target, provider: session.userActions, tapIssuer: session.temporaryAccessPass) }
                             : nil,

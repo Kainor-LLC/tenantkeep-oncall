@@ -60,6 +60,20 @@ final class PeopleDirectoryModel {
     private(set) var lookupFailureWasConsent = false
     /// Sign in again, for a lookup Microsoft refused with a claims challenge.
     let lookupSignIn = SignInAgain()
+    /// The lookup by a second mail address could not get its token while the name lookup
+    /// beside it could: taken to mean this organization has not approved `User.Read.All`
+    /// (R2-1: never concluded from a search whose name lookup failed too). Decided by Connor on 2026-11-28 ("Quiet offer"): a line
+    /// under the results says so, with a button that asks for it with a prompt. Kept for the
+    /// session, so the refused silent request is not sent again on every search.
+    private(set) var secondAddressesNotApproved = false
+
+    /// Whether the quiet offer shows under the results: a search, on a list not all loaded,
+    /// whose second-address lookup was not approved. Not beside a lookup that failed, whose
+    /// own line says what to do.
+    var offersSecondAddressApproval: Bool {
+        secondAddressesNotApproved && isPartial && lookupProblem == nil
+            && appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2
+    }
 
     /// A read failed while people are on screen: what the list says above them, with Try
     /// again or Sign in again. Nil when nothing failed, and while the list is empty, where
@@ -102,11 +116,25 @@ final class PeopleDirectoryModel {
     /// over everyone, rather than being merged into a result about to be replaced.
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var lookupTask: Task<Void, Never>?
+    /// The lookup by a second mail address, apart from `lookupTask` so the name lookup's
+    /// answer lands when it comes and does not wait for this one.
+    @ObservationIgnored private var secondAddressTask: Task<Void, Never>?
+    /// The search the second-address lookup last answered, so it is asked once for each,
+    /// as `lookedUpQuery` is for the name lookup, and asked again when it was cut off.
+    @ObservationIgnored private var secondAddressQuery: String?
     /// The search Graph was last asked about, so a page arriving does not ask it again.
     @ObservationIgnored private var lookedUpQuery: String?
+    /// Where the list's own fill stopped, at the cap or on a failure, to carry on from
+    /// (V2.1-PLAN.md, item 2). Nil when it is complete, never got a page, or the read that
+    /// stopped was a refresh, whose walk is not the list on screen.
+    private(set) var resumeFrom: URL?
+    /// People before the fill stops at the cap. The app's is `DirectoryFill`'s; tests set a
+    /// small one.
+    private let maxPeople: Int
 
-    init(provider: any SignInTriageProviding) {
+    init(provider: any SignInTriageProviding, maxPeople: Int = DirectoryFill.defaultMaxPeople) {
         self.provider = provider
+        self.maxPeople = maxPeople
     }
 
     deinit {
@@ -114,6 +142,7 @@ final class PeopleDirectoryModel {
         debounceTask?.cancel()
         searchTask?.cancel()
         lookupTask?.cancel()
+        secondAddressTask?.cancel()
     }
 
     /// Whether the list may be missing people.
@@ -138,10 +167,33 @@ final class PeopleDirectoryModel {
         start(refreshing: false)
     }
 
-    /// Try again, with people on screen: the directory read again, as a pull to refresh
-    /// reads it, with the list kept until the new one is complete.
+    /// Try again, with people on screen. The list's own fill that stopped carries on from
+    /// where it stopped: it used to read the directory again from the first page, so a
+    /// large directory that kept stopping never got further. A refresh that failed is read
+    /// again, as a pull to refresh reads it, with the list kept until the new one is complete.
     func tryAgain() async {
-        await refresh()
+        if resumeFrom != nil { await loadTheRest() } else { await refresh() }
+    }
+
+    /// Whether the list stopped short with more to read: the button that loads the rest.
+    var canLoadTheRest: Bool {
+        guard case .incomplete = fill else { return false }
+        return resumeFrom != nil
+    }
+
+    /// The rest of the directory, from where the fill stopped, added to the people already
+    /// here. Returns when the fill stops again.
+    func loadTheRest() async {
+        guard let link = resumeFrom, !isFilling else { return }
+        start(refreshing: false, from: link)
+        await fillTask?.value
+    }
+
+    private var isFilling: Bool {
+        switch fill {
+        case .loading, .refreshing: return true
+        case .idle, .complete, .incomplete: return false
+        }
     }
 
     /// Pull to refresh. Returns when the new list has replaced the old one, so the spinner
@@ -163,7 +215,8 @@ final class PeopleDirectoryModel {
 
     // MARK: - loading
 
-    private func start(refreshing: Bool) {
+    /// - from: where a stopped fill carries on. Nil reads from the first page.
+    private func start(refreshing: Bool, from link: URL? = nil) {
         fillTask?.cancel()
         errorMessage = nil
         lastFailureWasConsent = false
@@ -172,8 +225,10 @@ final class PeopleDirectoryModel {
         let provider = provider
         let started = ContinuousClock.now
         let startedAt = Date()
+        let loaded = link == nil ? 0 : entries.count
+        let maxPeople = maxPeople
         fillTask = Task { [weak self] in
-            let outcome = await DirectoryFill.run(provider) { users, _ in
+            let outcome = await DirectoryFill.run(provider, from: link, loaded: loaded, maxPeople: maxPeople) { users, _ in
                 // Folded here, before the page reaches the main actor.
                 let fresh = users.map(DirectoryEntry.init)
                 await self?.receive(fresh, refreshing: refreshing)
@@ -199,12 +254,21 @@ final class PeopleDirectoryModel {
         switch outcome {
         case .complete, .capped:
             if refreshing { replace(with: refreshBuffer) }
-            fill = outcome == .complete ? .complete : .incomplete(loaded: entries.count)
+            if case .capped(let next) = outcome {
+                resumeFrom = next
+                fill = .incomplete(loaded: entries.count)
+            } else {
+                resumeFrom = nil
+                fill = .complete
+            }
             signInAgain.readAnswered()
             await Self.record(.success, since: started)
         case .cancelled:
             return
-        case .failed(let error):
+        case .failed(let error, let next):
+            // The list's own fill carries on from the page that failed. A refresh that failed
+            // leaves the list from before it, which a pull to refresh or Try again reads again.
+            resumeFrom = refreshing || entries.isEmpty ? nil : next
             // After Sign in again here, the lookup waiting on a sign-in is searched again
             // too: one sign-in renews both reads, so its own button would only send
             // Microsoft's prompt a second time (fix 3's last review), as the device screen
@@ -233,24 +297,48 @@ final class PeopleDirectoryModel {
     }
 
     /// People joining the list: a page, or whoever Graph found for a search.
+    ///
+    /// Someone already here whom the lookup by a second address found comes with those
+    /// addresses, and takes the place of the entry without them, so that search finds
+    /// them: a page's entry has only the name, sign-in address and mail (the second
+    /// review's round 1, R1-2). A page landing later does not take them away again.
     private func add(_ fresh: [DirectoryEntry]) {
-        let new = fresh.filter { byId[$0.id] == nil }
-        guard !new.isEmpty else { return }
-        for entry in new { byId[entry.id] = entry }
-        entries = DirectorySearch.merged(entries, adding: new)
+        var new: [DirectoryEntry] = []
+        var richer: [DirectoryEntry] = []
+        for entry in fresh {
+            if let held = byId[entry.id] {
+                if entry.user.proxyAddresses != nil, entry != held { richer.append(entry) }
+            } else if !new.contains(where: { $0.id == entry.id }) {
+                new.append(entry)
+            }
+        }
+        guard !new.isEmpty || !richer.isEmpty else { return }
+        for entry in new + richer { byId[entry.id] = entry }
+        let changed = Set(richer.map(\.id))
+        entries = DirectorySearch.merged(changed.isEmpty ? entries : entries.filter { !changed.contains($0.id) },
+                                         adding: new + richer)
         if appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             visible = entries
         } else if searchTask != nil {
             refilter()
         } else {
-            visible = DirectorySearch.merged(results: visible, query: appliedQuery, adding: new)
+            visible = DirectorySearch.merged(results: changed.isEmpty ? visible : visible.filter { !changed.contains($0.id) },
+                                             query: appliedQuery, adding: new + richer)
         }
     }
 
     /// A refreshed directory: changed people updated, new ones added, anyone gone dropped.
+    /// The second addresses a lookup found for someone are kept with them, as a page
+    /// landing keeps them, since the directory's own read does not carry them.
     private func replace(with fresh: [DirectoryEntry]) {
-        entries = fresh
-        byId = Dictionary(fresh.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let kept = fresh.map { entry -> DirectoryEntry in
+            guard entry.user.proxyAddresses == nil, let addresses = byId[entry.id]?.user.proxyAddresses else { return entry }
+            let user = entry.user
+            return DirectoryEntry(DirectoryUser(id: user.id, displayName: user.displayName, userPrincipalName: user.userPrincipalName,
+                                                mail: user.mail, proxyAddresses: addresses))
+        }
+        entries = kept
+        byId = Dictionary(kept.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         refilter()
     }
 
@@ -272,6 +360,7 @@ final class PeopleDirectoryModel {
         // A lookup cut off before it answered is asked again, not taken as asked.
         if isLookingUp { lookedUpQuery = nil }
         lookupTask?.cancel()
+        secondAddressTask?.cancel()
         isLookingUp = false
         lookupProblem = nil
         lookupFailureWasConsent = false
@@ -297,9 +386,16 @@ final class PeopleDirectoryModel {
     /// Asks Graph as well while the directory is not all here, once for each search, and
     /// whoever it finds joins the list like anyone else. Not only when nobody loaded
     /// matches: with 300 Smiths and 255 of them loaded, the 255 are not the answer.
+    ///
+    /// Two requests at once, each landing when it answers: the five-field name and address
+    /// filter, which finds a surname, and the start of a second mail address (V2.1-PLAN.md,
+    /// item 2), under `User.Read.All`. The second is best effort: refused, it finds nobody
+    /// and the note says only what the first says; not approved, the quiet offer shows and
+    /// the second is not asked again until the offer is taken.
     private func lookUp(_ query: String) {
-        guard isPartial, query.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2,
-              lookedUpQuery != query else { return }
+        guard isPartial, query.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2 else { return }
+        if secondAddressQuery != query { lookUpBySecondAddress(query) }
+        guard lookedUpQuery != query else { return }
         lookedUpQuery = query
         isLookingUp = true
         let provider = provider
@@ -317,6 +413,7 @@ final class PeopleDirectoryModel {
                 // the directory waiting on a sign-in is read again too: one sign-in renews
                 // both (fix 3's last review).
                 self.lookedUpQuery = nil
+                self.forgetSecondAddressVerdict()
                 self.lookupFailureWasConsent = (failure as? SignInTriageError) == .consentRequired
                 self.lookupProblem = self.lookupSignIn.readFailed(failure ?? SignInTriageError.cancelled) { [weak self] in
                     self?.searchAgain()
@@ -328,6 +425,57 @@ final class PeopleDirectoryModel {
             self.lookupSignIn.readAnswered()
             self.add(found.map(DirectoryEntry.init))
         }
+    }
+
+    /// The lookup by a second mail address, on its own, so a slow or throttled answer never
+    /// holds up the name lookup's. Skipped while it is known not to be approved.
+    private func lookUpBySecondAddress(_ query: String) {
+        secondAddressTask?.cancel()
+        guard !secondAddressesNotApproved else { return }
+        let provider = provider
+        secondAddressTask = Task { [weak self] in
+            let answer = await provider.searchUsers(bySecondAddress: query)
+            guard !Task.isCancelled, let self, self.appliedQuery == query else { return }
+            self.secondAddressQuery = query
+            switch answer {
+            case .found(let users):
+                self.add(users.map(DirectoryEntry.init))
+            case .notApproved:
+                // The name lookup for the same search failed: the session could not get a
+                // token at all, so the refusal says nothing about `User.Read.All`. Asked
+                // again with the search (the second review's round 2, R2-1).
+                if self.lookupProblem != nil {
+                    self.secondAddressQuery = nil
+                } else {
+                    self.secondAddressesNotApproved = true
+                }
+            }
+        }
+    }
+
+    /// The name lookup failed, so a refused second-address token in the same session proves
+    /// nothing: `GraphClient` reports a sign-in that needs a prompt (MFA due again, a sign-in
+    /// frequency policy) as `consentRequired`, as it reports a permission not approved. Once
+    /// the name lookup's own recovery succeeds, `searchAgain` asks the second lookup again,
+    /// and a permission that really is not approved shows the offer then. Before this, the
+    /// offer said an administrator had not approved what the organization had.
+    private func forgetSecondAddressVerdict() {
+        secondAddressesNotApproved = false
+        secondAddressQuery = nil
+    }
+
+    /// The quiet offer, taken: `request` asks for `User.Read.All` with a prompt (the app's
+    /// is the read registration's consent for `SignInTriageScopes.secondAddressApproval`).
+    /// Once it is given, what is typed is looked up by its second address again. Returns
+    /// why it was not given, for the line under the button.
+    func approveSecondAddresses(using request: () async -> String?) async -> String? {
+        let refusal = await request()
+        guard refusal == nil else { return refusal }
+        secondAddressesNotApproved = false
+        if isPartial, appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2 {
+            lookUpBySecondAddress(appliedQuery)
+        }
+        return nil
     }
 
     /// Search again, for a lookup that did not answer: Graph is asked once more for what is
@@ -516,6 +664,9 @@ struct PeopleView: View {
     /// The open person, by id. The shell owns it and builds the detail column from it.
     @Binding var selection: String?
     var requestConsent: (() async -> String?)? = nil
+    /// The quiet offer's request for `User.Read.All`, with a prompt, through the read
+    /// registration. Nil where it has none (demo).
+    var requestSecondAddressConsent: (() async -> String?)? = nil
 
     @State private var consentMessage: String?
 
@@ -563,6 +714,10 @@ struct PeopleView: View {
                         PersonRow(entry: entry)
                     }
                 }
+                // Under the results, quietly: second addresses are not searched here yet.
+                if directory.offersSecondAddressApproval, let requestSecondAddressConsent {
+                    SecondAddressOffer(directory: directory, request: requestSecondAddressConsent)
+                }
             }
             .listStyle(.plain)
             // A person opened from an incident, an alert or a saved search comes into view.
@@ -605,9 +760,18 @@ private struct PeopleNote: View {
 
     var body: some View {
         if let note {
-            HStack(spacing: 8) {
-                if isReading { ProgressView().controlSize(.small) }
-                Text(note).font(.footnote).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if isReading { ProgressView().controlSize(.small) }
+                    Text(note).font(.footnote).foregroundStyle(.secondary)
+                }
+                // Stopped at the cap: the rest from where it stopped. A failure is said above
+                // the list, whose Try again carries on the same way.
+                if directory.canLoadTheRest, directory.problemOverRows == nil {
+                    Button("Load the rest") { Task { await directory.loadTheRest() } }
+                        .font(.footnote.weight(.medium))
+                        .accessibilityHint("Reads the people not loaded yet, from where the list stopped.")
+                }
             }
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
@@ -639,6 +803,35 @@ private struct PeopleNote: View {
         case .idle:
             return nil
         }
+    }
+}
+
+/// The quiet offer under the search results, decided by Connor on 2026-11-28: the lookup by
+/// a second mail address could not get `User.Read.All`, which only an administrator can
+/// approve. Not an error, so it reads as a note, and searching by name and sign-in address
+/// goes on as before.
+private struct SecondAddressOffer: View {
+    let directory: PeopleDirectoryModel
+    let request: () async -> String?
+
+    /// Why the request did not finish.
+    @State private var refusal: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Second email addresses aren't searched until an administrator approves TenantKeep reading them.")
+                .font(.footnote).foregroundStyle(.secondary)
+            ConsentRequestButton(title: "Ask for approval",
+                                 request: { await directory.approveSecondAddresses(using: request) }) { refusal = $0 }
+                .font(.footnote.weight(.medium))
+                .accessibilityHint("Opens Microsoft's sign-in to ask for permission to read people's full profiles, which includes their other email addresses. Only an administrator can approve it.")
+            if let refusal {
+                Text(refusal).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+        .selectionDisabled()
     }
 }
 

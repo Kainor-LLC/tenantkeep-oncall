@@ -33,7 +33,8 @@ public struct DirectoryEntry: Sendable, Identifiable, Equatable {
     public let isGuest: Bool
     /// The folded name, or the address for someone without one: the list's order.
     let sortKey: String
-    /// Name, sign-in address and mail, folded.
+    /// Name, sign-in address and mail, folded, and any second address the lookup by one
+    /// found the person through, so they show among the results for what was typed.
     let fields: [String]
 
     public init(_ user: DirectoryUser) {
@@ -42,7 +43,8 @@ public struct DirectoryEntry: Sendable, Identifiable, Equatable {
         isGuest = upn.range(of: "#EXT#", options: .caseInsensitive) != nil
         let name = DirectorySearch.fold(user.displayName ?? "")
         sortKey = name.isEmpty ? DirectorySearch.fold(upn) : name
-        fields = [name, DirectorySearch.fold(upn), DirectorySearch.fold(user.mail ?? "")].filter { !$0.isEmpty }
+        fields = ([name, DirectorySearch.fold(upn), DirectorySearch.fold(user.mail ?? "")]
+                  + user.mailAddresses.map(DirectorySearch.fold)).filter { !$0.isEmpty }
     }
 
     /// What the row shows as the name.
@@ -148,6 +150,10 @@ public enum DirectorySearch {
 /// again, as `FillRetry` says: up to three more times, waiting as long as Graph asked. A
 /// page that fails four times, or for a lasting reason, stops the fill: what is loaded
 /// stays, and search says the list is incomplete and asks Graph instead.
+///
+/// A fill that stopped, at the cap or on a failure, says where it stopped, and carries on
+/// from there when asked (V2.1-PLAN.md, item 2): a stopped fill was started again from the
+/// first page, so a large directory never got past where it first stopped.
 public enum DirectoryFill {
 
     /// People before stopping. Beyond this the list says it is not everyone, and search
@@ -156,25 +162,34 @@ public enum DirectoryFill {
 
     public enum Outcome: Sendable, Equatable {
         case complete
-        /// Stopped at the cap with pages remaining.
-        case capped
+        /// Stopped at the cap with pages remaining, the next of them at `next`.
+        case capped(next: URL)
         case cancelled
-        /// A page failed after its retries. What loaded is kept. The first page failing is
-        /// this too, with nothing loaded.
-        case failed(SignInTriageError)
+        /// A page failed after its retries. What loaded is kept, and `next` is the page that
+        /// failed, to carry on from. Nil when there is nothing to carry on from: the first
+        /// page of the directory failed, with nothing loaded, or Graph refused the next-page
+        /// link itself (a 4xx about the request, not the person), so asking for it again
+        /// would fail the same way and reading again starts from the first page.
+        case failed(SignInTriageError, next: URL?)
     }
 
+    /// - from: where to carry on, a stopped fill's `next`. Nil reads from the first page.
+    /// - loaded: how many people are already on screen. A fill that carries on counts them
+    ///   against the cap, and one that stopped at the cap is given another cap's worth.
     public static func run(
         _ provider: any SignInTriageProviding,
+        from start: URL? = nil,
+        loaded: Int = 0,
         maxPeople: Int = defaultMaxPeople,
         sleep: @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
         onPage: @Sendable (_ added: [DirectoryUser], _ total: Int) async -> Void
     ) async -> Outcome {
-        var next: URL?
-        var total = 0
+        var next = start
+        var total = max(0, loaded)
+        let cap = total >= maxPeople ? total + maxPeople : maxPeople
         var failures = 0
         var started = false
-        while total < maxPeople {
+        while total < cap {
             if Task.isCancelled { return .cancelled }
             if started && next == nil { return .complete }
             do {
@@ -190,22 +205,33 @@ public enum DirectoryFill {
                 if error == .cancelled { return .cancelled }
                 failures += 1
                 guard let problem = error.fillRetryProblem,
-                      let wait = FillRetry.wait(after: problem, failures: failures) else { return .failed(error) }
+                      let wait = FillRetry.wait(after: problem, failures: failures) else {
+                    return .failed(error, next: error.refusesTheLink ? nil : next)
+                }
                 do {
                     try await sleep(wait)
                 } catch {
                     return .cancelled
                 }
             } catch {
-                return .failed(.transport(status: -1))
+                return .failed(.transport(status: -1), next: next)
             }
         }
-        return next == nil ? .complete : .capped
+        if let next { return .capped(next: next) }
+        return .complete
     }
 }
 
 
 extension SignInTriageError {
+    /// A refusal of the request rather than of the person: a 400, 404 or other 4xx, as for
+    /// a next-page link Graph no longer takes. Consent, a role, a claims challenge and
+    /// throttling have their own cases; a 408 is a timeout, which passes.
+    var refusesTheLink: Bool {
+        if case .transport(let status) = self { return (400..<500).contains(status) && status != 408 }
+        return false
+    }
+
     /// Whether a fill should ask for the page again: throttling, a dropped connection or a
     /// 5xx. A refusal (consent, a role, a malformed request) is not going to change.
     var fillRetryProblem: FillRetry.Problem? {

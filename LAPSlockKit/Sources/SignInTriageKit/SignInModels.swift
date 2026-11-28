@@ -161,12 +161,26 @@ public struct DirectoryUser: Codable, Sendable, Equatable, Identifiable {
     public let displayName: String?
     public let userPrincipalName: String?
     public let mail: String?
+    /// Every address Exchange holds for the person, as Graph gives them (`SMTP:` for the
+    /// primary, `smtp:` for each second one). Only the one lookup that finds a person by a
+    /// second address asks for it, under `User.Read.All`; nil everywhere else.
+    public let proxyAddresses: [String]?
 
-    public init(id: String, displayName: String?, userPrincipalName: String?, mail: String? = nil) {
+    public init(id: String, displayName: String?, userPrincipalName: String?, mail: String? = nil, proxyAddresses: [String]? = nil) {
         self.id = id
         self.displayName = displayName
         self.userPrincipalName = userPrincipalName
         self.mail = mail
+        self.proxyAddresses = proxyAddresses
+    }
+
+    /// The mail addresses among `proxyAddresses`, without their `smtp:` prefix.
+    public var mailAddresses: [String] {
+        (proxyAddresses ?? []).compactMap { address in
+            guard address.lowercased().hasPrefix("smtp:") else { return nil }
+            let bare = String(address.dropFirst(5))
+            return bare.isEmpty ? nil : bare
+        }
     }
 }
 

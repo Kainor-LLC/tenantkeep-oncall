@@ -434,6 +434,25 @@ final class DeviceListModel {
         }
     }
 
+    /// A search that may be part of a serial number, on a list that stopped short of the
+    /// whole tenant: Intune finds a serial only whole, so asking it finds nothing for part
+    /// of one, and the screen says the list is not all loaded and offers to load the rest
+    /// (V2.1-PLAN.md, item 2). Not while the fill is still loading the rest by itself.
+    var offersToLoadTheRest: Bool {
+        guard case .incomplete = fill, hasMore, !isLoadingMore else { return false }
+        return DeviceSearch.looksLikePartOfASerial(query)
+    }
+
+    static let serialNote = "Not every device is loaded, and Intune finds a serial number only when all of it is typed. Load the rest to search every serial number."
+
+    /// Load the rest, from a search for part of a serial: the fill carries on from where it
+    /// stopped, at the cap or on a failure, with what is loaded kept. After a refresh that
+    /// failed, the tenant is read again instead, since carrying on its walk would mix it
+    /// into the list from before it.
+    func loadTheRest() async {
+        if errorMessage != nil, failedRead == .firstPage { await load() } else { await resumeFill() }
+    }
+
     /// The background fill stopped on a failure: it starts again from where it stopped,
     /// with what is loaded kept, and returns when it stops again.
     func resumeFill() async {
@@ -741,6 +760,10 @@ struct DeviceListView: View {
                 }
             }
 
+            if model.offersToLoadTheRest {
+                serialOffer
+            }
+
             if !model.query.isEmpty && model.visibleDevices.isEmpty {
                 noSearchResults
             } else if !model.query.isEmpty, let note = partialSearchNote {
@@ -759,6 +782,23 @@ struct DeviceListView: View {
             }
         }
         .listStyle(.plain)
+    }
+
+    /// Part of a serial number typed while the list stopped short: what Intune cannot find,
+    /// and the button that loads the rest.
+    private var serialOffer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(DeviceListModel.serialNote)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button("Load the rest") {
+                Task { await model.loadTheRest() }
+            }
+            .font(.footnote.weight(.medium))
+            .accessibilityHint("Loads every device not loaded yet, so a search for part of a serial number covers the whole tenant.")
+        }
+        .listRowSeparator(.hidden)
+        .selectionDisabled()
     }
 
     /// While the fill is running or after it stopped short, one line saying so.

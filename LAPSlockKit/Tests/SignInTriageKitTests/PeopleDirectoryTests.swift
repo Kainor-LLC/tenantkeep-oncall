@@ -47,6 +47,17 @@ final class PeopleDirectoryTests: XCTestCase {
         }
     }
 
+    /// Someone the lookup found by a second mail address shows among the results for what
+    /// was typed: the address is searched with the rest (V2.1-PLAN.md, item 2 (a)).
+    func test_aSecondMailAddressIsSearchedOnce() {
+        let found = DirectoryUser(id: "1", displayName: "Jane Okafor", userPrincipalName: "jane@c.example",
+                                  proxyAddresses: ["SMTP:jane@c.example", "smtp:jokafor@old.example", "SIP:jane@c.example", "smtp:"])
+        XCTAssertEqual(found.mailAddresses, ["jane@c.example", "jokafor@old.example"], "mail only, without its prefix")
+        let entries = DirectorySearch.entries([found, user("2", "Raj Patel", "raj@c.example")])
+        XCTAssertEqual(DirectorySearch.filter(entries, query: "jokafor").map(\.id), ["1"])
+        XCTAssertTrue(DirectorySearch.filter(entries, query: "sip").isEmpty, "not an address of another kind")
+    }
+
     func test_aPersonIsFoundByTheirExactAddress() {
         let entries = DirectorySearch.entries([user("1", "Jane", "jane@c.example", mail: "j.okafor@c.example"), user("2", "Janet", "janet@c.example")])
         XCTAssertEqual(DirectorySearch.person(withAddress: " JANE@c.example ", in: entries)?.id, "1")
@@ -94,10 +105,65 @@ final class PeopleDirectoryTests: XCTestCase {
         let provider = Pages([page(["a", "b"], next: "https://graph.microsoft.com/v1.0/users?$skiptoken=1"),
                               page(["c", "d"], next: "https://graph.microsoft.com/v1.0/users?$skiptoken=2")])
         let outcome = await DirectoryFill.run(provider, maxPeople: 3, sleep: { _ in }) { _, _ in }
-        XCTAssertEqual(outcome, .capped)
+        XCTAssertEqual(outcome, .capped(next: URL(string: "https://graph.microsoft.com/v1.0/users?$skiptoken=2")!),
+                       "where it stopped, to carry on from")
     }
 
     private let secondPage = "https://graph.microsoft.com/v1.0/users?$skiptoken=1"
+
+    /// V2.1-PLAN.md, item 2 (b): a fill that stopped carries on from its next-page link. It
+    /// was started again from the first page, so a large directory never got further.
+    func test_aStoppedFillCarriesOnFromThePageThatFailed() async {
+        let first = Pages([page(["a"], next: secondPage), .failure(.notAuthorized)])
+        let stopped = await DirectoryFill.run(first, sleep: { _ in }) { _, _ in }
+        XCTAssertEqual(stopped, .failed(.notAuthorized, next: URL(string: secondPage)))
+
+        let rest = Pages([page(["b"], next: nil)])
+        let collected = Collected()
+        let outcome = await DirectoryFill.run(rest, from: URL(string: secondPage), loaded: 1, sleep: { _ in }) { users, total in await collected.add(users, total) }
+        XCTAssertEqual(outcome, .complete)
+        let asked = await rest.asked
+        XCTAssertEqual(asked.map { $0?.absoluteString }, [secondPage], "the page that failed, not the first page")
+        let totals = await collected.totals
+        XCTAssertEqual(totals, [2], "counted from the people already loaded")
+    }
+
+    /// A fill that failed on the page it carried on from says that page again, so another
+    /// Try again asks for it once more.
+    func test_aFillThatFailsWhereItCarriedOnSaysThatPage() async {
+        let provider = Pages([.failure(.notAuthorized)])
+        let outcome = await DirectoryFill.run(provider, from: URL(string: secondPage), loaded: 1, sleep: { _ in }) { _, _ in }
+        XCTAssertEqual(outcome, .failed(.notAuthorized, next: URL(string: secondPage)))
+    }
+
+    /// A next-page link Graph no longer takes (a 400 for a stale skiptoken, say) is not
+    /// carried on from: Try again would ask for the same dead link every time. Nothing to
+    /// carry on from means reading again from the first page (the second review's round 1,
+    /// R1-4). A refusal of the person keeps the link, and so does a page that kept failing.
+    func test_aRefusedNextPageLinkIsNotCarriedOnFrom() async {
+        for status in [400, 404, 410] {
+            let provider = Pages([page(["a"], next: secondPage), .failure(.transport(status: status))])
+            let outcome = await DirectoryFill.run(provider, sleep: { _ in }) { _, _ in }
+            XCTAssertEqual(outcome, .failed(.transport(status: status), next: nil), String(status))
+        }
+        let resumed = Pages([.failure(.transport(status: 400))])
+        let again = await DirectoryFill.run(resumed, from: URL(string: secondPage), loaded: 1, sleep: { _ in }) { _, _ in }
+        XCTAssertEqual(again, .failed(.transport(status: 400), next: nil))
+    }
+
+    /// A fill that stopped at the cap, carried on, loads another cap's worth: counted against
+    /// the same cap, it would stop again at once with nothing loaded.
+    func test_aCappedFillCarriedOnLoadsAnotherCapsWorth() async {
+        let third = "https://graph.microsoft.com/v1.0/users?$skiptoken=3"
+        let provider = Pages([page(["c", "d"], next: third), page(["e"], next: nil)])
+        let collected = Collected()
+        let outcome = await DirectoryFill.run(provider, from: URL(string: secondPage), loaded: 3, maxPeople: 3, sleep: { _ in }) { users, total in await collected.add(users, total) }
+        XCTAssertEqual(outcome, .complete)
+        let ids = await collected.ids
+        XCTAssertEqual(ids, ["c", "d", "e"])
+        let asked = await provider.asked
+        XCTAssertEqual(asked.map { $0?.absoluteString }, [secondPage, third])
+    }
 
     /// A throttled page is asked for again, and never sooner than Graph said. Two 429s in
     /// a row used to end the fill; at fifty pages that left large directories half loaded.
@@ -119,7 +185,7 @@ final class PeopleDirectoryTests: XCTestCase {
         let provider = Pages([page(["a"], next: secondPage), .failure(.throttled(retryAfter: 90))])
         let collected = Collected()
         let outcome = await DirectoryFill.run(provider, sleep: { _ in XCTFail("no wait this long is honoured") }) { users, total in await collected.add(users, total) }
-        XCTAssertEqual(outcome, .failed(.throttled(retryAfter: 90)))
+        XCTAssertEqual(outcome, .failed(.throttled(retryAfter: 90), next: URL(string: secondPage)))
         let ids = await collected.ids
         XCTAssertEqual(ids, ["a"])
     }
@@ -138,7 +204,7 @@ final class PeopleDirectoryTests: XCTestCase {
     func test_aPageThatFailsFourTimesStopsTheFill() async {
         let provider = Pages([page(["a"], next: secondPage)] + Array(repeating: .failure(.transport(status: -1)), count: 4))
         let outcome = await DirectoryFill.run(provider, sleep: { _ in }) { _, _ in }
-        XCTAssertEqual(outcome, .failed(.transport(status: -1)))
+        XCTAssertEqual(outcome, .failed(.transport(status: -1), next: URL(string: secondPage)))
         let asked = await provider.asked
         XCTAssertEqual(asked.count, 5, "one page, then four attempts at the next")
     }
@@ -147,13 +213,13 @@ final class PeopleDirectoryTests: XCTestCase {
     func test_aRefusalPartWayIsNotRetried() async {
         let provider = Pages([page(["a"], next: secondPage), .failure(.notAuthorized)])
         let outcome = await DirectoryFill.run(provider, sleep: { _ in XCTFail("a refusal is not waited on") }) { _, _ in }
-        XCTAssertEqual(outcome, .failed(.notAuthorized))
+        XCTAssertEqual(outcome, .failed(.notAuthorized, next: URL(string: secondPage)))
     }
 
     func test_aFirstPageRefusedIsAFailureWithNothingLoaded() async {
         let collected = Collected()
         let outcome = await DirectoryFill.run(Pages([.failure(.consentRequired)]), sleep: { _ in }) { users, total in await collected.add(users, total) }
-        XCTAssertEqual(outcome, .failed(.consentRequired))
+        XCTAssertEqual(outcome, .failed(.consentRequired, next: nil), "nothing to carry on from")
         let totals = await collected.totals
         XCTAssertTrue(totals.isEmpty)
     }

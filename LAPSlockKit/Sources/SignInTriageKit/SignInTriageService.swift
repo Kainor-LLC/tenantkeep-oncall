@@ -6,6 +6,8 @@ import AuthKit
 //   GET /auditLogs/signIns?$filter=...&$top=N   AuditLog.Read.All (+ Policy.Read.All for the
 //                                               applied policies to be present)
 //   GET /users?$filter=startswith(...)          User.ReadBasic.All
+//   GET /users?$filter=proxyAddresses/any(...)  User.Read.All, a second mail address, while
+//                                               People is still loading (V2.1-PLAN.md, item 2)
 //   GET /users?$select=...&$top=999             User.ReadBasic.All, the whole directory
 //
 // The log is returned newest first by default and $orderby is not supported on it, so the
@@ -64,6 +66,44 @@ public actor SignInTriageService: SignInTriageProviding {
             return page.items.sorted { ($0.displayName ?? "") .localizedCaseInsensitiveCompare($1.displayName ?? "") == .orderedAscending }
         } catch let error as GraphError {
             throw SignInTriageError(error)
+        }
+    }
+
+    /// People whose second mail address starts with the text. `proxyAddresses` is not in
+    /// the basic profile, so this one request asks for `User.Read.All`, silently. Where it is
+    /// not granted it says so (`notApproved`), for the screen's quiet offer; where Graph
+    /// refuses the filter or does not answer it finds nobody and says nothing, and the name
+    /// and address lookup beside it stands. Graph takes a `startswith` inside `any`
+    /// only as an advanced query, with `ConsistencyLevel: eventual` and `$count`, checked
+    /// against Kainor on 2026-11-24. An address has no spaces, so text with one asks nothing.
+    public func searchUsers(bySecondAddress prefix: String) async -> SecondAddressLookup {
+        let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, !trimmed.contains(where: \.isWhitespace) else { return .found([]) }
+        let filter = "proxyAddresses/any(p:startswith(p,'smtp:" + SignInQuery.escape(trimmed) + "'))"
+        let request = GraphRequest(
+            path: Self.usersPath,
+            template: Self.usersPath + "?secondAddress",
+            query: [
+                URLQueryItem(name: "$filter", value: filter),
+                URLQueryItem(name: "$count", value: "true"),
+                URLQueryItem(name: "$select", value: "id,displayName,userPrincipalName,mail,proxyAddresses"),
+                URLQueryItem(name: "$top", value: "25")
+            ],
+            headers: ["ConsistencyLevel": "eventual"],
+            scopes: [SignInTriageScopes.secondAddresses])
+        do {
+            return .found(try await graph.collection(DirectoryUser.self, from: request, maxPages: 1).items)
+        } catch GraphError.consentRequired {
+            // No token for the scope. GraphClient says `consentRequired` for a silent request
+            // MSAL refused for consent, but also for one that needs a prompt for any other
+            // reason (MFA due again, a sign-in frequency policy, no account), and for a 401 on
+            // the request itself. This cannot tell those apart, so "not approved" here is a
+            // guess the People model checks: it is not trusted while the name lookup beside
+            // it fails too, and is asked again once that lookup's recovery succeeds (the
+            // second review's round 2, R2-1).
+            return .notApproved
+        } catch {
+            return .found([])
         }
     }
 

@@ -1,0 +1,582 @@
+import XCTest
+import AuthKit
+import InventoryKit
+import SignInTriageKit
+@testable import lapslock
+
+// Partial lists (V2.1-PLAN.md, item 2; the second review's R2-25). While a list is still
+// loading or stopped short, People's lookup in Graph also finds a person by the start of a
+// second mail address, a stopped or capped fill carries on from its next-page link rather
+// than the first page, and a search for part of a serial number on a device list not all
+// loaded says so and offers to load the rest. These run the screens' models against a
+// stand-in Graph that keeps every request.
+
+/// The sign-in the services are built on: every silent request answers, unless its scope is
+/// in `notApproved`, and each is kept with whether it could prompt.
+private final class KeptAuth: AuthManaging, @unchecked Sendable {
+    private let lock = NSLock()
+    private var asked: [[String]] = []
+    private var prompts: [Bool] = []
+    private var refused: Set<String> = []
+    private var needsPrompt = false
+    private var waits: [String: Duration] = [:]
+    var scopes: [[String]] { lock.withLock { asked } }
+    var interactive: [Bool] { lock.withLock { prompts } }
+    /// Scopes this organization has not approved: a silent request for one is refused for
+    /// consent, as MSAL refuses it.
+    var notApproved: Set<String> {
+        get { lock.withLock { refused } }
+        set { lock.withLock { refused = newValue } }
+    }
+
+    /// Every silent request needs a prompt, as under a sign-in frequency policy or MFA due
+    /// again: refused as MSAL refuses it, whatever the scope.
+    var everySilentRequestNeedsAPrompt: Bool {
+        get { lock.withLock { needsPrompt } }
+        set { lock.withLock { needsPrompt = newValue } }
+    }
+    /// How long a request for each scope takes to answer, so a test decides which of two
+    /// requests at once answers first.
+    var delays: [String: Duration] {
+        get { lock.withLock { waits } }
+        set { lock.withLock { waits = newValue } }
+    }
+
+    var currentAccount: AdminAccount? {
+        get async { AdminAccount(id: "acct", tenantId: "tenant-1", username: "tech@example.com", objectId: "oid-1") }
+    }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        try await token(scopes: scopes, claims: nil, allowInteractive: allowInteractive)
+    }
+    func token(scopes: [String], claims: String?, allowInteractive: Bool) async throws -> String {
+        let (refusedNow, promptNeeded, wait): (Bool, Bool, Duration?) = lock.withLock {
+            asked.append(scopes)
+            prompts.append(allowInteractive)
+            return (!allowInteractive && scopes.contains { refused.contains($0) },
+                    !allowInteractive && needsPrompt,
+                    scopes.lazy.compactMap { self.waits[$0] }.first)
+        }
+        if let wait { try? await Task.sleep(for: wait) }
+        if promptNeeded { throw AuthError.interactionRequired }
+        if refusedNow { throw AuthError.consentRequired }
+        return "token"
+    }
+    func signIn() async throws -> AdminAccount { throw AuthError.interactionRequired }
+    func signOut(account: AdminAccount) async throws {}
+}
+
+/// Microsoft Graph, stood in for: `answer` decides each reply from the request, and every
+/// request is kept.
+private final class PartialGraph: URLProtocol {
+    nonisolated(unsafe) static var answer: (URLRequest, Int) -> (status: Int, body: String) = { _, _ in (200, #"{"value":[]}"#) }
+    nonisolated(unsafe) static var kept: [URLRequest] = []
+    /// Requests whose reply waits until `release()`, as a slow or throttled answer waits.
+    nonisolated(unsafe) static var holdWhen: (URLRequest) -> Bool = { _ in false }
+    nonisolated(unsafe) static var held: [(PartialGraph, (status: Int, body: String))] = []
+    static let lock = NSLock()
+
+    static var requests: [URLRequest] { lock.withLock { kept } }
+    /// Each request's address, decoded, so a filter reads as it was written.
+    static var addresses: [String] { requests.compactMap { $0.url?.absoluteString.removingPercentEncoding } }
+    /// How many requests so far contain `text` in their decoded address.
+    static func count(_ text: String) -> Int { addresses.filter { $0.contains(text) }.count }
+
+    static func reset(_ answer: @escaping (URLRequest, Int) -> (status: Int, body: String)) {
+        lock.withLock {
+            kept = []
+            held = []
+            holdWhen = { _ in false }
+            self.answer = answer
+        }
+    }
+
+    /// The held replies, sent now.
+    static func release() {
+        let waiting: [(PartialGraph, (status: Int, body: String))] = lock.withLock {
+            defer { held = [] }
+            return held
+        }
+        for (loading, reply) in waiting { loading.deliver(reply) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let reply: (status: Int, body: String) = Self.lock.withLock {
+            Self.kept.append(request)
+            let address = request.url?.absoluteString.removingPercentEncoding ?? ""
+            let seen = Self.kept.filter { ($0.url?.absoluteString.removingPercentEncoding ?? "") == address }.count
+            return Self.answer(request, seen)
+        }
+        let holding: Bool = Self.lock.withLock {
+            guard Self.holdWhen(request) else { return false }
+            Self.held.append((self, reply))
+            return true
+        }
+        if !holding { deliver(reply) }
+    }
+
+    private func deliver(_ reply: (status: Int, body: String)) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: nil, headerFields: [:])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+
+    static func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PartialGraph.self]
+        return URLSession(configuration: configuration)
+    }
+}
+
+private func settle(until done: () -> Bool) async {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !done(), ContinuousClock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+// MARK: - People
+
+private let secondPeoplePage = "https://graph.microsoft.com/v1.0/users?$skiptoken=p2"
+
+/// The directory: one person on its first page, then a second page, which the test decides.
+/// The name and address lookup finds nobody; the second-address lookup finds Jo Smith by an
+/// old address, or is refused.
+private func directory(secondPage: @escaping (Int) -> (status: Int, body: String),
+                       secondAddress: (status: Int, body: String) = (200, #"{"@odata.count":1,"value":[{"id":"u-jo","displayName":"Jo Smith","userPrincipalName":"jo@c.example","proxyAddresses":["SMTP:jo@c.example","smtp:jsmith@old.example"]}]}"#))
+    -> (URLRequest, Int) -> (status: Int, body: String) {
+    { request, seen in
+        let address = request.url?.absoluteString.removingPercentEncoding ?? ""
+        if address.contains("proxyAddresses/any") { return secondAddress }
+        if address.contains("startswith(") { return (200, #"{"value":[]}"#) }
+        if address.contains("$skiptoken=p2") { return secondPage(seen) }
+        return (200, #"{"value":[{"id":"u-al","displayName":"Al Abbott","userPrincipalName":"al@c.example"}],"@odata.nextLink":""# + secondPeoplePage + #""}"#)
+    }
+}
+
+private let lastPeoplePage = (status: 200, body: #"{"value":[{"id":"u-bo","displayName":"Bo Berg","userPrincipalName":"bo@c.example"}]}"#)
+
+@MainActor
+final class PeoplePartialListTests: XCTestCase {
+
+    private var auth: KeptAuth!
+
+    override func setUp() {
+        super.setUp()
+        auth = KeptAuth()
+    }
+
+    override func tearDown() {
+        PartialGraph.reset { _, _ in (200, #"{"value":[]}"#) }
+        super.tearDown()
+    }
+
+    private func model(maxPeople: Int = DirectoryFill.defaultMaxPeople) -> PeopleDirectoryModel {
+        let graph = GraphClient(auth: auth, session: PartialGraph.session(), retryPolicy: .none)
+        return PeopleDirectoryModel(provider: SignInTriageService(graph: graph), maxPeople: maxPeople)
+    }
+
+    /// (a) and (d): while People has not loaded everyone, the lookup asks Graph twice, the
+    /// five-field filter that finds a surname under `User.ReadBasic.All`, and the start of a
+    /// second mail address under `User.Read.All` with `ConsistencyLevel: eventual` and
+    /// `$count=true`. Whoever the second finds shows among the results.
+    func testThePartialListLookupFindsASurnameAndASecondAddress() async throws {
+        PartialGraph.reset(directory(secondPage: { _ in (403, "{}") }))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+
+        model.query = "jsmith"
+        await settle { model.visible.contains { $0.id == "u-jo" } }
+        XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "found by an old address, and shown")
+        XCTAssertNil(model.lookupProblem)
+
+        let nameLookup = try XCTUnwrap(PartialGraph.requests.first { ($0.url?.absoluteString.removingPercentEncoding ?? "").contains("startswith(displayName") })
+        let nameFilter = try XCTUnwrap(nameLookup.url?.absoluteString.removingPercentEncoding)
+        for field in ["displayName", "givenName", "surname", "userPrincipalName", "mail"] {
+            XCTAssertTrue(nameFilter.contains("startswith(" + field + ",'jsmith')"), field + ": " + nameFilter)
+        }
+        XCTAssertNil(nameLookup.value(forHTTPHeaderField: "ConsistencyLevel"), "the five-field lookup is not an advanced query")
+
+        let secondLookup = try XCTUnwrap(PartialGraph.requests.first { ($0.url?.absoluteString.removingPercentEncoding ?? "").contains("proxyAddresses/any") })
+        let secondFilter = try XCTUnwrap(secondLookup.url?.absoluteString.removingPercentEncoding)
+        XCTAssertTrue(secondFilter.contains("$filter=proxyAddresses/any(p:startswith(p,'smtp:jsmith'))"), secondFilter)
+        XCTAssertTrue(secondFilter.contains("$count=true"), secondFilter)
+        XCTAssertEqual(secondLookup.value(forHTTPHeaderField: "ConsistencyLevel"), "eventual")
+
+        // The directory and the name lookup keep the basic profile; only the one lookup asks
+        // for more, and only when it runs.
+        XCTAssertEqual(Set(auth.scopes), Set([[SignInTriageScopes.users], [SignInTriageScopes.secondAddresses]]))
+        XCTAssertEqual(auth.scopes.filter { $0 == [SignInTriageScopes.secondAddresses] }.count, 1)
+    }
+
+    /// Typed text with a quote goes in escaped, as the other lookups escape it.
+    func testTheSecondAddressIsEscapedForOData() async throws {
+        PartialGraph.reset(directory(secondPage: { _ in (403, "{}") }))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        model.query = "o'brien"
+        await settle { PartialGraph.count("proxyAddresses/any") == 1 && !model.isLookingUp }
+        let address = try XCTUnwrap(PartialGraph.addresses.first { $0.contains("proxyAddresses/any") })
+        XCTAssertTrue(address.contains("startswith(p,'smtp:o''brien')"), address)
+    }
+
+    /// Not granted or refused, the second lookup finds nobody and says nothing alarming: no
+    /// line of its own, and the name lookup's answer stands.
+    func testARefusedSecondAddressLookupSaysNothingAlarming() async {
+        PartialGraph.reset(directory(secondPage: { _ in (403, "{}") }, secondAddress: (403, "{}")))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        model.query = "jsmith"
+        await settle { PartialGraph.count("proxyAddresses/any") == 1 && !model.isLookingUp }
+        XCTAssertNil(model.lookupProblem)
+        XCTAssertEqual(model.searchNote, .nobodyLoadedOrInGraph)
+    }
+
+    /// With everyone loaded the list is the answer: Graph is not asked, and `User.Read.All`
+    /// never requested.
+    func testACompleteDirectoryAsksForNothingMore() async {
+        PartialGraph.reset(directory(secondPage: { _ in lastPeoplePage }))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .complete }
+        model.query = "jsmith"
+        await settle { model.searchNote == .nobody }
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 0)
+        XCTAssertFalse(auth.scopes.contains([SignInTriageScopes.secondAddresses]))
+    }
+
+    /// The quiet offer (Connor, 2026-11-28): where `User.Read.All` is not approved, the
+    /// second lookup's silent token is refused, the name lookup's answer stands, and a line
+    /// under the results offers to ask for it. The refused request is not sent again on the
+    /// next search. Taking the offer asks with a prompt, then looks the search up again.
+    func testASecondAddressNotApprovedOffersToAskForIt() async throws {
+        auth.notApproved = [SignInTriageScopes.secondAddresses]
+        PartialGraph.reset(directory(secondPage: { _ in (403, "{}") }))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+
+        model.query = "jsmith"
+        await settle { model.offersSecondAddressApproval }
+        XCTAssertTrue(model.offersSecondAddressApproval)
+        await settle { !model.isLookingUp }
+        XCTAssertNil(model.lookupProblem, "not an error")
+        XCTAssertEqual(model.searchNote, .nobodyLoadedOrInGraph)
+        XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 0, "no token, no request")
+        XCTAssertEqual(auth.scopes.filter { $0 == [SignInTriageScopes.secondAddresses] }.count, 1)
+
+        model.query = "jsmit"
+        await settle { PartialGraph.count("startswith(displayName,'jsmit')") == 1 && !model.isLookingUp }
+        XCTAssertEqual(auth.scopes.filter { $0 == [SignInTriageScopes.secondAddresses] }.count, 1,
+                       "not asked silently again on every search")
+        XCTAssertTrue(model.offersSecondAddressApproval)
+
+        // The tap: the app's request asks for `secondAddressApproval` with a prompt, which
+        // `ScopeRouter` sends through the read registration (SignInTriageServiceTests).
+        let auth = auth!
+        var asked: [String]?
+        let refusal = await model.approveSecondAddresses {
+            asked = SignInTriageScopes.secondAddressApproval
+            _ = try? await auth.token(scopes: SignInTriageScopes.secondAddressApproval, allowInteractive: true)
+            auth.notApproved = []
+            return nil
+        }
+        XCTAssertNil(refusal)
+        XCTAssertEqual(asked, [SignInTriageScopes.secondAddresses])
+        XCTAssertFalse(model.offersSecondAddressApproval)
+        await settle { model.visible.contains { $0.id == "u-jo" } }
+        XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "looked up again once approved")
+        XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 1)
+    }
+
+    /// R2-1 (the second review's round 2): a session that needs a prompt refuses every
+    /// silent token, the second lookup's as well as the name lookup's. That is not "not
+    /// approved". Once the name lookup's recovery succeeds, the second lookup is asked again,
+    /// answers, and no offer says an administrator has not approved what it has.
+    /// `secondAnswersFirst` decides which refusal lands first, since the two run at once.
+    private func checkASessionNeedingAPromptIsNotReadAsNotApproved(secondAnswersFirst: Bool) async {
+        PartialGraph.reset(directory(secondPage: { _ in (403, "{}") }))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+
+        auth.everySilentRequestNeedsAPrompt = true
+        auth.delays = secondAnswersFirst ? [SignInTriageScopes.users: .milliseconds(150)]
+                                         : [SignInTriageScopes.secondAddresses: .milliseconds(150)]
+        model.query = "jsmith"
+        await settle { model.lookupProblem != nil }
+        XCTAssertNotNil(model.lookupProblem, "the name lookup says why it did not answer")
+        try? await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(auth.scopes.filter { $0 == [SignInTriageScopes.secondAddresses] }.count, 1, "the second lookup was asked")
+        XCTAssertFalse(model.secondAddressesNotApproved, "a refused sign-in is not a permission not approved")
+
+        // The name lookup's recovery: Sign in again or the permission request, then Search
+        // again, as `PeopleSearchNote` does.
+        auth.everySilentRequestNeedsAPrompt = false
+        auth.delays = [:]
+        model.searchAgain()
+        await settle { model.visible.contains { $0.id == "u-jo" } && !model.isLookingUp }
+        XCTAssertNil(model.lookupProblem)
+        XCTAssertFalse(model.offersSecondAddressApproval, "no line saying the organization has not approved it")
+        XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "second addresses are searched again")
+        XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 1)
+    }
+
+    func testASessionNeedingAPromptIsNotReadAsNotApprovedWhenTheSecondLookupAnswersFirst() async {
+        await checkASessionNeedingAPromptIsNotReadAsNotApproved(secondAnswersFirst: true)
+    }
+
+    func testASessionNeedingAPromptIsNotReadAsNotApprovedWhenTheNameLookupAnswersFirst() async {
+        await checkASessionNeedingAPromptIsNotReadAsNotApproved(secondAnswersFirst: false)
+    }
+
+    /// Refused at the prompt, the offer stays, with the reason under it, and nothing else is
+    /// asked.
+    func testARefusedApprovalKeepsTheOffer() async {
+        auth.notApproved = [SignInTriageScopes.secondAddresses]
+        PartialGraph.reset(directory(secondPage: { _ in (403, "{}") }))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        model.query = "jsmith"
+        await settle { model.offersSecondAddressApproval }
+        let refusal = await model.approveSecondAddresses { "Only an Entra administrator can approve this." }
+        XCTAssertEqual(refusal, "Only an Entra administrator can approve this.")
+        XCTAssertTrue(model.offersSecondAddressApproval)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 0)
+    }
+
+    /// Approved, or with everyone loaded, there is no offer.
+    func testNoOfferWhereItIsApproved() async {
+        PartialGraph.reset(directory(secondPage: { _ in (403, "{}") }))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        model.query = "jsmith"
+        await settle { model.visible.contains { $0.id == "u-jo" } }
+        XCTAssertFalse(model.offersSecondAddressApproval)
+    }
+
+    /// R1-2: someone already loaded is found by a second address too. Their page's entry has
+    /// no second addresses, so the lookup's entry takes its place; a refresh while the
+    /// search stands keeps them found.
+    func testSomeoneAlreadyLoadedIsFoundByASecondAddress() async {
+        let joOnTheFirstPage = #"{"value":[{"id":"u-jo","displayName":"Jo Smith","userPrincipalName":"jo@c.example"}],"@odata.nextLink":""# + secondPeoplePage + #""}"#
+        PartialGraph.reset { request, seen in
+            let address = request.url?.absoluteString.removingPercentEncoding ?? ""
+            if address.contains("proxyAddresses/any") {
+                return (200, #"{"@odata.count":1,"value":[{"id":"u-jo","displayName":"Jo Smith","userPrincipalName":"jo@c.example","proxyAddresses":["SMTP:jo@c.example","smtp:jsmith@old.example"]}]}"#)
+            }
+            if address.contains("startswith(") { return (200, #"{"value":[]}"#) }
+            if address.contains("$skiptoken=p2") { return lastPeoplePage }
+            return (200, joOnTheFirstPage)
+        }
+        // Capped at one, so the refresh below stops at the cap too and replaces the list.
+        let model = model(maxPeople: 1)
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        XCTAssertEqual(model.entries.map(\.id), ["u-jo"], "already loaded")
+
+        // Before the search is applied the whole list shows, so wait for both lookups.
+        model.query = "jsmith"
+        await settle { PartialGraph.count("proxyAddresses/any") == 1 && PartialGraph.count("startswith(displayName") == 1 && !model.isLookingUp }
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "found by her old address though already loaded")
+        XCTAssertNil(model.searchNote)
+        XCTAssertEqual(model.entries.map(\.id), ["u-jo"], "once, not twice")
+
+        await model.refresh()
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+        XCTAssertNil(model.problemOverRows, "the refresh answered and replaced the list")
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "still found after a refresh replaced the list")
+        XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 1, "found by what was kept, not asked again")
+    }
+
+    /// R1-3: the name lookup's people show when it answers, without waiting for the second
+    /// lookup, which joins when it answers.
+    func testTheNameLookupDoesNotWaitForTheSecondAddress() async {
+        PartialGraph.reset { request, _ in
+            let address = request.url?.absoluteString.removingPercentEncoding ?? ""
+            if address.contains("proxyAddresses/any") {
+                return (200, #"{"value":[{"id":"u-jo","displayName":"Jo Smith","userPrincipalName":"jo@c.example","proxyAddresses":["smtp:smith.j@old.example"]}]}"#)
+            }
+            if address.contains("startswith(") {
+                return (200, #"{"value":[{"id":"u-sam","displayName":"Sam Smithers","userPrincipalName":"sam@c.example"}]}"#)
+            }
+            if address.contains("$skiptoken=p2") { return (403, "{}") }
+            return (200, #"{"value":[{"id":"u-al","displayName":"Al Abbott","userPrincipalName":"al@c.example"}],"@odata.nextLink":""# + secondPeoplePage + #""}"#)
+        }
+        PartialGraph.lock.withLock {
+            PartialGraph.holdWhen = { ($0.url?.absoluteString.removingPercentEncoding ?? "").contains("proxyAddresses/any") }
+        }
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+
+        model.query = "smith"
+        await settle { model.visible.contains { $0.id == "u-sam" } }
+        XCTAssertEqual(model.visible.map(\.id), ["u-sam"], "the surname, while the second lookup is still out")
+        XCTAssertFalse(model.isLookingUp)
+        XCTAssertEqual(PartialGraph.lock.withLock { PartialGraph.held.count }, 1)
+
+        PartialGraph.release()
+        await settle { model.visible.contains { $0.id == "u-jo" } }
+        XCTAssertEqual(Set(model.visible.map(\.id)), ["u-sam", "u-jo"])
+    }
+
+    /// (b): the fill stopping on a failure, then Try again, asks for the page that failed,
+    /// by its next-page link. It read the directory again from the first page.
+    func testTryAgainCarriesTheStoppedFillOnFromItsNextPageLink() async {
+        PartialGraph.reset(directory(secondPage: { seen in seen == 1 ? (403, "{}") : lastPeoplePage }))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        XCTAssertNotNil(model.problemOverRows)
+        XCTAssertEqual(model.resumeFrom?.absoluteString, secondPeoplePage)
+        let before = PartialGraph.requests.count
+
+        await model.tryAgain()
+        let after = PartialGraph.addresses.dropFirst(before)
+        XCTAssertEqual(Array(after), [secondPeoplePage], "the page that failed, and not the first page again")
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertEqual(Set(model.entries.map(\.id)), ["u-al", "u-bo"])
+        XCTAssertNil(model.problemOverRows)
+        XCTAssertNil(model.resumeFrom)
+    }
+
+    /// R1-4: a next-page link Graph refuses for itself (a 400, as for a stale skiptoken) is
+    /// not carried on from, so Try again reads the directory again from the first page
+    /// instead of asking for the dead link every time.
+    func testTryAgainAfterARefusedLinkReadsFromTheFirstPage() async {
+        PartialGraph.reset(directory(secondPage: { seen in seen == 1 ? (400, #"{"error":{"code":"BadRequest"}}"#) : lastPeoplePage }))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        XCTAssertNotNil(model.problemOverRows)
+        XCTAssertNil(model.resumeFrom, "nothing to carry on from")
+        let before = PartialGraph.requests.count
+
+        await model.tryAgain()
+        let after = Array(PartialGraph.addresses.dropFirst(before))
+        XCTAssertEqual(after.count, 2, "the first page again, then the second")
+        XCTAssertFalse(after.first?.contains("skiptoken") ?? true, after.first ?? "")
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertNil(model.problemOverRows)
+    }
+
+    /// (b): a fill that stopped at the cap offers to load the rest, which carries on from the
+    /// next-page link and adds to the people already here.
+    func testACappedFillLoadsTheRestFromItsNextPageLink() async {
+        PartialGraph.reset(directory(secondPage: { _ in lastPeoplePage }))
+        let model = model(maxPeople: 1)
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        XCTAssertNil(model.problemOverRows, "a cap is not a failure")
+        XCTAssertTrue(model.canLoadTheRest)
+        let before = PartialGraph.requests.count
+
+        await model.loadTheRest()
+        XCTAssertEqual(Array(PartialGraph.addresses.dropFirst(before)), [secondPeoplePage])
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertEqual(Set(model.entries.map(\.id)), ["u-al", "u-bo"])
+        XCTAssertFalse(model.canLoadTheRest)
+    }
+
+    /// A refresh that fails keeps the list from before it, and Try again refreshes again: its
+    /// walk is not the list on screen, so it is not carried on.
+    func testAFailedRefreshIsReadAgainNotCarriedOn() async {
+        // The second page answers the first read, fails the refresh, and answers again.
+        PartialGraph.reset(directory(secondPage: { seen in seen == 2 ? (403, "{}") : lastPeoplePage }))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .complete }
+        await model.refresh()
+        XCTAssertNotNil(model.problemOverRows)
+        XCTAssertNil(model.resumeFrom)
+        let before = PartialGraph.requests.count
+        await model.tryAgain()
+        let after = Array(PartialGraph.addresses.dropFirst(before))
+        XCTAssertEqual(after.count, 2, "the first page again, then the second")
+        XCTAssertFalse(after[0].contains("skiptoken"), after[0])
+        XCTAssertEqual(model.fill, .complete)
+    }
+}
+
+// MARK: - devices
+
+private let firstDevicePage = #"{"value":[{"id":"m1","deviceName":"LT-FIELD-207","operatingSystem":"Windows","azureADDeviceId":"e1","serialNumber":"5CG1234ABC"}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$skiptoken=d2"}"#
+private let lastDevicePage = #"{"value":[{"id":"m2","deviceName":"LT-FIELD-208","operatingSystem":"Windows","azureADDeviceId":"e2","serialNumber":"5CG9876XYZ"}]}"#
+
+/// The tenant: a first page, then a second page the test decides. Intune's own lookups find
+/// nothing, as `eq` on part of a serial finds nothing.
+private func tenant(secondPage: @escaping (Int) -> (status: Int, body: String)) -> (URLRequest, Int) -> (status: Int, body: String) {
+    { request, seen in
+        let address = request.url?.absoluteString.removingPercentEncoding ?? ""
+        if address.contains("$filter") { return (200, #"{"value":[]}"#) }
+        if address.contains("$skiptoken=d2") { return secondPage(seen) }
+        return (200, firstDevicePage)
+    }
+}
+
+@MainActor
+final class DevicePartialListTests: XCTestCase {
+
+    private var model: DeviceListModel!
+
+    override func setUp() {
+        super.setUp()
+        model = DeviceListModel(inventory: DeviceInventoryService(auth: KeptAuth(), pageSize: 1, fillPageSize: 1, session: PartialGraph.session()))
+    }
+
+    override func tearDown() {
+        PartialGraph.reset { _, _ in (200, #"{"value":[]}"#) }
+        super.tearDown()
+    }
+
+    /// (c): part of a serial typed on a list that stopped short says the list is not all
+    /// loaded and offers to load the rest. Load the rest carries the fill on from its
+    /// next-page link (b), and then the offer goes.
+    func testPartOfASerialOnAPartialListOffersToLoadTheRest() async {
+        PartialGraph.reset(tenant(secondPage: { seen in seen == 1 ? (403, "{}") : (200, lastDevicePage) }))
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+
+        model.query = "5CG98"
+        XCTAssertTrue(model.offersToLoadTheRest)
+        model.query = "LT-FIELD"
+        XCTAssertFalse(model.offersToLoadTheRest, "a device name, which Intune finds by its start")
+        model.query = "5CG98"
+
+        let before = PartialGraph.requests.count
+        await model.loadTheRest()
+        let paged = PartialGraph.addresses.dropFirst(before).filter { !$0.contains("$filter") }
+        XCTAssertEqual(Array(paged), ["https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$skiptoken=d2"],
+                       "the page that failed, not the first page")
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertEqual(model.devices.map(\.id), ["m1", "m2"])
+        XCTAssertFalse(model.offersToLoadTheRest, "the whole tenant is here")
+        await settle { model.visibleDevices.map(\.id) == ["m2"] }
+        XCTAssertEqual(model.visibleDevices.map(\.id), ["m2"], "the serial is found once its device is loaded")
+    }
+
+    /// The same search on a list that is all here offers nothing: the list is the answer.
+    func testPartOfASerialOnAFullListOffersNothing() async {
+        PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .complete)
+        model.query = "5CG98"
+        XCTAssertFalse(model.offersToLoadTheRest)
+    }
+}

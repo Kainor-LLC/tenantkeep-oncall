@@ -409,6 +409,35 @@ public enum DeviceSearch {
         return out
     }
 
+    /// Whether what was typed may be part of a serial number: three or more letters and
+    /// digits, at least one a digit, and nothing else, as Windows, Mac and phone serials
+    /// are; or digits and hyphens, as Hyper-V machines' and Cloud PCs' are. A name with
+    /// letters and hyphens is a device name, which Intune finds by its start. Intune's `managedDevices` finds a serial only whole (`eq`; `startswith`,
+    /// `endswith` and `contains` came back empty on v1.0 and beta, checked against Kainor on
+    /// 2026-11-24), so while the list is not all loaded the screen says so for such a search
+    /// and offers to load the rest. A device name can look like this too; the offer costs
+    /// nothing when it is.
+    public static func looksLikePartOfASerial(_ query: String) -> Bool {
+        let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard typed.count >= 3 else { return false }
+        var digit = false
+        var letter = false
+        var hyphen = false
+        for character in typed.unicodeScalars {
+            guard character.isASCII else { return false }
+            if CharacterSet.decimalDigits.contains(character) {
+                digit = true
+            } else if CharacterSet.letters.contains(character) {
+                letter = true
+            } else if character == "-" {
+                hyphen = true
+            } else {
+                return false
+            }
+        }
+        return digit && !(letter && hyphen)
+    }
+
     /// Name order: the folded name, then the id, so equal names keep one order everywhere.
     /// A plain comparison of folded names rather than a locale-aware one; the two differ
     /// only on punctuation and accented letters, and this one costs a fraction as much.

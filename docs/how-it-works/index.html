@@ -349,6 +349,17 @@
           on sign-out or a switch of organization.</td>
         </tr>
         <tr>
+          <td><code>User.Read.All</code></td>
+          <td>When you search People before everyone has loaded</td>
+          <td>One search only: finding a person by the start of a second email address, which
+          the basic profile does not include. Asked for without a prompt, through the read-only
+          app. Where your organization has not approved it, that search is skipped, the search
+          by name and sign-in address still answers, and a note under the results says second
+          email addresses are not searched, with a button that asks for the permission with
+          Microsoft's prompt. Only an administrator can approve it. Names and addresses only,
+          kept as the rest of People is.</td>
+        </tr>
+        <tr>
           <td>No Microsoft permission</td>
           <td>When you open the Security module's Digest tab, and in the background if you turn on
           Threat Digest notifications</td>

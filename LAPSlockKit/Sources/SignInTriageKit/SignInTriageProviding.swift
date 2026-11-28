@@ -8,6 +8,25 @@ public protocol SignInTriageProviding: Sendable {
     func signIns(_ query: SignInQuery) async throws -> [SignInEvent]
     /// The directory a page at a time: nil for the first page, then each page's `next`.
     func directoryPage(after next: URL?) async throws -> DirectoryPage
+    /// People with a second mail address that starts with the text, at most 25, for People's
+    /// lookup while the directory is not all loaded (V2.1-PLAN.md, item 2). Best effort:
+    /// nobody when it is refused or fails, because the name and address lookup beside it
+    /// says what went wrong. Not approved is said apart, for the screen's quiet offer.
+    func searchUsers(bySecondAddress prefix: String) async -> SecondAddressLookup
+}
+
+extension SignInTriageProviding {
+    public func searchUsers(bySecondAddress prefix: String) async -> SecondAddressLookup { .found([]) }
+}
+
+/// What the lookup by a second mail address came back with.
+public enum SecondAddressLookup: Sendable, Equatable {
+    /// Whoever it found: nobody too when Graph refused or did not answer.
+    case found([DirectoryUser])
+    /// No token for `User.Read.All`: the organization has not approved it. Decided by Connor
+    /// on 2026-11-28 ("Quiet offer"): the screen says so quietly, with a button that asks
+    /// for it with a prompt.
+    case notApproved
 }
 
 /// What the screen asks for. Built once, so the filter string is testable on its own.
@@ -112,10 +131,24 @@ public enum SignInTriageError: Error, Sendable, Equatable, SignInRenewalCarrying
 /// Conditional Access policies are omitted unless the app may read policy, so that scope
 /// joins. Risk columns need no scope of their own: they are on the sign-in record and come
 /// back as `hidden` without P2.
+///
+/// `secondAddresses` is for one request only: the lookup by a second mail address while
+/// the directory is not all loaded, since `proxyAddresses` is not in the basic profile.
+/// Decided by Connor on 2026-11-28. It is not in `module`, which is asked for when People
+/// opens: the read registration holds it, and it is asked for silently, when that lookup
+/// runs and not before. Where it is not approved, the screen offers to ask for it with a
+/// prompt (`secondAddressApproval`), the one place it is asked for interactively.
 public enum SignInTriageScopes {
     public static let signIns = "AuditLog.Read.All"
     public static let policies = "Policy.Read.All"
     public static let users = "User.ReadBasic.All"
+    public static let secondAddresses = "User.Read.All"
 
+    /// What opening People asks for.
     public static let module = [signIns, policies, users]
+    /// Everything People may ask for: `module`, then the one lookup's scope.
+    public static let all = module + [secondAddresses]
+    /// What the quiet offer beside the search results asks for, with a prompt, when the
+    /// lookup by a second address could not get its token: that scope alone.
+    public static let secondAddressApproval = [secondAddresses]
 }

@@ -204,6 +204,32 @@ final class InventoryFillTests: XCTestCase {
         XCTAssertLessThan(fetches, 10, "cancelled after a handful of pages, not fifty")
     }
 
+    /// V2.1-PLAN.md, item 2 (b): a fill that stopped at the cap, run again, carries on from
+    /// where it stopped and loads another cap's worth. It counted what was loaded against the
+    /// same cap and stopped at once, having asked for nothing.
+    func test_aCappedFillRunAgainCarriesOnFromWhereItStopped() async throws {
+        let inv = try await inventory(pages: 10)
+        let first = await InventoryFill.run(inv, maxDevices: 12) { _, _ in }
+        XCTAssertEqual(first, .capped)
+        let log = PageLog()
+        let again = await InventoryFill.run(inv, maxDevices: 12) { await log.record($0, $1) }
+        XCTAssertEqual(again, .capped, "another cap's worth, with more still to come")
+        let counts = await log.counts
+        XCTAssertEqual(counts, [15, 18, 21, 24], "pages five to eight, after the four already loaded")
+        let fetches = await inv.fetches
+        XCTAssertEqual(fetches, 7, "nothing asked for twice")
+    }
+
+    /// Whether a search may be part of a serial, for the offer to load the rest (item 2 (c)).
+    func test_partOfASerialIsLettersAndDigitsWithADigitOrDigitsAndHyphens() {
+        for serial in ["5CG", "5cg12", "C02XK1", " PF3ABC12 ", "F4GZ1234ABCD", "0000-0013-3482", "2711-9077"] {
+            XCTAssertTrue(DeviceSearch.looksLikePartOfASerial(serial), serial)
+        }
+        for other in ["", "5C", "ABC", "LT-FIELD-207", "jane@contoso.com", "raj patel", "Ünï123", "PC 01", "LT-207", "---"] {
+            XCTAssertFalse(DeviceSearch.looksLikePartOfASerial(other), other)
+        }
+    }
+
     func test_theDefaultCapIsFiftyThousandDevices() {
         // In devices, not pages, so the page size cannot quietly change it. Pinned so that
         // a change is a deliberate decision with this test in front of it.

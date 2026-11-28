@@ -133,6 +133,9 @@ struct PeopleColumns {
     /// The directory the module column lists.
     let makeDirectory: @MainActor () -> PeopleDirectoryModel
     var requestConsent: (() async -> String?)? = nil
+    /// Interactive consent for `User.Read.All` alone, from the quiet offer under People's
+    /// search results. Nil in demo.
+    var requestSecondAddressConsent: (() async -> String?)? = nil
     /// User actions for the selected person; nil when they are off.
     var makeUserActions: ((UserActionTarget) -> UserActionsModel)? = nil
     /// Device actions for the leaver checklist; nil when they are off.
@@ -818,7 +821,8 @@ struct ModuleShell: View {
                     directory: directoryModel,
                     isDemo: isDemo,
                     selection: personSelection,
-                    requestConsent: signInTriage.requestConsent
+                    requestConsent: signInTriage.requestConsent,
+                    requestSecondAddressConsent: signInTriage.requestSecondAddressConsent
                 )
             } else {
                 ProGateView(

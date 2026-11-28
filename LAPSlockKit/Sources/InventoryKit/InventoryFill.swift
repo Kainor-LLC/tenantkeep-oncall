@@ -51,6 +51,11 @@ public enum InventoryFill {
     /// asked, and stopping instead when Graph asks for longer than a minute. A page that
     /// fails four times, or for a lasting reason, stops the fill: whatever is loaded stays,
     /// the manual "load more" remains, and search says it is incomplete.
+    ///
+    /// Run again after it stopped, it carries on from the inventory's next link, never the
+    /// first page. After stopping at the cap it is given another cap's worth, so asking for
+    /// the rest of a capped list loads more (V2.1-PLAN.md, item 2): it used to count what
+    /// was loaded against the same cap and stop again at once, having loaded nothing.
     public static func run(
         _ inventory: any DeviceInventoryProviding,
         maxDevices: Int = defaultMaxDevices,
@@ -58,9 +63,10 @@ public enum InventoryFill {
         onPage: @Sendable (_ added: [ManagedDeviceSummary], _ total: Int) async -> Void
     ) async -> Outcome {
         var total = (try? await inventory.cachedDevices().count) ?? 0
+        let cap = total >= maxDevices ? total + maxDevices : maxDevices
         var failures = 0
 
-        while total < maxDevices {
+        while total < cap {
             if Task.isCancelled { return .cancelled }
             do {
                 guard try await inventory.hasMore() else { return .complete }
