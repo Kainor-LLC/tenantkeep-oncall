@@ -72,7 +72,7 @@ pwsh ./watch/infra/New-WatchSenderKey.ps1 -VaultName kainor-watch-prod-kv
 az role assignment delete --role "Key Vault Secrets Officer" --assignee connor@kainor.com --scope /subscriptions/<subscription id>/resourceGroups/kainor-watch-prod-rg/providers/Microsoft.KeyVault/vaults/kainor-watch-prod-kv
 ```
 
-6. The relay's trust in this service. Read the plan it prints, then run it again with `-Apply`. It makes the "TenantKeep Relay" registration, gives this function's identity the `Alerts.Send` role on it, and sets the relay's two settings. It sets this function's `RELAY_SERVICE_AUDIENCE` only once the relay answers on `/relay/service`, so publish the relay first and run it once more. It prints `relayAudience`.
+6. The relay's trust in this service. Read the plan it prints, then run it again with `-Apply`. It makes the "TenantKeep Relay" registration, gives this function's identity the `Alerts.Send` role on it, and sets the relay's two settings. It uses an existing registration only when its name is exactly "TenantKeep Relay" and its application ID is the one the relay's `SERVICE_CLIENT_ID` names, or the one given with `-RelayClientId`; otherwise it stops and changes nothing. It sets this function's `RELAY_SERVICE_AUDIENCE` only once the relay answers 401 on `/relay/service` and already had its settings when the run began, since a relay without them answers the same 401. So publish the relay, run it again, and once more after the settings are applied. Whether the relay accepts this function's token is not something it can check: a refused alert shows in `Get-WatchRuns.ps1` as `401`. It prints `relayAudience`.
 
 ```
 pwsh ./watch/infra/New-RelayServiceTrust.ps1

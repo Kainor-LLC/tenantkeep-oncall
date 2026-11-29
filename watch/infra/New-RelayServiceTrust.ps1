@@ -20,15 +20,30 @@
        SERVICE_CLIENT_ID), which turns its /relay/service route on, and the alert service's
        identity (SERVICE_CALLER_ID, its object ID), so that no other identity given the
        role is accepted. A relay published before SERVICE_CALLER_ID existed ignores it.
-    5. Once the relay answers on that route, the alert service's setting names the audience
+    5. Once the relay is ready on that route, the alert service's setting names the audience
        (RELAY_SERVICE_AUDIENCE), which moves its alerts onto it. Before that this step is
        skipped, so the order of publishing cannot lose an alert: publish the relay, run this
-       again, publish the alert service.
+       again, publish the alert service. Ready means two things this script can see: the
+       relay answers 401 on /relay/service, so its code has the route, and its settings were
+       already those of step 4 when this run began. A 401 alone is not enough, because a
+       relay with the route and no settings refuses everyone with the same 401. What it cannot
+       see is a token from the alert service accepted, since only that identity can get one:
+       an alert the relay refuses shows in Get-WatchRuns.ps1 as 401.
+
+    An existing registration is used only when its display name is exactly "TenantKeep Relay"
+    and its application ID is the one the relay already names (SERVICE_CLIENT_ID), or the one
+    given with -RelayClientId. A registration whose name only starts with it is never used.
+    When the relay names none and none is given, an existing registration of that name is
+    not adopted: the script stops and prints its application ID, to pass with -RelayClientId.
 
     No secret is created anywhere: the alert service proves itself with its managed identity.
 
 .PARAMETER Apply
     Make the changes. Without it, nothing is changed.
+
+.PARAMETER RelayClientId
+    The application ID of the "TenantKeep Relay" registration to use. Needed only to adopt
+    one the relay does not already name.
 #>
 [CmdletBinding()]
 param(
@@ -37,6 +52,7 @@ param(
     [string] $RelayFunction = 'kainor-relay-prod-func',
     [string] $RelayResourceGroup = 'kainor-relay-prod-rg',
     [string] $RelayHost = 'kainor-relay-prod-func.azurewebsites.net',
+    [string] $RelayClientId,
     [switch] $Apply
 )
 
@@ -77,8 +93,25 @@ $account = Read-Az account show
 $tenantId = $account.tenantId
 Write-Information "Tenant $tenantId, signed in as $($account.user.name)" -InformationAction Continue
 
-# 1. The registration
-$app = Read-Az ad app list --display-name $appName --query '[0]'
+# The relay's settings as this run finds them: they name the registration it trusts, and
+# step 5 needs them as they were before step 4 changes anything.
+$relayNow = @{}
+foreach ($setting in (Read-Az functionapp config appsettings list --name $RelayFunction --resource-group $RelayResourceGroup --query "[?name=='SERVICE_TENANT_ID' || name=='SERVICE_CLIENT_ID' || name=='SERVICE_CALLER_ID']")) { $relayNow[$setting.name] = $setting.value }
+
+# 1. The registration, by its exact name and its application ID. The Azure CLI's
+# --display-name matches the start of a name, so the filter is an exact one, and the name is
+# compared again here, case and all.
+$expectedAppId = if ($RelayClientId) { $RelayClientId } else { $relayNow['SERVICE_CLIENT_ID'] }
+$named = @(Read-Az ad app list --filter "displayName eq '$appName'" | Where-Object { $_.displayName -ceq $appName })
+$app = $null
+if ($expectedAppId) {
+    $app = $named | Where-Object { $_.appId -eq $expectedAppId } | Select-Object -First 1
+    if (-not $app) { throw "No app registration named exactly '$appName' has the application ID $expectedAppId. Nothing was changed. Check the relay's SERVICE_CLIENT_ID, or pass -RelayClientId." }
+    $extra = @($named | Where-Object { $_.appId -ne $expectedAppId })
+    if ($extra.Count -gt 0) { Write-Warning "Also named '$appName', and not used: $(($extra | ForEach-Object { $_.appId }) -join ', ')." }
+} elseif ($named.Count -gt 0) {
+    throw "The relay names no registration, and one named '$appName' already exists ($(($named | ForEach-Object { $_.appId }) -join ', ')). Nothing was changed. To use one, run this again with -RelayClientId and its application ID."
+}
 if (-not $app) {
     Write-Step "Create app '$appName' (this tenant only, no permissions) with the application role $roleValue"
     if ($Apply) {
@@ -92,11 +125,12 @@ if (-not $app) {
                 isEnabled          = $true
                 value              = $roleValue
             }) | Set-Content -Path $roles.FullName -Encoding utf8
-            Invoke-Az ad app create --display-name $appName --sign-in-audience AzureADMyOrg --app-roles "@$($roles.FullName)" --output none
+            # The new registration is the one the create returns, not one found by name.
+            $app = Read-Az ad app create --display-name $appName --sign-in-audience AzureADMyOrg --app-roles "@$($roles.FullName)"
         } finally {
             Remove-Item $roles.FullName -ErrorAction SilentlyContinue
         }
-        $app = Read-Az ad app list --display-name $appName --query '[0]'
+        if (-not $app -or -not $app.appId) { throw "The create of '$appName' returned no application ID." }
     }
 }
 if ($app) {
@@ -146,17 +180,18 @@ if ($sp) {
 }
 
 # 4. The relay's settings
-$relayNow = @{}
-foreach ($setting in (Read-Az functionapp config appsettings list --name $RelayFunction --resource-group $RelayResourceGroup --query "[?name=='SERVICE_TENANT_ID' || name=='SERVICE_CLIENT_ID' || name=='SERVICE_CALLER_ID']")) { $relayNow[$setting.name] = $setting.value }
 $clientId = if ($app) { $app.appId } else { '<the new client ID>' }
-if ($relayNow['SERVICE_TENANT_ID'] -ne $tenantId -or $relayNow['SERVICE_CLIENT_ID'] -ne $clientId -or $relayNow['SERVICE_CALLER_ID'] -ne $principal) {
+$relaySet = $relayNow['SERVICE_TENANT_ID'] -eq $tenantId -and $relayNow['SERVICE_CLIENT_ID'] -eq $clientId -and $relayNow['SERVICE_CALLER_ID'] -eq $principal
+if (-not $relaySet) {
     Write-Step "Set SERVICE_TENANT_ID=$tenantId, SERVICE_CLIENT_ID=$clientId and SERVICE_CALLER_ID=$principal on $RelayFunction"
     if ($Apply) {
         Invoke-Az functionapp config appsettings set --name $RelayFunction --resource-group $RelayResourceGroup --settings "SERVICE_TENANT_ID=$tenantId" "SERVICE_CLIENT_ID=$clientId" "SERVICE_CALLER_ID=$principal" --output none
     }
 }
 
-# 5. The alert service's setting, only once the relay answers on the new route
+# 5. The alert service's setting, only once the relay is ready on the new route: it answers
+# 401 there, and its settings were step 4's before this run. A 401 alone also comes from a
+# relay with the route and no settings, which refuses everyone.
 $audience = "api://$clientId"
 $watchNow = Read-Az functionapp config appsettings list --name $WatchFunction --resource-group $WatchResourceGroup --query "[?name=='RELAY_SERVICE_AUDIENCE'] | [0]"
 $status = try {
@@ -164,8 +199,10 @@ $status = try {
 } catch { 0 }
 if ($watchNow -and $watchNow.value -eq $audience) {
     Write-Information "$WatchFunction already sends as the alert service." -InformationAction Continue
+} elseif ($status -eq 401 -and -not $relaySet) {
+    Write-Information "SKIP The relay answers 401 on /relay/service, but its settings did not name this registration and identity when this run began, and a relay without them refuses everyone with the same 401. Once step 4 is applied, run this again to move $WatchFunction onto it." -InformationAction Continue
 } elseif ($status -eq 401) {
-    Write-Step "Set RELAY_SERVICE_AUDIENCE=$audience on $WatchFunction"
+    Write-Step "Set RELAY_SERVICE_AUDIENCE=$audience on $WatchFunction. The relay has the route and its settings; that a token from $WatchFunction is accepted is not checked here, and a refused alert shows in Get-WatchRuns.ps1 as 401"
     if ($Apply) {
         Invoke-Az functionapp config appsettings set --name $WatchFunction --resource-group $WatchResourceGroup --settings "RELAY_SERVICE_AUDIENCE=$audience" --output none
     }
