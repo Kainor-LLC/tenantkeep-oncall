@@ -798,8 +798,8 @@ final class RelayCoordinator {
     /// (fix 3, CAE-PLAN.md, section 6).
     static func tokenProblem(_ error: Error) -> String {
         switch error as? AuthError {
-        case .sessionEnded?:
-            return SessionStanding.endedSentence
+        case .sessionEnded(let heard)?:
+            return SessionStanding.endedSentence(heard: heard)
         case .interactionRequired?:
             return "Microsoft needs you to sign in again before it gives permission to register this phone."
         case .userCancelled?:

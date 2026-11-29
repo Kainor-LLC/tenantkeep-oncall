@@ -874,7 +874,7 @@ final class DevicePartialListTests: XCTestCase {
     func testAnEndedSessionDuringTheFillStopsItAndSaysSoWithSignIn() async {
         PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
         let signIns = Counter()
-        let (model, auth) = list(refusing: [2: .sessionEnded], signIns: signIns)
+        let (model, auth) = list(refusing: [2: .sessionEnded(.home)], signIns: signIns)
         await model.load()
         await settle { !model.isFilling }
 
@@ -895,7 +895,7 @@ final class DevicePartialListTests: XCTestCase {
     /// The fill's ended session says what the first page says when it meets one.
     func testAnEndedSessionOnTheFirstPageSaysTheSameWithSignIn() async {
         PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
-        let (model, _) = list(refusing: [1: .sessionEnded], signIns: Counter())
+        let (model, _) = list(refusing: [1: .sessionEnded(.home)], signIns: Counter())
         await model.load()
         XCTAssertTrue(model.devices.isEmpty)
         XCTAssertEqual(model.errorMessage, SessionStanding.endedSentence)
@@ -906,7 +906,7 @@ final class DevicePartialListTests: XCTestCase {
     /// Without the window's sign-in (the demo), no Sign in is offered.
     func testWithoutTheWindowsSignInNoSignInIsOffered() async {
         PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
-        let (model, _) = list(refusing: [2: .sessionEnded])
+        let (model, _) = list(refusing: [2: .sessionEnded(.home)])
         await model.load()
         await settle { !model.isFilling }
         XCTAssertEqual(model.problemOverRows, SessionStanding.endedSentence)
@@ -1107,7 +1107,7 @@ final class DevicePartialListTests: XCTestCase {
     func testAReadStraightAfterAnEndKeepsTheEndedSentence() async {
         for after in [AuthError.noAccount, .consentRequired] {
             PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
-            let (model, _) = list(refusing: [2: .sessionEnded, 3: after], signIns: Counter())
+            let (model, _) = list(refusing: [2: .sessionEnded(.home), 3: after], signIns: Counter())
             await model.load()
             await settle { !model.isFilling }
             XCTAssertTrue(model.offersSignInAfterEnd)
@@ -1118,10 +1118,40 @@ final class DevicePartialListTests: XCTestCase {
         }
     }
 
+    /// L5: an end heard in a customer says so, on the first page and in the fill, with Sign in
+    /// as at home; and the read straight after it keeps the customer's sentence, not the
+    /// home one.
+    func testAnEndHeardInACustomerSaysSoAndKeepsSayingIt() async {
+        let heard = SessionEndHeard.customer("contoso.com")
+        let customer = SessionStanding.endedSentence(heard: heard)
+        XCTAssertNotEqual(customer, SessionStanding.endedSentence)
+
+        PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+        let (first, _) = list(refusing: [1: .sessionEnded(heard)], signIns: Counter())
+        await first.load()
+        XCTAssertEqual(first.errorMessage, customer)
+        XCTAssertTrue(first.offersSignInAfterEnd)
+
+        PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+        let (fill, _) = list(refusing: [2: .sessionEnded(heard), 3: .noAccount], signIns: Counter())
+        await fill.load()
+        await settle { !fill.isFilling }
+        XCTAssertEqual(fill.problemOverRows, customer)
+        XCTAssertTrue(fill.offersSignInAfterEnd)
+        await fill.load()
+        XCTAssertEqual(fill.problemOverRows, customer, "the end seen again is the customer's")
+        XCTAssertTrue(fill.offersSignInAfterEnd)
+
+        XCTAssertEqual(DeviceListModel.describe(AuthError.sessionEnded(heard)), customer)
+        XCTAssertEqual(DeviceListModel.describe(AuthError.sessionEnded(.customer(nil))), SessionStanding.endedInCustomerSentence)
+        XCTAssertEqual(DeviceListModel.describe(AuthError.sessionEnded(.home)), SessionStanding.endedSentence)
+        XCTAssertEqual(DeviceListModel.outcome(for: AuthError.sessionEnded(heard)), .notAuthorized, "the report names no customer")
+    }
+
     /// Not after an answer: once a read has answered, nobody signed in is said as itself.
     func testNobodySignedInAfterAnAnswerIsSaidAsItself() async {
         PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
-        let (model, _) = list(refusing: [2: .sessionEnded, 5: .noAccount], signIns: Counter())
+        let (model, _) = list(refusing: [2: .sessionEnded(.home), 5: .noAccount], signIns: Counter())
         await model.load()
         await settle { !model.isFilling }
         await model.load()
@@ -1135,11 +1165,11 @@ final class DevicePartialListTests: XCTestCase {
     /// The diagnostics report records the sign-in's refusals by what they were, as an
     /// activation's are. They were all unknown.
     func testTheDiagnosticsOutcomeNamesTheSignInsRefusal() {
-        for refusal in [AuthError.noAccount, .interactionRequired, .consentRequired, .sessionEnded, .userCancelled, .tenantMismatch] {
+        for refusal in [AuthError.noAccount, .interactionRequired, .consentRequired, .sessionEnded(.home), .userCancelled, .tenantMismatch] {
             XCTAssertEqual(DeviceListModel.outcome(for: refusal), AppRootModel.outcome(for: refusal), "\(refusal)")
         }
         XCTAssertEqual(DeviceListModel.outcome(for: AuthError.noAccount), .missingIdentifier)
-        XCTAssertEqual(DeviceListModel.outcome(for: AuthError.sessionEnded), .notAuthorized)
+        XCTAssertEqual(DeviceListModel.outcome(for: AuthError.sessionEnded(.home)), .notAuthorized)
         XCTAssertEqual(DeviceListModel.outcome(for: AuthError.consentRequired), .consentRequired)
         XCTAssertEqual(DeviceListModel.outcome(for: InventoryError.throttled(retryAfter: nil)), .throttled)
     }
@@ -1147,7 +1177,7 @@ final class DevicePartialListTests: XCTestCase {
     /// A refresh after the ended sentence that answers clears it and the Sign in with it.
     func testAnAnsweredReadClearsTheEndedSentence() async {
         PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
-        let (model, _) = list(refusing: [2: .sessionEnded], signIns: Counter())
+        let (model, _) = list(refusing: [2: .sessionEnded(.home)], signIns: Counter())
         await model.load()
         await settle { !model.isFilling }
         XCTAssertTrue(model.offersSignInAfterEnd)

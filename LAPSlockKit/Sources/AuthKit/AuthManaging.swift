@@ -89,12 +89,44 @@ public enum AuthError: Error, Sendable, Equatable {
     /// most). The sign-in library has already ended the session and kept the answer for the
     /// app to act on (`SessionEndRecord`, fix 5a in CAE-PLAN.md, section 6), so a screen may
     /// say the session ended and offers no retry. Never a prompt, `allowInteractive` or not:
-    /// nobody is signed in to ask for.
-    case sessionEnded
+    /// nobody is signed in to ask for. Where the refusal was heard, at home or in a customer,
+    /// decides only what a screen says (`SessionStanding.endedSentence(heard:)`, L5).
+    case sessionEnded(SessionEndHeard)
     case userCancelled
     case tenantMismatch              // token tenant != expected account tenant (§3.3 guard)
     case differentAccount            // an interactive sign-in came back as somebody else; their session was discarded
     case underlying(String)          // MSAL/other, message only, never contains a secret
+
+    /// Where the end was heard, when this is `sessionEnded`; nil for every other case.
+    public var sessionEndHeard: SessionEndHeard? {
+        if case .sessionEnded(let heard) = self { return heard }
+        return nil
+    }
+}
+
+/// Where a refused refresh that ended the session was heard: in the person's own
+/// organization, or in a customer organization they were working in, by the name the
+/// person gave it on this device. It changes only what a screen says. The session ends,
+/// and nothing is erased by a customer's refusal, the same either way.
+///
+/// The name is the label from the person's own list of organizations (`TenantReference`),
+/// held in memory with the error for the screen that shows it. It is not kept with the
+/// record of the end (`SessionEndRecord` names nobody), and no diagnostics outcome carries it.
+public enum SessionEndHeard: Sendable, Equatable {
+    case home
+    /// A customer organization; nil when this device has no name for it.
+    case customer(String?)
+
+    /// Where an end was heard, from what the refusal meant (`SessionStanding`, read where it
+    /// was asked) and the organization it was asked in. Only a customer's refusal reads
+    /// `endedInCustomer`, so every other standing that ends the session was heard at home.
+    /// `name` is asked for the customer's name by its tenant ID.
+    public static func from(_ standing: SessionStanding, askedIn tenant: String?,
+                            name: (String) -> String?) -> SessionEndHeard {
+        guard standing == .endedInCustomer else { return .home }
+        let named = tenant.flatMap { name($0.lowercased()) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .customer(named?.isEmpty == false ? named : nil)
+    }
 }
 
 /// The contract CredentialKit/InventoryKit use to obtain access tokens.

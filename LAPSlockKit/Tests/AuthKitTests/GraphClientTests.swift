@@ -663,7 +663,7 @@ final class GraphClientTests: XCTestCase {
     /// A refused refresh has a case of its own in AuthKit since fix 3, and the modules on this
     /// client read it as before: consent required, sent nowhere.
     func test_aRefusedRefreshReadsAsBefore() async {
-        auth.failures = ["Policy.Read.All": .sessionEnded]
+        auth.failures = ["Policy.Read.All": .sessionEnded(.home)]
         await assertThrows(.consentRequired) { try await client.send(policies()) }
     }
 

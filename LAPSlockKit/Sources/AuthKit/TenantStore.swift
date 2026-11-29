@@ -70,6 +70,13 @@ public enum TenantList {
     public static func removing(_ tenantId: String, from tenants: [TenantReference]) -> [TenantReference] {
         tenants.filter { $0.tenantId != tenantId.lowercased() }
     }
+
+    /// The label of the entry for `tenantId`, nil when there is none or it is blank.
+    public static func label(of tenantId: String, in tenants: [TenantReference]) -> String? {
+        let label = tenants.first { $0.tenantId == tenantId.lowercased() }?.label
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return label?.isEmpty == false ? label : nil
+    }
 }
 
 /// In-memory store, for tests and previews.

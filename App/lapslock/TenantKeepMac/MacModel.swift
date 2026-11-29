@@ -486,8 +486,8 @@ final class MacModel {
         do {
             _ = try await auth.token(scopes: DeviceInventoryService.requiredScopes, allowInteractive: false)
             problem = nil
-        } catch AuthError.sessionEnded {
-            problem = SessionStanding.endedSentence
+        } catch AuthError.sessionEnded(let heard) {
+            problem = SessionStanding.endedSentence(heard: heard)
         } catch AuthError.noAccount {
             // The sign-in manager ended the session when Microsoft refused a refresh, at this
             // request or an earlier one (fix 5a), and acts as nobody now. The same words.

@@ -590,7 +590,8 @@ final class SessionAuth {
     nonisolated private func restoring() async -> (manager: MSALAuthManager?, problem: AuthError?) {
         let (windows, earlier) = await MainActor.run(body: { (self.windowManagers, self.restored) })
         return await Self.forCheck(windows: windows, earlier: earlier) {
-            guard let manager = try? MSALAuthManager(config: .vendorDefault) else { return (nil, nil) }
+            guard let manager = try? MSALAuthManager(config: .vendorDefault,
+                                                     customerName: { TenantStores.name(of: $0) }) else { return (nil, nil) }
             guard await manager.restoreSession() != nil else { return (nil, await manager.restoreProblem) }
             await MainActor.run { self.restored = manager }
             return (manager, nil)

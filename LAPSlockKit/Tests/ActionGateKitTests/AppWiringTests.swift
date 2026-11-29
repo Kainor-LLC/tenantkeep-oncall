@@ -493,7 +493,9 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(body(of: "func signIn() async {", in: app).contains("guard goLive(account, now: await auth.currentSession) else {"))
         let prepare = body(of: "func prepare() {", in: app)
         XCTAssertTrue(prepare.contains("observeSessionEnds()"))
-        XCTAssertTrue(prepare.contains("MSALAuthManager(config: .vendorDefault, sessionEnds: sessionEnds)"))
+        XCTAssertTrue(prepare.contains("MSALAuthManager(config: .vendorDefault, sessionEnds: sessionEnds,"))
+        // The person's names for customers, for an end heard in one (L5).
+        XCTAssertTrue(prepare.contains("customerName: { TenantStores.name(of: $0) })"))
         XCTAssertTrue(body(of: "private var isInFront: Bool {", in: app)
             .contains("return UIApplication.shared.applicationState != .background"))
         // The background check and the watch's background launch keep the end in the same

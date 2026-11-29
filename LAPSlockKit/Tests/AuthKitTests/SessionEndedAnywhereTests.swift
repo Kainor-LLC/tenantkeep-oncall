@@ -632,8 +632,11 @@ final class SessionEndedAnywhereTests: XCTestCase {
     /// nor for one that ended while it was out (another request's refusal, a sign-out),
     /// which finds nobody signed in. Otherwise it asks as before.
     func testAnEndedSessionIsNeverAnsweredWithAPrompt() {
-        XCTAssertEqual(PromptAfterSilent.after(.sessionEnded, allowInteractive: true, sessionStands: true), .fail(.sessionEnded))
-        XCTAssertEqual(PromptAfterSilent.after(.sessionEnded, allowInteractive: true, sessionStands: false), .fail(.sessionEnded))
+        // Where the end was heard goes through unchanged, for the words (L5).
+        for heard in [SessionEndHeard.home, .customer("contoso.com"), .customer(nil)] {
+            XCTAssertEqual(PromptAfterSilent.after(.sessionEnded(heard), allowInteractive: true, sessionStands: true), .fail(.sessionEnded(heard)))
+            XCTAssertEqual(PromptAfterSilent.after(.sessionEnded(heard), allowInteractive: true, sessionStands: false), .fail(.sessionEnded(heard)))
+        }
         XCTAssertEqual(PromptAfterSilent.after(.interactionRequired, allowInteractive: true, sessionStands: false), .fail(.noAccount))
         XCTAssertEqual(PromptAfterSilent.after(.consentRequired, allowInteractive: true, sessionStands: false), .fail(.noAccount))
         XCTAssertEqual(PromptAfterSilent.after(.interactionRequired, allowInteractive: true, sessionStands: true), .prompt)
@@ -671,11 +674,16 @@ final class SessionEndedAnywhereTests: XCTestCase {
                      "me.settle(result, asked: ask) == .use",
                      "endSession: { (me: isolated MSALAuthManager, person: String?) in me.dropSession(person: person) },",
                      "removePerson: { (me: isolated MSALAuthManager, person: String) in me.sweep(.sessionEnded(person)) })",
-                     "throw MSALFailure(error: refused.error, standing: refused.standing)"] {
+                     "throw MSALFailure(error: refused.error, standing: refused.standing, tenant: asked.tenant)"] {
             XCTAssertTrue(silent.contains(hand), hand)
         }
         let recording = try function("private func recording<T>(_ step: AuthStep, _ body: () async throws -> T) async throws -> T {", in: source)
         XCTAssertTrue(recording.contains("if step == .tokenSilent, failure.standing.endsTheSession {"))
+        XCTAssertTrue(recording.contains("throw ended(failure)"))
+        // Where the end was heard is read by `SessionEndHeard.from`, run by
+        // SessionEndHeardTests, from the refusal's reading and the organization asked (L5).
+        let ended = try function("private func ended(_ failure: MSALFailure) -> AuthError {", in: source)
+        XCTAssertTrue(ended.contains(".sessionEnded(SessionEndHeard.from(failure.standing, askedIn: failure.tenant, name: customerName))"))
         XCTAssertFalse(recording.contains("SessionStanding.from(refusal:"), "read once, where the organization and the session are known")
         // Both public ways in hand their request to the one sequence: the organization being
         // worked in, and the person's own for Instant alerts (D1).
@@ -697,13 +705,13 @@ final class SessionEndedAnywhereTests: XCTestCase {
     func testAWaitingCustomerIsNeverAPromptForAnEndedSession() throws {
         let source = try managerSource()
         let probe = try function("private func probe(_ registration: AppRegistration, pin: TenantPin, account: AdminAccount) async -> ProbeAnswer {", in: source)
-        XCTAssertTrue(probe.contains("let error = failure.standing.endsTheSession ? AuthError.sessionEnded : Self.map(failure.error)"))
+        XCTAssertTrue(probe.contains("let error = failure.standing.endsTheSession ? ended(failure) : Self.map(failure.error)"))
         let settle = try function("private func settleReadRoute(for pin: TenantPin, account: AdminAccount) async throws {", in: source)
         let rule = try XCTUnwrap(settle.range(of: "if case .fail(let failure) = PromptAfterSilent.after(heard, allowInteractive: true,"))
         let prompt = try XCTUnwrap(settle.range(of: "interactiveToken("))
         XCTAssertLessThan(rule.lowerBound, prompt.lowerBound, "asked before the prompt")
         XCTAssertTrue(settle.contains("sessionStands: pinnedAccount?.id == account.id)"))
-        XCTAssertTrue(settle.contains("[read, original].contains { $0?.error == .sessionEnded }"))
+        XCTAssertTrue(settle.contains("let heard: AuthError = [read, original].lazy.compactMap { $0?.error }\n                .first { $0.sessionEndHeard != nil } ?? .interactionRequired"))
         XCTAssertEqual(settle.components(separatedBy: "interactiveToken(").count - 1, 1, "the one prompt, after the rule")
     }
 
@@ -717,7 +725,7 @@ final class SessionEndedAnywhereTests: XCTestCase {
         let restore = try function("public func restoreSession() async -> AdminAccount? {", in: source)
         XCTAssertTrue(restore.contains("restoreProblem = nil"))
         let through = try function("private func restore(through registration: AppRegistration) async -> AdminAccount? {", in: source)
-        XCTAssertTrue(through.contains("if await checkSession().endsTheSession {\n            starts.forget()\n            restoreProblem = .sessionEnded\n            return nil"))
+        XCTAssertTrue(through.contains("if await checkSession().endsTheSession {\n            starts.forget()\n            restoreProblem = .sessionEnded(.home)\n            return nil"))
         XCTAssertTrue(through.contains("} catch {\n            restoreProblem = error as? AuthError"))
     }
 

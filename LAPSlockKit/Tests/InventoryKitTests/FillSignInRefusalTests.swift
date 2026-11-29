@@ -76,7 +76,7 @@ final class FillSignInRefusalTests: XCTestCase {
     override func tearDown() { TwoPageGraph.reset(); super.tearDown() }
 
     /// Every refusal that is not the sign-in library's own failure.
-    private let refusals: [AuthError] = [.sessionEnded, .noAccount, .interactionRequired, .consentRequired, .tenantMismatch]
+    private let refusals: [AuthError] = [.sessionEnded(.home), .noAccount, .interactionRequired, .consentRequired, .tenantMismatch]
 
     /// The second page's token is refused: the fill stops at once with the sign-in's own
     /// error, asks for no token again and waits for nothing, and keeps the first page.

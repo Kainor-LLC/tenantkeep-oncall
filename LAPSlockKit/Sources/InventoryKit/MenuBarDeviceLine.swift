@@ -13,7 +13,7 @@ public enum MenuBarDeviceLine {
 
     public static func describe(_ error: Error) -> String {
         switch error as? AuthError {
-        case .sessionEnded?: return SessionStanding.endedSentence
+        case .sessionEnded(let heard)?: return SessionStanding.endedSentence(heard: heard)
         case .noAccount?:    return "You're signed out, so the device list can't load."
         // The sign-in could not give the read a token without asking: a new sign-in is due,
         // or the organization has not approved the permission. Asked silently, the two

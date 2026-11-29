@@ -475,6 +475,8 @@ final class ActivateFormState {
     /// The status read met a refused refresh: its scopes. Set, the form offers what the
     /// session check gives.
     private(set) var recheckEndedScopes: [String]?
+    /// Where the status read heard the end, for the sentence a reload keeps (L5).
+    @ObservationIgnored private var recheckEndedHeard: SessionEndHeard = .home
     /// Set when the eligible access was first read, so a return to the column shows what
     /// was there rather than reading it again. Pull to refresh reads it again.
     var hasLoaded = false
@@ -533,7 +535,9 @@ final class ActivateFormState {
     /// status read's ended state is cleared with the failure, so the form never shows a
     /// disabled Activate with no Sign in beside it (Q6's review, R1-1 and R1-2).
     func load(_ reads: ActivateFormReads, defaultJustification: String) async {
-        let endedBefore = failure?.endedScopes ?? recheckEndedScopes
+        let endedBefore: PrivilegedAccessError? =
+            failure.flatMap { kept in kept.endedScopes.map { .sessionEnded(scopes: $0, heard: kept.endedHeard) } }
+            ?? recheckEndedScopes.map { .sessionEnded(scopes: $0, heard: recheckEndedHeard) }
         hasLoaded = true
         phase = .loading
         failure = nil
@@ -550,7 +554,7 @@ final class ActivateFormState {
             if let only = selected { await loadPolicy(for: only, using: reads.policy) }
         case .failure(let error):
             if let endedBefore {
-                failure = PrivilegedFailure(.sessionEnded(scopes: endedBefore))
+                failure = PrivilegedFailure(endedBefore)
             } else if let line = signInAgain.readFailed(error, readAgain: { [weak self] in
                 await self?.load(reads, defaultJustification: defaultJustification)
             }) {
@@ -602,9 +606,10 @@ final class ActivateFormState {
             recheckSignInLine = recheckSignIn.readFailed(error, readAgain: { [weak self] in
                 await self?.recheck(requestId, for: access, reads)
             })
-            if recheckSignInLine == nil, case .sessionEnded(let scopes) = error {
-                recheckSignInLine = SessionStanding.endedSentence
+            if recheckSignInLine == nil, case .sessionEnded(let scopes, let heard) = error {
+                recheckSignInLine = SessionStanding.endedSentence(heard: heard)
                 recheckEndedScopes = scopes
+                recheckEndedHeard = heard
             }
         }
         isChecking = false
@@ -655,8 +660,8 @@ struct PrivilegedFailure: Equatable {
             return "Microsoft stopped the sign-in: it said this organization hasn't given TenantKeep permission to activate roles. Nothing was activated. An Entra administrator can approve it."
         case .interactionRequired:
             return "TenantKeep couldn't show Microsoft's sign-in, so nothing was activated."
-        case .sessionEnded:
-            return SessionStanding.endedSentence + " Nothing was activated."
+        case .sessionEnded(let heard):
+            return SessionStanding.endedSentence(heard: heard) + " Nothing was activated."
         case .noAccount:
             return "You're signed out, so nothing was activated."
         case .underlying:
@@ -686,6 +691,8 @@ struct PrivilegedFailure: Equatable {
     /// the sheet says the session ended and offers what the session check gives. Nil
     /// otherwise.
     var endedScopes: [String]?
+    /// Where the end was heard, beside `endedScopes`, so a reload says the same (L5).
+    var endedHeard: SessionEndHeard = .home
 
     /// Reading what can be activated met a claims challenge. `line` says whether Sign in
     /// again is offered or was done and Microsoft still refused.
@@ -731,12 +738,13 @@ struct PrivilegedFailure: Equatable {
             title = "Your sign-in needs renewing"
             explanation = SignInRenewal.needsRenewingLine
             isSignInRenewal = true
-        case .sessionEnded(let scopes):
+        case .sessionEnded(let scopes, let heard):
             // A read's refresh was refused: the session ended. Not a missing permission,
             // which is what this said until fix 3 (CAE-PLAN.md, section 6, finding 8).
             title = "Microsoft ended your sign-in"
-            explanation = SessionStanding.endedSentence
+            explanation = SessionStanding.endedSentence(heard: heard)
             endedScopes = scopes
+            endedHeard = heard
         case .signInDidNotFinish(let why):
             // The sign-in Activate needed did not finish, so the request it was for was not
             // sent. It was "Couldn't reach Microsoft" until fix 3.
@@ -745,7 +753,10 @@ struct PrivilegedFailure: Equatable {
             // Microsoft refused the refresh Activate's sign-in sent: the session ended. The
             // form offers what the session check gives, as it does when a read hears it, and
             // not the sentence alone beside an enabled Activate (Q6).
-            if why == .sessionEnded { endedScopes = PrivilegedAccessGraph.activateScopes }
+            if let heard = why.sessionEndHeard {
+                endedScopes = PrivilegedAccessGraph.activateScopes
+                endedHeard = heard
+            }
         case .claimsChallenge(let challenge) where challenge.asksForAuthenticationContext:
             // The service retries once, after a sign-in that finished. Reaching here means
             // the new sign-in still did not satisfy the authentication context the policy

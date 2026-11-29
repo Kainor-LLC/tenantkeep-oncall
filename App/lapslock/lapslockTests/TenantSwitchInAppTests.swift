@@ -134,6 +134,19 @@ final class ReplacedSwitchTests: XCTestCase {
         XCTAssertEqual(failure?.mayBeApproval, true, "closing Microsoft's approval page comes back this way")
     }
 
+    /// L5: a switch that heard Microsoft end the session says where: at home, the home
+    /// sentence as before; in the customer being switched to, that customer's.
+    func testAnEndedSessionSaysWhereItWasHeard() {
+        let still = " You are still in the organization you started in."
+        let home = SwitchAnswer(error: AuthError.sessionEnded(.home)).failure(typed: "contoso.com")
+        XCTAssertEqual(home?.title, "Microsoft ended your sign-in")
+        XCTAssertEqual(home?.explanation, SessionStanding.endedSentence + still)
+        let customer = SwitchAnswer(error: AuthError.sessionEnded(.customer("contoso.com"))).failure(typed: "contoso.com")
+        XCTAssertEqual(customer?.title, "Microsoft ended your sign-in")
+        XCTAssertEqual(customer?.explanation, SessionStanding.endedSentence(heard: .customer("contoso.com")) + still)
+        XCTAssertEqual(customer?.isConsent, false)
+    }
+
     func testAnythingElseIsAFailedSwitch() {
         struct Other: Error {}
         XCTAssertEqual(SwitchAnswer(error: Other()), .failed(.underlying("tenant switch failed")))

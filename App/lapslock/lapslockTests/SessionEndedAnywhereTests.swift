@@ -541,13 +541,13 @@ final class AlertsRunnerProbeTests: XCTestCase {
     }
 
     func testMicrosoftEndingTheSessionPausesAndAsksForASignIn() async {
-        let posted = await AlertsRunner.run(auth: RefusingAuth(AuthError.sessionEnded))
+        let posted = await AlertsRunner.run(auth: RefusingAuth(AuthError.sessionEnded(.home)))
         XCTAssertEqual(posted, 1)
         XCTAssertTrue(paused)
     }
 
     func testOnlyAnAnswerThatNeedsASignInPauses() {
-        for needs in [AuthError.sessionEnded, .interactionRequired, .consentRequired, .noAccount] {
+        for needs in [AuthError.sessionEnded(.home), .interactionRequired, .consentRequired, .noAccount] {
             XCTAssertEqual(AlertsRunner.probeOutcome(for: needs), .needsSignIn, "\(needs)")
         }
         for waits: Error in [AuthError.underlying("MSAL error -50000"), AuthError.tenantMismatch,
@@ -561,7 +561,7 @@ final class AlertsRunnerProbeTests: XCTestCase {
     /// background launch (kept): there is nobody to check as, and every organization pauses
     /// and says so, once.
     func testAnEndHeardAtTheRestorePausesAndSaysSo() async {
-        let posted = await AlertsRunner.run(restore: { .nobody(AlertsRunner.probeOutcome(for: AuthError.sessionEnded)) })
+        let posted = await AlertsRunner.run(restore: { .nobody(AlertsRunner.probeOutcome(for: AuthError.sessionEnded(.home))) })
         XCTAssertEqual(posted, 1)
         XCTAssertTrue(paused)
         let again = await AlertsRunner.run(restore: { .nobody(.needsSignIn) })
@@ -717,9 +717,9 @@ final class SessionAuthChoiceTests: XCTestCase {
         let asBefore = await SessionAuth.forCheck(windows: [signedOut], earlier: nil) { (nil, nil) }
         XCTAssertTrue(asBefore.manager === signedOut)
         XCTAssertNil(asBefore.problem)
-        let heard = await SessionAuth.forCheck(windows: [signedOut], earlier: nil) { (nil, AuthError.sessionEnded) }
+        let heard = await SessionAuth.forCheck(windows: [signedOut], earlier: nil) { (nil, AuthError.sessionEnded(.home)) }
         XCTAssertNil(heard.manager)
-        XCTAssertEqual(heard.problem, .sessionEnded)
+        XCTAssertEqual(heard.problem, .sessionEnded(.home))
         let none = await SessionAuth.forCheck(windows: [StandInManager](), earlier: nil) { (nil, nil) }
         XCTAssertNil(none.manager)
         XCTAssertNil(none.problem)

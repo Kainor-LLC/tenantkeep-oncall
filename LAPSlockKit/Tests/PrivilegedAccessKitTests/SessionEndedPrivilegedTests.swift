@@ -70,13 +70,13 @@ final class SessionEndedPrivilegedTests: XCTestCase {
     /// with the read's scopes for Sign in again. It was `consentRequired`, "Permission not
     /// granted yet".
     func testAReadThatMetARefusedRefreshIsTheSessionEnded() async {
-        auth.refusedRefresh = [PrivilegedAccessGraph.roleReadScope: .sessionEnded,
-                               PrivilegedAccessGraph.groupReadScope: .sessionEnded]
+        auth.refusedRefresh = [PrivilegedAccessGraph.roleReadScope: .sessionEnded(.home),
+                               PrivilegedAccessGraph.groupReadScope: .sessionEnded(.home)]
         do {
             _ = try await service.eligibleAccess()
             XCTFail("expected the read to be refused")
         } catch {
-            XCTAssertEqual(error as? PrivilegedAccessError, .sessionEnded(scopes: [PrivilegedAccessGraph.roleReadScope]))
+            XCTAssertEqual(error as? PrivilegedAccessError, .sessionEnded(scopes: [PrivilegedAccessGraph.roleReadScope], heard: .home))
         }
         XCTAssertTrue(auth.calls.allSatisfy { !$0.interactive }, "the read never prompts")
         XCTAssertTrue(StubProtocol.requests.isEmpty, "nothing reached Graph")
@@ -86,12 +86,33 @@ final class SessionEndedPrivilegedTests: XCTestCase {
     /// hears Microsoft refuse it. Whichever surface heard it, the session ended is said.
     func testTheEndedSessionIsSaidWhicheverSurfaceHeardIt() async {
         auth.refusedRefresh = [PrivilegedAccessGraph.roleReadScope: .interactionRequired,
-                               PrivilegedAccessGraph.groupReadScope: .sessionEnded]
+                               PrivilegedAccessGraph.groupReadScope: .sessionEnded(.home)]
         do {
             _ = try await service.eligibleAccess()
             XCTFail("expected the read to be refused")
         } catch {
-            XCTAssertEqual(error as? PrivilegedAccessError, .sessionEnded(scopes: [PrivilegedAccessGraph.groupReadScope]))
+            XCTAssertEqual(error as? PrivilegedAccessError, .sessionEnded(scopes: [PrivilegedAccessGraph.groupReadScope], heard: .home))
+        }
+    }
+
+    /// L5: where the read's token request heard the end is carried to the screen, a status
+    /// read's included, for its words.
+    func testWhereTheEndWasHeardIsCarried() async {
+        let heard = SessionEndHeard.customer("contoso.com")
+        auth.refusedRefresh = [PrivilegedAccessGraph.roleReadScope: .sessionEnded(heard),
+                               PrivilegedAccessGraph.groupReadScope: .interactionRequired]
+        do {
+            _ = try await service.eligibleAccess()
+            XCTFail("expected the read to be refused")
+        } catch {
+            XCTAssertEqual(error as? PrivilegedAccessError, .sessionEnded(scopes: [PrivilegedAccessGraph.roleReadScope], heard: heard))
+        }
+        auth.refusedRefresh = [role.activateScope: .sessionEnded(heard)]
+        do {
+            _ = try await service.status(ofRequest: "r1", for: role)
+            XCTFail("expected the read to be refused")
+        } catch {
+            XCTAssertEqual(error as? PrivilegedAccessError, .sessionEnded(scopes: [role.activateScope], heard: heard))
         }
     }
 
@@ -110,12 +131,12 @@ final class SessionEndedPrivilegedTests: XCTestCase {
     /// Check again, after Microsoft refused the refresh: the session ended, with the status
     /// read's scope. It reached the screen as "Couldn't reach Microsoft to check".
     func testARequestsStatusReadThatMetARefusedRefreshIsTheSessionEnded() async {
-        auth.refusedRefresh = [role.activateScope: .sessionEnded]
+        auth.refusedRefresh = [role.activateScope: .sessionEnded(.home)]
         do {
             _ = try await service.status(ofRequest: "r1", for: role)
             XCTFail("expected the read to be refused")
         } catch {
-            XCTAssertEqual(error as? PrivilegedAccessError, .sessionEnded(scopes: [role.activateScope]))
+            XCTAssertEqual(error as? PrivilegedAccessError, .sessionEnded(scopes: [role.activateScope], heard: .home))
         }
         XCTAssertTrue(StubProtocol.requests.isEmpty)
     }

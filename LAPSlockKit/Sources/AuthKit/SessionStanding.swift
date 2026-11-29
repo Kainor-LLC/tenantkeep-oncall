@@ -298,7 +298,23 @@ public enum SessionStanding: Sendable, Equatable {
     /// sign-in frequency policy that comes with `bad_token` does (third review, W4), and so
     /// can a revoke in the person's own organization, heard first there. The sign-in after
     /// it asks for credentials (`SessionEndRecord.promptAtSignIn`).
-    public static let endedInCustomerSentence = "Microsoft ended your sign-in while TenantKeep was working in a customer organization. That organization's sign-in policy can do this, and so can an administrator in your own organization. Sign in again: Microsoft asks for your credentials this time."
+    public static let endedInCustomerSentence = endedWhileWorking(in: "a customer organization")
+
+    /// What a screen says when its own read met the end (`AuthError.sessionEnded`), by where
+    /// it was heard: at home, the ended sentence exactly; in a customer, the sign-in screen's
+    /// sentence, naming the customer when this device has a name for it, and otherwise
+    /// word for word what the sign-in screen says (L5).
+    public static func endedSentence(heard: SessionEndHeard) -> String {
+        switch heard {
+        case .home:                 return endedSentence
+        case .customer(let name?):  return endedWhileWorking(in: name)
+        case .customer(nil):        return endedInCustomerSentence
+        }
+    }
+
+    private static func endedWhileWorking(in organization: String) -> String {
+        "Microsoft ended your sign-in while TenantKeep was working in " + organization + ". That organization's sign-in policy can do this, and so can an administrator in your own organization. Sign in again: Microsoft asks for your credentials this time."
+    }
 }
 
 /// When the app asks.

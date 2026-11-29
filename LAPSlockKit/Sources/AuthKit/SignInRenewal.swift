@@ -108,8 +108,8 @@ public struct SignInRenewal: Sendable, Equatable, CustomStringConvertible, Custo
             return "TenantKeep can't show Microsoft's sign-in here. Open TenantKeep On-Call and sign in again there."
         case .consentRequired?:
             return consentRefusedLine
-        case .sessionEnded?:
-            return SessionStanding.endedSentence
+        case .sessionEnded(let heard)?:
+            return SessionStanding.endedSentence(heard: heard)
         case .underlying?:
             return stoppedWithAnErrorLine
         case nil:

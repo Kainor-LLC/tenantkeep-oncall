@@ -419,7 +419,12 @@ final class SignInRenewalOfferTests: XCTestCase {
             XCTAssertFalse(line.contains("Check your connection and try again"), line)
             XCTAssertTrue(line.contains("nothing was loaded"), line)
         }
-        XCTAssertEqual(SignInRenewal.describe(signInFailure: AuthError.sessionEnded), SessionStanding.endedSentence)
+        XCTAssertEqual(SignInRenewal.describe(signInFailure: AuthError.sessionEnded(.home)), SessionStanding.endedSentence)
+        // Heard in a customer: that customer's sentence (L5).
+        XCTAssertEqual(SignInRenewal.describe(signInFailure: AuthError.sessionEnded(.customer("contoso.com"))),
+                       SessionStanding.endedSentence(heard: .customer("contoso.com")))
+        XCTAssertEqual(SignInRenewal.describe(signInFailure: AuthError.sessionEnded(.customer(nil))),
+                       SessionStanding.endedInCustomerSentence)
     }
 
     /// The Mac menu bar app shows `describe(signInFailure:)` under its own Sign in again, and
@@ -428,7 +433,7 @@ final class SignInRenewalOfferTests: XCTestCase {
     func testNoSignInFailureLinePointsAtSomethingTheMacDoesNotHave() {
         let failures: [Error] = [AuthError.userCancelled, AuthError.differentAccount, AuthError.tenantMismatch,
                                  AuthError.noAccount, AuthError.interactionRequired, AuthError.consentRequired,
-                                 AuthError.sessionEnded, AuthError.underlying("MSAL error -50000"), GraphError.transport(status: -1)]
+                                 AuthError.sessionEnded(.home), AuthError.underlying("MSAL error -50000"), GraphError.transport(status: -1)]
         for failure in failures {
             let line = SignInRenewal.describe(signInFailure: failure)
             XCTAssertFalse(line.contains("Settings"), "\(failure): " + line)
@@ -439,7 +444,7 @@ final class SignInRenewalOfferTests: XCTestCase {
     func testTheWordsFollowTheRules() {
         let failures: [Error] = [AuthError.userCancelled, AuthError.differentAccount, AuthError.tenantMismatch,
                                  AuthError.noAccount, AuthError.interactionRequired, AuthError.consentRequired,
-                                 AuthError.sessionEnded, AuthError.underlying("x"), GraphError.transport(status: -1)]
+                                 AuthError.sessionEnded(.home), AuthError.underlying("x"), GraphError.transport(status: -1)]
         let lines = [SignInRenewal.needsRenewingLine, SignInRenewal.stillRefusedLine]
             + failures.map { SignInRenewal.describe(signInFailure: $0) }
         for line in lines {

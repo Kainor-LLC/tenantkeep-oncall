@@ -541,7 +541,7 @@ final class DeviceDetailModel {
             keysSignIn.readAnswered()
         } catch {
             bitLockerListNeedsPermission = Self.bitLockerListNeedsPermission(error)
-            bitLockerListSessionEnded = (error as? AuthError) == .sessionEnded
+            bitLockerListSessionEnded = (error as? AuthError)?.sessionEndHeard != nil
             bitLockerListError = keysSignIn.readFailed(error) { [weak self] in
                 await self?.loadBitLockerKeys()
                 await self?.readWaitingAgain(except: .keys)
@@ -703,10 +703,10 @@ final class DeviceDetailModel {
             return bitLockerNotAllowed
         case .userCancelled:
             return "The Microsoft prompt was closed, so the recovery keys weren't loaded."
-        case .sessionEnded:
+        case .sessionEnded(let heard):
             // Microsoft refused the refresh: the one case where a line here says the
-            // session ended (fix 3).
-            return SessionStanding.endedSentence
+            // session ended (fix 3), and where it was heard (L5).
+            return SessionStanding.endedSentence(heard: heard)
         case .noAccount:
             return "You're signed out, so the recovery keys can't load. Sign in again to see them."
         case .tenantMismatch:
@@ -820,8 +820,8 @@ final class DeviceDetailModel {
             return "Microsoft didn't grant TenantKeep permission to read recovery keys in this organization, so the key wasn't shown. An administrator may need to approve it."
         case .interactionRequired:
             return "TenantKeep couldn't show Microsoft's sign-in for the recovery key, so the key wasn't shown. Try again."
-        case .sessionEnded:
-            return SessionStanding.endedSentence
+        case .sessionEnded(let heard):
+            return SessionStanding.endedSentence(heard: heard)
         case .noAccount:
             return "You're signed out, so the recovery key can't be shown."
         case .tenantMismatch:

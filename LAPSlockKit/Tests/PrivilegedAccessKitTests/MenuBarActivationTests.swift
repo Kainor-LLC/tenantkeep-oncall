@@ -161,9 +161,25 @@ final class MenuBarActivationTests: XCTestCase {
 
     func testASessionEndedAtTheActivationsSignInSaysSo() async {
         let mac = Mac()
-        let line = await activate(mac, signIn: { throw AuthError.sessionEnded })
+        let line = await activate(mac, signIn: { throw AuthError.sessionEnded(.home) })
         XCTAssertEqual(line, SessionStanding.endedSentence + " Nothing was activated.")
         XCTAssertEqual(posts, 0)
+    }
+
+    /// L5: heard in a customer, the activation's sign-in and a refused activation say so.
+    func testASessionEndedInACustomerSaysSoWhereverItWasHeard() async {
+        let heard = SessionEndHeard.customer("contoso.com")
+        let named = SessionStanding.endedSentence(heard: heard) + " Nothing was activated."
+        XCTAssertTrue(named.contains("working in contoso.com"), named)
+        let line = await activate(Mac(), signIn: { throw AuthError.sessionEnded(heard) })
+        XCTAssertEqual(line, named)
+        XCTAssertEqual(posts, 0)
+        XCTAssertEqual(MenuBarActivation.line(for: .sessionEnded(scopes: [], heard: heard)), named)
+        XCTAssertEqual(MenuBarActivation.line(for: .signInDidNotFinish(.sessionEnded(heard))), named)
+        XCTAssertEqual(MenuBarActivation.line(for: .sessionEnded(scopes: [], heard: .home)),
+                       SessionStanding.endedSentence + " Nothing was activated.")
+        XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: PrivilegedAccessError.sessionEnded(scopes: ["x"], heard: heard)),
+                       SessionStanding.endedSentence(heard: heard))
     }
 
     // MARK: - never auto-retry a write
@@ -205,7 +221,7 @@ final class MenuBarActivationTests: XCTestCase {
     // MARK: - what the Roles view says
 
     func testTheRolesReadSaysWhatHappened() {
-        XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: PrivilegedAccessError.sessionEnded(scopes: ["x"])),
+        XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: PrivilegedAccessError.sessionEnded(scopes: ["x"], heard: .home)),
                        SessionStanding.endedSentence, "a refused refresh is the ended session, not a permission to turn on")
         XCTAssertNil(MenuBarActivation.eligibleReadLine(for: PrivilegedAccessError.noEligibleAccess), "nothing eligible is an empty list")
         XCTAssertTrue(MenuBarActivation.eligibleReadLine(for: PrivilegedAccessError.consentRequired)!.contains("Turn on role activation"))
@@ -215,7 +231,7 @@ final class MenuBarActivationTests: XCTestCase {
 
     func testARefusedRefreshOnTheRolesReadIsTheEndedSentence() async {
         // Through the real read: both surfaces' silent token requests meet a refused refresh.
-        auth.failures = [PrivilegedAccessGraph.roleReadScope: .sessionEnded, PrivilegedAccessGraph.groupReadScope: .sessionEnded]
+        auth.failures = [PrivilegedAccessGraph.roleReadScope: .sessionEnded(.home), PrivilegedAccessGraph.groupReadScope: .sessionEnded(.home)]
         do {
             _ = try await service.eligibleAccess()
             XCTFail("expected the read to fail")
@@ -226,7 +242,7 @@ final class MenuBarActivationTests: XCTestCase {
 
     func testTheWordsFollowTheRules() {
         let lines = [MenuBarActivation.ticketNumberLine]
-            + [PrivilegedAccessError.transport, .sessionEnded(scopes: []), .signInDidNotFinish(.userCancelled),
+            + [PrivilegedAccessError.transport, .sessionEnded(scopes: [], heard: .home), .signInDidNotFinish(.userCancelled),
                .signInDidNotFinish(.noAccount), .signInDidNotFinish(.interactionRequired), .notAuthorized].map(MenuBarActivation.line(for:))
             + [PrivilegedAccessError.consentRequired, .notAuthorized, .transport, .decodeFailure].compactMap(MenuBarActivation.eligibleReadLine(for:))
         for line in lines {

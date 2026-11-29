@@ -231,12 +231,22 @@ final class BitLockerListPermissionTests: XCTestCase {
         let signIns = Count()
         let screen = DeviceDetailModel(device: windows,
                                        provider: DemoLapsProvider(platform: .windows, latency: .milliseconds(1)),
-                                       bitLocker: StandInBitLocker(auth: UngrantedAuth(refusal: .sessionEnded)),
+                                       bitLocker: StandInBitLocker(auth: UngrantedAuth(refusal: .sessionEnded(.home))),
                                        isDemo: false,
                                        signInAfterEnd: { signIns.value += 1 })
         await screen.loadBitLockerKeys()
         XCTAssertEqual(screen.bitLockerListError, SessionStanding.endedSentence)
         XCTAssertTrue(screen.bitLockerListSessionEnded)
+        // Heard in a customer: the customer's sentence, with the same sign-in (L5).
+        let inCustomer = DeviceDetailModel(device: windows,
+                                           provider: DemoLapsProvider(platform: .windows, latency: .milliseconds(1)),
+                                           bitLocker: StandInBitLocker(auth: UngrantedAuth(refusal: .sessionEnded(.customer("contoso.com")))),
+                                           isDemo: false,
+                                           signInAfterEnd: {})
+        await inCustomer.loadBitLockerKeys()
+        XCTAssertEqual(inCustomer.bitLockerListError, SessionStanding.endedSentence(heard: .customer("contoso.com")))
+        XCTAssertTrue(inCustomer.bitLockerListSessionEnded)
+        XCTAssertTrue(inCustomer.offersSignInAfterEnd)
         XCTAssertTrue(screen.offersSignInAfterEnd)
         XCTAssertFalse(screen.bitLockerListNeedsPermission, "not the permission request")
         await screen.signInAfterSessionEnded()

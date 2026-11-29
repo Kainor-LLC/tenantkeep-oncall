@@ -435,12 +435,25 @@ enum WatchHandlers {
     /// help. Every other failure says what it said before.
     static func activationFailed(_ error: Error, name: String) -> WatchReply {
         switch error as? PrivilegedAccessError {
-        case .signInDidNotFinish(.sessionEnded)?, .sessionEnded?:
-            return WatchReply(outcome: .failed, message: "Microsoft ended your sign-in, so nothing was activated. Open TenantKeep on your iPhone to sign in again.")
+        case .signInDidNotFinish(.sessionEnded(let heard))?, .sessionEnded(_, let heard)?:
+            return WatchReply(outcome: .failed, message: endedLine(heard))
         case .signInDidNotFinish?:
             return WatchReply(outcome: .failed, message: "The sign-in this needed didn't finish, so " + name + " was not activated. Activate it on your iPhone.")
         default:
             return WatchReply(outcome: .failed, message: "Couldn't activate " + name + ". Your policy may need a ticket number; use your iPhone.")
+        }
+    }
+
+    /// What the wrist is told when Microsoft ended the session, by where it was heard: the
+    /// words it always had at home, and in a customer the sign-in screen's point, shorter
+    /// for a watch: that organization's sign-in policy can end it (L5).
+    static func endedLine(_ heard: SessionEndHeard) -> String {
+        switch heard {
+        case .home:
+            return "Microsoft ended your sign-in, so nothing was activated. Open TenantKeep on your iPhone to sign in again."
+        case .customer(let name):
+            return "Microsoft ended your sign-in while TenantKeep was working in " + (name ?? "a customer organization")
+                + ", so nothing was activated. That organization's sign-in policy can do this. Open TenantKeep on your iPhone to sign in again."
         }
     }
 

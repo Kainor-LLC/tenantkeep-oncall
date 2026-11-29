@@ -171,8 +171,8 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
                 return .failure(.consentRequired)
             // Microsoft refused the refresh: the session ended. Not a missing permission,
             // which is what this said until 2026-11-25 (fix 3).
-            case .sessionEnded:
-                return .failure(.sessionEnded(scopes: [surface.scope]))
+            case .sessionEnded(let heard):
+                return .failure(.sessionEnded(scopes: [surface.scope], heard: heard))
             default:
                 return .failure(.notAuthorized)
             }
@@ -294,10 +294,10 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         let token: String
         do {
             token = try await auth.token(scopes: [access.activateScope], allowInteractive: false)
-        } catch AuthError.sessionEnded {
+        } catch AuthError.sessionEnded(let heard) {
             // Microsoft refused the refresh: the screen says the session ended (fix 3).
             // Every other token failure goes on as it was.
-            throw PrivilegedAccessError.sessionEnded(scopes: [access.activateScope])
+            throw PrivilegedAccessError.sessionEnded(scopes: [access.activateScope], heard: heard)
         }
         // Percent-encoded against the RFC 3986 unreserved set, so a GUID's hyphens survive
         // intact. The id comes from Graph and is always a GUID, but building a URL path by

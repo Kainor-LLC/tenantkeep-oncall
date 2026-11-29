@@ -162,7 +162,15 @@ enum RevealMeters {
 /// giving it a store would create a code path where an unsigned-in install holds a list of
 /// organizations.
 enum TenantStores {
-    static let live = KeychainTenantStore()
+    nonisolated static let live = KeychainTenantStore()
+
+    /// The label the person gave a customer on this device, by tenant ID: what a screen
+    /// names when Microsoft ended the session while working there (`SessionEndHeard`, L5).
+    /// Read from the list, never sent anywhere. Nil when the list holds no such customer or
+    /// cannot be read (locked, in a background launch).
+    nonisolated static func name(of tenantId: String) -> String? {
+        TenantList.label(of: tenantId, in: (try? live.load()) ?? [])
+    }
 }
 
 /// Favourites and recents. Live path only, demo mode has no tenant to key them by, and
@@ -833,7 +841,8 @@ final class AppRootModel {
 
         guard auth == nil else { return }
         do {
-            let made = try MSALAuthManager(config: .vendorDefault, sessionEnds: sessionEnds)
+            let made = try MSALAuthManager(config: .vendorDefault, sessionEnds: sessionEnds,
+                                           customerName: { TenantStores.name(of: $0) })
             auth = made
             SessionAuth.shared.addWindow(made, root: self)
             connectAppProtection()

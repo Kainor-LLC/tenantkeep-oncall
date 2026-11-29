@@ -842,7 +842,7 @@ extension BreakGlassListClearingTests {
     }
 
     func testACheckInThatNeedsASignInSaysToTapUpdate() async throws {
-        for needsSignIn in [AuthError.interactionRequired, .sessionEnded, .consentRequired] {
+        for needsSignIn in [AuthError.interactionRequired, .sessionEnded(.home), .consentRequired] {
             let service = StandInAlertService()
             let alerts = relay(store(["bg@contoso.com"]), service)
             let setup = try XCTUnwrap(alerts.setup)

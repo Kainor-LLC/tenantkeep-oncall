@@ -51,8 +51,8 @@ private final class ScreenAuth: AuthManaging, @unchecked Sendable {
     func token(scopes: [String], claims: String?, allowInteractive: Bool) async throws -> String {
         lock.withLock { recorded.append(Ask(scopes: scopes, claims: claims, interactive: allowInteractive)) }
         if claims != nil, let signInRefusal { throw signInRefusal }
-        if claims == nil, allowInteractive, refusedInteractive { throw AuthError.sessionEnded }
-        if !allowInteractive, let first = scopes.first, refusedRefresh.contains(first) { throw AuthError.sessionEnded }
+        if claims == nil, allowInteractive, refusedInteractive { throw AuthError.sessionEnded(.home) }
+        if !allowInteractive, let first = scopes.first, refusedRefresh.contains(first) { throw AuthError.sessionEnded(.home) }
         return "token"
     }
     func signIn() async throws -> AdminAccount { throw AuthError.interactionRequired }
@@ -300,7 +300,7 @@ final class RecoveryKeyRevealLinesTests: XCTestCase {
     /// test. Each line is about a recovery key.
     func testEveryKeyRevealLineSpeaksOfAKeyAndNoneOfAPassword() {
         let errors: [Error] = [
-            AuthError.userCancelled, AuthError.consentRequired, AuthError.interactionRequired, AuthError.sessionEnded,
+            AuthError.userCancelled, AuthError.consentRequired, AuthError.interactionRequired, AuthError.sessionEnded(.home),
             AuthError.noAccount, AuthError.tenantMismatch, AuthError.differentAccount, AuthError.underlying("MSAL error -50000"),
             CredentialError.consentRequired, CredentialError.notAuthorized, CredentialError.notLapsEnabled,
             CredentialError.throttled(retryAfter: 30), CredentialError.throttled(retryAfter: nil),
@@ -312,8 +312,10 @@ final class RecoveryKeyRevealLinesTests: XCTestCase {
             XCTAssertFalse(line.isEmpty, "\(error)")
             // The ended sentence names the account's own password changing, which is not
             // the device's. Every other line has no password in it at all.
-            if (error as? AuthError) == .sessionEnded {
+            if (error as? AuthError) == .sessionEnded(.home) {
                 XCTAssertEqual(line, SessionStanding.endedSentence)
+                XCTAssertEqual(DeviceDetailModel.describeBitLockerReveal(AuthError.sessionEnded(.customer("contoso.com"))),
+                               SessionStanding.endedSentence(heard: .customer("contoso.com")), "heard in a customer (L5)")
             } else {
                 XCTAssertFalse(line.lowercased().contains("password"), "\(error): " + line)
             }
@@ -1138,7 +1140,7 @@ final class PrivilegedAccessSaysWhatHappenedTests: XCTestCase {
             service = PrivilegedAccessService(auth: auth, session: Graph.session())
             if retry {
                 Graph.reset([policyRead, .challenged(revokedClaims)])
-                auth.signInRefusal = .sessionEnded
+                auth.signInRefusal = .sessionEnded(.home)
             } else {
                 Graph.reset([policyRead])
                 auth.refusedInteractive = true
@@ -1186,12 +1188,58 @@ final class PrivilegedAccessSaysWhatHappenedTests: XCTestCase {
     }
 
     /// Reads that answer what can be activated with `eligible`, and a request's status with
-    /// Microsoft's end of the session.
-    private func standInReads(_ eligible: Result<[EligibleAccess], PrivilegedAccessError>) -> ActivateFormReads {
+    /// Microsoft's end of the session, heard where `heard` says.
+    private func standInReads(_ eligible: Result<[EligibleAccess], PrivilegedAccessError>,
+                              statusEndHeard heard: SessionEndHeard = .home) -> ActivateFormReads {
         ActivateFormReads(
             eligible: { eligible },
             policy: { _ in .unknown },
-            recheck: { _, access in .failure(.sessionEnded(scopes: [access.activateScope])) })
+            recheck: { _, access in .failure(.sessionEnded(scopes: [access.activateScope], heard: heard)) })
+    }
+
+    /// L5: an end heard in a customer, by a read, by Check again or by Activate's own
+    /// sign-in, says so in the customer's words, and a reload that then finds nobody signed
+    /// in keeps those words. Heard at home, the home sentence, as the tests above.
+    func testAnEndHeardInACustomerSaysSoAndAReloadKeepsIt() async throws {
+        let heard = SessionEndHeard.customer("contoso.com")
+        let customer = SessionStanding.endedSentence(heard: heard)
+        XCTAssertNotEqual(customer, SessionStanding.endedSentence)
+
+        let read = PrivilegedFailure(.sessionEnded(scopes: [PrivilegedAccessGraph.roleReadScope], heard: heard))
+        XCTAssertEqual(read.title, "Microsoft ended your sign-in")
+        XCTAssertEqual(read.explanation, customer)
+        XCTAssertEqual(PrivilegedFailure(.sessionEnded(scopes: ["x"], heard: .home)).explanation, SessionStanding.endedSentence)
+        let activate = PrivilegedFailure(.signInDidNotFinish(.sessionEnded(heard)))
+        XCTAssertEqual(activate.explanation, customer + " Nothing was activated.")
+        XCTAssertEqual(activate.endedScopes, PrivilegedAccessGraph.activateScopes)
+        XCTAssertEqual(PrivilegedFailure(.signInDidNotFinish(.sessionEnded(.home))).explanation,
+                       SessionStanding.endedSentence + " Nothing was activated.")
+
+        for heardBy in ["activate", "read", "check again"] {
+            let state = readyForm()
+            switch heardBy {
+            case "activate":
+                await state.activate(using: { _, _, _, _, _ in .failure(.signInDidNotFinish(.sessionEnded(heard))) })
+            case "read":
+                await state.load(standInReads(.failure(.sessionEnded(scopes: [PrivilegedAccessGraph.roleReadScope], heard: heard))),
+                                 defaultJustification: "On-call work")
+                XCTAssertEqual(state.failure?.explanation, customer)
+            default:
+                state.outcome = .pendingApproval(requestId: "r1")
+                state.phase = .finished
+                await state.recheck("r1", for: role, standInReads(.success([role]), statusEndHeard: heard))
+                XCTAssertEqual(state.recheckSignInLine, customer)
+                state.outcome = nil
+            }
+            XCTAssertTrue(state.offersSignInAfterEnd, "\(heardBy) heard the end")
+
+            await state.load(standInReads(.failure(.consentRequired)), defaultJustification: "On-call work")
+            let failure = try XCTUnwrap(state.failure)
+            XCTAssertEqual(failure.title, "Microsoft ended your sign-in", heardBy)
+            XCTAssertEqual(failure.explanation, customer, "the reload keeps the customer's words: \(heardBy)")
+            XCTAssertTrue(state.offersSignInAfterEnd, heardBy)
+            XCTAssertFalse(state.canActivate, heardBy)
+        }
     }
 
     /// What a read answers once nobody is signed in for it: no account to ask with, which the
@@ -1246,9 +1294,9 @@ final class PrivilegedAccessSaysWhatHappenedTests: XCTestCase {
             for heardBy in ["activate", "read"] {
                 let state = readyForm()
                 if heardBy == "activate" {
-                    await state.activate(using: { _, _, _, _, _ in .failure(.signInDidNotFinish(.sessionEnded)) })
+                    await state.activate(using: { _, _, _, _, _ in .failure(.signInDidNotFinish(.sessionEnded(.home))) })
                 } else {
-                    await state.load(standInReads(.failure(.sessionEnded(scopes: [PrivilegedAccessGraph.roleReadScope]))),
+                    await state.load(standInReads(.failure(.sessionEnded(scopes: [PrivilegedAccessGraph.roleReadScope], heard: .home))),
                                      defaultJustification: "On-call work")
                     state.eligible = [role]
                     state.selected = role
@@ -1279,11 +1327,11 @@ final class PrivilegedAccessSaysWhatHappenedTests: XCTestCase {
     /// Every Privileged Access line follows the rules for words.
     func testTheWordsFollowTheRules() {
         var errors: [PrivilegedAccessError] = [
-            .sessionEnded(scopes: ["x"]), .claimsChallenge(ClaimsChallenge(json: policyClaims)!),
+            .sessionEnded(scopes: ["x"], heard: .home), .claimsChallenge(ClaimsChallenge(json: policyClaims)!),
             .claimsChallenge(ClaimsChallenge(json: revokedClaims)!),
         ]
         errors += [AuthError.userCancelled, .differentAccount, .tenantMismatch, .consentRequired, .interactionRequired,
-                   .sessionEnded, .noAccount, .underlying("x")].map { PrivilegedAccessError.signInDidNotFinish($0) }
+                   .sessionEnded(.home), .noAccount, .underlying("x")].map { PrivilegedAccessError.signInDidNotFinish($0) }
         for error in errors {
             let failure = PrivilegedFailure(error)
             for line in [failure.title, failure.explanation] {
@@ -1313,7 +1361,7 @@ final class CrossTenantSignInLineTests: XCTestCase {
     /// lost connection included (R1-6). Only a failure that is the sign-in says so now.
     func testSignInNeededIsSaidOnlyWhereTheSignInSaidSo() async {
         let cases: [(Error, CrossTenantFailure)] = [
-            (AuthError.sessionEnded, .needsSignIn),
+            (AuthError.sessionEnded(.home), .needsSignIn),
             (AuthError.interactionRequired, .needsSignIn),
             (AuthError.noAccount, .needsSignIn),
             (AuthError.consentRequired, .needsSignIn),
@@ -1339,7 +1387,10 @@ final class RelayTokenProblemTests: XCTestCase {
     /// token, a lost connection included. Sign in again is said only where Microsoft said a
     /// sign-in is needed.
     func testSignInAgainIsSaidOnlyWhereMicrosoftAskedForASignIn() {
-        XCTAssertEqual(RelayCoordinator.tokenProblem(AuthError.sessionEnded), SessionStanding.endedSentence)
+        XCTAssertEqual(RelayCoordinator.tokenProblem(AuthError.sessionEnded(.home)), SessionStanding.endedSentence)
+        // Heard in a customer: that customer's sentence (L5).
+        XCTAssertEqual(RelayCoordinator.tokenProblem(AuthError.sessionEnded(.customer("contoso.com"))),
+                       SessionStanding.endedSentence(heard: .customer("contoso.com")))
         XCTAssertTrue(RelayCoordinator.tokenProblem(AuthError.interactionRequired).contains("sign in again"))
         for error in [AuthError.underlying("MSAL error -50000"), AuthError.consentRequired, AuthError.tenantMismatch,
                       AuthError.userCancelled, URLError(.notConnectedToInternet)] as [Error] {
@@ -1365,9 +1416,24 @@ final class WatchActivationLineTests: XCTestCase {
     }
 
     func testAnEndedSessionSaysMicrosoftEndedIt() {
-        for error in [PrivilegedAccessError.signInDidNotFinish(.sessionEnded), .sessionEnded(scopes: [])] {
+        for error in [PrivilegedAccessError.signInDidNotFinish(.sessionEnded(.home)), .sessionEnded(scopes: [], heard: .home)] {
             let reply = WatchHandlers.activationFailed(error, name: "Reports Reader")
             XCTAssertTrue(reply.message.hasPrefix("Microsoft ended your sign-in"), reply.message)
+            XCTAssertEqual(reply.message, "Microsoft ended your sign-in, so nothing was activated. Open TenantKeep on your iPhone to sign in again.",
+                           "heard at home: the words it always had")
+        }
+    }
+
+    /// L5: heard in a customer, the wrist says so, by name when the phone has one.
+    func testAnEndHeardInACustomerSaysSo() {
+        for (heard, place) in [(SessionEndHeard.customer("contoso.com"), "contoso.com"), (.customer(nil), "a customer organization")] {
+            for error in [PrivilegedAccessError.signInDidNotFinish(.sessionEnded(heard)), .sessionEnded(scopes: [], heard: heard)] {
+                let reply = WatchHandlers.activationFailed(error, name: "Reports Reader")
+                XCTAssertEqual(reply.outcome, .failed)
+                XCTAssertEqual(reply.message, "Microsoft ended your sign-in while TenantKeep was working in " + place
+                               + ", so nothing was activated. That organization's sign-in policy can do this. Open TenantKeep on your iPhone to sign in again.")
+                XCTAssertFalse(reply.message.contains("\u{2014}"), reply.message)
+            }
         }
     }
 

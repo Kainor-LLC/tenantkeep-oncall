@@ -45,8 +45,9 @@ final class DeviceListModel {
     /// Microsoft ended the session at the last read that failed, and no read has answered
     /// since. A read straight after the end that finds nobody signed in, or a permission
     /// asked for (`consentRequired`, `noAccount`), is the end seen again: the list keeps the
-    /// ended sentence and Sign in rather than "You're signed out" with Try again (Q23).
-    @ObservationIgnored private var endedWithNoAnswerSince = false
+    /// ended sentence and Sign in rather than "You're signed out" with Try again (Q23). Where
+    /// the end was heard, so the sentence seen again is the same one (L5); nil otherwise.
+    @ObservationIgnored private var endedWithNoAnswerSince: SessionEndHeard?
     /// Moves on every `load()`, so a load a later one overtook leaves the list to the later
     /// one: its failure, arriving last, set the fill and the error over the later answer (Q23).
     @ObservationIgnored private var loadGeneration = 0
@@ -457,7 +458,7 @@ final class DeviceListModel {
             }
             hasMore = more
             signInAgain.readAnswered()
-            endedWithNoAnswerSince = false
+            endedWithNoAnswerSince = nil
             await Self.record(.deviceListFirstPage, .success, since: started)
             if refreshing {
                 refreshBuffer = applyNames(first).sorted(by: DeviceSearch.inNameOrder)
@@ -594,11 +595,11 @@ final class DeviceListModel {
             switch outcome {
             case .complete:
                 fill = .complete
-                endedWithNoAnswerSince = false
+                endedWithNoAnswerSince = nil
                 if failedRead != .firstPage { signInAgain.readAnswered() }
             case .capped:
                 fill = .incomplete(loaded: devices.count)
-                endedWithNoAnswerSince = false
+                endedWithNoAnswerSince = nil
                 if failedRead != .firstPage { signInAgain.readAnswered() }
             case .cancelled:
                 return
@@ -654,7 +655,7 @@ final class DeviceListModel {
             // A page answered, and a later page's challenge with it. A failed refresh's is
             // left: this page does not answer it.
             if failedRead != .firstPage { signInAgain.readAnswered() }
-            endedWithNoAnswerSince = false
+            endedWithNoAnswerSince = nil
             await Self.record(.deviceListNextPage, .success, since: started)
         } catch {
             // A claims challenge offers Sign in again, as the first page does (fix 3).
@@ -692,10 +693,10 @@ final class DeviceListModel {
     /// list's own words. The session's end, and a read straight after it that finds nobody
     /// signed in or asks for a permission, say the ended sentence with Sign in.
     private func showFailure(_ error: Error, line: String?) {
-        let ended = Self.endsTheSession(error) || (endedWithNoAnswerSince && Self.followsAnEnd(error))
-        errorMessage = ended ? SessionStanding.endedSentence : line ?? Self.describe(error)
-        sessionEnded = ended
-        endedWithNoAnswerSince = ended
+        let heard = Self.endHeard(error) ?? (Self.followsAnEnd(error) ? endedWithNoAnswerSince : nil)
+        errorMessage = heard.map { SessionStanding.endedSentence(heard: $0) } ?? line ?? Self.describe(error)
+        sessionEnded = heard != nil
+        endedWithNoAnswerSince = heard
     }
 
     /// What a read meets once the session has ended: nobody signed in, or a token the
@@ -726,9 +727,10 @@ final class DeviceListModel {
         }
     }
 
-    /// Whether a read's failure is Microsoft's end of the session.
-    static func endsTheSession(_ error: Error) -> Bool {
-        (error as? AuthError) == .sessionEnded
+    /// Where Microsoft's end of the session was heard, when a read's failure is that end;
+    /// nil for any other failure.
+    static func endHeard(_ error: Error) -> SessionEndHeard? {
+        (error as? AuthError)?.sessionEndHeard
     }
 
     /// The list's control after Microsoft ended the session: what the session check gives,
@@ -767,7 +769,7 @@ final class DeviceListModel {
     /// error codes in the user's face.
     static func describe(_ error: Error) -> String {
         // Microsoft ended the session: the sentence every screen says for it (Q17b).
-        if endsTheSession(error) { return SessionStanding.endedSentence }
+        if let heard = endHeard(error) { return SessionStanding.endedSentence(heard: heard) }
         // The sign-in refused the page's token before anything was sent: not the network.
         switch error as? AuthError {
         case .noAccount?:

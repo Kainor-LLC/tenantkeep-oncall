@@ -831,7 +831,7 @@ public enum PromptAfterSilent: Equatable {
     public static func after(_ error: AuthError, allowInteractive: Bool, sessionStands: Bool) -> PromptAfterSilent {
         switch error {
         case .sessionEnded:
-            return .fail(.sessionEnded)
+            return .fail(error)
         case .interactionRequired, .consentRequired:
             guard allowInteractive else { return .fail(.interactionRequired) }
             guard sessionStands else { return .fail(.noAccount) }

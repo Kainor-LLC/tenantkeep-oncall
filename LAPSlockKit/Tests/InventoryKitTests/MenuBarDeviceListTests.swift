@@ -108,7 +108,7 @@ final class MenuBarDeviceListTests: XCTestCase {
 
     func testAPassingFailureOfTheLinkIsNotReadFromTheStart() async {
         for error: Error in [InventoryError.transport(status: 408), InventoryError.throttled(retryAfter: nil),
-                             InventoryError.notAuthorized, AuthError.sessionEnded, URLError(.timedOut)] {
+                             InventoryError.notAuthorized, AuthError.sessionEnded(.home), URLError(.timedOut)] {
             let inventory = PagedInventory(pages: threePages(), failures: [2: [error]])
             let list = MenuBarDeviceList(inventory: inventory)
             try? await list.refresh { _ in true }

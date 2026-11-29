@@ -243,8 +243,8 @@ public enum PrivilegedAccessError: Error, Sendable, Equatable, SignInRenewalCarr
     /// Microsoft has ended the session. `scopes` are the read's; the screen offers what the
     /// session check gives, not Sign in again, which is for a claims challenge. Before
     /// 2026-11-25 this was `consentRequired`, "Permission not granted yet" (fix 3,
-    /// CAE-PLAN.md, section 6, finding 8).
-    case sessionEnded(scopes: [String])
+    /// CAE-PLAN.md, section 6, finding 8). `heard` is the token request's, for the words (L5).
+    case sessionEnded(scopes: [String], heard: SessionEndHeard)
     /// The sign-in the activation needed did not finish, with why: the first request's
     /// prompt, or the one retry's after a claims challenge. Nothing more is sent. Before
     /// 2026-11-25 the screen called it "Couldn't reach Microsoft".

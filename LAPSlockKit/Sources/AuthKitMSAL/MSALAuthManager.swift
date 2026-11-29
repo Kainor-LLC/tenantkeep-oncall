@@ -90,6 +90,8 @@ public actor MSALAuthManager: AuthManaging {
     /// Where Microsoft's end of a session is kept, whichever request heard it, for the app
     /// to act on the next time it is in front (`SessionEndRecord`, fix 5a).
     private let sessionEnds: SessionEndRecord
+    /// The person's name for a customer organization, by tenant ID (`init`, L5).
+    private let customerName: @Sendable (String) -> String?
 
     /// What the last sign-in from the sign-in screen, or the last restore at launch, began,
     /// and what Microsoft's end and the waiting customers held before it: for `refuseSignIn`
@@ -161,11 +163,17 @@ public actor MSALAuthManager: AuthManaging {
         return active.expected != home.lowercased()
     }
 
+    /// - `customerName`: the name the person gave a customer organization on this device,
+    ///   by its tenant ID, for what a screen says when Microsoft ended the session while
+    ///   working there (`SessionEndHeard`, L5). Asked only when such an end is heard; nil
+    ///   gives the sentence that names no customer.
     public init(config: AuthConfiguration, readRoutes: ReadRouteStore = .standard,
-                sessionEnds: SessionEndRecord = .standard) throws {
+                sessionEnds: SessionEndRecord = .standard,
+                customerName: @escaping @Sendable (String) -> String? = { _ in nil }) throws {
         self.config = config
         self.readRoutes = readRoutes
         self.sessionEnds = sessionEnds
+        self.customerName = customerName
         self.starts = SessionStarts(record: sessionEnds, routes: readRoutes)
 
         #if DEBUG
@@ -468,10 +476,11 @@ public actor MSALAuthManager: AuthManaging {
         // skipped. A session it has ended must not come back on a token cached before the
         // end, which lasts up to an hour and a half. With no answer (no network) the cached
         // token decides, as before. CAE-PLAN.md, decisions 2 and 3. The session has been
-        // ended where the answer was heard (`SilentRequest`), so it is not ended twice.
+        // ended where the answer was heard (`SilentRequest`), so it is not ended twice. The
+        // check asks the person's own organization only, so the end was heard at home.
         if await checkSession().endsTheSession {
             starts.forget()
-            restoreProblem = .sessionEnded
+            restoreProblem = .sessionEnded(.home)
             return nil
         }
 
@@ -593,7 +602,7 @@ public actor MSALAuthManager: AuthManaging {
         } catch let failure as MSALFailure {
             // An answer that ended the session has been read and acted on where it was
             // heard (`SilentRequest`), and says so, as `recording` does (fix 5a).
-            let error = failure.standing.endsTheSession ? AuthError.sessionEnded : Self.map(failure.error)
+            let error = failure.standing.endsTheSession ? ended(failure) : Self.map(failure.error)
             return ProbeAnswer(probe: Self.routeProbe(from: failure.error), error: error,
                                detail: Self.detail(from: failure.error, step: .tokenSilent))
         } catch let error as AuthError {
@@ -629,8 +638,8 @@ public actor MSALAuthManager: AuthManaging {
             // Never a prompt for a session that ended while the probes were out: one of them
             // heard Microsoft end it, or it ended elsewhere. Nobody is signed in to ask for
             // (fix 5a; this fix's second review, R2-2). The rule is `PromptAfterSilent`'s.
-            let heard: AuthError = [read, original].contains { $0?.error == .sessionEnded }
-                ? .sessionEnded : .interactionRequired
+            let heard: AuthError = [read, original].lazy.compactMap { $0?.error }
+                .first { $0.sessionEndHeard != nil } ?? .interactionRequired
             if case .fail(let failure) = PromptAfterSilent.after(heard, allowInteractive: true,
                                                                  sessionStands: pinnedAccount?.id == account.id) {
                 throw failure
@@ -679,7 +688,7 @@ public actor MSALAuthManager: AuthManaging {
             // MSAL deleted the refresh token every organization shares, and otherwise says
             // only that it refused. An interactive request is never read this way.
             if step == .tokenSilent, failure.standing.endsTheSession {
-                throw AuthError.sessionEnded
+                throw ended(failure)
             }
             throw Self.map(failure.error)
         }
@@ -1198,8 +1207,14 @@ public actor MSALAuthManager: AuthManaging {
                 endSession: { (me: isolated MSALAuthManager, person: String?) in me.dropSession(person: person) },
                 removePerson: { (me: isolated MSALAuthManager, person: String) in me.sweep(.sessionEnded(person)) })
         } catch let refused as SilentRequest.Refused {
-            throw MSALFailure(error: refused.error, standing: refused.standing)
+            throw MSALFailure(error: refused.error, standing: refused.standing, tenant: asked.tenant)
         }
+    }
+
+    /// The session-ended error for a silent request's refusal that ended the session, saying
+    /// where it was heard: at home, or in the customer asked, by the person's name for it.
+    private func ended(_ failure: MSALFailure) -> AuthError {
+        .sessionEnded(SessionEndHeard.from(failure.standing, askedIn: failure.tenant, name: customerName))
     }
 
     // MARK: - debug logging
@@ -1334,6 +1349,8 @@ private struct MSALFailure: Error {
     /// For a silent request, what the refusal meant for the person's own session, read
     /// where it was asked (`SilentRequest`).
     var standing: SessionStanding = .unknown
+    /// The organization a silent request was asked in, by tenant ID.
+    var tenant: String?
 }
 
 // MARK: - main-actor UI access

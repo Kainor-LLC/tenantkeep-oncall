@@ -364,11 +364,12 @@ struct SwitchFailure: Equatable {
             isConsent = false
             title = "Microsoft needs you to sign in again"
             explanation = "Your access to \(typed) needs a fresh sign-in. Try once more."
-        case .sessionEnded:
-            // Microsoft refused the refresh token (fix 3): the session ended.
+        case .sessionEnded(let heard):
+            // Microsoft refused the refresh token (fix 3): the session ended, heard at home
+            // or in the customer being switched to (L5).
             isConsent = false
             title = "Microsoft ended your sign-in"
-            explanation = SessionStanding.endedSentence + " You are still in the organization you started in."
+            explanation = SessionStanding.endedSentence(heard: heard) + " You are still in the organization you started in."
         case .underlying:
             isConsent = false
             mayBeApproval = true

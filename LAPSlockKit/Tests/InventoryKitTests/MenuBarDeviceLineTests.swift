@@ -67,8 +67,15 @@ final class MenuBarDeviceLineTests: XCTestCase {
     }
 
     func testARefusedRefreshIsTheEndedSentence() async {
-        let line = await lineAfterReading(status: 200, refusal: .sessionEnded)
+        let line = await lineAfterReading(status: 200, refusal: .sessionEnded(.home))
         XCTAssertEqual(line, SessionStanding.endedSentence)
+    }
+
+    /// L5: heard in a customer, the customer's sentence, named.
+    func testARefusedRefreshInACustomerSaysSo() async {
+        let line = await lineAfterReading(status: 200, refusal: .sessionEnded(.customer("contoso.com")))
+        XCTAssertEqual(line, SessionStanding.endedSentence(heard: .customer("contoso.com")))
+        XCTAssertTrue(line.contains("working in contoso.com"), line)
     }
 
     func testNobodySignedInSaysSo() async {

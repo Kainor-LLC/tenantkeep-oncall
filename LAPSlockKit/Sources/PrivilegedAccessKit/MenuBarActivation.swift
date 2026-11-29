@@ -30,8 +30,8 @@ public enum MenuBarActivation {
     ) async -> String {
         do {
             try await signIn()
-        } catch AuthError.sessionEnded {
-            return SessionStanding.endedSentence + " Nothing was activated."
+        } catch AuthError.sessionEnded(let heard) {
+            return SessionStanding.endedSentence(heard: heard) + " Nothing was activated."
         } catch {
             return "Role activation needs one more sign-in, to the app your organization approved for it, and it didn't complete. An Entra administrator can approve one at tenantkeep.app/consent."
         }
@@ -67,8 +67,8 @@ public enum MenuBarActivation {
             return "Microsoft requires you to verify your identity in this session before granting privileged access, and the sign-in did not meet your organization's requirement. Nothing was activated."
         case .claimsChallenge:
             return "TenantKeep asked Microsoft for a new sign-in and sent the activation once more, and Microsoft still asked for one, so TenantKeep stopped. Nothing was activated. Sign out and sign in again, or ask an administrator."
-        case .signInDidNotFinish(.sessionEnded), .sessionEnded:
-            return SessionStanding.endedSentence + " Nothing was activated."
+        case .signInDidNotFinish(.sessionEnded(let heard)), .sessionEnded(_, let heard):
+            return SessionStanding.endedSentence(heard: heard) + " Nothing was activated."
         case .signInDidNotFinish(.userCancelled):
             return "The Microsoft sign-in was closed before it finished, so nothing was activated."
         case .signInDidNotFinish(.noAccount):
@@ -93,8 +93,8 @@ public enum MenuBarActivation {
         switch error as? PrivilegedAccessError {
         case .noEligibleAccess?:
             return nil
-        case .sessionEnded?:
-            return SessionStanding.endedSentence
+        case .sessionEnded(_, let heard)?:
+            return SessionStanding.endedSentence(heard: heard)
         case .consentRequired?:
             return "Couldn't read eligible roles. Turn on role activation in the iPhone or iPad app once, in this tenant."
         case .notAuthorized?:
