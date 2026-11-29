@@ -24,8 +24,8 @@
         TenantKeep Account Recovery   remove sign-in methods, issue a Temporary Access Pass
         TenantKeep Group Membership   add or remove a group member
 
-      One app for every action: the original On-Call registration, which this script does
-      not touch.
+      One app for every action: the original On-Call registration. This script does not
+      define it, and only adds the iPhone app's redirect URI to it.
 
     It also creates TenantKeep Alerts, which holds no Microsoft Graph permission at all. It
     defines one scope of its own, Alerts.Register, which a phone presents to Kainor's
@@ -45,12 +45,39 @@
     the app that signs into it, and the consent page as a web redirect so an admin consent
     link has somewhere to return.
 
+    The redirect URIs. TenantKeep On-Call became its own app on 2026-11-28, with the bundle
+    ID com.kainor.tenantkeep.oncall, so the iPhone and iPad app signs in with
+    msauth.com.kainor.tenantkeep.oncall://auth. MSAL uses that same URI when the sign-in
+    goes through Microsoft Authenticator (the broker), so there is no second form to
+    register. The script puts it on all nine registrations: the seven above, the original
+    On-Call registration and the shared read app. The old app's URI,
+    msauth.com.kainor.lapslock://auth, stays beside it on every one of them, and this script
+    never removes it.
+
+    Remove the old URI only after LAPSlock is removed from sale and no TestFlight build on
+    the old ID is still in use. LAPSlock 1.0 signs in to the original On-Call registration,
+    so removing it there also stops any copy of LAPSlock still installed from signing in.
+    To remove it: delete the one line below, inside $iosRedirects, that holds only
+    'msauth.com.kainor.lapslock://auth', and run this script with -Apply, which sets the
+    seven apps it defines without it. Nothing else in the script needs to change. Then
+    remove it by hand from the original On-Call registration in the Entra admin center, and
+    from the shared read app through TenantKeep Posture's app.json.
+
+    Five tests in tools/setup/tests/New-OnCallApps.Tests.ps1 fail by design after that
+    deletion, and change with it. Four assert that the seven keep the old URI: 'changes
+    nothing without -Apply ...', 'sets each of the seven apps it defines to the new URI with
+    the old one beside it', 'run again, adds nothing more ...' and 'creates each with the
+    new URI and the old one'. Change each to expect the new URI alone (and the Mac URI on
+    Role Activation). The fifth, 'with the old URI's line deleted ...', proves that this one
+    deletion is enough and finds the line to delete; once it is gone, delete that test.
+
     Without -Apply it only prints what it would do, after checking that every permission
     name exists. Safe to run again: it finds what exists by name and sets it to exactly
     this definition.
 
-    It does not create service principals, grant consent in any tenant, or change the
-    original On-Call registration or the shared read app.
+    It does not create service principals or grant consent in any tenant. On the original
+    On-Call registration and the shared read app it only adds the iPhone app's redirect URI,
+    keeping every one already there, and changes nothing else.
 
 .PARAMETER TenantId
     Kainor's tenant, to sign in there directly. Optional.
@@ -75,7 +102,8 @@
 .EXAMPLE
     pwsh ./tools/setup/New-OnCallApps.ps1 -Apply
 
-    Creates or updates the seven apps and prints their client IDs.
+    Creates or updates the seven apps, adds the iPhone app's redirect URI to the original
+    On-Call registration and the shared read app, and prints the seven apps' client IDs.
 #>
 [CmdletBinding()]
 param(
@@ -92,9 +120,17 @@ $graphAppId = '00000003-0000-0000-c000-000000000000'
 # The registration every shipped build signs in with. It must live in the tenant this
 # script runs in: that is the check against creating these apps in the wrong tenant.
 $onCallAppId = '50c9aa83-4f5c-4203-a3c0-adab54a2ba3a'
+# The shared read app, defined by TenantKeep Posture's app.json. It must live here too.
+$readAppId = 'e5b148e7-9689-40b2-9b09-9d0bef133049'
 # The iPhone and iPad app, and the Mac menu bar app. The Mac app activates roles and
-# performs no other write.
-$iosRedirect = 'msauth.com.kainor.lapslock://auth'
+# performs no other write. The old app's URI is kept beside the new one until LAPSlock is
+# off sale: the help above says when and how to remove it. To remove it, delete the line
+# that holds it, the last line inside $iosRedirects, and nothing else.
+$iosRedirect = 'msauth.com.kainor.tenantkeep.oncall://auth'
+$iosRedirects = @(
+    $iosRedirect
+    'msauth.com.kainor.lapslock://auth'
+)
 $macRedirect = 'msauth.com.kainor.tenantkeep.menubar://auth'
 
 # The definition. A change here is a change to what an organization is asked to approve:
@@ -106,7 +142,7 @@ $definitions = @(
             'RoleAssignmentSchedule.ReadWrite.Directory'
             'PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup'
         )
-        Redirects = @($iosRedirect, $macRedirect)
+        Redirects = @($iosRedirects + $macRedirect)
         Notes     = 'TenantKeep On-Call: role and group activation, approvals. Delegated only, no secret.'
     }
     @{
@@ -115,7 +151,7 @@ $definitions = @(
             'DeviceManagementManagedDevices.PrivilegedOperations.All'
             'DeviceManagementManagedDevices.ReadWrite.All'
         )
-        Redirects = @($iosRedirect)
+        Redirects = @($iosRedirects)
         Notes     = 'TenantKeep On-Call: device actions and Mac admin password reveal. Delegated only, no secret.'
     }
     @{
@@ -127,7 +163,7 @@ $definitions = @(
             'User.Read.All'
             'IdentityRiskyUser.ReadWrite.All'
         )
-        Redirects = @($iosRedirect)
+        Redirects = @($iosRedirects)
         Notes     = 'TenantKeep On-Call: revoke sessions, block sign-in, risk. Delegated only, no secret.'
     }
     @{
@@ -136,13 +172,13 @@ $definitions = @(
             'UserAuthenticationMethod.ReadWrite.All'
             'UserAuthMethod-TAP.ReadWrite.All'
         )
-        Redirects = @($iosRedirect)
+        Redirects = @($iosRedirects)
         Notes     = 'TenantKeep On-Call: sign-in methods and Temporary Access Pass. Delegated only, no secret.'
     }
     @{
         Name      = 'TenantKeep Group Membership'
         Scopes    = @('GroupMember.ReadWrite.All')
-        Redirects = @($iosRedirect)
+        Redirects = @($iosRedirects)
         Notes     = 'TenantKeep On-Call: group membership. Delegated only, no secret.'
     }
 )
@@ -160,6 +196,20 @@ $protectionScope = 'DeviceManagementManagedApps.ReadWrite'
 function Write-Step([string] $Text) {
     $prefix = if ($Apply) { 'DO  ' } else { 'PLAN' }
     Write-Information "$prefix $Text" -InformationAction Continue
+}
+
+# Adds public client redirect URIs to a registration this script does not define, keeping
+# every one already there. They are compared exactly, as Entra matches them.
+function Add-PublicRedirect($App, [string] $Name, [string[]] $Wanted) {
+    $now = @()
+    if ($App.PublicClient) { $now = @($App.PublicClient.RedirectUris | Where-Object { $_ }) }
+    $missing = @($Wanted | Where-Object { $now -cnotcontains $_ })
+    if ($missing.Count -eq 0) {
+        Write-Information "     '$Name' ($($App.AppId)) already has $($Wanted -join ', ')." -InformationAction Continue
+        return
+    }
+    Write-Step "Add the redirect URI $($missing -join ', ') to '$Name' ($($App.AppId)), keeping the $($now.Count) already there: $($now -join ', ')"
+    if ($Apply) { Update-MgApplication -ApplicationId $App.Id -PublicClient @{ RedirectUris = @($now + $missing) } }
 }
 
 # Marks an app as from the verified publisher, when an ID was given and it is not already.
@@ -196,11 +246,23 @@ $onCall = Get-MgApplication -Filter "appId eq '$onCallAppId'" | Select-Object -F
 if (-not $onCall) {
     throw "This tenant does not own the On-Call registration ($onCallAppId). Sign in to Kainor's tenant, or pass -TenantId."
 }
+$read = Get-MgApplication -Filter "appId eq '$readAppId'" | Select-Object -First 1
+if (-not $read) {
+    throw "This tenant does not own the shared read app ($readAppId). Nothing was changed. TenantKeep Posture's setup makes it; sign in to the tenant that holds it, or pass -TenantId."
+}
+
+# 1. The original On-Call registration and the shared read app: only the iPhone app's
+#    redirect URI is added. Everything else on them is left as it is. They come first
+#    because sign-in depends on them most, so a stop further down never leaves them
+#    without it.
+Add-PublicRedirect $onCall $onCall.DisplayName @($iosRedirect)
+Add-PublicRedirect $read $read.DisplayName @($iosRedirect)
+Write-Information "     The shared read app's redirect URIs are defined in TenantKeep Posture's app.json (sharedWith, redirectUris). List $iosRedirect there too, or the next run of Posture's setup sets them back without it." -InformationAction Continue
 
 $graph = Get-MgServicePrincipal -Filter "appId eq '$graphAppId'"
 $delegated = @($graph.Oauth2PermissionScopes)
 
-# 1. The write apps
+# 2. The write apps
 $results = @(foreach ($definition in $definitions) {
     $name = $definition.Name
     $scopeIds = foreach ($scopeName in $definition.Scopes) {
@@ -235,21 +297,21 @@ $results = @(foreach ($definition in $definitions) {
     if ($app) { [pscustomobject]@{ App = $name; ClientId = $app.AppId } }
 })
 
-# 2. TenantKeep Alerts: no Microsoft Graph permission, one scope of its own
+# 3. TenantKeep Alerts: no Microsoft Graph permission, one scope of its own
 $alertsSettings = @{
     SignInAudience         = 'AzureADMultipleOrgs'
     IsFallbackPublicClient = $true
-    PublicClient           = @{ RedirectUris = @($iosRedirect) }
+    PublicClient           = @{ RedirectUris = @($iosRedirects) }
     Web                    = @{ RedirectUris = @($ConsentPage) }
     Notes                  = 'TenantKeep On-Call: registers a phone for Instant alerts. No Microsoft Graph permission, no secret.'
 }
 $alerts = Get-MgApplication -Filter "displayName eq '$alertsName'" | Select-Object -First 1
 if (-not $alerts) {
     Write-Step "Create '$alertsName' (multi-tenant, public client, no secret, no Microsoft Graph permission)"
-    Write-Step "  redirects: $iosRedirect and $ConsentPage"
+    Write-Step "  redirects: $($iosRedirects -join ', ') and $ConsentPage"
     if ($Apply) { $alerts = New-MgApplication -DisplayName $alertsName @alertsSettings }
 } else {
-    Write-Step "Set '$alertsName' ($($alerts.AppId)) redirects to exactly $iosRedirect and $ConsentPage"
+    Write-Step "Set '$alertsName' ($($alerts.AppId)) redirects to exactly $($iosRedirects -join ', ') and $ConsentPage"
     if ($Apply) { Update-MgApplication -ApplicationId $alerts.Id @alertsSettings }
 }
 
@@ -299,7 +361,7 @@ if ($defined) {
 Set-Publisher $alerts $alertsName
 if ($alerts) { $results += [pscustomobject]@{ App = $alertsName; ClientId = $alerts.AppId } }
 
-# 3. TenantKeep App Protection: no Microsoft Graph permission, one on Microsoft's Mobile
+# 4. TenantKeep App Protection: no Microsoft Graph permission, one on Microsoft's Mobile
 #    Application Management service
 $mam = @(Get-MgServicePrincipal -Filter "displayName eq '$protectionService'")
 if ($mam.Count -ne 1) {
@@ -312,7 +374,7 @@ Write-Information "     '$protectionService' is $($mam[0].AppId); $protectionSco
 $protectionSettings = @{
     SignInAudience         = 'AzureADMultipleOrgs'
     IsFallbackPublicClient = $true
-    PublicClient           = @{ RedirectUris = @($iosRedirect) }
+    PublicClient           = @{ RedirectUris = @($iosRedirects) }
     Web                    = @{ RedirectUris = @($ConsentPage) }
     RequiredResourceAccess = @(@{
             ResourceAppId  = "$($mam[0].AppId)"
@@ -323,11 +385,11 @@ $protectionSettings = @{
 $protection = Get-MgApplication -Filter "displayName eq '$protectionName'" | Select-Object -First 1
 if (-not $protection) {
     Write-Step "Create '$protectionName' (multi-tenant, public client, no secret) with $protectionScope on $protectionService"
-    Write-Step "  redirects: $iosRedirect and $ConsentPage"
+    Write-Step "  redirects: $($iosRedirects -join ', ') and $ConsentPage"
     if ($Apply) { $protection = New-MgApplication -DisplayName $protectionName @protectionSettings }
 } else {
     Write-Step "Set '$protectionName' ($($protection.AppId)) to exactly $protectionScope on $protectionService"
-    Write-Step "  redirects: $iosRedirect and $ConsentPage"
+    Write-Step "  redirects: $($iosRedirects -join ', ') and $ConsentPage"
     if ($Apply) { Update-MgApplication -ApplicationId $protection.Id @protectionSettings }
 }
 Set-Publisher $protection $protectionName

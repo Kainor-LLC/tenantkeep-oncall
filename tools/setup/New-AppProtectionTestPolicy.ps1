@@ -49,7 +49,8 @@
     does not exist; the person is added when they are missing from it.
 
 .PARAMETER BundleId
-    The app the policies target.
+    The app the policies target. TenantKeep On-Call's, com.kainor.tenantkeep.oncall, unless
+    given. A build on the old ID, com.kainor.lapslock, is a different app to Intune.
 
 .PARAMETER Notifications
     What a notification may show: allow (everything), blockOrganizationalData (that there is
@@ -80,7 +81,7 @@ param(
     [string] $TenantId,
     [string] $PolicyName = 'TenantKeep On-Call Test',
     [string] $GroupName = 'TenantKeep App Protection Test',
-    [string] $BundleId = 'com.kainor.lapslock',
+    [string] $BundleId = 'com.kainor.tenantkeep.oncall',
     [ValidateSet('allow', 'blockOrganizationalData', 'block')] [string] $Notifications = 'allow',
     [string[]] $Setting = @(),
     [switch] $Apply
