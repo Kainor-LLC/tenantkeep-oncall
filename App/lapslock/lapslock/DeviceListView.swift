@@ -42,6 +42,14 @@ final class DeviceListModel {
     /// as the BitLocker list does (fix 5b). Before Q17b the fill's was asked again three
     /// times and said as a failed connection.
     private(set) var sessionEnded = false
+    /// Microsoft ended the session at the last read that failed, and no read has answered
+    /// since. A read straight after the end that finds nobody signed in, or a permission
+    /// asked for (`consentRequired`, `noAccount`), is the end seen again: the list keeps the
+    /// ended sentence and Sign in rather than "You're signed out" with Try again (Q23).
+    @ObservationIgnored private var endedWithNoAnswerSince = false
+    /// Moves on every `load()`, so a load a later one overtook leaves the list to the later
+    /// one: its failure, arriving last, set the fill and the error over the later answer (Q23).
+    @ObservationIgnored private var loadGeneration = 0
     /// The window's sign-in, as its sign-in screen offers it: says why first when nothing has
     /// yet, then signs in, asking for credentials after an ended session. Nil in demo.
     @ObservationIgnored private let signInAfterEnd: (@MainActor () async -> Void)?
@@ -428,6 +436,8 @@ final class DeviceListModel {
         }
         // A refresh replaces the cache underneath any running fill, so stop it first.
         fillTask?.cancel()
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
         errorMessage = nil
         nextLinkRefused = false
@@ -439,6 +449,7 @@ final class DeviceListModel {
             PerfProbe.mark("deviceFirstPage", since: firstPageStarted, "devices=" + String(first.count))
             hasMore = try await inventory.hasMore()
             signInAgain.readAnswered()
+            endedWithNoAnswerSince = false
             await Self.record(.deviceListFirstPage, .success, since: started)
             if refreshing {
                 refreshBuffer = applyNames(first).sorted(by: DeviceSearch.inNameOrder)
@@ -455,12 +466,16 @@ final class DeviceListModel {
                 if hasMore { startFill(refreshing: false) } else { fill = .complete }
             }
         } catch {
+            // A later load started while this one was out, and the list is its to say.
+            guard generation == loadGeneration else {
+                await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
+                return
+            }
             failedRead = .firstPage
             // A refresh's first page failing is the refresh failing, with the list from
             // before it on screen. The fill it stopped above is not running any more.
             if refreshing { fill = refreshingWholeList ? .refreshFailed : .incomplete(loaded: devices.count) }
-            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? Self.describe(error)
-            sessionEnded = Self.endsTheSession(error)
+            showFailure(error, line: signInAgain.readFailed(error) { [weak self] in await self?.load() })
             await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
         }
     }
@@ -571,9 +586,11 @@ final class DeviceListModel {
             switch outcome {
             case .complete:
                 fill = .complete
+                endedWithNoAnswerSince = false
                 if failedRead != .firstPage { signInAgain.readAnswered() }
             case .capped:
                 fill = .incomplete(loaded: devices.count)
+                endedWithNoAnswerSince = false
                 if failedRead != .firstPage { signInAgain.readAnswered() }
             case .cancelled:
                 return
@@ -594,10 +611,9 @@ final class DeviceListModel {
                 // list from before it would mix the two (fix 3's first review, R1-12).
                 failedRead = refreshing ? .firstPage : .fill
                 if !refreshing { nextLinkRefused = (error as? InventoryError)?.refusesTheLink ?? false }
-                errorMessage = signInAgain.readFailed(error) { [weak self] in
+                showFailure(error, line: signInAgain.readFailed(error) { [weak self] in
                     if refreshing { await self?.load() } else { await self?.resumeFill() }
-                } ?? Self.describe(error)
-                sessionEnded = Self.endsTheSession(error)
+                })
                 if !refreshing {
                     await Self.record(.deviceListNextPage, Self.outcome(for: error), since: Date())
                 }
@@ -630,6 +646,7 @@ final class DeviceListModel {
             // A page answered, and a later page's challenge with it. A failed refresh's is
             // left: this page does not answer it.
             if failedRead != .firstPage { signInAgain.readAnswered() }
+            endedWithNoAnswerSince = false
             await Self.record(.deviceListNextPage, .success, since: started)
         } catch {
             // A claims challenge offers Sign in again, as the first page does (fix 3).
@@ -637,8 +654,7 @@ final class DeviceListModel {
             // A link Graph refused for itself is not asked for again: Try again reads the
             // tenant again from the first page (Q16).
             nextLinkRefused = (error as? InventoryError)?.refusesTheLink ?? false
-            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.loadMore() } ?? Self.describe(error)
-            sessionEnded = Self.endsTheSession(error)
+            showFailure(error, line: signInAgain.readFailed(error) { [weak self] in await self?.loadMore() })
             await Self.record(.deviceListNextPage, Self.outcome(for: error), since: started)
         }
     }
@@ -664,7 +680,31 @@ final class DeviceListModel {
         )
     }
 
+    /// What a failed read shows: `line`, Sign in again's for a claims challenge, or the
+    /// list's own words. The session's end, and a read straight after it that finds nobody
+    /// signed in or asks for a permission, say the ended sentence with Sign in.
+    private func showFailure(_ error: Error, line: String?) {
+        let ended = Self.endsTheSession(error) || (endedWithNoAnswerSince && Self.followsAnEnd(error))
+        errorMessage = ended ? SessionStanding.endedSentence : line ?? Self.describe(error)
+        sessionEnded = ended
+        endedWithNoAnswerSince = ended
+    }
+
+    /// What a read meets once the session has ended: nobody signed in, or a token the
+    /// sign-in says needs a permission.
+    static func followsAnEnd(_ error: Error) -> Bool {
+        switch error {
+        case let auth as AuthError: return auth == .noAccount || auth == .consentRequired
+        case let inventory as InventoryError: return inventory == .consentRequired
+        default: return false
+        }
+    }
+
+    /// For the diagnostics report. The sign-in's own refusals, which a page meets before
+    /// any request is sent, by what they were, as the activation's failures are
+    /// (`AppRootModel.outcome(for:)`): they were all recorded as unknown.
     static func outcome(for error: Error) -> DiagnosticOutcome {
+        if let auth = error as? AuthError { return AppRootModel.outcome(for: auth) }
         guard let e = error as? InventoryError else { return .unknown }
         switch e {
         case .notAuthorized:      return .notAuthorized
@@ -703,6 +743,15 @@ final class DeviceListModel {
         return { [weak self] in await self?.signInAfterSessionEnded() }
     }
 
+    /// Nobody is signed in.
+    static let signedOutLine = "You're signed out, so the device list can't load."
+
+    /// The sign-in could not give the list a token without asking: Microsoft wants a new
+    /// sign-in (MFA due again, a sign-in frequency policy), or the organization has not
+    /// approved the permission. Asked silently, the sign-in library cannot tell the two
+    /// apart (`SessionPinnedAuth` reports consent as interaction required).
+    static let needsSignInLine = "Microsoft needs you to sign in again before the device list can load, or this organization hasn't approved TenantKeep reading Intune's managed devices. Sign out and sign in again, or ask an administrator."
+
     /// What the list says when Intune refuses the account: the roles that can read it.
     static let notAuthorizedLine = "Your account can't read Intune's managed devices. It needs an Intune role that can, such as Read Only Operator or Help Desk Operator, or Intune Administrator or Global Reader in Entra ID, and an Intune licence unless your organization lets unlicensed administrators in."
 
@@ -711,6 +760,15 @@ final class DeviceListModel {
     static func describe(_ error: Error) -> String {
         // Microsoft ended the session: the sentence every screen says for it (Q17b).
         if endsTheSession(error) { return SessionStanding.endedSentence }
+        // The sign-in refused the page's token before anything was sent: not the network.
+        switch error as? AuthError {
+        case .noAccount?:
+            return signedOutLine
+        case .interactionRequired?, .consentRequired?:
+            return needsSignInLine
+        default:
+            break
+        }
         guard let e = error as? InventoryError else {
             return "Couldn't load devices. Check your connection and try again."
         }
@@ -723,7 +781,7 @@ final class DeviceListModel {
             return notAuthorizedLine
         case .consentRequired:
             // Nobody signed in. Until 2026-11-25 a 401 too, worded as an expired session.
-            return "You're signed out, so the device list can't load."
+            return signedOutLine
         case .signInRenewal:
             return SignInRenewal.needsRenewingLine
         case .throttled(let retryAfter):

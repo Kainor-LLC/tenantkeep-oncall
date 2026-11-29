@@ -132,9 +132,11 @@ final class MacModel {
     @ObservationIgnored private var deviceList: MenuBarDeviceList?
     @ObservationIgnored private var pulse: (any TenantPulseProviding)?
     @ObservationIgnored private var privileged: PrivilegedAccessService?
-    /// The one device load running. A second request for one waits for it instead of
-    /// paging the tenant again alongside it, which appended the same pages twice.
-    @ObservationIgnored private var deviceLoad: Task<Void, Never>?
+    /// The one device read running, and what a second request for one does meanwhile
+    /// (`MenuBarDeviceReads`): it waits rather than paging the tenant again beside it, a
+    /// Refresh after a carry-on reads from the top once that ends, and a read of a session
+    /// let go of is not waited for (Q23).
+    @ObservationIgnored private let deviceReads = MenuBarDeviceReads()
     /// Set once the Devices tab has been opened. Until then a menu bar app that runs for
     /// days holds no copy of the tenant's devices.
     @ObservationIgnored private var devicesWanted = false
@@ -316,7 +318,10 @@ final class MacModel {
         query = ""
         devicesError = nil
         devicesUnfinished = false
+        // A read still out for this session leaves the indicator alone (`readDevices`).
+        devicesLoading = false
         eligible = []
+
         rolesError = nil
         degraded = []
         expiringSoon = nil
@@ -505,40 +510,43 @@ final class MacModel {
     /// of Devices do; `fromTheStart: false` is Try again and Load the rest, which carry on
     /// from where a failed read stopped (Q17, `MenuBarDeviceList`).
     func loadDevices(fromTheStart: Bool = true) async {
-        if let deviceLoad { return await deviceLoad.value }
-        guard let deviceList else { return }
+        guard deviceList != nil else { return }
         let started = generation
-        let load = Task { [weak self] in
-            guard let self else { return }
-            devicesLoading = true
-            defer { devicesLoading = false }
+        await deviceReads.run(fromTheStart ? .refresh : .carryOn, session: started) { [weak self] in
+            await self?.readDevices(fromTheStart: fromTheStart, started: started)
+        }
+    }
+
+    /// One read of the devices, for the session counted `started`.
+    private func readDevices(fromTheStart: Bool, started: Int) async {
+        // The session it was asked for has gone, or this list with it.
+        guard generation == started, let deviceList else { return }
+        devicesLoading = true
+        // A read of a session let go of leaves the indicator to the session reading now.
+        defer { if generation == started { devicesLoading = false } }
+        do {
             // Each page is merged into the sorted list, not the whole list sorted again. A
             // session let go of meanwhile stops the read, and nothing of it is shown.
-            let shown: ([ManagedDeviceSummary]) -> Bool = { loaded in
-                guard self.generation == started else { return false }
+            let shown: ([ManagedDeviceSummary]) -> Bool = { [weak self] loaded in
+                guard let self, self.generation == started else { return false }
                 self.devices = loaded
                 self.updateResults()
                 return true
             }
-            do {
-                if fromTheStart {
-                    try await deviceList.refresh(onPage: shown)
-                } else {
-                    try await deviceList.carryOn(onPage: shown)
-                }
-                guard generation == started else { return }
-                devicesUnfinished = deviceList.unfinished
-                devicesError = nil
-                readAnswered(.devices)
-            } catch {
-                guard generation == started else { return }
-                devicesUnfinished = deviceList.unfinished
-                devicesError = readFailed(.devices, error) ?? MenuBarDeviceLine.describe(error)
+            if fromTheStart {
+                try await deviceList.refresh(onPage: shown)
+            } else {
+                try await deviceList.carryOn(onPage: shown)
             }
+            guard generation == started else { return }
+            devicesUnfinished = deviceList.unfinished
+            devicesError = nil
+            readAnswered(.devices)
+        } catch {
+            guard generation == started else { return }
+            devicesUnfinished = deviceList.unfinished
+            devicesError = readFailed(.devices, error) ?? MenuBarDeviceLine.describe(error)
         }
-        deviceLoad = load
-        await load.value
-        deviceLoad = nil
     }
 
     /// Try again beneath a failed read, and Load the rest: carries on from where the read
@@ -554,7 +562,8 @@ final class MacModel {
         MenuBarDeviceList.controls(
             failed: devicesError != nil, query: query, unfinished: devicesUnfinished,
             loading: devicesLoading, hasDevices: !devices.isEmpty,
-            metChallenge: offer(.devices).metChallenge)
+            metChallenge: offer(.devices).metChallenge, signingIn: offer(.devices).isSigningIn)
+
     }
 
     /// Whether the organization turned Privileged Access off, read when asked.

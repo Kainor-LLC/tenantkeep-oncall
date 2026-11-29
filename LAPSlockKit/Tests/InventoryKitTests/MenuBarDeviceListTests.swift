@@ -233,3 +233,133 @@ final class MenuBarDeviceListTests: XCTestCase {
         XCTAssertFalse(controls("5CD12", list).reading, "nothing is reading")
     }
 }
+
+// Q23 (18): the Mac's one device read at a time. `MacModel.loadDevices` hands every read to
+// `MenuBarDeviceReads`, which these run, and its Refresh button follows `Controls.refresh`.
+
+/// Holds a read open until the test lets it go.
+@MainActor
+private final class Gate {
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func open() {
+        isOpen = true
+        let waiting = waiters
+        waiters = []
+        for waiter in waiting { waiter.resume() }
+    }
+}
+
+@MainActor
+final class MenuBarDeviceReadsTests: XCTestCase {
+
+    private var log: [String] = []
+
+    private func settle(_ done: () -> Bool) async {
+        for _ in 0..<400 where !done() { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    /// Lets every task started so far run up to its next wait.
+    private func pause() async {
+        for _ in 0..<20 { await Task.yield() }
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+
+    /// A Refresh asked for while Try again carries on reads from the first page once the
+    /// carry-on ends. It waited for the carry-on and read nothing.
+    func testARefreshDuringACarryOnReadsFromTheTopOnceItEnds() async {
+        let reads = MenuBarDeviceReads()
+        let gate = Gate()
+        let carryOn = Task { await reads.run(.carryOn, session: 1) { self.log.append("carry on"); await gate.wait() } }
+        await settle { reads.runningKind == .carryOn }
+        let refresh = Task { await reads.run(.refresh, session: 1) { self.log.append("refresh") } }
+        await pause()
+        XCTAssertEqual(log, ["carry on"], "not beside the carry-on")
+
+        gate.open()
+        await carryOn.value
+        await refresh.value
+        XCTAssertEqual(log, ["carry on", "refresh"])
+        XCTAssertNil(reads.runningKind)
+    }
+
+    /// Two Refreshes during one carry-on read from the top once, together.
+    func testTwoRefreshesDuringACarryOnReadOnce() async {
+        let reads = MenuBarDeviceReads()
+        let gate = Gate()
+        let carryOn = Task { await reads.run(.carryOn, session: 1) { self.log.append("carry on"); await gate.wait() } }
+        await settle { reads.runningKind == .carryOn }
+        let first = Task { await reads.run(.refresh, session: 1) { self.log.append("refresh") } }
+        let second = Task { await reads.run(.refresh, session: 1) { self.log.append("refresh") } }
+        await pause()
+        gate.open()
+        _ = await (carryOn.value, first.value, second.value)
+        XCTAssertEqual(log, ["carry on", "refresh"])
+    }
+
+    /// A request while a refresh runs waits for it and reads nothing more: the refresh is
+    /// the read from the top. So does a second carry-on during a carry-on.
+    func testARequestDuringARefreshJoinsIt() async {
+        for (running, asked) in [(MenuBarDeviceReads.Kind.refresh, MenuBarDeviceReads.Kind.refresh),
+                                 (.refresh, .carryOn), (.carryOn, .carryOn)] {
+            log = []
+            let reads = MenuBarDeviceReads()
+            let gate = Gate()
+            let first = Task { await reads.run(running, session: 1) { self.log.append("first"); await gate.wait() } }
+            await settle { reads.runningKind == running }
+            let second = Task { await reads.run(asked, session: 1) { self.log.append("second") } }
+            await pause()
+            gate.open()
+            _ = await (first.value, second.value)
+            XCTAssertEqual(log, ["first"], "\(asked) during \(running)")
+        }
+    }
+
+    /// A read left running by a session the Mac let go of is not waited for: the next
+    /// session's read starts at once. It waited, and the old read put nothing on screen, so
+    /// the new session had no devices. A request of the old session starts nothing then.
+    func testAReadOfASessionLetGoOfIsNotWaitedFor() async {
+        let reads = MenuBarDeviceReads()
+        let gate = Gate()
+        let old = Task { await reads.run(.refresh, session: 1) { self.log.append("old"); await gate.wait() } }
+        await settle { reads.runningKind == .refresh }
+
+        let new = Task { await reads.run(.refresh, session: 2) { self.log.append("new") } }
+        await settle { log.contains("new") }
+        XCTAssertEqual(log, ["old", "new"], "read while the old one is still out")
+        guard log.contains("new") else {
+            gate.open()
+            _ = await (old.value, new.value)
+            return
+        }
+        await new.value
+
+
+        let gateNew = Gate()
+        let newer = Task { await reads.run(.carryOn, session: 2) { self.log.append("new carry on"); await gateNew.wait() } }
+        await settle { reads.runningKind == .carryOn }
+        await reads.run(.refresh, session: 1) { self.log.append("old again") }
+        XCTAssertEqual(log, ["old", "new", "new carry on"], "the old session's request starts nothing")
+
+        gate.open()
+        await old.value
+        XCTAssertEqual(reads.runningKind, .carryOn, "the old read ending leaves the new one running")
+        gateNew.open()
+        await newer.value
+        XCTAssertNil(reads.runningKind)
+    }
+
+    /// Refresh is not offered while the devices' Sign in again is open with Microsoft.
+    func testRefreshIsNotOfferedWhileTheDevicesSignInIsOpen() {
+        let open = MenuBarDeviceList.controls(failed: true, query: "", unfinished: true, loading: false,
+                                              hasDevices: true, metChallenge: true, signingIn: true)
+        XCTAssertFalse(open.refresh)
+        let done = MenuBarDeviceList.controls(failed: true, query: "", unfinished: true, loading: false,
+                                              hasDevices: true, metChallenge: true, signingIn: false)
+        XCTAssertTrue(done.refresh)
+    }
+}

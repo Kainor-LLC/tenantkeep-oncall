@@ -2,6 +2,7 @@ import XCTest
 import AuthKit
 import InventoryKit
 import SignInTriageKit
+import DiagnosticsKit
 @testable import lapslock
 
 // Partial lists (V2.1-PLAN.md, item 2; the second review's R2-25). While a list is still
@@ -411,6 +412,28 @@ final class PeoplePartialListTests: XCTestCase {
         XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 1, "found by what was kept, not asked again")
     }
 
+    /// Q23 (6): someone a lookup found beyond where the fill stopped stays after a refresh
+    /// that stops at the cap too, while the search that found them stands. The capped walk
+    /// replaced the list and dropped them, and the search was not asked again.
+    func testACappedRefreshKeepsThePersonALookupFound() async {
+        PartialGraph.reset(directory(secondPage: { _ in lastPeoplePage }))
+        let model = model(maxPeople: 1)
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        XCTAssertEqual(model.entries.map(\.id), ["u-al"])
+
+        model.query = "jsmith"
+        await settle { model.visible.contains { $0.id == "u-jo" } }
+        XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "found by a lookup, not on the page loaded")
+
+        await model.refresh()
+        XCTAssertEqual(model.fill, .incomplete(loaded: 2))
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "still shown after the capped refresh")
+        XCTAssertEqual(Set(model.entries.map(\.id)), ["u-al", "u-jo"])
+        XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 1, "kept, not asked again")
+    }
+
     /// R1-3: the name lookup's people show when it answers, without waiting for the second
     /// lookup, which joins when it answers.
     func testTheNameLookupDoesNotWaitForTheSecondAddress() async {
@@ -812,7 +835,7 @@ final class DevicePartialListTests: XCTestCase {
         await model.load()
         await settle { !model.isFilling }
         XCTAssertEqual(model.fill, .incomplete(loaded: 1))
-        XCTAssertEqual(model.problemOverRows, DeviceListModel.describe(AuthError.noAccount))
+        XCTAssertEqual(model.problemOverRows, DeviceListModel.signedOutLine)
         XCTAssertFalse(model.offersSignInAfterEnd, "not an ended session")
         XCTAssertEqual(auth.scopes.count, 2)
         XCTAssertEqual(PartialGraph.requests.count, 1)
@@ -832,7 +855,139 @@ final class DevicePartialListTests: XCTestCase {
         XCTAssertEqual(auth.scopes.count, 3, "asked again once")
     }
 
+    // MARK: Q23 (17): a load a later one overtook
+
+    nonisolated private static func isFirstPage(_ request: URLRequest) -> Bool {
+        let address = request.url?.absoluteString.removingPercentEncoding ?? ""
+        return !address.contains("$skiptoken=") && !address.contains("$filter")
+    }
+
+    private var heldCount: Int { PartialGraph.lock.withLock { PartialGraph.held.count } }
+
+    /// Two refreshes at once, the first one's first page failing after the second one has
+    /// answered: the list is the second one's, whole, with nothing said over it. The first
+    /// one's failure, arriving last, set the fill and the error over the later answer.
+    func testAnOvertakenLoadsFailureLeavesTheLaterLoadsList() async {
+        PartialGraph.reset { request, seen in
+            if Self.isFirstPage(request) { return seen == 2 ? (400, "{}") : (200, firstDevicePage) }
+            return (200, lastDevicePage)
+        }
+        let firstPages = Counter()
+        PartialGraph.lock.withLock {
+            PartialGraph.holdWhen = { Self.isFirstPage($0) && firstPages.next() == 2 }
+        }
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .complete)
+
+        let overtaken = Task { await model.load() }
+        await settle { heldCount == 1 }
+        XCTAssertEqual(heldCount, 1, "the first refresh's first page is out")
+        await model.load()
+        XCTAssertEqual(model.fill, .complete)
+
+        PartialGraph.release()
+        await overtaken.value
+        XCTAssertEqual(model.fill, .complete, "the later load's list, not a failed refresh")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.devices.map(\.id), ["m1", "m2"])
+    }
+
+    /// A refresh started over a running fill, whose own first page fails: it is the latest
+    /// load, so its failure is said, and the fill it stopped puts nothing back.
+    func testARefreshOverARunningFillWhoseFirstPageFailsSaysSo() async {
+        PartialGraph.reset { request, seen in
+            if Self.isFirstPage(request) { return seen == 2 ? (403, "{}") : (200, firstDevicePage) }
+            return (200, lastDevicePage)
+        }
+        let fillPages = Counter()
+        PartialGraph.lock.withLock {
+            PartialGraph.holdWhen = { !Self.isFirstPage($0) && fillPages.next() == 1 }
+        }
+        await model.load()
+        await settle { heldCount == 1 }
+        XCTAssertTrue(model.isFilling)
+
+        await model.load()
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+        XCTAssertEqual(model.failedRead, .firstPage)
+        XCTAssertEqual(model.problemOverRows, DeviceListModel.notAuthorizedLine)
+
+        PartialGraph.release()
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1), "the stopped fill puts nothing back")
+        XCTAssertEqual(model.devices.map(\.id), ["m1"])
+        XCTAssertEqual(model.problemOverRows, DeviceListModel.notAuthorizedLine)
+    }
+
+    // MARK: Q23 (19): the sign-in's own refusals, in words
+
+    /// Nobody signed in, or a token that needs a sign-in or a permission, on the first page
+    /// or the fill: said for what it is. Each said "Check your connection".
+    func testTheSignInsRefusalsSayWhatTheyMean() async {
+        let cases: [(AuthError, String)] = [(.noAccount, DeviceListModel.signedOutLine),
+                                            (.interactionRequired, DeviceListModel.needsSignInLine),
+                                            (.consentRequired, DeviceListModel.needsSignInLine)]
+        for (refusal, line) in cases {
+            PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+            let (first, _) = list(refusing: [1: refusal], signIns: Counter())
+            await first.load()
+            XCTAssertEqual(first.errorMessage, line, "first page, \(refusal)")
+            XCTAssertFalse(first.offersSignInAfterEnd, "\(refusal)")
+
+            PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+            let (fill, _) = list(refusing: [2: refusal], signIns: Counter())
+            await fill.load()
+            await settle { !fill.isFilling }
+            XCTAssertEqual(fill.problemOverRows, line, "fill, \(refusal)")
+        }
+    }
+
+    /// The read straight after an end finds nobody signed in, or a token that needs a
+    /// permission: the list keeps the ended sentence and Sign in. It said "You're signed
+    /// out" or the connection line, with Try again.
+    func testAReadStraightAfterAnEndKeepsTheEndedSentence() async {
+        for after in [AuthError.noAccount, .consentRequired] {
+            PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+            let (model, _) = list(refusing: [2: .sessionEnded, 3: after], signIns: Counter())
+            await model.load()
+            await settle { !model.isFilling }
+            XCTAssertTrue(model.offersSignInAfterEnd)
+
+            await model.load()
+            XCTAssertEqual(model.problemOverRows, SessionStanding.endedSentence, "\(after)")
+            XCTAssertTrue(model.offersSignInAfterEnd, "\(after): Sign in, not Try again")
+        }
+    }
+
+    /// Not after an answer: once a read has answered, nobody signed in is said as itself.
+    func testNobodySignedInAfterAnAnswerIsSaidAsItself() async {
+        PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+        let (model, _) = list(refusing: [2: .sessionEnded, 5: .noAccount], signIns: Counter())
+        await model.load()
+        await settle { !model.isFilling }
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertNil(model.problemOverRows, "answered")
+        await model.load()
+        XCTAssertEqual(model.problemOverRows, DeviceListModel.signedOutLine)
+        XCTAssertFalse(model.offersSignInAfterEnd)
+    }
+
+    /// The diagnostics report records the sign-in's refusals by what they were, as an
+    /// activation's are. They were all unknown.
+    func testTheDiagnosticsOutcomeNamesTheSignInsRefusal() {
+        for refusal in [AuthError.noAccount, .interactionRequired, .consentRequired, .sessionEnded, .userCancelled, .tenantMismatch] {
+            XCTAssertEqual(DeviceListModel.outcome(for: refusal), AppRootModel.outcome(for: refusal), "\(refusal)")
+        }
+        XCTAssertEqual(DeviceListModel.outcome(for: AuthError.noAccount), .missingIdentifier)
+        XCTAssertEqual(DeviceListModel.outcome(for: AuthError.sessionEnded), .notAuthorized)
+        XCTAssertEqual(DeviceListModel.outcome(for: AuthError.consentRequired), .consentRequired)
+        XCTAssertEqual(DeviceListModel.outcome(for: InventoryError.throttled(retryAfter: nil)), .throttled)
+    }
+
     /// A refresh after the ended sentence that answers clears it and the Sign in with it.
+
     func testAnAnsweredReadClearsTheEndedSentence() async {
         PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
         let (model, _) = list(refusing: [2: .sessionEnded], signIns: Counter())

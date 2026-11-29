@@ -124,6 +124,11 @@ final class PeopleDirectoryModel {
     @ObservationIgnored private var secondAddressQuery: String?
     /// The search Graph was last asked about, so a page arriving does not ask it again.
     @ObservationIgnored private var lookedUpQuery: String?
+    /// Everyone a lookup in Graph found, by id: a search, either of its two lookups, or a
+    /// person asked for by address. A refresh stopped at the cap keeps them, since its walk
+    /// is not everyone; it dropped them while the search that found them stood, and that
+    /// search is not asked again (`lookedUpQuery`). Cleared by a refresh that read everyone.
+    @ObservationIgnored private var foundByLookup: Set<String> = []
     /// Where the list's own fill stopped, at the cap or on a failure, to carry on from
     /// (V2.1-PLAN.md, item 2). Nil when it is complete, never got a page, or the read that
     /// stopped was a refresh, whose walk is not the list on screen.
@@ -209,6 +214,7 @@ final class PeopleDirectoryModel {
         if let entry = DirectorySearch.person(withAddress: address, in: entries) { return entry.user }
         guard let found = try? await provider.searchUsers(prefix: address) else { return nil }
         let fresh = found.map(DirectoryEntry.init)
+        foundByLookup.formUnion(fresh.map(\.id))
         add(fresh)
         return DirectorySearch.person(withAddress: address, in: fresh)?.user
     }
@@ -253,7 +259,7 @@ final class PeopleDirectoryModel {
         defer { refreshBuffer = [] }
         switch outcome {
         case .complete, .capped:
-            if refreshing { replace(with: refreshBuffer) }
+            if refreshing { replace(with: refreshBuffer, everyone: outcome == .complete) }
             if case .capped(let next) = outcome {
                 resumeFrom = next
                 fill = .incomplete(loaded: entries.count)
@@ -330,12 +336,22 @@ final class PeopleDirectoryModel {
     /// A refreshed directory: changed people updated, new ones added, anyone gone dropped.
     /// The second addresses a lookup found for someone are kept with them, as a page
     /// landing keeps them, since the directory's own read does not carry them.
-    private func replace(with fresh: [DirectoryEntry]) {
-        let kept = fresh.map { entry -> DirectoryEntry in
+    /// - everyone: the refresh read the whole directory. One stopped at the cap did not, so
+    ///   someone a lookup found and the walk did not reach stays: absent from a capped walk
+    ///   is not gone.
+    private func replace(with fresh: [DirectoryEntry], everyone: Bool) {
+        var kept = fresh.map { entry -> DirectoryEntry in
             guard entry.user.proxyAddresses == nil, let addresses = byId[entry.id]?.user.proxyAddresses else { return entry }
             let user = entry.user
             return DirectoryEntry(DirectoryUser(id: user.id, displayName: user.displayName, userPrincipalName: user.userPrincipalName,
                                                 mail: user.mail, proxyAddresses: addresses))
+        }
+        if everyone {
+            foundByLookup = []
+        } else {
+            let walked = Set(kept.map(\.id))
+            let beyond = entries.filter { foundByLookup.contains($0.id) && !walked.contains($0.id) }
+            if !beyond.isEmpty { kept = DirectorySearch.merged(kept, adding: beyond) }
         }
         entries = kept
         byId = Dictionary(kept.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -423,6 +439,7 @@ final class PeopleDirectoryModel {
             }
             self.lookupFailureWasConsent = false
             self.lookupSignIn.readAnswered()
+            self.foundByLookup.formUnion(found.map(\.id))
             self.add(found.map(DirectoryEntry.init))
         }
     }
@@ -439,6 +456,7 @@ final class PeopleDirectoryModel {
             self.secondAddressQuery = query
             switch answer {
             case .found(let users):
+                self.foundByLookup.formUnion(users.map(\.id))
                 self.add(users.map(DirectoryEntry.init))
             case .notApproved:
                 // The name lookup for the same search failed: the session could not get a

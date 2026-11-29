@@ -91,11 +91,16 @@ public final class MenuBarDeviceList {
         /// A read is running over a list already on screen: a carry-on or a refresh. The
         /// error line from before stays until it ends, so this says something is reading.
         public var reading = false
+        /// The menu's Refresh. Not while the devices' Sign in again is open with Microsoft:
+        /// a read sent then runs beside the prompt, and Sign in again reads the list again
+        /// itself once the sign-in is done (Q23).
+        public var refresh = true
 
-        public init(tryAgain: Bool = false, loadTheRest: Bool = false, reading: Bool = false) {
+        public init(tryAgain: Bool = false, loadTheRest: Bool = false, reading: Bool = false, refresh: Bool = true) {
             self.tryAgain = tryAgain
             self.loadTheRest = loadTheRest
             self.reading = reading
+            self.refresh = refresh
         }
     }
 
@@ -112,17 +117,71 @@ public final class MenuBarDeviceList {
     ///   nor Load the rest is offered then: reading again without the sign-in meets the same
     ///   challenge, and one sent while Microsoft's prompt is open runs beside it. Sign in
     ///   again reads again itself once the sign-in is done, and Refresh reads from the start.
+    /// - `signingIn`: the devices' Sign in again is open with Microsoft
+    ///   (`SignInRenewalOffer.isSigningIn`). Refresh is not offered then.
     ///
     /// Load the rest is for what was typed that may be part of a serial number on a list that
     /// stopped short: the Mac searches only what is loaded, so such a search can miss a device.
     public static func controls(failed: Bool, query: String, unfinished: Bool, loading: Bool,
-                                hasDevices: Bool, metChallenge: Bool) -> Controls {
+                                hasDevices: Bool, metChallenge: Bool, signingIn: Bool = false) -> Controls {
         let mayReadAgain = !loading && !metChallenge
         return Controls(
             tryAgain: failed && mayReadAgain,
             loadTheRest: unfinished && mayReadAgain && DeviceSearch.looksLikePartOfASerial(query),
-            reading: loading && hasDevices)
+            reading: loading && hasDevices,
+            refresh: !signingIn)
     }
 
+
     public static let serialNote = "Not every device is loaded, so a device with this serial number may not be in the list yet. Load the rest to search every serial number."
+}
+
+/// The Mac menu bar app's one device read at a time, and what a second request for one
+/// does while it runs. Here rather than in the Mac app, which has no test bundle, so a test
+/// runs it (Q23).
+///
+/// - A request while a read of the same session runs waits for it, rather than paging the
+///   tenant again beside it, which appended the same pages twice.
+/// - A refresh asked for while a carry-on runs (Try again, Load the rest, the read after
+///   Sign in again) reads from the first page once the carry-on ends. It used to wait for
+///   the carry-on and read nothing, so Refresh did not refresh.
+/// - A read left running by a session the app has let go of (`session` is the app's count
+///   of them, which only grows) is not waited for. The new session's read starts at once:
+///   waiting for the old one, which puts nothing on screen, left the new session with no
+///   devices read. A request of a session let go of starts nothing once a later one reads.
+@MainActor
+public final class MenuBarDeviceReads {
+    public enum Kind: Sendable, Equatable { case refresh, carryOn }
+
+    private struct Running {
+        let task: Task<Void, Never>
+        let kind: Kind
+        let session: Int
+    }
+    private var running: Running?
+
+    public init() {}
+
+    /// The kind of read running, nil when none is.
+    public var runningKind: Kind? { running?.kind }
+
+    /// Runs `read` as the one device read, or waits for the one running as above. Returns
+    /// when the read asked for, or the one it joined, has ended.
+    public func run(_ kind: Kind, session: Int, _ read: @escaping @MainActor () async -> Void) async {
+        while let current = running, current.session >= session {
+            // A later session reads now, and this request's session is gone.
+            if current.session > session { return }
+            await current.task.value
+
+            // Ended, and either nobody else started one meanwhile or the one started is for
+            // this request too: a refresh covers a carry-on, and the same kind covers itself.
+            if kind == .carryOn || current.kind == .refresh { return }
+            // A refresh after a carry-on: start it, unless a read began meanwhile.
+            if running?.task == current.task { running = nil }
+        }
+        let task = Task { await read() }
+        running = Running(task: task, kind: kind, session: session)
+        await task.value
+        if running?.task == task { running = nil }
+    }
 }
