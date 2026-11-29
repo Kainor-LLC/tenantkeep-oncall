@@ -135,6 +135,12 @@ public sealed class WatchStore
     /// other writer writes nothing and is answered false. Until 2026-11-28 (third review, W2)
     /// a run that met a deleted row wrote it back, with no name or accounts, and went on to
     /// send what it had found to the phones it had read before the cleanup removed them.
+    ///
+    /// Azure Tables answers a conditional update of a row that is not there 404, not 412
+    /// (its Update Entity reference; not checked against Azurite, which is not installed
+    /// here). That is the same row gone and takes the same path: read again, and only a
+    /// registration adds it (Q19b, 2026-11-28). Before, the 404 went up as a store failure.
+    /// A 404 on an add is not this, and is not caught.
     /// </summary>
     /// <returns>Whether the row was written; false only for a row gone when <paramref name="addIfGone"/> is false.</returns>
     public async Task<bool> SaveAsync(TenantRecord tenant, Action<TenantRecord> change, bool addIfGone, CancellationToken ct)
@@ -151,7 +157,7 @@ public sealed class WatchStore
                 tenant.ETag = written.Headers.ETag ?? default;
                 return true;
             }
-            catch (RequestFailedException e) when (e.Status is 409 or 412)
+            catch (RequestFailedException e) when (e.Status is 409 or 412 || (e.Status == 404 && tenant.ETag != default))
             {
                 refused = e.Status;
                 var now = await TenantAsync(tenant.TenantId, ct);

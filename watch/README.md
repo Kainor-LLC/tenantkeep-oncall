@@ -206,6 +206,18 @@ keeps failing, or Entra says the app is not in the tenant, an expired entry stay
 until a read succeeds or the nightly cleanup removes the organization. A run whose only news is held sign-ins still says `alerts=0 failures=0`,
 so `Get-WatchRuns.ps1` leaves it out of its list, as it does a run whose only news is a skip.
 
+An organization the nightly cleanup deletes while a run is reading it stays deleted. The
+run writes its row only if it is still there: when the table refuses the write, `412` for a
+row changed since it was read or `404` for a row that is not there (what Azure Tables
+answers a conditional update of a deleted row, from its reference; not checked against
+Azurite), the row is read again, and if it has gone the run stops for that organization
+quietly, with no failure, nothing written back and no alert to its phones. Only a phone
+registering adds the organization again. This holds at the run's first write, before any
+alert, and at the write of a non-interactive hour after a 202, where the alerts after that
+one are not sent and the one that went stays counted. The organization's reads have already
+been counted by then, so `found=`, `held=`, `failed=` and `skipped=` can include an
+organization that `organizations=` and `failures=` leave out.
+
 `RegisterDevice refused reason=Expired` is a phone whose Microsoft
 sign-in the service would not accept, which the phone shows as "answered 401". The reason
 is the kind of refusal only (Expired, InvalidAudience, InvalidIssuer, noScope, noToken).

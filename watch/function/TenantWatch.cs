@@ -335,7 +335,9 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         whatFailed.At = Store;
         // A row the nightly cleanup deleted during the run is not written back, and its
         // phones get no alert: the run stops for the organization there, as if it had not
-        // been listed. Only a registration adds the row again (third review, W2).
+        // been listed. Only a registration adds the row again (third review, W2). Its reads
+        // have already been counted, so found=, held=, failed= and skipped= can include an
+        // organization that organizations= and failures= leave out (Q19b, 2026-11-28).
         if (!await store.SaveAsync(tenant, now => Reapply(outcome, ranFor, to: now), addIfGone: false, ct)) return (false, 0, 0);
 
         int alerts = 0, failures = failed ? 1 : 0;
@@ -411,7 +413,12 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                 try
                 {
                     Start(tenant);
-                    await store.SaveAsync(tenant, Start, addIfGone: false, ct);
+                    // A row deleted since the run's first save (a 412 or a 404, then no row on
+                    // the second read) stops the run for the organization here, as at the
+                    // first save: its other alerts go to no phone, and only a registration
+                    // adds the row (Q19b, 2026-11-28). What was sent and counted before stays
+                    // counted, since it went.
+                    if (!await store.SaveAsync(tenant, Start, addIfGone: false, ct)) return (true, alerts, failures);
                 }
                 catch (Exception e) when (!ct.IsCancellationRequested)
                 {
@@ -722,6 +729,12 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                 .Select(x => x.Split(':')).Where(x => x.Length == 2).ToDictionary(x => x[0], x => x[1]);
             var newest = tenant.IncidentCursor ?? DateTimeOffset.UtcNow;
             var announce = new List<string>();
+            // This read's ids, in the order read: remembered after every other, so the trim
+            // below drops the longest unseen first. A dictionary keeps an id where it was
+            // first added, so until Q19b (2026-11-28) an incident first seen long ago and
+            // updated now could be trimmed while still in the overlap and announced again.
+            var read = new List<string>();
+            var inRead = new HashSet<string>(StringComparer.Ordinal);
             foreach (var item in pages.SelectMany(p => p.RootElement.GetProperty("value").EnumerateArray()))
             {
                 var id = item.GetProperty("id").GetString() ?? "";
@@ -732,9 +745,11 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                 var rose = seen.TryGetValue(id, out var before) && Rank(severity) > Rank(before);
                 if (open && (!seen.ContainsKey(id) || rose) && Rank(severity) >= Rank("medium")) announce.Add(severity);
                 seen[id] = severity;
+                if (inRead.Add(id)) read.Add(id);
             }
             tenant.IncidentCursor = newest;
-            tenant.SeenIncidents = string.Join(',', seen.TakeLast(IncidentPages * IncidentPageSize).Select(kv => kv.Key + ":" + kv.Value));
+            var remembered = seen.Keys.Where(id => !inRead.Contains(id)).Concat(read);
+            tenant.SeenIncidents = string.Join(',', remembered.TakeLast(IncidentPages * IncidentPageSize).Select(id => id + ":" + seen[id]));
             return baseline ? [] : announce;
         }
         finally

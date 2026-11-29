@@ -728,6 +728,9 @@ public class WatchTests
         {
             var stored = Held.SingleOrDefault(r => r.PartitionKey == entity.PartitionKey && r.RowKey == entity.RowKey);
             if (stored is TenantRecord row) BeforeWrite?.Invoke(Writes.Count, row);
+            // Looked up again, so a BeforeWrite that deleted the row, as the cleanup does, is
+            // answered as Azure Tables answers a row that is not there.
+            stored = Held.SingleOrDefault(r => r.PartitionKey == entity.PartitionKey && r.RowKey == entity.RowKey);
             var refusal = ifMatch is not { } match ? (stored is null ? 0 : 409)
                 : stored is null ? 404
                 : match != Azure.ETag.All && match != stored.ETag ? 412
@@ -1750,8 +1753,12 @@ public class WatchTests
     // nightly cleanup, and came back with no name and no accounts, and the run still sent
     // its alerts to the phones it had read before the cleanup.
 
-    /// <summary>A table whose first write of a row finds it deleted meanwhile: the row goes, and the write is answered 412.</summary>
-    static Table DeletedDuringTheFirstWrite()
+    /// <summary>
+    /// A table whose first write of a row finds it deleted meanwhile: the row goes, and the
+    /// write is answered <paramref name="status"/>, 412 by default. Azure Tables answers a
+    /// conditional update of a row that is not there 404 (Q19b).
+    /// </summary>
+    static Table DeletedDuringTheFirstWrite(int status = 412)
     {
         Table? table = null;
         var writes = 0;
@@ -1761,7 +1768,7 @@ public class WatchTests
             {
                 if (writes++ > 0) return null;
                 table!.Held.RemoveAll(r => r is TenantRecord t && t.RowKey == row);
-                return new Azure.RequestFailedException(412, "changed");
+                return new Azure.RequestFailedException(status, "refused");
             },
         };
         return table;
@@ -1770,24 +1777,30 @@ public class WatchTests
     [Fact]
     public async Task ARunThatFindsItsOrganizationDeletedMeanwhileWritesNothingBackAndAlertsNoPhone()
     {
-        var tenants = DeletedDuringTheFirstWrite();
-        var asked = new List<(Uri Uri, string Body)>();
-        var lines = new Lines();
-        await RunAsync(lines, [Org], path => Is(path, "signIns") ? OneSignIn() : Relaying(path), tenants: tenants, asked: asked);
+        // 412 as the stand-in answered before Q19b; 404 as Azure Tables answers a conditional
+        // update of a row that is not there.
+        foreach (var status in new[] { 412, 404 })
+        {
+            var tenants = DeletedDuringTheFirstWrite(status);
+            var asked = new List<(Uri Uri, string Body)>();
+            var lines = new Lines();
+            await RunAsync(lines, [Org], path => Is(path, "signIns") ? OneSignIn() : Relaying(path), tenants: tenants, asked: asked);
 
-        // Not watched, not a failure: the organization is gone, and the run stops for it.
-        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none found=signIns x1 held=none", Assert.Single(lines.Written));
-        Assert.Empty(tenants.Added);
-        Assert.Empty(tenants.Held.OfType<TenantRecord>());
-        Assert.DoesNotContain(asked, r => r.Uri.Host + r.Uri.AbsolutePath == RelayRoute);
+            // Not watched, not a failure: the organization is gone, and the run stops for it.
+            // Its read was counted before the save found it gone, so found= still says so.
+            Assert.Equal("TenantWatch organizations=0 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none found=signIns x1 held=none", Assert.Single(lines.Written));
+            Assert.Empty(tenants.Added);
+            Assert.Empty(tenants.Held.OfType<TenantRecord>());
+            Assert.DoesNotContain(asked, r => r.Uri.Host + r.Uri.AbsolutePath == RelayRoute);
+        }
     }
 
     [Fact]
     public async Task OnlyARegistrationAddsAgainARowDeletedWhileItWasWritten()
     {
-        foreach (var addIfGone in new[] { true, false })
+        foreach (var (addIfGone, status) in new[] { (true, 412), (false, 412), (true, 404), (false, 404) })
         {
-            var tenants = DeletedDuringTheFirstWrite();
+            var tenants = DeletedDuringTheFirstWrite(status);
             tenants.Held.Add(new TenantRecord { RowKey = Org, Label = "Organization", ETag = new Azure.ETag("read") });
             var store = new WatchStore(tenants, new Table());
             var applied = 0;
@@ -1797,5 +1810,87 @@ public class WatchTests
             Assert.Equal(addIfGone ? new[] { Org } : [], tenants.Added);
             Assert.Equal(addIfGone ? 1 : 0, applied);
         }
+    }
+
+    // Q19b (c): the cleanup deletes the row after the run's first save and before the hour's
+    // write after a 202. Azure Tables answers that conditional update 404. The run stops for
+    // the organization there, as at the first save: no failure, nothing written back, and no
+    // further alert to its phones. The alert that went is still counted.
+    [Fact]
+    public async Task AnHoursWriteToARowDeletedAfterThe202StopsTheRunQuietly()
+    {
+        Table? tenants = null;
+        tenants = new Table
+        {
+            Stores = true,
+            // The run's first save is write 0; before the hour's write the cleanup deletes the row.
+            BeforeWrite = (writes, row) =>
+            {
+                if (writes == 1) tenants!.Held.Remove(row);
+            },
+        };
+        var devices = new Table();
+        var log = new SignInLog();
+        log.Entries.Add(("n-1", Named, true, DateTimeOffset.UtcNow));
+        var asked = new List<(Uri Uri, string Body)>();
+        var lines = new Lines();
+        // A fifth minute with a Conditional Access change too, the alert after the non-interactive one.
+        await RunAsync(lines, [Org], path => Is(path, "directoryAudits")
+            ? Reply(200, $$"""{"value":[{"id":"audit-1","activityDateTime":"{{DateTimeOffset.UtcNow:O}}"}]}""")
+            : Relaying(path), slow: true, tenants: tenants, devices: devices, signIns: log, asked: asked);
+
+        Assert.Equal("TenantWatch organizations=1 alerts=1 failures=0 failed=none skipped=none notSent=none outcomes=202 production x1; newest 202 production found=nonInteractiveSignIns x1 held=none",
+            Assert.Single(lines.Written));
+        Assert.Empty(tenants.Held.OfType<TenantRecord>());
+        Assert.Empty(tenants.Added);
+        // The non-interactive alert went; the Conditional Access one after it did not.
+        Assert.Single(asked, r => r.Uri.Host + r.Uri.AbsolutePath == RelayRoute);
+    }
+
+    /// <summary>A page of the incidents read holding the open incidents given, with no next link.</summary>
+    static HttpResponseMessage IncidentsPage(params (string Id, string Severity)[] incidents) =>
+        Reply(200, JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["value"] = incidents.Select(i => new Dictionary<string, string>
+            {
+                ["id"] = i.Id, ["severity"] = i.Severity, ["status"] = "active", ["lastUpdateDateTime"] = DateTimeOffset.UtcNow.ToString("O"),
+            }).ToArray(),
+        }));
+
+    // Q19b (a), from Q18's review: the remembered incidents kept an id where it was first
+    // added, so one first seen long ago and updated now was trimmed first, while still in the
+    // overlap, and the next read announced it again.
+    [Fact]
+    public async Task AnIncidentSeenAgainIsRememberedLastSoTheTrimDoesNotDropIt()
+    {
+        var tenants = new Table();
+        var devices = new Table();
+        var answer = IncidentsPage();
+        Func<string, HttpResponseMessage> answering = path => Is(path, "incidents") ? answer : Relaying(path);
+        async Task<string> Run(bool seed)
+        {
+            var lines = new Lines();
+            await RunAsync(lines, [Org], answering, slow: true, tenants: tenants, devices: devices, seed: seed);
+            return Assert.Single(lines.Written);
+        }
+
+        await Run(seed: true);
+        var organization = Assert.Single(tenants.Held.OfType<TenantRecord>());
+        // 200 remembered, as many as the read keeps; incident-0 the first of them.
+        organization.SeenIncidents = string.Join(',', Enumerable.Range(0, 200).Select(i => $"incident-{i}:medium"));
+
+        // incident-0 again, updated now, beside a new one: only the new one alerts.
+        answer = IncidentsPage(("incident-0", "medium"), ("incident-new", "high"));
+        Assert.Contains(" alerts=1 failures=0 ", await Run(seed: false));
+        var remembered = organization.SeenIncidents.Split(',');
+        Assert.Equal(200, remembered.Length);
+        Assert.Equal(["incident-0:medium", "incident-new:high"], remembered[^2..]);
+        // The longest unseen made room for the new one.
+        Assert.DoesNotContain("incident-1:medium", remembered);
+        Assert.Equal("incident-2:medium", remembered[0]);
+
+        // A second read returning incident-0 again announces nothing.
+        answer = IncidentsPage(("incident-0", "medium"));
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none found=none held=none", await Run(seed: false));
     }
 }
