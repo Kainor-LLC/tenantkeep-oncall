@@ -113,7 +113,8 @@ public sealed partial class DeviceFunctions(WatchOptions options, PhoneToken tok
         var tenant = await store.TenantAsync(caller.TenantId, ct) ?? new TenantRecord { RowKey = caller.TenantId };
         var breakGlassUpdated = Apply(tenant, label, ids);
         // Applied again to what is there now if a run wrote the row meanwhile (R2-12).
-        await store.SaveAsync(tenant, now => breakGlassUpdated = Apply(now, label, ids) || breakGlassUpdated, ct);
+        // A registration is the one writer that adds the row again if the nightly cleanup deleted it meanwhile.
+        await store.SaveAsync(tenant, now => breakGlassUpdated = Apply(now, label, ids) || breakGlassUpdated, addIfGone: true, ct);
 
         await store.SaveAsync(new DeviceRecord
         {

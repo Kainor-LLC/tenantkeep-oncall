@@ -112,8 +112,9 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
     /// The reads a run skipped on purpose, as the read, the answer and how many, in the words
     /// <see cref="Failed"/> uses: "incidents 403 x2", or "none". A skip is not a failure: it
     /// is not counted in failures=, not listed under failed=, and does not change an
-    /// organization's state. Today the one skip is the incidents read answered 403, which
-    /// until 2026-11-24 the run line did not mention at all.
+    /// organization's state. There are two: the incidents read answered 403, which until
+    /// 2026-11-24 the run line did not mention at all, and since 2026-11-28 "incidents
+    /// pageLimit", an incidents read that stopped at its page limit with more to come.
     /// </summary>
     internal sealed class Skipped
     {
@@ -314,7 +315,10 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         var ranFor = tenant.BreakGlassIds;
         var outcome = Snapshot(tenant);
         whatFailed.At = Store;
-        await store.SaveAsync(tenant, now => Reapply(outcome, ranFor, to: now), ct);
+        // A row the nightly cleanup deleted during the run is not written back, and its
+        // phones get no alert: the run stops for the organization there, as if it had not
+        // been listed. Only a registration adds the row again (third review, W2).
+        if (!await store.SaveAsync(tenant, now => Reapply(outcome, ranFor, to: now), addIfGone: false, ct)) return (false, 0, 0);
 
         int alerts = 0, failures = failed ? 1 : 0;
         foreach (var alert in pending)
@@ -512,29 +516,48 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
     /// approved less than this read needs. The read is then skipped rather than failing the
     /// organization: counted in <paramref name="skipped"/>, never as a failure, and the
     /// incident cursor stays where it was.
+    ///
+    /// The read follows <c>@odata.nextLink</c> for up to <see cref="IncidentPages"/> pages of
+    /// <see cref="IncidentPageSize"/>. Until 2026-11-28 it took one page of 50, so in a window
+    /// with more incidents than that the rest were never read, and the cursor moved past
+    /// them. A read that reaches the limit with a next page still to come is counted under
+    /// skipped= as "incidents pageLimit", and the cursor moves to the newest incident read:
+    /// Graph offers no $orderby here, so what lies past the limit can be older or newer.
+    /// As many incidents are remembered as the pages hold, so the next read's overlap
+    /// announces none of them again. A page that fails fails the whole read, which changes
+    /// nothing, as a failed first page always did.
     /// </summary>
     async Task<List<string>> NewIncidentsAsync(TenantRecord tenant, Skipped skipped, CancellationToken ct)
     {
         var (since, baseline) = Since(tenant.IncidentCursor);
         var filter = $"lastUpdateDateTime ge {since.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}";
-        JsonDocument page;
+        var pages = new List<JsonDocument>();
         try
         {
-            page = await graph.GetAsync(tenant.TenantId,
-                "/security/incidents?$select=id,severity,status,lastUpdateDateTime&$top=50&$filter=" + Uri.EscapeDataString(filter), ct);
-        }
-        catch (GraphException e) when (e.Status == System.Net.HttpStatusCode.Forbidden)
-        {
-            skipped.Add(Incidents, Kind(e));
-            return [];
-        }
-        using (page)
-        {
+            try
+            {
+                pages.Add(await graph.GetAsync(tenant.TenantId,
+                    $"/security/incidents?$select=id,severity,status,lastUpdateDateTime&$top={IncidentPageSize}&$filter=" + Uri.EscapeDataString(filter), ct));
+                while (NextLink(pages[^1]) is { } next)
+                {
+                    if (pages.Count == IncidentPages)
+                    {
+                        skipped.Add(Incidents, PageLimit);
+                        break;
+                    }
+                    pages.Add(await graph.GetNextAsync(tenant.TenantId, next, ct));
+                }
+            }
+            catch (GraphException e) when (e.Status == System.Net.HttpStatusCode.Forbidden)
+            {
+                skipped.Add(Incidents, Kind(e));
+                return [];
+            }
             var seen = tenant.SeenIncidents.Split(',', StringSplitOptions.RemoveEmptyEntries)
                 .Select(x => x.Split(':')).Where(x => x.Length == 2).ToDictionary(x => x[0], x => x[1]);
             var newest = tenant.IncidentCursor ?? DateTimeOffset.UtcNow;
             var announce = new List<string>();
-            foreach (var item in page.RootElement.GetProperty("value").EnumerateArray())
+            foreach (var item in pages.SelectMany(p => p.RootElement.GetProperty("value").EnumerateArray()))
             {
                 var id = item.GetProperty("id").GetString() ?? "";
                 var severity = (item.TryGetProperty("severity", out var s) ? s.GetString() : null)?.ToLowerInvariant() ?? "unknown";
@@ -546,10 +569,24 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                 seen[id] = severity;
             }
             tenant.IncidentCursor = newest;
-            tenant.SeenIncidents = string.Join(',', seen.TakeLast(200).Select(kv => kv.Key + ":" + kv.Value));
+            tenant.SeenIncidents = string.Join(',', seen.TakeLast(IncidentPages * IncidentPageSize).Select(kv => kv.Key + ":" + kv.Value));
             return baseline ? [] : announce;
         }
+        finally
+        {
+            foreach (var page in pages) page.Dispose();
+        }
     }
+
+    /// <summary>The incidents read's page size and the most pages one read takes: 200 incidents, the number remembered before paging.</summary>
+    internal const int IncidentPageSize = 50, IncidentPages = 4;
+
+    /// <summary>The skip the incidents read counts when it stops at <see cref="IncidentPages"/> with more to come.</summary>
+    internal const string PageLimit = "pageLimit";
+
+    /// <summary>A page's <c>@odata.nextLink</c>, or null on the last page.</summary>
+    internal static string? NextLink(JsonDocument page) =>
+        page.RootElement.TryGetProperty("@odata.nextLink", out var link) && link.ValueKind == JsonValueKind.String ? link.GetString() : null;
 
     static int Rank(string severity) => severity switch { "high" => 3, "medium" => 2, "low" => 1, _ => 0 };
 

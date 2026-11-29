@@ -707,9 +707,18 @@ public class WatchTests
         }
 
         public override Task<Azure.NullableResponse<T>> GetEntityIfExistsAsync<T>(string partitionKey, string rowKey, IEnumerable<string>? select = null, CancellationToken cancellationToken = default) =>
-            Task.FromResult<Azure.NullableResponse<T>>(Azure.Response.FromValue(Held.OfType<T>().Single(r => r.PartitionKey == partitionKey && r.RowKey == rowKey), new TableAnswer(200)));
+            Task.FromResult(Held.OfType<T>().SingleOrDefault(r => r.PartitionKey == partitionKey && r.RowKey == rowKey) is { } found
+                ? (Azure.NullableResponse<T>)Azure.Response.FromValue(found, new TableAnswer(200))
+                : new Missing<T>());
 
-        public override Task<Azure.Response> AddEntityAsync<T>(T entity, CancellationToken cancellationToken = default) => Written(entity.RowKey);
+        /// <summary>The row keys of every row added, as a registration adds one.</summary>
+        public List<string> Added { get; } = [];
+
+        public override Task<Azure.Response> AddEntityAsync<T>(T entity, CancellationToken cancellationToken = default)
+        {
+            Added.Add(entity.RowKey);
+            return Written(entity.RowKey);
+        }
 
         public override Task<Azure.Response> UpdateEntityAsync<T>(T entity, Azure.ETag ifMatch, Azure.Data.Tables.TableUpdateMode mode = Azure.Data.Tables.TableUpdateMode.Merge, CancellationToken cancellationToken = default) =>
             Written(entity.RowKey);
@@ -719,6 +728,14 @@ public class WatchTests
 
         Task<Azure.Response> Written(string rowKey) =>
             WriteFails(rowKey) is { } e ? Task.FromException<Azure.Response>(e) : Task.FromResult<Azure.Response>(new TableAnswer(204));
+    }
+
+    /// <summary>A point read that found no row, as the storage library answers one.</summary>
+    sealed class Missing<T> : Azure.NullableResponse<T>
+    {
+        public override bool HasValue => false;
+        public override T Value => throw new InvalidOperationException("No row.");
+        public override Azure.Response GetRawResponse() => new TableAnswer(404);
     }
 
     sealed class Granting : Azure.Core.TokenCredential
@@ -1295,5 +1312,146 @@ public class WatchTests
         TenantWatch.Reapply(TenantWatch.Snapshot(ran), ranForBreakGlass: "b", to: tenant);
         Assert.Equal(DateTimeOffset.UnixEpoch, tenant.NonInteractiveCursor);
         Assert.Equal("z", tenant.SeenNonInteractiveIds);
+    }
+
+    // Q18 (a), from the second review: the incidents read took one page of 50, so in a
+    // window with more incidents than that the rest were never read. It now follows
+    // @odata.nextLink up to its page limit, and a read that stops there says so.
+
+    /// <summary>One page of the incidents read, with one open incident and a next link when given.</summary>
+    static HttpResponseMessage IncidentPage(string id, string severity, string? next)
+    {
+        var page = new Dictionary<string, object>();
+        if (next is not null) page["@odata.nextLink"] = next;
+        page["value"] = new[]
+        {
+            new Dictionary<string, string> { ["id"] = id, ["severity"] = severity, ["status"] = "active", ["lastUpdateDateTime"] = DateTimeOffset.UtcNow.ToString("O") },
+        };
+        return Reply(200, JsonSerializer.Serialize(page));
+    }
+
+    [Fact]
+    public async Task TheIncidentsReadFollowsItsNextLinkSoAnIncidentOnALaterPageAlerts()
+    {
+        const string Next = "https://graph.microsoft.com/v1.0/security/incidents?$skip=50";
+        var incidentsAsked = 0;
+        var tenants = new Table();
+        var asked = new List<(Uri Uri, string Body)>();
+        var opened = new List<JsonElement>();
+        var lines = new Lines();
+        await RunAsync(lines, [Org], path =>
+            Is(path, "incidents") ? (++incidentsAsked == 1 ? IncidentPage("incident-1", "low", Next) : IncidentPage("incident-2", "high", null))
+            : Relaying(path), slow: true, tenants: tenants, asked: asked, opened: opened);
+
+        Assert.Equal("TenantWatch organizations=1 alerts=1 failures=0 failed=none skipped=none notSent=none outcomes=202 production x1; newest 202 production found=none",
+            Assert.Single(lines.Written));
+        var alert = Assert.Single(opened);
+        Assert.Equal("securityIncident", alert.GetProperty("kind").GetString());
+        Assert.Equal("Organization: new high severity incident", alert.GetProperty("body").GetString());
+        // The second read is the next link itself, with the organization's token, on Microsoft Graph.
+        var reads = asked.Where(r => r.Uri.AbsolutePath == "/v1.0/security/incidents").Select(r => r.Uri).ToList();
+        Assert.Equal(2, reads.Count);
+        Assert.Equal(new Uri(Next), reads[1]);
+        // Both pages' incidents are remembered, so the next read's overlap announces neither again.
+        Assert.Equal("incident-1:low,incident-2:high", Assert.Single(tenants.Held.OfType<TenantRecord>()).SeenIncidents);
+    }
+
+    [Fact]
+    public async Task AnIncidentsReadStopsAtItsPageLimitAndTheRunLineSaysSo()
+    {
+        // Every page has a next one, so only the limit ends the read.
+        var incidentsAsked = 0;
+        var tenants = new Table();
+        var line = await LineAsync([Org], path => Is(path, "incidents")
+            ? IncidentPage("incident-" + ++incidentsAsked, "low", "https://graph.microsoft.com/v1.0/security/incidents?$skip=" + incidentsAsked * 50)
+            : Reply(200), slow: true, tenants: tenants);
+
+        Assert.Equal(4, TenantWatch.IncidentPages);
+        Assert.Equal(TenantWatch.IncidentPages, incidentsAsked);
+        // A skip, not a failure: the read answered, and the state is the other reads' to set.
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=0 failed=none skipped=incidents pageLimit x1 notSent=none outcomes=none found=none", line);
+        var organization = Assert.Single(tenants.Held.OfType<TenantRecord>());
+        Assert.Equal("ok", organization.State);
+        Assert.Equal("incident-1:low,incident-2:low,incident-3:low,incident-4:low", organization.SeenIncidents);
+        // As many incidents are remembered as the pages can hold.
+        Assert.Equal(200, TenantWatch.IncidentPages * TenantWatch.IncidentPageSize);
+    }
+
+    [Fact]
+    public async Task ANextLinkThatIsNotMicrosoftGraphVersionOneIsNeverAsked()
+    {
+        var asked = new List<(Uri Uri, string Body)>();
+        var tenants = new Table();
+        var lines = new Lines();
+        await RunAsync(lines, [Org], path => Is(path, "incidents")
+            ? IncidentPage("incident-1", "high", "https://elsewhere.invalid/v1.0/security/incidents?$skip=50")
+            : Relaying(path), slow: true, tenants: tenants, asked: asked);
+
+        // The read fails as an answer not of the shape expected, and changes nothing.
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=incidents body x1 skipped=none notSent=none outcomes=none found=none", Assert.Single(lines.Written));
+        Assert.DoesNotContain(asked, r => r.Uri.Host == "elsewhere.invalid");
+        Assert.Equal("", Assert.Single(tenants.Held.OfType<TenantRecord>()).SeenIncidents);
+
+        Assert.Equal("/security/incidents?$skip=50", GraphReader.NextPath("https://graph.microsoft.com/v1.0/security/incidents?$skip=50"));
+        foreach (var link in new[]
+                 {
+                     "https://graph.microsoft.com/beta/security/incidents?$skip=50", "http://graph.microsoft.com/v1.0/security/incidents",
+                     "https://graph.microsoft.com.invalid/v1.0/security/incidents", "https://graph.microsoft.com/v1.0", "/v1.0/security/incidents",
+                 })
+            Assert.Throws<InvalidOperationException>(() => GraphReader.NextPath(link));
+    }
+
+    // Q18 (b), third review W2: a run whose save was refused 409 or 412 read the row again
+    // and, finding none, wrote it back as new. The organization was gone, deleted by the
+    // nightly cleanup, and came back with no name and no accounts, and the run still sent
+    // its alerts to the phones it had read before the cleanup.
+
+    /// <summary>A table whose first write of a row finds it deleted meanwhile: the row goes, and the write is answered 412.</summary>
+    static Table DeletedDuringTheFirstWrite()
+    {
+        Table? table = null;
+        var writes = 0;
+        table = new Table
+        {
+            WriteFails = row =>
+            {
+                if (writes++ > 0) return null;
+                table!.Held.RemoveAll(r => r is TenantRecord t && t.RowKey == row);
+                return new Azure.RequestFailedException(412, "changed");
+            },
+        };
+        return table;
+    }
+
+    [Fact]
+    public async Task ARunThatFindsItsOrganizationDeletedMeanwhileWritesNothingBackAndAlertsNoPhone()
+    {
+        var tenants = DeletedDuringTheFirstWrite();
+        var asked = new List<(Uri Uri, string Body)>();
+        var lines = new Lines();
+        await RunAsync(lines, [Org], path => Is(path, "signIns") ? OneSignIn() : Relaying(path), tenants: tenants, asked: asked);
+
+        // Not watched, not a failure: the organization is gone, and the run stops for it.
+        Assert.Equal("TenantWatch organizations=0 alerts=0 failures=0 failed=none skipped=none notSent=none outcomes=none found=signIns x1", Assert.Single(lines.Written));
+        Assert.Empty(tenants.Added);
+        Assert.Empty(tenants.Held.OfType<TenantRecord>());
+        Assert.DoesNotContain(asked, r => r.Uri.Host + r.Uri.AbsolutePath == RelayRoute);
+    }
+
+    [Fact]
+    public async Task OnlyARegistrationAddsAgainARowDeletedWhileItWasWritten()
+    {
+        foreach (var addIfGone in new[] { true, false })
+        {
+            var tenants = DeletedDuringTheFirstWrite();
+            tenants.Held.Add(new TenantRecord { RowKey = Org, Label = "Organization", ETag = new Azure.ETag("read") });
+            var store = new WatchStore(tenants, new Table());
+            var applied = 0;
+            var written = await store.SaveAsync(tenants.Held.OfType<TenantRecord>().Single(), _ => applied++, addIfGone, CancellationToken.None);
+
+            Assert.Equal(addIfGone, written);
+            Assert.Equal(addIfGone ? new[] { Org } : [], tenants.Added);
+            Assert.Equal(addIfGone ? 1 : 0, applied);
+        }
     }
 }

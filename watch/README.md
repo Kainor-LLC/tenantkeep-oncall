@@ -141,9 +141,14 @@ not in the shape expected; or `other`. `failures=` counts an organization once h
 of its reads failed, so `failed=` can list more.
 
 `skipped=` says which reads the run skipped on purpose, counted the same way, or `none`.
-The one skip today is `incidents 403`: an incidents read answered 403, as for an
+There are two. `incidents 403` is an incidents read answered 403, as for an
 organization without Microsoft Defender XDR, or one that approved less than that read
-needs. `incidents 403 x2` is two organizations so answered in one run. A skip is not a
+needs. `incidents 403 x2` is two organizations so answered in one run. `incidents pageLimit`
+is an incidents read that stopped at its limit of four pages of 50 with a next page still
+to come. The read follows `@odata.nextLink` to that limit, only to a Microsoft Graph v1.0
+address (any other link fails the read as `incidents body`), and remembers the 200
+incidents the pages hold. Graph cannot sort incidents, so what lay past the limit can be
+older or newer than what was read, and an older one may not be announced. A skip is not a
 failure: it is not counted in `failures=`, is never listed in `failed=`, and leaves the
 organization's state as its other reads leave it. When Entra answers the sign-in read
 `notInTenant`, the run does not go on to that organization's other reads, and does not

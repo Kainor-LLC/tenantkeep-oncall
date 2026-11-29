@@ -68,6 +68,22 @@ public sealed class GraphReader
     public async Task<JsonDocument> GetAsync(string tenantId, string pathAndQuery, CancellationToken ct, string version = V1) =>
         await RequestAsync(http, (await TokenAsync(For(tenantId), ct)).Token, pathAndQuery, ct, version);
 
+    /// <summary>
+    /// The page a read's <c>@odata.nextLink</c> names. Only a v1.0 Microsoft Graph address is
+    /// asked, so the organization's token is never sent anywhere else; any other link is an
+    /// answer not of the shape expected, which the run line calls "body".
+    /// </summary>
+    public async Task<JsonDocument> GetNextAsync(string tenantId, string nextLink, CancellationToken ct) =>
+        await GetAsync(tenantId, NextPath(nextLink), ct);
+
+    const string V1Root = "https://graph.microsoft.com/v1.0/";
+
+    /// <summary>The path and query of a v1.0 next link, from its "/" on. Throws for a link anywhere else.</summary>
+    internal static string NextPath(string nextLink) =>
+        nextLink.StartsWith(V1Root, StringComparison.Ordinal)
+            ? nextLink[(V1Root.Length - 1)..]
+            : throw new InvalidOperationException("A next link that is not a Microsoft Graph v1.0 address.");
+
     /// <summary>The token for one organization. Its own method so a test can run its failures without a network.</summary>
     internal static async Task<AccessToken> TokenAsync(TokenCredential credential, CancellationToken ct)
     {

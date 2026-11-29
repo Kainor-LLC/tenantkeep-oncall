@@ -122,8 +122,15 @@ public sealed class WatchStore
     /// now, and that is written. Before the second review (R2-12, 2026-11-24) rows were
     /// replaced outright, so a minute's run that read an organization before an
     /// administrator's change wrote its stale copy over it, every daily check-in included.
+    ///
+    /// When the second read finds no row, the organization was deleted meanwhile, by the
+    /// nightly cleanup. Only a registration, <paramref name="addIfGone"/>, adds it again; any
+    /// other writer writes nothing and is answered false. Until 2026-11-28 (third review, W2)
+    /// a run that met a deleted row wrote it back, with no name or accounts, and went on to
+    /// send what it had found to the phones it had read before the cleanup removed them.
     /// </summary>
-    public async Task SaveAsync(TenantRecord tenant, Action<TenantRecord> change, CancellationToken ct)
+    /// <returns>Whether the row was written; false only for a row gone when <paramref name="addIfGone"/> is false.</returns>
+    public async Task<bool> SaveAsync(TenantRecord tenant, Action<TenantRecord> change, bool addIfGone, CancellationToken ct)
     {
         await EnsureAsync(ct);
         var refused = 0;
@@ -135,12 +142,17 @@ public sealed class WatchStore
                     ? await tenants.AddEntityAsync(tenant, ct)
                     : await tenants.UpdateEntityAsync(tenant, tenant.ETag, TableUpdateMode.Replace, ct);
                 tenant.ETag = written.Headers.ETag ?? default;
-                return;
+                return true;
             }
             catch (RequestFailedException e) when (e.Status is 409 or 412)
             {
                 refused = e.Status;
-                var now = await TenantAsync(tenant.TenantId, ct) ?? new TenantRecord { RowKey = tenant.RowKey };
+                var now = await TenantAsync(tenant.TenantId, ct);
+                if (now is null)
+                {
+                    if (!addIfGone) return false;
+                    now = new TenantRecord { RowKey = tenant.RowKey };
+                }
                 change(now);
                 tenant = now;
             }
