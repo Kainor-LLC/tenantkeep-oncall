@@ -23,8 +23,9 @@ import DeviceActionsKit
 final class UserActionsModel {
     private(set) var working: UserActionKind?
     private(set) var note: String?
-    /// A destructive action undone in its ten seconds: said apart from `note`, so it is not
-    /// shown with the success mark (Q23b review, R1-5).
+    /// A destructive action undone in its ten seconds, or a method wipe skipped after it
+    /// removed some methods: said apart from `note`, so it is not shown with the success
+    /// mark (Q23b review, R1-5; Q23e review, R1-4).
     private(set) var cancelled: String?
     private(set) var errorMessage: String?
     private(set) var eligibleForActivation: [EligibleAccess] = []
@@ -187,7 +188,25 @@ final class UserActionsModel {
     private func sayWhatWentBeforeTheSkip() {
         guard !methodsRemoved.isEmpty else { return }
         messageKind = .authenticationWipe
-        note = "Removed before the step was skipped: " + methodsRemoved.joined(separator: ", ") + "."
+        cancelled = "Removed before the step was skipped: " + methodsRemoved.joined(separator: ", ") + "."
+    }
+
+    /// The success mark, and the mark of a line that is not a success.
+    static let successMark = "checkmark.circle"
+    static let notDoneMark = "arrow.uturn.backward.circle"
+
+    /// The lines Actions shows under its list, each with its mark: the success mark only
+    /// beside what was done (Q23e review, R1-4).
+    var actionsLines: [ActionsLine] {
+        var lines: [ActionsLine] = []
+        if let note { lines.append(ActionsLine(text: note, mark: Self.successMark)) }
+        if let cancelled { lines.append(ActionsLine(text: cancelled, mark: Self.notDoneMark)) }
+        return lines
+    }
+
+    struct ActionsLine: Hashable {
+        let text: String
+        let mark: String
     }
 
     /// The step was refused because a role is not active, and a role can be activated:
@@ -613,11 +632,8 @@ struct PersonActionsView: View {
                     }
                     .disabled(model.working != nil || model.undoing != nil)
                 }
-                if let note = model.note {
-                    Label(note, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(.secondary)
-                }
-                if let cancelled = model.cancelled {
-                    Label(cancelled, systemImage: "arrow.uturn.backward.circle").font(.footnote).foregroundStyle(.secondary)
+                ForEach(model.actionsLines, id: \.self) { line in
+                    Label(line.text, systemImage: line.mark).font(.footnote).foregroundStyle(.secondary)
                 }
                 if let error = model.errorMessage {
                     Text(error).font(.footnote).foregroundStyle(.red)

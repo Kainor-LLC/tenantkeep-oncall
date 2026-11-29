@@ -249,7 +249,9 @@ Describe 'New-OnCallApps.ps1' {
     Context 'In the wrong tenant' {
         It 'stops before any change when the read app is not in the tenant' {
             $global:FakeGraph.Apps.RemoveAll({ param($a) $a.AppId -eq $script:ReadId }) | Out-Null
-            { & $script:Script -Apply *>&1 | Out-Null } | Should -Throw "*shared read app ($($script:ReadId))*Nothing was changed*"
+            # Through the stand-in check, as every other run here: a run that reached the real
+            # Graph cmdlets would fail for another reason and could still match (N3 review, R2-1).
+            { Invoke-Apps -Apply } | Should -Throw "*shared read app ($($script:ReadId))*Nothing was changed*"
             $global:FakeGraph.Changes | Should -BeNullOrEmpty
         }
     }

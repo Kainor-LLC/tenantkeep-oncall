@@ -753,6 +753,52 @@ final class SwitchTailReadsAgainOnTheRootTests: RootModelSeamTestCase {
     }
 }
 
+// MARK: - what is waiting, read across a sign-out (L1 (2), from the Q23e implementer)
+
+final class UpdateWaitingAcrossASignOutOnTheRootTests: RootModelSeamTestCase {
+
+    /// Customer A has not moved to the read-only registration. A switch to A commits and its
+    /// tail reads Finish updating there; the person signs out during that read. The answer
+    /// is about a session that has gone, so nothing is written: no update is said to be
+    /// waiting on the sign-in screen or in the next session.
+    func testASignOutDuringTheReadOfWhatIsWaitingLeavesNothingWaiting() async throws {
+        makeRoot()
+        await restored()
+        await signIn.customersWaiting([customerA])
+
+        await signIn.holdTheNextTail()
+        let picker = Task { await root.switchTenant(to: customerA) }
+        try await waitUntil { await self.signIn.isHoldingTail }
+
+        await root.signOut()
+        XCTAssertNil(root.liveSession)
+        XCTAssertNil(root.updateWaiting, "cleared by the sign-out")
+
+        await signIn.releaseTail()
+        let answer = await picker.value
+
+        XCTAssertEqual(answer, .replaced)
+        XCTAssertNil(root.updateWaiting, "not written after the session went")
+        XCTAssertFalse(root.readsThroughOriginalRegistration)
+    }
+
+    /// With nothing landing during the read, the same switch says A's update is waiting.
+    func testTheSameReadWithNoSignOutSaysTheUpdateIsWaiting() async throws {
+        makeRoot()
+        await restored()
+        await signIn.customersWaiting([customerA])
+
+        await signIn.holdTheNextTail()
+        let picker = Task { await root.switchTenant(to: customerA) }
+        try await waitUntil { await self.signIn.isHoldingTail }
+        await signIn.releaseTail()
+        let answer = await picker.value
+
+        XCTAssertEqual(answer, .switched)
+        XCTAssertEqual(root.updateWaiting, .thisCustomer)
+    }
+}
+
 // MARK: - staying put is a request (Q1b review, R1-3)
 
 final class StayingPutOnTheRootTests: RootModelSeamTestCase {

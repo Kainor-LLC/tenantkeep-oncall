@@ -474,9 +474,18 @@ final class AppRootModel {
     var readsThroughOriginalRegistration: Bool { updateWaiting != nil }
 
     /// Read again whenever it can have changed: a restore, a switch, a finished update.
+    /// Written only when the manager still acts in the session it read in, by the ledger's
+    /// count that a window goes live on: a sign-out, or another sign-in, landing during the
+    /// read has already cleared these, and the answer is about a session that has gone
+    /// (Q23e implementer's note).
     private func refreshUpdateWaiting(from auth: any AppSignIn) async {
-        updateWaiting = await auth.pendingReadUpdate
-        customersWaitingToMove = await auth.customersWaitingToMove
+        let before = await auth.currentSession
+        let waiting = await auth.pendingReadUpdate
+        let customers = await auth.customersWaitingToMove
+        let after = await auth.currentSession
+        guard before?.account.id == after?.account.id, before?.session == after?.session else { return }
+        updateWaiting = waiting
+        customersWaitingToMove = customers
     }
 
     /// Live services, created after sign-in so they share the authenticated session.

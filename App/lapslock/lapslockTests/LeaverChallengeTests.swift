@@ -452,4 +452,42 @@ final class LeaverChallengeTests: XCTestCase {
         model.abandonChallenge()
         XCTAssertEqual(model.error(for: .removeMethods), UserActionsModel.notSentLine)
     }
+
+    // MARK: - L1 (1), from Q23e review R1-4: which mark each line in Actions gets
+
+    /// A done action's note is shown in Actions with the success mark.
+    func testADoneActionsNoteGetsTheSuccessMark() async {
+        let model = model(challenging: "/never")
+        model.confirmed(.revokeSessions)
+        await settle { model.note != nil }
+        XCTAssertEqual(model.actionsLines, [.init(text: UserActionKind.revokeSessions.successCopy, mark: UserActionsModel.successMark)])
+    }
+
+    /// Remove all sign-in methods skipped while its sign-in step waited, after one method
+    /// went: the line saying which went is shown without the success mark, in Actions as
+    /// beside the step.
+    func testASkippedMethodWipesLineDoesNotGetTheSuccessMark() async {
+        let model = model(challenging: "/m-2")
+        ChallengeOnePath.methodList = ChallengeOnePath.twoMethods
+        model.confirmed(.authenticationWipe)
+        await settle { model.pendingChallenge != nil }
+        model.skip(.removeMethods)
+        let line = "Removed before the step was skipped: Phone."
+        XCTAssertEqual(model.actionsLines, [.init(text: line, mark: UserActionsModel.notDoneMark)])
+        XCTAssertNotEqual(UserActionsModel.notDoneMark, UserActionsModel.successMark)
+        XCTAssertEqual(model.note(for: .removeMethods), line, "still said beside the step")
+    }
+
+    /// The same when the skip lands while the wipe is still finishing.
+    func testAMethodWipeSkippedWhileFinishingDoesNotGetTheSuccessMark() async {
+        let held = HeldLogRead(service(challenging: "/m-2"))
+        ChallengeOnePath.methodList = ChallengeOnePath.twoMethods
+        let model = UserActionsModel(target: jane, provider: held, tapIssuer: DemoTemporaryAccessPassService())
+        model.confirmed(.authenticationWipe)
+        await settle { held.waiting > 0 }
+        model.skip(.removeMethods)
+        held.release()
+        await settle { model.working == nil }
+        XCTAssertEqual(model.actionsLines, [.init(text: "Removed before the step was skipped: Phone.", mark: UserActionsModel.notDoneMark)])
+    }
 }

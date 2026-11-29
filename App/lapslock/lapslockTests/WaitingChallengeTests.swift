@@ -327,6 +327,8 @@ final class WaitingChallengeTests: XCTestCase {
         let line = UserActionKind.authenticationWipe.title + " cancelled. Nothing was sent."
         XCTAssertEqual(model.cancelled, line)
         XCTAssertNil(model.note, "not shown with the success mark")
+        XCTAssertEqual(model.actionsLines, [.init(text: line, mark: UserActionsModel.notDoneMark)],
+                       "Actions shows it with the not-done mark (L1)")
         XCTAssertEqual(model.note(for: .removeMethods), line, "said beside the step")
         XCTAssertEqual(OnePathChallenged.sent, [], "nothing sent")
     }
