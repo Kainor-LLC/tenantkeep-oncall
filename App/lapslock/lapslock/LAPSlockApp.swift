@@ -218,14 +218,17 @@ struct OrganizationErase {
     static func appsOwn(signIns: @escaping @MainActor () async -> Bool) -> OrganizationErase {
         over(alerts: RelayCoordinator.shared, signIns: signIns, meter: RevealMeters.live, licence: Entitlements.live,
              tenants: TenantStores.live, preferences: AlertsRunner.preferencesStore, shiftLog: FileShiftLog.shared,
-             searches: SavedSearchLibrary.shared, filesAndSettings: { AppProtection.eraseFilesAndSettings() })
+             searches: SavedSearchLibrary.shared, filesAndSettings: { AppProtection.eraseFilesAndSettings() },
+             tours: .shared)
     }
 
-    /// The erase over the stores given, the app's own or a test's.
+    /// The erase over the stores given, the app's own or a test's. `tours` is told once the
+    /// settings are gone, so a window already signed out shows the tour at once (L4).
     static func over(
         alerts: RelayCoordinator, signIns: @escaping @MainActor () async -> Bool, meter: RevealMeter,
         licence: EntitlementManager, tenants: any TenantStoring, preferences: any NotificationPreferencesStoring,
-        shiftLog: FileShiftLog, searches: SavedSearchLibrary, filesAndSettings: @escaping @MainActor () -> Bool
+        shiftLog: FileShiftLog, searches: SavedSearchLibrary, filesAndSettings: @escaping @MainActor () -> Bool,
+        tours: TourWindows
     ) -> OrganizationErase {
         OrganizationErase(
             // Instant alerts first: unregistering needs the sign-in that goes next.
@@ -245,8 +248,13 @@ struct OrganizationErase {
                 await shiftLog.clearAll()
                 searches.clear()
             },
-            // Then the files and settings themselves.
-            filesAndSettings: filesAndSettings)
+            // Then the files and settings themselves, and every window's tour told that the
+            // record of it went with them.
+            filesAndSettings: {
+                let complete = filesAndSettings()
+                tours.settingsErased()
+                return complete
+            })
     }
 }
 
@@ -2095,6 +2103,9 @@ struct AppRootView: View {
                 found: { scene in lockPresenter.attach(to: scene, model: appLock) }))
             .task {
                 appLock.armAtLaunch(enabled: settings.appLockEffective)
+                // Before anything can sign this window out or in: the tour shows here if it
+                // has not been seen and no other window shows it.
+                tour.attach(to: root)
                 root.prepare()
                 WatchConnector.shared.start()
                 AlertsRunner.registerCategories()
@@ -2130,6 +2141,11 @@ struct AppRootView: View {
             // restore: the sign-in screen shows it, not the tour.
             .onChange(of: root.signInError) { _, error in
                 if error != nil, case .signedOut = root.mode { tour.reasonShown() }
+            }
+            // A wipe that finds the sign-in screen's Settings open puts the tour in its place:
+            // Settings does not come back over the sign-in screen when the tour ends.
+            .onChange(of: tour.isShowing) { _, showing in
+                if showing { showingSignedOutSettings = false }
             }
             .onReceive(NotificationCenter.default.publisher(for: .openModuleFromAlert)) { _ in
                 Task { await root.handlePendingAlert() }

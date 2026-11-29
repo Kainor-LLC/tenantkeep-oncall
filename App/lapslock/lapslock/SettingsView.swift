@@ -405,7 +405,7 @@ struct SettingsView: View {
             SettingsDiagnosticsPage(tenantId: tenantId, lastAuthFailure: lastAuthFailure)
         case .about:
             SettingsAboutPage(tenantId: tenantId, isDemo: isDemo,
-                              showTourAgain: tour == nil ? nil : { tourReplay.begin() })
+                              showTourAgain: tour == nil ? nil : { tourReplay.begin(over: tour) })
         }
     }
 

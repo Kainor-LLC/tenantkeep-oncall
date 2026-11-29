@@ -10,11 +10,16 @@ import SwiftUI
 // all record it, and so does a session beginning, restored or signed in, because somebody
 // who has signed in has opened the app before. An Intune selective wipe erases the app's
 // settings (`AppProtection.eraseFilesAndSettings`), this one with them, so a wiped app shows
-// the tour again; `docs/APP-PROTECTION.md` says so. Never over a reason, though: when the
-// sign-in screen has something to say (`signInError`, as after Microsoft ended the session or
-// an erase for a disabled account), it shows with it, and the tour waits for a later
-// signed-out moment with nothing to say, or the next launch (the main session's call on the
-// first review's R1-2 and R1-3).
+// the tour again, at once in a window already on the sign-in screen, and after a replay from
+// Settings that the wipe found open; `docs/APP-PROTECTION.md` says so. Never over a reason,
+// though: when the sign-in screen has something to say (`signInError`, as after Microsoft
+// ended the session or an erase for a disabled account), it shows with it, and the tour waits
+// for a later signed-out moment with nothing to say, or the next launch (the main session's
+// call on the first review's R1-2 and R1-3).
+//
+// The record is the install's, not a window's, so on iPad the tour shows in one window at a
+// time (`TourWindows`): a window opened while another shows it goes to the sign-in screen,
+// and finishing or skipping in the one window records it for all of them (L4).
 //
 // Every sentence on the pages is true of this build and matches docs/how-it-works. Change
 // one there and here together.
@@ -106,13 +111,32 @@ final class FirstLaunchTour {
     }
 
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let windows: TourWindows
+    /// The window this tour is for, once its view is in place.
+    @ObservationIgnored private weak var root: AppRootModel?
 
-    /// Shown before the sign-in screen.
-    private(set) var isShowing: Bool
+    /// Shown before the sign-in screen. False until `attach(to:)`.
+    private(set) var isShowing = false
 
-    init(defaults: UserDefaults = .standard) {
+    /// How many times a wipe has erased the settings since this window opened, so a replay
+    /// from Settings can tell that one happened while it was open.
+    @ObservationIgnored private(set) var erasures = 0
+
+    /// `windows` nil is the app's one `TourWindows`; a test gives its own.
+    init(defaults: UserDefaults = .standard, windows: TourWindows? = nil) {
         self.defaults = defaults
-        self.isShowing = !defaults.bool(forKey: Self.seenKey)
+        self.windows = windows ?? .shared
+    }
+
+    /// The window's root, from its view's first task. The tour shows from here when it has
+    /// not been seen and no other window is showing it. Not at init: SwiftUI builds a copy of
+    /// this at every init of the root view and keeps only the first, and a copy it threw away
+    /// must never be the window the tour is held for.
+    func attach(to root: AppRootModel) {
+        guard self.root !== root else { return }
+        self.root = root
+        windows.add(self)
+        if !hasBeenSeen { show() }
     }
 
     var hasBeenSeen: Bool { defaults.bool(forKey: Self.seenKey) }
@@ -130,8 +154,13 @@ final class FirstLaunchTour {
         root.enterDemoMode()
     }
 
-    /// Skip or Done on the tour shown again from Settings (`TourReplay`).
-    func replayEnded() { recordSeen() }
+    /// Skip or Done on the tour shown again from Settings (`TourReplay`), begun when
+    /// `erasures` was `erasuresAtBegin`. After a wipe since then the record is gone and
+    /// nothing records it again, so the tour shows on the signed-out screen afterwards.
+    func replayEnded(erasuresAtBegin: Int) {
+        guard erasures == erasuresAtBegin else { return }
+        recordSeen()
+    }
 
     /// A session began, restored or signed in: this install has been opened before.
     func sessionBegan() { recordSeen() }
@@ -141,20 +170,38 @@ final class FirstLaunchTour {
     /// instead.
     func signedOut(withReason: Bool = false) {
         if withReason {
-            isShowing = false
+            hide()
         } else if !hasBeenSeen {
-            isShowing = true
+            show()
         }
     }
 
     /// The sign-in screen has a reason to give, heard while already signed out, as at the
     /// launch restore: the tour gives way to it, not recorded seen, so it shows at a later
     /// signed-out moment with nothing to say, or the next launch.
-    func reasonShown() { isShowing = false }
+    func reasonShown() { hide() }
+
+    /// A wipe erased the settings (`TourWindows.settingsErased`). A window already signed
+    /// out is back on the signed-out screen with no change of mode to say so, so it shows
+    /// the tour at once unless the sign-in screen has a reason to give. A window with a
+    /// session shows it when that session ends, as the wipe ends every one.
+    func settingsErased() {
+        erasures += 1
+        guard let root, case .signedOut = root.mode else { return }
+        signedOut(withReason: root.signInError != nil)
+    }
+
+    /// Shown here only while no other window shows it.
+    private func show() { isShowing = windows.claim(self) }
+
+    private func hide() {
+        isShowing = false
+        windows.release(self)
+    }
 
     private func recordSeen() {
         defaults.set(true, forKey: Self.seenKey)
-        isShowing = false
+        hide()
     }
 
     #if DEBUG
@@ -175,15 +222,59 @@ final class FirstLaunchTour {
 /// starts with none (the second review's R2-1).
 struct TourReplay: Equatable {
     private(set) var isShowing = false
+    /// The tour's `erasures` when this replay began.
+    private var erasuresAtBegin = 0
 
     /// Settings, About, Show the tour again.
-    mutating func begin() { isShowing = true }
+    @MainActor
+    mutating func begin(over tour: FirstLaunchTour?) {
+        isShowing = true
+        erasuresAtBegin = tour?.erasures ?? 0
+    }
 
-    /// Skip, Done, or the cover dismissed: the replay is over and the tour stays seen.
+    /// Skip, Done, or the cover dismissed: the replay is over and the tour is recorded seen,
+    /// unless a wipe erased the record while it was open.
     @MainActor
     mutating func end(recordingIn tour: FirstLaunchTour?) {
         isShowing = false
-        tour?.replayEnded()
+        tour?.replayEnded(erasuresAtBegin: erasuresAtBegin)
+    }
+}
+
+/// Every window's tour, so the tour shows in one window at a time: whether it was seen is
+/// recorded once for the install. Held weakly, so a window closed while showing it lets
+/// another show it at that window's next signed-out moment.
+@MainActor
+final class TourWindows {
+    static let shared = TourWindows()
+
+    private struct Window { weak var tour: FirstLaunchTour? }
+    private var windows: [Window] = []
+    private weak var showing: FirstLaunchTour?
+
+    init() {}
+
+    func add(_ tour: FirstLaunchTour) {
+        windows.removeAll { $0.tour == nil || $0.tour === tour }
+        windows.append(Window(tour: tour))
+    }
+
+    /// Whether `tour` may show: true unless another window's tour is showing.
+    func claim(_ tour: FirstLaunchTour) -> Bool {
+        if let showing, showing !== tour { return false }
+        showing = tour
+        return true
+    }
+
+    func release(_ tour: FirstLaunchTour) {
+        if showing === tour { showing = nil }
+    }
+
+    /// A wipe erased the settings, and with them the record that the tour was seen. Told
+    /// by the erase (`OrganizationErase.over`), with a window or without one.
+    func settingsErased() {
+        windows.removeAll { $0.tour == nil }
+        for tour in windows.compactMap(\.tour) { tour.settingsErased() }
     }
 }
 

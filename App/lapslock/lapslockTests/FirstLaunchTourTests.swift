@@ -2,11 +2,13 @@ import XCTest
 import AuthKit
 @testable import lapslock
 
-// The first-launch tour (Q25): when it shows, what records it, Settings' replay, and where
-// its last page's two buttons lead. Each test has settings of its own, so nothing reaches
-// the app hosting the tests. What these do not reach is the view itself: that the root's
-// signed-out branch draws `TourView` for `.tour`, and that About's row calls `replay()`, are
-// seen in the screenshots, not run here.
+// The first-launch tour (Q25): when it shows, what records it, Settings' replay, where its
+// last page's two buttons lead, what a wipe does to it in a window already signed out and
+// over a replay, and that it shows in one window at a time (L4). Each test has settings and
+// windows of its own, so nothing reaches the app hosting the tests. What these do not reach
+// is the view itself: that the root's signed-out branch draws `TourView` for `.tour`, that
+// the root's first task attaches its tour, and that About's row begins a replay, are seen
+// in the screenshots and on the phone, not run here.
 
 @MainActor
 final class FirstLaunchTourTests: XCTestCase {
@@ -22,10 +24,28 @@ final class FirstLaunchTourTests: XCTestCase {
         return AppRootModel(sessionEnds: SessionEndRecord(defaults: defaults), ledger: SharedSessionLedger())
     }
 
+    /// A window's tour on `defaults`, attached to `root` as the root view's first task
+    /// attaches it. `windows` nil is a launch with this one window.
+    private func window(_ defaults: UserDefaults, in windows: TourWindows? = nil, root: AppRootModel) -> FirstLaunchTour {
+        let tour = FirstLaunchTour(defaults: defaults, windows: windows ?? TourWindows())
+        tour.attach(to: root)
+        return tour
+    }
+
+    /// Held for the test, since a tour holds its root weakly, as the window's view holds it.
+    private var roots: [AppRootModel] = []
+
+    /// A window's root, signed out, as at launch.
+    private func signedOutRoot() -> AppRootModel {
+        let made = root()
+        roots.append(made)
+        return made
+    }
+
     /// A fresh install shows the tour, after the restore and before the sign-in screen.
     func testAFreshInstallShowsTheTourBeforeTheSignInScreen() {
         let (defaults, _) = settings()
-        let tour = FirstLaunchTour(defaults: defaults)
+        let tour = window(defaults, root: signedOutRoot())
         XCTAssertTrue(tour.isShowing)
         XCTAssertFalse(tour.hasBeenSeen)
         XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: true, tourShowing: tour.isShowing, hasReason: false), .restoring,
@@ -36,11 +56,11 @@ final class FirstLaunchTourTests: XCTestCase {
     /// Skipped, it is not shown again, in this launch or the next.
     func testSkippedItIsNotShownAgain() {
         let (defaults, _) = settings()
-        let tour = FirstLaunchTour(defaults: defaults)
+        let tour = window(defaults, root: signedOutRoot())
         tour.skip()
         XCTAssertFalse(tour.isShowing)
         XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: tour.isShowing, hasReason: false), .signIn)
-        let nextLaunch = FirstLaunchTour(defaults: defaults)
+        let nextLaunch = window(defaults, root: signedOutRoot())
         XCTAssertFalse(nextLaunch.isShowing)
         nextLaunch.signedOut()
         XCTAssertFalse(nextLaunch.isShowing, "signing out later does not bring it back")
@@ -49,61 +69,75 @@ final class FirstLaunchTourTests: XCTestCase {
     /// Finished with Sign in, it reaches the sign-in screen and is not shown again.
     func testSignInReachesTheSignInScreenAndIsNotShownAgain() {
         let (defaults, _) = settings()
-        let tour = FirstLaunchTour(defaults: defaults)
+        let tour = window(defaults, root: signedOutRoot())
         tour.signIn()
         XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: tour.isShowing, hasReason: false), .signIn)
-        XCTAssertFalse(FirstLaunchTour(defaults: defaults).isShowing)
+        XCTAssertFalse(window(defaults, root: signedOutRoot()).isShowing)
     }
 
     /// Finished with Try the demo, it enters the same demo mode as the sign-in screen's button.
     func testTryTheDemoEntersDemoModeAndIsNotShownAgain() {
         let (defaults, _) = settings()
-        let tour = FirstLaunchTour(defaults: defaults)
-        let root = root()
+        let root = signedOutRoot()
+        let tour = window(defaults, root: root)
         tour.tryDemo(root)
         XCTAssertEqual(root.mode, .demo)
         XCTAssertFalse(root.isRestoringSession)
         XCTAssertFalse(tour.isShowing)
-        XCTAssertFalse(FirstLaunchTour(defaults: defaults).isShowing)
+        XCTAssertFalse(window(defaults, root: signedOutRoot()).isShowing)
     }
 
     /// Settings shows it again after it was finished, and closing it leaves it finished.
     func testSettingsShowsItAgain() {
         let (defaults, _) = settings()
-        let tour = FirstLaunchTour(defaults: defaults)
+        let tour = window(defaults, root: signedOutRoot())
         tour.skip()
         var replay = TourReplay()
         XCTAssertFalse(replay.isShowing)
-        replay.begin()
+        replay.begin(over: tour)
         XCTAssertTrue(replay.isShowing)
         XCTAssertFalse(tour.isShowing, "the replay is over Settings, not in place of the sign-in screen")
         replay.end(recordingIn: tour)
         XCTAssertFalse(replay.isShowing)
         XCTAssertTrue(tour.hasBeenSeen)
-        XCTAssertFalse(FirstLaunchTour(defaults: defaults).isShowing)
+        XCTAssertFalse(window(defaults, root: signedOutRoot()).isShowing)
+    }
+
+    /// A replay from the sign-in screen's Settings, with no wipe, records a tour that a
+    /// reason had kept from showing.
+    func testEndingAReplayRecordsItSeen() {
+        let (defaults, _) = settings()
+        let tour = window(defaults, root: signedOutRoot())
+        tour.reasonShown()
+        XCTAssertFalse(tour.hasBeenSeen)
+        var replay = TourReplay()
+        replay.begin(over: tour)
+        replay.end(recordingIn: tour)
+        XCTAssertTrue(tour.hasBeenSeen)
+        XCTAssertFalse(tour.isShowing)
     }
 
     /// An install whose session began, restored or signed in, has been opened before.
     func testASessionBeginningRecordsItSeen() {
         let (defaults, _) = settings()
-        let tour = FirstLaunchTour(defaults: defaults)
+        let tour = window(defaults, root: signedOutRoot())
         tour.sessionBegan()
         XCTAssertFalse(tour.isShowing)
-        XCTAssertFalse(FirstLaunchTour(defaults: defaults).isShowing)
+        XCTAssertFalse(window(defaults, root: signedOutRoot()).isShowing)
     }
 
     /// A selective wipe erases the app's settings with this one, so the wiped app shows the
     /// tour again when it is back on the signed-out screen.
     func testAWipedAppShowsItAgain() {
         let (defaults, name) = settings()
-        let tour = FirstLaunchTour(defaults: defaults)
+        let tour = window(defaults, root: signedOutRoot())
         tour.skip()
         tour.signedOut()
         XCTAssertFalse(tour.isShowing)
         AppProtection.eraseSettings(in: defaults, domain: name)
         tour.signedOut()
         XCTAssertTrue(tour.isShowing)
-        XCTAssertTrue(FirstLaunchTour(defaults: defaults).isShowing)
+        XCTAssertTrue(window(defaults, root: signedOutRoot()).isShowing)
     }
 
     /// Four pages, each tagged by its index, with no em dash and no exclamation mark.
@@ -125,10 +159,10 @@ final class FirstLaunchTourTests: XCTestCase {
     /// is SwiftUI giving a new Settings view fresh `@State`; that is SwiftUI's own rule.
     func testAReplayDoesNotSurviveIntoANewSettings() {
         let (defaults, _) = settings()
-        let tour = FirstLaunchTour(defaults: defaults)
+        let tour = window(defaults, root: signedOutRoot())
         tour.skip()
         var first = TourReplay()
-        first.begin()
+        first.begin(over: tour)
         XCTAssertTrue(first.isShowing)
         // The first Settings is torn down here, its replay never ended.
         tour.signedOut()
@@ -138,27 +172,12 @@ final class FirstLaunchTourTests: XCTestCase {
         XCTAssertFalse(tour.isShowing, "and the root does not show it either")
     }
 
-    /// Ending a replay records the tour seen, as after a wipe that erased the setting while
-    /// Settings was open.
-    func testEndingAReplayRecordsItSeen() {
-        let (defaults, name) = settings()
-        let tour = FirstLaunchTour(defaults: defaults)
-        tour.skip()
-        var replay = TourReplay()
-        replay.begin()
-        AppProtection.eraseSettings(in: defaults, domain: name)
-        XCTAssertFalse(tour.hasBeenSeen)
-        replay.end(recordingIn: tour)
-        XCTAssertTrue(tour.hasBeenSeen)
-        XCTAssertFalse(tour.isShowing)
-    }
-
     /// When the sign-in screen has a reason to give, it shows with it and the tour does not
     /// cover it. The tour is not recorded seen: it shows at a later signed-out moment with
     /// nothing to say, and at the next launch.
     func testASignInReasonIsNotCoveredByTheTour() {
         let (defaults, _) = settings()
-        let tour = FirstLaunchTour(defaults: defaults)
+        let tour = window(defaults, root: signedOutRoot())
         XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: tour.isShowing, hasReason: true), .signIn,
                        "a reason heard before the tour withdrew is still not covered")
         XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: true, tourShowing: tour.isShowing, hasReason: true), .restoring)
@@ -169,19 +188,152 @@ final class FirstLaunchTourTests: XCTestCase {
                        "the reason clearing, as when Sign in is tapped, does not bring the tour over the sign-in")
         tour.signedOut()
         XCTAssertTrue(tour.isShowing, "a later signed-out moment with nothing to say")
-        XCTAssertTrue(FirstLaunchTour(defaults: defaults).isShowing, "the next launch")
+        XCTAssertTrue(window(defaults, root: signedOutRoot()).isShowing, "the next launch")
     }
 
     /// An erase for a disabled account from a live session: the settings are gone and the app
     /// is signed out with Microsoft's sentence, which shows in place of the tour.
     func testAnEraseWithAReasonShowsTheReasonAndTheTourWaits() {
         let (defaults, name) = settings()
-        let tour = FirstLaunchTour(defaults: defaults)
+        let tour = window(defaults, root: signedOutRoot())
         tour.skip()
         AppProtection.eraseSettings(in: defaults, domain: name)
         tour.signedOut(withReason: true)
         XCTAssertFalse(tour.isShowing)
         XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: tour.isShowing, hasReason: true), .signIn)
-        XCTAssertTrue(FirstLaunchTour(defaults: defaults).isShowing, "the next launch shows it")
+        XCTAssertTrue(window(defaults, root: signedOutRoot()).isShowing, "the next launch shows it")
+    }
+
+    // MARK: - L4: a wipe in a signed-out window, a wipe over a replay, one window at a time
+
+    /// (1) A wipe reaching a window already on the sign-in screen with nothing to say shows
+    /// the tour at once: the window's mode does not change, so nothing else would.
+    func testAWipeReachingASignedOutWindowShowsTheTourAtOnce() {
+        let (defaults, name) = settings()
+        let windows = TourWindows()
+        let tour = window(defaults, in: windows, root: signedOutRoot())
+        tour.skip()
+        XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: tour.isShowing, hasReason: false), .signIn)
+        AppProtection.eraseSettings(in: defaults, domain: name)
+        windows.settingsErased()
+        XCTAssertTrue(tour.isShowing)
+        XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: tour.isShowing, hasReason: false), .tour)
+    }
+
+    /// (1) and Q25's rule: a window on the sign-in screen with a reason to give keeps it
+    /// after a wipe, and the tour waits; a window with a session waits for its end.
+    func testAWipeDoesNotCoverASignInReasonOrASession() {
+        let (defaults, name) = settings()
+        let windows = TourWindows()
+        let withReason = signedOutRoot()
+        withReason.signInError = "Microsoft ended the sign-in."
+        let reasonTour = window(defaults, in: windows, root: withReason)
+        reasonTour.reasonShown()
+        let demo = signedOutRoot()
+        let demoTour = window(defaults, in: windows, root: demo)
+        demoTour.tryDemo(demo)
+        AppProtection.eraseSettings(in: defaults, domain: name)
+        windows.settingsErased()
+        XCTAssertFalse(reasonTour.isShowing, "a sign-in screen with a reason is never covered")
+        XCTAssertFalse(demoTour.isShowing, "not behind the demo: it shows when that window is signed out")
+        demoTour.signedOut()
+        XCTAssertTrue(demoTour.isShowing)
+    }
+
+    /// (2) A wipe while a replay from Settings is open, in a window already signed out:
+    /// ending the replay does not record the tour the wipe erased, so it shows afterwards.
+    func testAWipeWhileAReplayIsOpenShowsTheTourAgainAfterwards() {
+        let (defaults, name) = settings()
+        let windows = TourWindows()
+        let tour = window(defaults, in: windows, root: signedOutRoot())
+        tour.skip()
+        var replay = TourReplay()
+        replay.begin(over: tour)
+        AppProtection.eraseSettings(in: defaults, domain: name)
+        windows.settingsErased()
+        replay.end(recordingIn: tour)
+        XCTAssertFalse(tour.hasBeenSeen, "the replay does not record what the wipe erased")
+        XCTAssertTrue(tour.isShowing)
+        XCTAssertTrue(window(defaults, root: signedOutRoot()).isShowing, "nor at the next launch")
+    }
+
+    /// (2) The same in a window that is not signed out when the wipe lands (the demo stands
+    /// in for a session, which a test cannot sign in to): the window is signed out after
+    /// the replay closes, or before, and either way the tour shows once it is.
+    func testAWipeWhileAReplayIsOpenInASessionShowsTheTourOnceSignedOut() {
+        for replayEndsFirst in [true, false] {
+            let (defaults, name) = settings()
+            let windows = TourWindows()
+            let inSession = signedOutRoot()
+            let tour = window(defaults, in: windows, root: inSession)
+            tour.tryDemo(inSession)
+            var replay = TourReplay()
+            replay.begin(over: tour)
+            AppProtection.eraseSettings(in: defaults, domain: name)
+            windows.settingsErased()
+            XCTAssertFalse(tour.isShowing, "not while the window still has a session")
+            if replayEndsFirst {
+                replay.end(recordingIn: tour)
+                tour.signedOut()
+            } else {
+                tour.signedOut()
+                replay.end(recordingIn: tour)
+            }
+            XCTAssertTrue(tour.isShowing, "replay ended first: \(replayEndsFirst)")
+            XCTAssertFalse(tour.hasBeenSeen)
+        }
+    }
+
+    /// (3) On iPad the tour shows in one window only: a second window opened while it shows
+    /// goes straight to the sign-in screen, and finishing in the one window records it.
+    func testTheTourShowsInOneWindowOnly() {
+        for finish in ["skip", "signIn"] {
+            let (defaults, _) = settings()
+            let windows = TourWindows()
+            let first = window(defaults, in: windows, root: signedOutRoot())
+            let second = window(defaults, in: windows, root: signedOutRoot())
+            XCTAssertTrue(first.isShowing, finish)
+            XCTAssertFalse(second.isShowing, finish)
+            XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: second.isShowing, hasReason: false), .signIn,
+                           "the second window goes straight to the sign-in screen")
+            second.signedOut()
+            XCTAssertFalse(second.isShowing, "not at its own signed-out moment either, while the first shows it")
+            if finish == "skip" { first.skip() } else { first.signIn() }
+            XCTAssertTrue(first.hasBeenSeen && second.hasBeenSeen, finish)
+            second.signedOut()
+            XCTAssertFalse(second.isShowing, "recorded once for the install: " + finish)
+            XCTAssertFalse(window(defaults, in: windows, root: signedOutRoot()).isShowing, finish)
+        }
+    }
+
+    /// (3) A wipe with two windows on the sign-in screen shows the tour in one of them.
+    func testAWipeShowsTheTourInOneWindow() {
+        let (defaults, name) = settings()
+        let windows = TourWindows()
+        let first = window(defaults, in: windows, root: signedOutRoot())
+        let second = window(defaults, in: windows, root: signedOutRoot())
+        first.skip()
+        AppProtection.eraseSettings(in: defaults, domain: name)
+        windows.settingsErased()
+        XCTAssertEqual([first.isShowing, second.isShowing].filter { $0 }.count, 1)
+    }
+
+    /// (3) A copy SwiftUI built and threw away is never the window the tour is held for: a
+    /// tour shows only once attached, and a window that closed while showing it lets another
+    /// show it.
+    func testOnlyAnAttachedWindowHoldsTheTour() {
+        let (defaults, _) = settings()
+        let windows = TourWindows()
+        let copy = FirstLaunchTour(defaults: defaults, windows: windows)
+        XCTAssertFalse(copy.isShowing)
+        let kept = window(defaults, in: windows, root: signedOutRoot())
+        XCTAssertTrue(kept.isShowing, "the copy holds nothing")
+        var closing: FirstLaunchTour? = FirstLaunchTour(defaults: defaults, windows: windows)
+        kept.reasonShown()
+        closing?.attach(to: signedOutRoot())
+        XCTAssertEqual(closing?.isShowing, true)
+        closing = nil
+        kept.signedOut()
+        XCTAssertTrue(kept.isShowing, "the window that closed let it go")
     }
 }

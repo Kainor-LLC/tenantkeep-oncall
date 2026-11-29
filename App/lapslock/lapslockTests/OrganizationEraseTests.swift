@@ -235,7 +235,9 @@ final class WipeWithNoWindowTests: XCTestCase {
     }
 
     /// The erase with no window over `box`'s stores, built as the app builds its own.
-    private func withoutWindow(_ box: Box, log: FileShiftLog, library: SavedSearchLibrary) -> OrganizationErase {
+    private func withoutWindow(_ box: Box, log: FileShiftLog, library: SavedSearchLibrary,
+                               tours: TourWindows? = nil,
+                               settings: @escaping @MainActor () -> Void = {}) -> OrganizationErase {
         OrganizationErase.over(
             alerts: relay(box.stores.key),
             signIns: { box.stores.signInsRan = true; return box.stores.signInsGone },
@@ -243,7 +245,44 @@ final class WipeWithNoWindowTests: XCTestCase {
             licence: EntitlementManager(store: box.stores.record, client: NoLicenceService()),
             tenants: box.stores.tenants, preferences: box.stores.preferences,
             shiftLog: log, searches: library,
-            filesAndSettings: { box.stores.filesRan = true; return box.stores.filesGone })
+            filesAndSettings: { box.stores.filesRan = true; settings(); return box.stores.filesGone },
+            tours: tours ?? TourWindows())
+    }
+
+    /// The erase tells every window's tour once the settings are gone (L4): a window already
+    /// on the sign-in screen with nothing to say shows the tour at once, and one with a
+    /// reason to give keeps it. Settings and tours of the test's own.
+    func testTheEraseTellsEveryWindowsTourOnceTheSettingsAreGone() async throws {
+        let box = try stores()
+        let name = "WipeWithNoWindowTests.tour." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        let tours = TourWindows()
+        let quiet = AppRootModel(sessionEnds: SessionEndRecord(defaults: defaults), ledger: SharedSessionLedger())
+        let withReason = AppRootModel(sessionEnds: SessionEndRecord(defaults: defaults), ledger: SharedSessionLedger())
+        withReason.signInError = "Microsoft ended the sign-in."
+        // The window with a reason first, so it would be the one to show the tour if its
+        // reason were not heard.
+        let reasonTour = FirstLaunchTour(defaults: defaults, windows: tours)
+        reasonTour.attach(to: withReason)
+        reasonTour.reasonShown()
+        let quietTour = FirstLaunchTour(defaults: defaults, windows: tours)
+        quietTour.attach(to: quiet)
+        quietTour.skip()
+        XCTAssertFalse(quietTour.isShowing)
+        XCTAssertFalse(reasonTour.isShowing)
+        var toldBeforeErase = false
+        let erase = withoutWindow(box, log: FileShiftLog(directory: box.stores.folder),
+                                  library: SavedSearchLibrary(store: box.stores.searches), tours: tours,
+                                  settings: {
+                                      toldBeforeErase = quietTour.isShowing
+                                      AppProtection.eraseSettings(in: defaults, domain: name)
+                                  })
+        let complete = await erase.run()
+        XCTAssertTrue(complete)
+        XCTAssertFalse(toldBeforeErase)
+        XCTAssertTrue(quietTour.isShowing, "the window on the sign-in screen with nothing to say shows it at once")
+        XCTAssertFalse(reasonTour.isShowing, "a sign-in screen with a reason is never covered")
     }
 
     private func entry() -> ShiftLogEntry {
