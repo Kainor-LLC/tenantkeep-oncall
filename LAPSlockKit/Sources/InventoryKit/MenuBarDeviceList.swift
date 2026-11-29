@@ -120,9 +120,9 @@ public final class MenuBarDeviceList {
     ///   again reads again itself once the sign-in is done, and Refresh reads from the start.
     /// - `signingIn`: the devices' Sign in again is open with Microsoft
     ///   (`SignInRenewalOffer.isSigningIn`). Refresh is not offered then.
-    /// - `otherSignInOpen`: a sign-in Refresh also reads beside is open: the roles' Sign in
-    ///   again, or Privileged Access's own sign-in during an activation. Refresh waits for
-    ///   it too (Q23, item 31).
+    /// - `otherSignInOpen`: a sign-in Refresh also reads beside is open: the roles' or Tenant
+    ///   Pulse's Sign in again, or Privileged Access's own sign-in during an activation
+    ///   (`otherSignInOpen(roles:pulse:activating:)`). Refresh waits for it too (Q23, item 31).
     ///
     /// Load the rest is for what was typed that may be part of a serial number on a list that
     /// stopped short: the Mac searches only what is loaded, so such a search can miss a device.
@@ -135,6 +135,16 @@ public final class MenuBarDeviceList {
             loadTheRest: unfinished && mayReadAgain && DeviceSearch.looksLikePartOfASerial(query),
             reading: loading && hasDevices,
             refresh: !signingIn && !otherSignInOpen)
+    }
+
+    /// Whether a sign-in other than the devices' own, that Refresh would read beside, is open
+    /// with Microsoft: the roles' Sign in again, Tenant Pulse's Sign in again, or Privileged
+    /// Access's own sign-in during an activation. Each is named, so the Mac cannot leave one
+    /// out without a compile error. Until Q23e R1-2 the Mac left out Tenant Pulse's, so
+    /// Refresh read service health beside its open sign-in. The sign-in reads again itself
+    /// once it ends (`MacModel.signInAgain`).
+    public static func otherSignInOpen(roles: Bool, pulse: Bool, activating: Bool) -> Bool {
+        roles || pulse || activating
     }
 
     public static let serialNote = "Not every device is loaded, so a device with this serial number may not be in the list yet. Load the rest to search every serial number."

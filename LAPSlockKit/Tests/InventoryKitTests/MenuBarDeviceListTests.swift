@@ -374,4 +374,20 @@ final class MenuBarDeviceReadsTests: XCTestCase {
                                               hasDevices: true, metChallenge: false, signingIn: false, otherSignInOpen: false)
         XCTAssertTrue(none.refresh)
     }
+
+    /// Q23e review R1-2: Refresh reads service health too, so it waits while Tenant Pulse's
+    /// Sign in again is open, as it waits for the roles' one and an activation's, and is
+    /// offered again once it ends.
+    func testRefreshIsNotOfferedWhileTenantPulsesSignInIsOpen() {
+        func controls(roles: Bool = false, pulse: Bool = false, activating: Bool = false) -> MenuBarDeviceList.Controls {
+            MenuBarDeviceList.controls(
+                failed: false, query: "", unfinished: false, loading: false, hasDevices: true,
+                metChallenge: false, signingIn: false,
+                otherSignInOpen: MenuBarDeviceList.otherSignInOpen(roles: roles, pulse: pulse, activating: activating))
+        }
+        XCTAssertFalse(controls(pulse: true).refresh, "Tenant Pulse's Sign in again is open")
+        XCTAssertFalse(controls(roles: true).refresh, "the roles' Sign in again is open")
+        XCTAssertFalse(controls(activating: true).refresh, "an activation's sign-in is open")
+        XCTAssertTrue(controls().refresh, "every sign-in has ended")
+    }
 }

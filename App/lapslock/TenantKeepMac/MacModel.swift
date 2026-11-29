@@ -562,8 +562,10 @@ final class MacModel {
             failed: devicesError != nil, query: query, unfinished: devicesUnfinished,
             loading: devicesLoading, hasDevices: !devices.isEmpty,
             metChallenge: offer(.devices).metChallenge, signingIn: offer(.devices).isSigningIn,
-            // Refresh reads the roles too, and an activation signs in to Privileged Access.
-            otherSignInOpen: offer(.roles).isSigningIn || busy)
+            // Refresh reads the roles and service health too, and an activation signs in to
+            // Privileged Access.
+            otherSignInOpen: MenuBarDeviceList.otherSignInOpen(
+                roles: offer(.roles).isSigningIn, pulse: offer(.pulse).isSigningIn, activating: busy))
     }
 
     /// Whether the organization turned Privileged Access off, read when asked.
