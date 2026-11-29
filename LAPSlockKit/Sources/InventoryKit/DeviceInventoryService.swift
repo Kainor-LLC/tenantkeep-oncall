@@ -150,8 +150,11 @@ public actor DeviceInventoryService {
     /// Moves when the latest counted first-page load reaches this actor. A next page that
     /// starts after that load was counted but before it arrived reads the new generation
     /// and the old walk's link, so it is checked against this as well (L3 review, R1-1).
-    /// With the two, a refresh or a reset is never followed by a stale page appended to the
-    /// fresh list or overwriting its next link.
+    /// It moves again as that load leaves, where it writes its page or fails: a next page
+    /// that starts after the load arrived and before it wrote reads the old walk's link too
+    /// (M1b). A load that a later count overtook moves it neither time, so the later walk's
+    /// next pages stand. With the two, a refresh or a reset is never followed by a stale
+    /// page appended to the fresh list or overwriting its next link.
     private var arrivals = 0
 
     /// - pageSize: the first page. 100 keeps it fast on a phone.
@@ -183,6 +186,8 @@ public actor DeviceInventoryService {
     @discardableResult
     public func loadFirstPage(counted asked: Int) async throws -> DevicePage {
         if asked == generation.current { arrivals += 1 }
+        // Still the latest as it leaves: a next page that started while it was out is dropped.
+        defer { if asked == generation.current { arrivals += 1 } }
         let tenantId = try await currentTenantId()
         let page = try await fetch(url: InventoryHTTP.firstPageURL(pageSize: pageSize), pageSize: pageSize)
         // A newer load or a reset happened while this one was out. It owns the cache now.

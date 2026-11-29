@@ -660,6 +660,10 @@ final class DeviceListModel {
             if failedRead != .firstPage { signInAgain.readAnswered() }
             endedWithNoAnswerSince = nil
             await Self.record(.deviceListNextPage, .success, since: started)
+        } catch is CancellationError {
+            // The inventory dropped this page because a newer load overtook it. That load's
+            // answer or failure is what the list says; this page says nothing (M1b).
+            return
         } catch {
             // A claims challenge offers Sign in again, as the first page does (fix 3).
             failedRead = .nextPage

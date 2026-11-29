@@ -170,6 +170,60 @@ final class DeviceInventoryServiceTests: XCTestCase {
         XCTAssertFalse(more, "the old walk's link does not replace the refresh's")
     }
 
+    /// M1b (1): a next page that starts after a refresh reached the inventory and before the
+    /// refresh wrote its page reads the old walk's link. It is dropped when it answers, so the
+    /// old walk's page is not appended to the refresh's list and its link does not replace
+    /// the refresh's.
+    func test_aNextPageStartedBetweenARefreshsArrivalAndItsWriteIsDropped() async throws {
+        let service = DeviceInventoryService(auth: SwitchableAuth(operating: "t"), pageSize: 100, fillPageSize: 100,
+                                             session: InventoryStub.session())
+        InventoryStub.replies = [.init(body: page(["d1"], next: nextLink))]
+        try await service.loadFirstPage()
+        InventoryStub.replies = [.init(body: page(["fresh"]), delay: 0.3),
+                                 .init(body: page(["stale"], next: nextLink + "3"), delay: 0.6)]
+        let counted = service.countFirstPage()
+        let refresh = Task { try await service.loadFirstPage(counted: counted) }
+        // The refresh has reached the inventory and its page is out.
+        try await Task.sleep(for: .milliseconds(100))
+        let stale = Task { try await service.loadNextPage() }
+        _ = try await refresh.value
+        do {
+            _ = try await stale.value
+            XCTFail("expected the old walk's page to be dropped")
+        } catch is CancellationError {
+        }
+        XCTAssertEqual(InventoryStub.requested.last?.absoluteString.removingPercentEncoding, nextLink,
+                       "the next page read the old walk's link")
+        let devices = try await service.cachedDevices()
+        XCTAssertEqual(devices.map(\.id), ["fresh"])
+        let more = try await service.hasMore()
+        XCTAssertFalse(more, "the old walk's link does not replace the refresh's")
+    }
+
+    /// M1b (2): a load counted before another that arrives late, while a next page of the
+    /// later walk is out, does not drop that page. Only the latest counted load moves what a
+    /// next page is checked against.
+    func test_anOvertakenLoadArrivingLateLeavesTheLaterWalksNextPageStanding() async throws {
+        let service = DeviceInventoryService(auth: SwitchableAuth(operating: "t"), pageSize: 100, fillPageSize: 100,
+                                             session: InventoryStub.session())
+        InventoryStub.replies = [.init(body: page(["later"], next: nextLink)),
+                                 .init(body: page(["p2"]), delay: 0.4),
+                                 .init(body: page(["earlier"], next: nextLink + "9"))]
+        let earlier = service.countFirstPage()
+        let later = service.countFirstPage()
+        try await service.loadFirstPage(counted: later)
+        let next = Task { try await service.loadNextPage() }
+        // The next page is out when the earlier load arrives.
+        try await Task.sleep(for: .milliseconds(100))
+        try await service.loadFirstPage(counted: earlier)
+        let returned = try await next.value
+        XCTAssertEqual(returned?.devices.map(\.id), ["p2"], "the later walk's next page is returned")
+        let devices = try await service.cachedDevices()
+        XCTAssertEqual(devices.map(\.id), ["later", "p2"], "the later walk plus that page")
+        let more = try await service.hasMore()
+        XCTAssertFalse(more, "the earlier load's link is not kept")
+    }
+
     /// And a load asked for before a reset writes nothing when it arrives after it.
     func test_aFirstPageAskedForBeforeAResetReplacesNothing() async throws {
         let service = DeviceInventoryService(auth: SwitchableAuth(operating: "t"), session: InventoryStub.session())

@@ -950,6 +950,37 @@ final class DevicePartialListTests: XCTestCase {
 
     private var heldCount: Int { PartialGraph.lock.withLock { PartialGraph.held.count } }
 
+    /// M1b (3): a page asked for by hand that a refresh overtook is dropped by the inventory
+    /// (CancellationError). The list says nothing about it, not its general failure line, and
+    /// shows the refresh.
+    func testAPageByHandThatARefreshOvertookSaysNothing() async {
+        PartialGraph.reset(tenant(secondPage: { seen in seen == 1 ? (403, "{}") : (200, lastDevicePage) }))
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+        XCTAssertTrue(model.hasMore)
+
+        // The page by hand waits; the refresh's own pages answer.
+        let pagesByLink = Counter()
+        PartialGraph.lock.withLock {
+            PartialGraph.holdWhen = { request in
+                (request.url?.absoluteString.removingPercentEncoding ?? "").contains("$skiptoken=d2") && pagesByLink.next() == 1
+            }
+        }
+        let byHand = Task { await model.loadMore() }
+        await settle { heldCount == 1 }
+        XCTAssertEqual(heldCount, 1, "the page by hand is out")
+        await model.load()
+        XCTAssertEqual(model.fill, .complete)
+        PartialGraph.release()
+        await byHand.value
+
+        XCTAssertNil(model.errorMessage, "a dropped page is not a failure")
+        XCTAssertNil(model.problemOverRows)
+        XCTAssertEqual(model.devices.map(\.id), ["m1", "m2"], "the refresh's list")
+        XCTAssertEqual(model.fill, .complete)
+    }
+
     /// Two refreshes at once, the first one's first page failing after the second one has
     /// answered: the list is the second one's, whole, with nothing said over it. The first
     /// one's failure, arriving last, set the fill and the error over the later answer.
