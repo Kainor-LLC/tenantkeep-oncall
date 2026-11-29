@@ -102,7 +102,9 @@ token for that one service and for nothing else.
   the note that the first-launch tour was seen, so a wiped app shows the tour again before
   the sign-in screen: at once in a window that was already on the sign-in screen, and after
   the tour shown again from Settings, if the wipe found it open. On iPad it shows in one
-  window. When the sign-in screen has a reason to give, as after Microsoft ended the session
+  window at a time. Finished, skipped, or followed by a sign-in in any window, it closes in
+  every window; if its window closes first, or has a reason to give, another window on the
+  sign-in screen with nothing to say shows it. When the sign-in screen has a reason to give, as after Microsoft ended the session
   or an erase for a disabled or deleted account, the sign-in screen shows with its reason
   instead, and the tour waits for a later time the app is signed out with nothing to say, or
   the next launch.

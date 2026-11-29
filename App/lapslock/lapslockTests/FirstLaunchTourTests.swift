@@ -4,8 +4,9 @@ import AuthKit
 
 // The first-launch tour (Q25): when it shows, what records it, Settings' replay, where its
 // last page's two buttons lead, what a wipe does to it in a window already signed out and
-// over a replay, and that it shows in one window at a time (L4). Each test has settings and
-// windows of its own, so nothing reaches the app hosting the tests. What these do not reach
+// over a replay, that it shows in one window at a time (L4), and that it closes or moves
+// between windows when another window records it or gives it up (M3). Each test has settings
+// and windows of its own, so nothing reaches the app hosting the tests. What these do not reach
 // is the view itself: that the root's signed-out branch draws `TourView` for `.tour`, that
 // the root's first task attaches its tour, and that About's row begins a replay, are seen
 // in the screenshots and on the phone, not run here.
@@ -335,5 +336,137 @@ final class FirstLaunchTourTests: XCTestCase {
         closing = nil
         kept.signedOut()
         XCTAssertTrue(kept.isShowing, "the window that closed let it go")
+    }
+
+    // MARK: - M3: the tour across iPad windows
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0 ..< 200 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+    }
+
+    /// (1) Recorded in a second window, by a sign-in there or a replay ended from its
+    /// Settings, the tour closes in the first window, which then shows the sign-in screen.
+    func testRecordingItInAnotherWindowClosesItInTheWindowShowingIt() {
+        for way in ["sessionBegan", "replay"] {
+            let (defaults, _) = settings()
+            let windows = TourWindows()
+            let first = window(defaults, in: windows, root: signedOutRoot())
+            let second = window(defaults, in: windows, root: signedOutRoot())
+            XCTAssertTrue(first.isShowing, way)
+            if way == "sessionBegan" {
+                second.sessionBegan()
+            } else {
+                var replay = TourReplay()
+                replay.begin(over: second)
+                replay.end(recordingIn: second)
+            }
+            XCTAssertTrue(first.hasBeenSeen, way)
+            XCTAssertFalse(first.isShowing, "it was recorded seen, so it does not stay on screen: " + way)
+            XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: first.isShowing, hasReason: false), .signIn, way)
+            first.signedOut()
+            XCTAssertFalse(first.isShowing, way)
+        }
+    }
+
+    /// (2) The window showing the tour closes without finishing or skipping: the first other
+    /// window on the sign-in screen with nothing to say shows it. One with a reason, one in
+    /// the demo, and one whose tour SwiftUI built and threw away, are passed over.
+    func testAWindowClosingWithTheTourShowsItInAnotherSignedOutWindow() async throws {
+        let (defaults, _) = settings()
+        let windows = TourWindows()
+        var holder: FirstLaunchTour? = window(defaults, in: windows, root: signedOutRoot())
+        let withReason = signedOutRoot()
+        let reasonTour = window(defaults, in: windows, root: withReason)
+        withReason.signInError = "Microsoft ended the sign-in."
+        let demo = signedOutRoot()
+        let demoTour = window(defaults, in: windows, root: demo)
+        demo.enterDemoMode()
+        let copy = FirstLaunchTour(defaults: defaults, windows: windows)
+        let quiet = window(defaults, in: windows, root: signedOutRoot())
+        let later = window(defaults, in: windows, root: signedOutRoot())
+        XCTAssertEqual(holder?.isShowing, true)
+        XCTAssertFalse(quiet.isShowing)
+        holder = nil
+        try await waitUntil { quiet.isShowing }
+        XCTAssertTrue(quiet.isShowing, "the window on the sign-in screen with nothing to say shows it")
+        XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: quiet.isShowing, hasReason: false), .tour)
+        XCTAssertFalse(reasonTour.isShowing, "a sign-in screen with a reason is never covered")
+        XCTAssertFalse(demoTour.isShowing, "not behind the demo")
+        XCTAssertFalse(copy.isShowing)
+        XCTAssertFalse(later.isShowing, "still one window at a time")
+        XCTAssertFalse(quiet.hasBeenSeen)
+    }
+
+    /// (2) The same when the window showing it gives it up for a reason to give, as when
+    /// Microsoft's answer reaches that window: another window shows it at once.
+    func testAWindowGivingWayToAReasonShowsTheTourInAnother() {
+        let (defaults, _) = settings()
+        let windows = TourWindows()
+        let first = signedOutRoot()
+        let firstTour = window(defaults, in: windows, root: first)
+        let second = window(defaults, in: windows, root: signedOutRoot())
+        first.signInError = "Microsoft ended the sign-in."
+        firstTour.reasonShown()
+        XCTAssertFalse(firstTour.isShowing)
+        XCTAssertTrue(second.isShowing)
+        XCTAssertFalse(second.hasBeenSeen)
+    }
+
+    /// (2) A window that closes after the tour was recorded hands nothing on.
+    func testAWindowClosingAfterTheTourWasRecordedShowsItNowhere() async throws {
+        let (defaults, _) = settings()
+        let windows = TourWindows()
+        var holder: FirstLaunchTour? = window(defaults, in: windows, root: signedOutRoot())
+        let other = window(defaults, in: windows, root: signedOutRoot())
+        holder?.skip()
+        holder = nil
+        for _ in 0 ..< 5 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(other.isShowing)
+    }
+
+    /// (3) L4 R1-1: an erase for a disabled account heard in a window already signed out.
+    /// The erase's last step tells the tours, and with no reason yet on the root the tour
+    /// shows for that turn; the reason is set by the same act, and what the root shows is
+    /// already the sign-in screen with it; the view's onChange then calls `reasonShown()`,
+    /// and the window ends on the sign-in screen with the claim released.
+    func testADisabledAccountEraseInASignedOutWindowEndsOnTheSignInScreen() async throws {
+        let (defaults, name) = settings()
+        let (recordDefaults, _) = settings()
+        let kept = SessionEndRecord(defaults: recordDefaults)
+        kept.keep(.disabled)
+        let windows = TourWindows()
+        let root = AppRootModel(sessionEnds: kept, ledger: SharedSessionLedger())
+        roots.append(root)
+        root.inFrontStandIn = { true }
+        let tour = window(defaults, in: windows, root: root)
+        tour.skip()
+        var erased = 0
+        var showingAfterTheErase = false
+        // The real erase's last step, after the settings (`OrganizationErase.over`).
+        root.eraseStandIn = {
+            erased += 1
+            AppProtection.eraseSettings(in: defaults, domain: name)
+            windows.settingsErased()
+            showingAfterTheErase = tour.isShowing
+            return true
+        }
+        let acted = await root.actOnRecordedEnd(for: nil)
+        XCTAssertTrue(acted)
+        XCTAssertEqual(erased, 1)
+        XCTAssertTrue(showingAfterTheErase, "the one turn before the reason arrives")
+        XCTAssertEqual(root.mode, .signedOut)
+        XCTAssertEqual(root.signInError, try XCTUnwrap(SessionStanding.disabled.sentence))
+        XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: tour.isShowing,
+                                                       hasReason: root.signInError != nil), .signIn,
+                       "the reason is on screen even before the tour hears it")
+        // The view's onChange of the reason.
+        tour.reasonShown()
+        XCTAssertFalse(tour.isShowing)
+        XCTAssertFalse(tour.hasBeenSeen, "it waits for a later signed-out moment with nothing to say")
+        XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: tour.isShowing,
+                                                       hasReason: root.signInError != nil), .signIn)
+        XCTAssertTrue(window(defaults, in: windows, root: signedOutRoot()).isShowing,
+                      "the claim is released: a window opened now shows it")
     }
 }

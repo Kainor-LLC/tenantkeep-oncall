@@ -19,7 +19,10 @@ import SwiftUI
 //
 // The record is the install's, not a window's, so on iPad the tour shows in one window at a
 // time (`TourWindows`): a window opened while another shows it goes to the sign-in screen,
-// and finishing or skipping in the one window records it for all of them (L4).
+// and finishing or skipping in the one window records it for all of them (L4). Recorded in
+// any window, by a sign-in there too, it closes in the window showing it; given up without
+// being recorded, because that window closed or has a reason to give, it moves to another
+// window on the sign-in screen with nothing to say (M3).
 //
 // Every sentence on the pages is true of this build and matches docs/how-it-works. Change
 // one there and here together.
@@ -128,6 +131,13 @@ final class FirstLaunchTour {
         self.windows = windows ?? .shared
     }
 
+    /// The window closed. If its tour was showing and not recorded, another window may show
+    /// it (M3). On the main actor once this is gone, when `TourWindows` no longer sees it.
+    deinit {
+        let windows = self.windows
+        Task { @MainActor in windows.holderMayHaveClosed() }
+    }
+
     /// The window's root, from its view's first task. The tour shows from here when it has
     /// not been seen and no other window is showing it. Not at init: SwiftUI builds a copy of
     /// this at every init of the root view and keeps only the first, and a copy it threw away
@@ -194,15 +204,29 @@ final class FirstLaunchTour {
     /// Shown here only while no other window shows it.
     private func show() { isShowing = windows.claim(self) }
 
+    /// Given way, not recorded: another window may show it.
     private func hide() {
         isShowing = false
         windows.release(self)
     }
 
+    /// Recorded for the install: the window showing it, this one or another, closes it.
     private func recordSeen() {
         defaults.set(true, forKey: Self.seenKey)
-        hide()
+        isShowing = false
+        windows.recordedSeen()
     }
+
+    /// Another window gave the tour up without recording it (`TourWindows`). Shown here if
+    /// this window is on the sign-in screen with nothing to say. True when it shows.
+    fileprivate func offered() -> Bool {
+        guard !hasBeenSeen, let root, case .signedOut = root.mode, root.signInError == nil else { return false }
+        show()
+        return isShowing
+    }
+
+    /// Recorded in another window while this one showed it.
+    fileprivate func closedByRecord() { isShowing = false }
 
     #if DEBUG
     /// `-LAPSlockTourPage N`: opens the tour on page N, for screenshots, which cannot swipe.
@@ -242,8 +266,9 @@ struct TourReplay: Equatable {
 }
 
 /// Every window's tour, so the tour shows in one window at a time: whether it was seen is
-/// recorded once for the install. Held weakly, so a window closed while showing it lets
-/// another show it at that window's next signed-out moment.
+/// recorded once for the install. Held weakly. When the window showing it records it, the
+/// others have nothing to show; when it gives it up unrecorded, by closing or with a reason
+/// to give, the first other window on the sign-in screen with nothing to say shows it (M3).
 @MainActor
 final class TourWindows {
     static let shared = TourWindows()
@@ -251,6 +276,9 @@ final class TourWindows {
     private struct Window { weak var tour: FirstLaunchTour? }
     private var windows: [Window] = []
     private weak var showing: FirstLaunchTour?
+    /// Whether a claim is held, so a holder gone without releasing it can be told from no
+    /// holder at all: `showing` is nil either way.
+    private var held = false
 
     init() {}
 
@@ -263,11 +291,38 @@ final class TourWindows {
     func claim(_ tour: FirstLaunchTour) -> Bool {
         if let showing, showing !== tour { return false }
         showing = tour
+        held = true
         return true
     }
 
+    /// `tour` gave it up without recording it: another window may show it.
     func release(_ tour: FirstLaunchTour) {
-        if showing === tour { showing = nil }
+        guard showing === tour else { return }
+        showing = nil
+        held = false
+        offer(except: tour)
+    }
+
+    /// Recorded seen, in any window: the one showing it closes it.
+    func recordedSeen() {
+        let holder = showing
+        showing = nil
+        held = false
+        holder?.closedByRecord()
+    }
+
+    /// A window's tour went away. If it held the claim, the claim is gone with it, unrecorded.
+    func holderMayHaveClosed() {
+        guard held, showing == nil else { return }
+        held = false
+        offer(except: nil)
+    }
+
+    private func offer(except giver: FirstLaunchTour?) {
+        windows.removeAll { $0.tour == nil }
+        for tour in windows.compactMap(\.tour) where tour !== giver {
+            if tour.offered() { return }
+        }
     }
 
     /// A wipe erased the settings, and with them the record that the tour was seen. Told
