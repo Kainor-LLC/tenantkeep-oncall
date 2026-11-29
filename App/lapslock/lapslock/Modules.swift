@@ -424,6 +424,11 @@ struct ModuleShell: View {
             // And, on the way back on iPhone, the moment a reveal may have been spent.
             listModel.refreshRemaining()
         }
+        .onChange(of: selectedPersonId, initial: true) { _, id in
+            // A capped refresh keeps the person whose page is open in the list, however it
+            // was opened, and forgets them once it closes.
+            directoryModel.openPersonId = id
+        }
         .onReceive(NotificationCenter.default.publisher(for: .revealMeterDidChange)) { _ in
             listModel.refreshRemaining()
         }

@@ -130,6 +130,12 @@ final class PeopleDirectoryModel {
     /// found them stood, and that search is not asked again (`lookedUpQuery`). Cleared by a
     /// refresh that read everyone, and when the search is cleared.
     @ObservationIgnored private var foundByLookup: Set<String> = []
+    /// The person whose page is open, by id, which the shell sets as their page opens and
+    /// closes. A refresh stopped at the cap keeps them while it is open, as it keeps those
+    /// the standing search found: someone opened by address (an alert, an incident, a saved
+    /// search) has no search standing, so the capped walk dropped them from the list while
+    /// their page stayed open (Q23e review, R1-1). Forgotten once the page closes.
+    @ObservationIgnored var openPersonId: String?
     /// Where the list's own fill stopped, at the cap or on a failure, to carry on from
     /// (V2.1-PLAN.md, item 2). Nil when it is complete, never got a page, or the read that
     /// stopped was a refresh, whose walk is not the list on screen.
@@ -354,8 +360,13 @@ final class PeopleDirectoryModel {
             // found by an earlier search, or deleted or renamed since, is not kept for good.
             let walked = Set(kept.map(\.id))
             let found = entries.filter { foundByLookup.contains($0.id) && !walked.contains($0.id) }
-            let beyond = appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            var beyond = appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? [] : DirectorySearch.filter(found, query: appliedQuery)
+            // And the person whose page is open, while it is open.
+            if let open = openPersonId, !walked.contains(open), !beyond.contains(where: { $0.id == open }),
+               let entry = byId[open] {
+                beyond.append(entry)
+            }
             if !beyond.isEmpty { kept = DirectorySearch.merged(kept, adding: beyond) }
         }
         entries = kept

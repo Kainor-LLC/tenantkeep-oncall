@@ -483,6 +483,43 @@ final class PeoplePartialListTests: XCTestCase {
         XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "kept while the search that found them stands")
     }
 
+    /// Q23e review R1-1: someone opened by address (an alert, an incident, a saved search)
+    /// has no search standing, so a capped refresh dropped them from the list while their
+    /// page stayed open. They stay while it is open, and are forgotten once it closes.
+    func testACappedRefreshKeepsThePersonWhosePageIsOpenUntilItCloses() async {
+        PartialGraph.reset { request, _ in
+            let address = request.url?.absoluteString.removingPercentEncoding ?? ""
+            if address.contains("proxyAddresses/any") { return (200, #"{"@odata.count":0,"value":[]}"#) }
+            if address.contains("startswith(") {
+                return (200, #"{"value":[{"id":"u-jo","displayName":"Jo Smith","userPrincipalName":"jo@c.example"}]}"#)
+            }
+            if address.contains("$skiptoken=p2") { return lastPeoplePage }
+            return (200, #"{"value":[{"id":"u-al","displayName":"Al Abbott","userPrincipalName":"al@c.example"}],"@odata.nextLink":""# + secondPeoplePage + #""}"#)
+        }
+        let model = model(maxPeople: 1)
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+        XCTAssertEqual(model.entries.map(\.id), ["u-al"])
+
+        // As the shell opens a person from an address: asked of Graph, then their page.
+        let opened = await model.person(withAddress: "jo@c.example")
+        XCTAssertEqual(opened?.id, "u-jo")
+        model.openPersonId = "u-jo"
+        XCTAssertEqual(Set(model.entries.map(\.id)), ["u-al", "u-jo"])
+
+        await model.refresh()
+        XCTAssertEqual(Set(model.entries.map(\.id)), ["u-al", "u-jo"], "kept while their page is open")
+        XCTAssertTrue(model.visible.contains { $0.id == "u-jo" }, "and shown in the list")
+        XCTAssertEqual(model.entry("u-jo")?.id, "u-jo")
+
+        // Their page closes: the next capped refresh drops them, as the walk did not reach them.
+        model.openPersonId = nil
+        await model.refresh()
+        XCTAssertEqual(model.entries.map(\.id), ["u-al"], "forgotten once the page closed")
+        XCTAssertEqual(model.visible.map(\.id), ["u-al"])
+        XCTAssertNil(model.entry("u-jo"))
+    }
+
     /// R1-3: the name lookup's people show when it answers, without waiting for the second
     /// lookup, which joins when it answers.
     func testTheNameLookupDoesNotWaitForTheSecondAddress() async {
@@ -977,6 +1014,41 @@ final class DevicePartialListTests: XCTestCase {
         XCTAssertFalse(model.isLoading)
         XCTAssertEqual(model.devices.map(\.id), ["m1", "m2"], "the list from before both")
         XCTAssertEqual(PartialGraph.requests.count, requestsBefore + 2, "the two first pages and nothing after them")
+    }
+
+    /// Q23e review, suspected: two loads at once, the earlier one's first page answering after
+    /// the later one's. The shared inventory cache holds the later load's devices only, with
+    /// the later load's next-page state, and the overtaken first page writes nothing to it.
+    func testAnOvertakenLoadsFirstPageWritesNothingToTheCache() async throws {
+        let inventory = DeviceInventoryService(auth: KeptAuth(), pageSize: 1, fillPageSize: 1, session: PartialGraph.session())
+        let model = DeviceListModel(inventory: inventory)
+        // The earlier load's first page has a device and more to come; the later one's is a
+        // different device and the whole tenant.
+        PartialGraph.reset { request, seen in
+            if Self.isFirstPage(request) { return seen == 1 ? (200, firstDevicePage) : (200, lastDevicePage) }
+            return (200, #"{"value":[]}"#)
+        }
+        let firstPages = Counter()
+        PartialGraph.lock.withLock {
+            PartialGraph.holdWhen = { Self.isFirstPage($0) && firstPages.next() == 1 }
+        }
+
+        let overtaken = Task { await model.load() }
+        await settle { heldCount == 1 }
+        XCTAssertEqual(heldCount, 1, "the earlier load's first page is out")
+        await model.load()
+        XCTAssertEqual(model.devices.map(\.id), ["m2"])
+        XCTAssertEqual(model.fill, .complete)
+
+        PartialGraph.release()
+        await overtaken.value
+        try? await Task.sleep(for: .milliseconds(100))
+        let cached = try await inventory.cachedDevices().map(\.id)
+        XCTAssertEqual(cached, ["m2"], "the later load's devices, not the overtaken first page's")
+        let more = try await inventory.hasMore()
+        XCTAssertFalse(more, "the later load's next-page state, not the overtaken one's link")
+        XCTAssertEqual(model.devices.map(\.id), ["m2"])
+        XCTAssertEqual(model.fill, .complete)
     }
 
     /// A refresh started over a running fill, whose own first page fails: it is the latest
