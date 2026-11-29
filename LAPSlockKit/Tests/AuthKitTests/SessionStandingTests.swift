@@ -40,12 +40,14 @@ final class SessionStandingTests: XCTestCase {
     func testOnlyAnAccountThatIsGoneOrDisabledIsErased() {
         XCTAssertFalse(SessionStanding.ended.erases, "a changed password is ordinary")
         XCTAssertTrue(SessionStanding.ended.endsTheSession)
+        XCTAssertFalse(SessionStanding.endedInCustomer.erases, "a customer's answer never erases")
+        XCTAssertTrue(SessionStanding.endedInCustomer.endsTheSession)
         XCTAssertFalse(SessionStanding.current.erases)
         XCTAssertFalse(SessionStanding.unknown.erases)
     }
 
     func testTheSignInScreenSaysWhy() throws {
-        for standing in [SessionStanding.ended, .disabled, .removed] {
+        for standing in [SessionStanding.ended, .endedInCustomer, .disabled, .removed] {
             let sentence = try XCTUnwrap(standing.sentence)
             XCTAssertFalse(sentence.contains("\u{2014}"))
             XCTAssertFalse(sentence.contains("!"))

@@ -152,8 +152,9 @@ final class SessionEndActedOnInFrontTests: XCTestCase {
     /// A customer organization's answer without `bad_token`, a disabled or removed code
     /// included, is never kept, so the app has nothing to act on. A customer's refusal of the
     /// shared refresh token, `bad_token` with any code, a disabled or removed one included,
-    /// ends the session with the ended sentence, and erases nothing (Connor, 2026-11-26,
-    /// both decisions).
+    /// ends the session and erases nothing (Connor, 2026-11-26, both decisions). The sign-in
+    /// screen says the end was heard in a customer, not the home sentence (third review,
+    /// W4); the same refusal heard at home still gets the home sentence.
     func testACustomersAnswerNeverErases() async throws {
         let contoso = "22222222-2222-4222-8222-222222222222"
         for disabled in [refused(codes: [50057]), refused(codes: [50034])] {
@@ -174,9 +175,16 @@ final class SessionEndActedOnInFrontTests: XCTestCase {
             XCTAssertTrue(acted)
             XCTAssertEqual(erasures.count, 0, "a customer's answer never erases")
             XCTAssertEqual(root.mode, .signedOut)
-            XCTAssertEqual(root.signInError, SessionStanding.endedSentence)
-            XCTAssertEqual(kept.last, .ended)
+            XCTAssertEqual(root.signInError, SessionStanding.endedInCustomerSentence)
+            XCTAssertEqual(kept.last, .endedInCustomer)
         }
+        let (kept, _) = record()
+        heard(refused(subError: "bad_token"), into: kept, ledger: SharedSessionLedger())
+        let (root, erasures) = signedIn(keeping: kept)
+        let acted = await root.actOnRecordedEnd(for: account)
+        XCTAssertTrue(acted)
+        XCTAssertEqual(erasures.count, 0)
+        XCTAssertEqual(root.signInError, SessionStanding.endedSentence, "heard at home: the home sentence")
     }
 
     // MARK: - a screen's control after an ended session (fix 8, from fix 5b's review, R2-4)

@@ -42,8 +42,9 @@ public enum SignInPrompt: Sendable, Equatable {
 ///
 /// Kept in the app's own settings (`UserDefaults`), not the Keychain: it is not a seventh
 /// Keychain item, and it holds nothing that needs one. Two values and nothing else: which
-/// answer came back (ended, disabled or removed) and whether the app has acted on it. No
-/// account, no organization, no name and no time. It survives a relaunch, and an erase
+/// answer came back (ended, ended as heard in a customer organization, disabled or removed)
+/// and whether the app has acted on it. No account, no organization, no name and no time:
+/// heard in a customer says only that, not which one. It survives a relaunch, and an erase
 /// leaves it (`outlastsAnErase`): an erase that follows a disabled account must not forget
 /// that Microsoft ended the session, which the sign-in after it reads.
 ///
@@ -202,7 +203,9 @@ public final class SessionEndRecord: @unchecked Sendable {
 
     /// Keeps an answer that ends the session, to be acted on. An erase waiting to be acted
     /// on is never lowered to an ended session, nor replaced; an ended one waiting becomes
-    /// an erase when the stronger answer comes, and can be taken to act on again. Anything
+    /// an erase when the stronger answer comes, and can be taken to act on again. An ended
+    /// one waiting is not replaced by another ended one, at home or heard in a customer
+    /// (`endedInCustomer`), so the first is what the sign-in screen says. Anything
     /// that does not end the session is not kept. `session` is the process ledger's count
     /// for the session the answer ended, when it was heard in this process. Returns
     /// whether what is kept changed.
@@ -213,7 +216,7 @@ public final class SessionEndRecord: @unchecked Sendable {
             // An end held here is kept with this one: nobody else's sign-in became the session.
             let shown = carryOutHeld()
             if let session { heardFor = session }
-            if let waiting, waiting.erases || waiting == standing { return shown }
+            if let waiting, waiting.erases || !standing.erases { return shown }
             defaults.set(name, forKey: Self.answerKey)
             defaults.set(false, forKey: Self.actedOnKey)
             taken = false
@@ -235,7 +238,7 @@ public final class SessionEndRecord: @unchecked Sendable {
             var changed = earlier?.changed ?? false
             let waitingNow = Self.waiting(answer: defaults.string(forKey: Self.answerKey),
                                           actedOn: defaults.object(forKey: Self.actedOnKey) as? Bool)
-            if !(waitingNow.map { $0.erases || $0 == standing } ?? false) {
+            if !(waitingNow.map { $0.erases || !standing.erases } ?? false) {
                 defaults.set(name, forKey: Self.answerKey)
                 defaults.set(false, forKey: Self.actedOnKey)
                 changed = true
@@ -404,6 +407,7 @@ public final class SessionEndRecord: @unchecked Sendable {
     private static func name(of standing: SessionStanding) -> String? {
         switch standing {
         case .ended:    return "ended"
+        case .endedInCustomer: return "endedInCustomer"
         case .disabled: return "disabled"
         case .removed:  return "removed"
         case .current, .unknown: return nil
@@ -413,6 +417,7 @@ public final class SessionEndRecord: @unchecked Sendable {
     private static func standing(named name: String?) -> SessionStanding? {
         switch name {
         case "ended":    return .ended
+        case "endedInCustomer": return .endedInCustomer
         case "disabled": return .disabled
         case "removed":  return .removed
         default:         return nil

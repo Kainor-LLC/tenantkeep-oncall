@@ -310,17 +310,17 @@ final class SessionEndedAnywhereTests: XCTestCase {
     /// on `invalid_grant` with `bad_token` whichever organization was asked, whatever code
     /// came with it. Heard through a request to a customer, that has ended the person's own
     /// sign-in in fact, so whatever code it carries, a disabled or removed one included: the
-    /// session ends once, the answer is kept as ended, never disabled or removed, and
-    /// nothing is erased.
+    /// session ends once, the answer is kept as ended in a customer, never disabled or
+    /// removed, and nothing is erased.
     func testACustomersRefusalOfTheSharedRefreshTokenEndsTheSessionAndErasesNothing() async throws {
         for codes in customerCodes {
             let rig = rig()
             let error = await rig.failure(rig.asked(in: contoso, home: home), refusing: refused(subError: "bad_token", codes: codes))
             let standing = try XCTUnwrap((error as? SilentRequest.Refused)?.standing, "\(String(describing: codes))")
-            XCTAssertEqual(standing, .ended, "\(String(describing: codes))")
+            XCTAssertEqual(standing, .endedInCustomer, "\(String(describing: codes))")
             XCTAssertFalse(standing.erases)
-            XCTAssertEqual(rig.kept.pending, .ended, "kept as ended, so the app says why and erases nothing")
-            XCTAssertEqual(rig.kept.last, .ended)
+            XCTAssertEqual(rig.kept.pending, .endedInCustomer, "kept as ended, so the app says why and erases nothing")
+            XCTAssertEqual(rig.kept.last, .endedInCustomer)
             let ended = await rig.manager.ended
             XCTAssertEqual(ended, 1, "ended once")
         }
@@ -348,13 +348,13 @@ final class SessionEndedAnywhereTests: XCTestCase {
         XCTAssertEqual(rig.kept.pending, .disabled)
     }
 
-    /// The customer reading on its own, apart from the sequence: ended exactly when the
-    /// sign-in library's own refusal is `invalid_grant` with `bad_token`, whatever codes it
-    /// carries, and nothing otherwise.
+    /// The customer reading on its own, apart from the sequence: ended in a customer exactly
+    /// when the sign-in library's own refusal is `invalid_grant` with `bad_token`, whatever
+    /// codes it carries, and nothing otherwise.
     func testTheCustomerReadingIsEndedAtMost() {
         for codes in customerCodes {
-            XCTAssertEqual(SessionStanding.from(customerRefusal: refused(subError: "bad_token", codes: codes), keys: msal), .ended)
-            XCTAssertEqual(SessionStanding.from(customerRefusal: refused(subError: "BAD_TOKEN", codes: codes), keys: msal), .ended)
+            XCTAssertEqual(SessionStanding.from(customerRefusal: refused(subError: "bad_token", codes: codes), keys: msal), .endedInCustomer)
+            XCTAssertEqual(SessionStanding.from(customerRefusal: refused(subError: "BAD_TOKEN", codes: codes), keys: msal), .endedInCustomer)
             XCTAssertEqual(SessionStanding.from(customerRefusal: refused(codes: codes), keys: msal), .unknown)
         }
         let anotherLibrary = NSError(domain: "SomeOtherDomain", code: -50002, userInfo: [
@@ -365,10 +365,61 @@ final class SessionEndedAnywhereTests: XCTestCase {
             XCTAssertEqual(SessionStanding.from(customerRefusal: nothing, keys: msal), .unknown)
         }
         // The two rules differ on one shape: `bad_token` with a code that means nothing in the
-        // person's own organization reads `unknown` there (fix 1's rule) and `ended` from a
+        // person's own organization reads `unknown` there (fix 1's rule) and ended from a
         // customer (Connor, 2026-11-26).
         XCTAssertEqual(SessionStanding.from(refusal: refused(subError: "bad_token", codes: [70043]), keys: msal), .unknown)
-        XCTAssertEqual(SessionStanding.from(customerRefusal: refused(subError: "bad_token", codes: [70043]), keys: msal), .ended)
+        XCTAssertEqual(SessionStanding.from(customerRefusal: refused(subError: "bad_token", codes: [70043]), keys: msal), .endedInCustomer)
+    }
+
+    /// Third review, W4: which sentence the sign-in screen gets for each end, read where it
+    /// was heard and kept. A customer's refusal of the shared refresh token says the end was
+    /// heard in a customer, which can be that customer's sign-in policy, and that the next
+    /// sign-in asks for credentials; the same refusal heard at home says what it always
+    /// said; an erase says its own. The next sign-in asks for credentials after each.
+    func testEachEndGetsItsOwnSentence() async throws {
+        let cases: [(tenant: String, refusal: NSError, sentence: String)] = [
+            (contoso, refused(subError: "bad_token"), SessionStanding.endedInCustomerSentence),
+            (contoso, refused(subError: "bad_token", codes: [70043]), SessionStanding.endedInCustomerSentence),
+            (contoso, refused(subError: "bad_token", codes: [50057]), SessionStanding.endedInCustomerSentence),
+            (home, refused(subError: "bad_token"), SessionStanding.endedSentence),
+            (home, refused(codes: [50173]), SessionStanding.endedSentence),
+            (home, refused(codes: [50057]), try XCTUnwrap(SessionStanding.disabled.sentence)),
+            (home, refused(codes: [50034]), try XCTUnwrap(SessionStanding.removed.sentence)),
+        ]
+        for (tenant, refusal, sentence) in cases {
+            let rig = rig()
+            _ = await rig.failure(rig.asked(in: tenant, home: home), refusing: refusal)
+            let taken = try XCTUnwrap(rig.kept.claim(), "\(tenant) \(refusal.userInfo)")
+            XCTAssertEqual(taken.sentence, sentence, "\(tenant) \(refusal.userInfo)")
+            XCTAssertEqual(rig.kept.promptAtSignIn, .credentials, "the next sign-in asks for credentials")
+        }
+        let customer = SessionStanding.endedInCustomerSentence
+        XCTAssertNotEqual(customer, SessionStanding.endedSentence)
+        XCTAssertTrue(customer.contains("customer organization"), customer)
+        XCTAssertTrue(customer.contains("sign-in policy"), customer)
+        XCTAssertTrue(customer.contains("credentials"), customer)
+        XCTAssertFalse(customer.contains("\u{2014}"), "no em dash")
+        XCTAssertFalse(customer.contains("!"))
+        // The home sentence is unchanged, word for word.
+        XCTAssertEqual(SessionStanding.endedSentence, "Microsoft ended your sign-in. An administrator may have revoked your sessions or blocked your account, or your password may have changed. Sign in again, or ask an administrator if Microsoft refuses.")
+    }
+
+    /// An end waiting is not replaced by another end that erases nothing, wherever each was
+    /// heard: the first is what the sign-in screen says, and nothing is taken to act on a
+    /// second time. An erase still replaces either, and is never lowered.
+    func testAnEndWaitingIsNotReplacedByAnotherThatErasesNothing() throws {
+        for (first, second) in [(SessionStanding.ended, SessionStanding.endedInCustomer), (.endedInCustomer, .ended)] {
+            let (kept, _, _) = record()
+            XCTAssertTrue(kept.keep(first))
+            XCTAssertEqual(kept.claim(), first)
+            XCTAssertFalse(kept.keep(second), "\(first) then \(second)")
+            XCTAssertEqual(kept.pending, first)
+            XCTAssertNil(kept.claim(), "taken once")
+            XCTAssertTrue(kept.keep(.disabled), "an erase replaces it")
+            XCTAssertEqual(kept.claim(), .disabled)
+            XCTAssertFalse(kept.keep(second))
+            XCTAssertEqual(kept.pending, .disabled, "never lowered")
+        }
     }
 
     // MARK: - acted on once, kept through a relaunch and an erase

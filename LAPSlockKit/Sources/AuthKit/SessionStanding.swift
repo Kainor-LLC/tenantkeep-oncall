@@ -65,28 +65,30 @@ import Foundation
 // deletes nothing of its own there, so a later request can hear the same answer again.
 //
 // These rules are for the person's own organization. A customer organization's refusal,
-// about the person's guest account there, is read as `ended` at most, and only when MSAL
-// has deleted the refresh token (`from(customerRefusal:keys:)`, decided by Connor on
+// about the person's guest account there, is read as ended at most (`endedInCustomer`,
+// which differs from `ended` only in what the sign-in screen says), and only when MSAL has
+// deleted the refresh token (`from(customerRefusal:keys:)`, decided by Connor on
 // 2026-11-26). MSAL keeps one refresh token per registration for every organization and
 // deletes it on `invalid_grant` with `bad_token` whichever organization was asked and
 // whatever code came with it (`MSIDDefaultSilentTokenRequest.m`; the token is found by
 // account, environment and client, never tenant, in `MSIDDefaultTokenCacheAccessor.m`), so
-// such an answer has ended the person's own sign-in in fact: the session ends with the
-// sentence, and what the person set up stays. That holds for a customer's disabled or
-// removed code carrying `bad_token` too (Connor's second decision of 2026-11-26): ended,
-// never erased. A customer's refusal without `bad_token` leaves the refresh token in place,
-// ends nothing and erases nothing, whatever its code; the request fails as one that needs a
-// sign-in in that organization. Microsoft's error reference gives AADSTS50057 for an
-// account disabled in the directory that refuses it, AADSTS50034 for an account that
-// directory does not hold, and AADSTS50020 for an account from another organization that
-// is not a guest there (verify: read from the reference, not measured, and a guest disabled
-// or removed in a customer's directory may get any of the three, with `bad_token` or not).
+// such an answer has ended the person's own sign-in in fact: the session ends with a
+// sentence that says it was heard in a customer, and what the person set up stays. That
+// holds for a customer's disabled or removed code carrying `bad_token` too (Connor's
+// second decision of 2026-11-26): ended, never erased. A customer's refusal without
+// `bad_token` leaves the refresh token in place, ends nothing and erases nothing, whatever
+// its code; the request fails as one that needs a sign-in in that organization.
+// Microsoft's error reference gives AADSTS50057 for an account disabled in the directory
+// that refuses it, AADSTS50034 for an account that directory does not hold, and
+// AADSTS50020 for an account from another organization that is not a guest there (verify:
+// read from the reference, not measured, and a guest disabled or removed in a customer's
+// directory may get any of the three, with `bad_token` or not).
 //
 // The two readings differ on one shape. In the person's own organization a code decides
 // before `bad_token` does, so `bad_token` with a code that means nothing here (70043, a
 // sign-in frequency policy) reads `unknown`, although MSAL has deleted the refresh token
-// on it. From a customer the same answer reads `ended`. The home rule is fix 1's, as
-// decided; the customer rule is Connor's of 2026-11-26.
+// on it. From a customer the same answer reads `endedInCustomer`. The home rule is fix
+// 1's, as decided; the customer rule is Connor's of 2026-11-26.
 //
 // Where the check runs, and what is done with its answer. Every caller reads the answer as
 // above (fix 1 in CAE-PLAN.md, section 6). What is done with it, wherever it is heard, is
@@ -155,6 +157,11 @@ public enum SessionStanding: Sendable, Equatable {
     /// disable. The session ends, as a sign-in that has expired ends: what the person set
     /// up stays.
     case ended
+    /// Microsoft ended the session, heard through a request to a customer organization: the
+    /// sign-in library deleted the one refresh token every organization shares
+    /// (`from(customerRefusal:keys:)`). It ends the session as `ended` does and erases
+    /// nothing; only what the sign-in screen says differs (third review, W4).
+    case endedInCustomer
     /// The account is disabled. Everything the app holds is erased, as for an Intune wipe.
     case disabled
     /// The account no longer exists in its own organization. Erased, likewise.
@@ -222,20 +229,20 @@ public enum SessionStanding: Sendable, Equatable {
     }
 
     /// A refusal heard through a request to a customer organization, about the person's
-    /// guest account there: `ended` at most, and only when the sign-in library has deleted
-    /// the refresh token. It keeps one refresh token per registration for every
+    /// guest account there: `endedInCustomer` at most, and only when the sign-in library
+    /// has deleted the refresh token. It keeps one refresh token per registration for every
     /// organization, and deletes it when Entra refuses it with `invalid_grant` and
     /// `bad_token`, whichever organization was asked and whatever code came with it, so the
     /// person's own sign-in has then ended in fact. So any customer refusal of that shape
-    /// reads `ended`, whatever codes it carries, a disabled or removed one included; it is
-    /// never `disabled` or `removed`, so it never erases. A customer's refusal without it
-    /// leaves the refresh token in place, and ends nothing and erases nothing, whatever its
-    /// code (Connor, 2026-11-26, both decisions).
+    /// reads `endedInCustomer`, whatever codes it carries, a disabled or removed one
+    /// included; it is never `disabled` or `removed`, so it never erases. A customer's
+    /// refusal without it leaves the refresh token in place, and ends nothing and erases
+    /// nothing, whatever its code (Connor, 2026-11-26, both decisions).
     public static func from(customerRefusal error: Error?, keys: AnswerKeys) -> SessionStanding {
         guard let error = error as NSError?, error.domain == keys.domain,
               (error.userInfo[keys.oauthError] as? String)?.lowercased() == "invalid_grant",
               (error.userInfo[keys.subError] as? String)?.lowercased() == "bad_token" else { return .unknown }
-        return .ended
+        return .endedInCustomer
     }
 
     /// Entra's `error_codes` as MSAL keeps them, numbers such as `50173`, written as
@@ -254,7 +261,7 @@ public enum SessionStanding: Sendable, Equatable {
     /// Whether the session ends on this answer.
     public var endsTheSession: Bool {
         switch self {
-        case .ended, .disabled, .removed: return true
+        case .ended, .endedInCustomer, .disabled, .removed: return true
         case .current, .unknown:          return false
         }
     }
@@ -271,6 +278,8 @@ public enum SessionStanding: Sendable, Equatable {
         switch self {
         case .ended:
             return Self.endedSentence
+        case .endedInCustomer:
+            return Self.endedInCustomerSentence
         case .disabled:
             return "Microsoft says this account is disabled. TenantKeep removed everything it held for it."
         case .removed:
@@ -283,6 +292,13 @@ public enum SessionStanding: Sendable, Equatable {
     /// The ended sentence, also what a screen says when its own read met a refused refresh
     /// (`AuthError.sessionEnded`).
     public static let endedSentence = "Microsoft ended your sign-in. An administrator may have revoked your sessions or blocked your account, or your password may have changed. Sign in again, or ask an administrator if Microsoft refuses."
+
+    /// What the sign-in screen says when the end was heard through a request to a customer
+    /// organization (`endedInCustomer`). That customer's own sign-in policy can end it, as a
+    /// sign-in frequency policy that comes with `bad_token` does (third review, W4), and so
+    /// can a revoke in the person's own organization, heard first there. The sign-in after
+    /// it asks for credentials (`SessionEndRecord.promptAtSignIn`).
+    public static let endedInCustomerSentence = "Microsoft ended your sign-in while TenantKeep was working in a customer organization. That organization's sign-in policy can do this, and so can an administrator in your own organization. Sign in again: Microsoft asks for your credentials this time."
 }
 
 /// When the app asks.

@@ -409,6 +409,25 @@ final class SessionCheckOnTheRootTests: RootModelSeamTestCase {
         XCTAssertNil(kept.pending, "acted on")
     }
 
+    /// Third review, W4: an end heard through a customer organization signs out as any end
+    /// does, erases nothing, and the sign-in screen says it was heard in a customer. The home
+    /// sentence stays for an end heard at home (the test above).
+    func testAnEndHeardThroughACustomerSaysSo() async throws {
+        makeRoot()
+        root.beginShowing(person)
+        await signIn.answering(.endedInCustomer)
+        root.cameToFront()
+        try await waitUntil { root.mode == .signedOut }
+
+        XCTAssertEqual(root.signInError, SessionStanding.endedInCustomerSentence)
+        XCTAssertNotEqual(root.signInError, SessionStanding.endedSentence)
+        let drops = await signIn.drops
+        XCTAssertEqual(drops, 1, "the person's sign-in is removed")
+        XCTAssertEqual(erasures, 0, "a customer's answer never erases")
+        XCTAssertNil(kept.pending, "acted on")
+        XCTAssertEqual(kept.promptAtSignIn, .credentials, "the next sign-in asks for credentials")
+    }
+
     func testADisabledOrDeletedAccountIsErased() async throws {
         for standing in [SessionStanding.disabled, .removed] {
             makeRoot()
