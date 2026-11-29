@@ -41,6 +41,13 @@ private final class KeptAuth: AuthManaging, @unchecked Sendable {
         get { lock.withLock { waits } }
         set { lock.withLock { waits = newValue } }
     }
+    private var refusals: [Int: AuthError] = [:]
+    /// Token requests the sign-in refuses, by their place in order (1 is the first), as
+    /// MSAL refuses a refresh after Microsoft ended the session.
+    var refusing: [Int: AuthError] {
+        get { lock.withLock { refusals } }
+        set { lock.withLock { refusals = newValue } }
+    }
 
     var currentAccount: AdminAccount? {
         get async { AdminAccount(id: "acct", tenantId: "tenant-1", username: "tech@example.com", objectId: "oid-1") }
@@ -49,14 +56,16 @@ private final class KeptAuth: AuthManaging, @unchecked Sendable {
         try await token(scopes: scopes, claims: nil, allowInteractive: allowInteractive)
     }
     func token(scopes: [String], claims: String?, allowInteractive: Bool) async throws -> String {
-        let (refusedNow, promptNeeded, wait): (Bool, Bool, Duration?) = lock.withLock {
+        let (refusedNow, promptNeeded, wait, refusal): (Bool, Bool, Duration?, AuthError?) = lock.withLock {
             asked.append(scopes)
             prompts.append(allowInteractive)
             return (!allowInteractive && scopes.contains { refused.contains($0) },
                     !allowInteractive && needsPrompt,
-                    scopes.lazy.compactMap { self.waits[$0] }.first)
+                    scopes.lazy.compactMap { self.waits[$0] }.first,
+                    refusals[asked.count])
         }
         if let wait { try? await Task.sleep(for: wait) }
+        if let refusal { throw refusal }
         if promptNeeded { throw AuthError.interactionRequired }
         if refusedNow { throw AuthError.consentRequired }
         return "token"
@@ -734,6 +743,106 @@ final class DevicePartialListTests: XCTestCase {
         await model.load()
         XCTAssertEqual(model.fill, .incomplete(loaded: 1))
         XCTAssertTrue(model.partialSearchNote?.hasPrefix("Not every device is loaded") ?? false, model.partialSearchNote ?? "nil")
+    }
+
+    // MARK: Q17b: the session ends during the fill
+
+    /// A list whose sign-in refuses the token requests `refusing` names, and the window's
+    /// sign-in it is given, counted.
+    private func list(refusing: [Int: AuthError], signIns: Counter? = nil) -> (DeviceListModel, KeptAuth) {
+        let auth = KeptAuth()
+        auth.refusing = refusing
+        let model = DeviceListModel(
+            inventory: DeviceInventoryService(auth: auth, pageSize: 1, fillPageSize: 1, session: PartialGraph.session()),
+            signInAfterEnd: signIns.map { counter in { _ = counter.next() } })
+        return (model, auth)
+    }
+
+    /// Microsoft ends the session while the fill is out: its next page's token is refused.
+    /// The fill stops at once, nothing is asked again, and the list says the ended sentence
+    /// above the devices it has, with the window's sign-in in place of Try again. It was
+    /// asked again three times, over 13 seconds, and said the connection had failed.
+    func testAnEndedSessionDuringTheFillStopsItAndSaysSoWithSignIn() async {
+        PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+        let signIns = Counter()
+        let (model, auth) = list(refusing: [2: .sessionEnded], signIns: signIns)
+        await model.load()
+        await settle { !model.isFilling }
+
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+        XCTAssertEqual(model.devices.map(\.id), ["m1"], "the first page stays")
+        XCTAssertEqual(model.failedRead, .fill)
+        XCTAssertEqual(model.problemOverRows, SessionStanding.endedSentence)
+        XCTAssertEqual(model.problemPlace, .aboveRows)
+        XCTAssertTrue(model.offersSignInAfterEnd, "Sign in, not Try again")
+        XCTAssertFalse(model.signInAgain.offer.metChallenge)
+        XCTAssertEqual(auth.scopes.count, 2, "the first page and the refused page, nothing asked again")
+        XCTAssertEqual(PartialGraph.requests.count, 1, "the refused page was never sent")
+
+        await model.signInAfterSessionEnded()
+        XCTAssertEqual(signIns.next(), 2, "the window's sign-in, once")
+    }
+
+    /// The fill's ended session says what the first page says when it meets one.
+    func testAnEndedSessionOnTheFirstPageSaysTheSameWithSignIn() async {
+        PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+        let (model, _) = list(refusing: [1: .sessionEnded], signIns: Counter())
+        await model.load()
+        XCTAssertTrue(model.devices.isEmpty)
+        XCTAssertEqual(model.errorMessage, SessionStanding.endedSentence)
+        XCTAssertTrue(model.offersSignInAfterEnd)
+        XCTAssertEqual(PartialGraph.requests.count, 0)
+    }
+
+    /// Without the window's sign-in (the demo), no Sign in is offered.
+    func testWithoutTheWindowsSignInNoSignInIsOffered() async {
+        PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+        let (model, _) = list(refusing: [2: .sessionEnded])
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.problemOverRows, SessionStanding.endedSentence)
+        XCTAssertFalse(model.offersSignInAfterEnd)
+    }
+
+    /// Signed out during the fill: it stops at once and is not asked again, and the list
+    /// says what a first page refused the same way says.
+    func testASignOutDuringTheFillStopsItWithoutAskingAgain() async {
+        PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+        let (model, auth) = list(refusing: [2: .noAccount], signIns: Counter())
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+        XCTAssertEqual(model.problemOverRows, DeviceListModel.describe(AuthError.noAccount))
+        XCTAssertFalse(model.offersSignInAfterEnd, "not an ended session")
+        XCTAssertEqual(auth.scopes.count, 2)
+        XCTAssertEqual(PartialGraph.requests.count, 1)
+    }
+
+    /// A passing failure is still asked again: the sign-in library's own failure, as a
+    /// dropped connection arrives, is waited out and the fill finishes.
+    func testAPassingSignInFailureDuringTheFillIsStillAskedAgain() async {
+        PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+        let (model, auth) = list(refusing: [2: .underlying("The network connection was lost.")], signIns: Counter())
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertEqual(model.devices.map(\.id), ["m1", "m2"])
+        XCTAssertNil(model.problemOverRows)
+        XCTAssertFalse(model.offersSignInAfterEnd)
+        XCTAssertEqual(auth.scopes.count, 3, "asked again once")
+    }
+
+    /// A refresh after the ended sentence that answers clears it and the Sign in with it.
+    func testAnAnsweredReadClearsTheEndedSentence() async {
+        PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+        let (model, _) = list(refusing: [2: .sessionEnded], signIns: Counter())
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertTrue(model.offersSignInAfterEnd)
+        await model.load()
+        XCTAssertNil(model.problemOverRows)
+        XCTAssertFalse(model.offersSignInAfterEnd)
+        XCTAssertFalse(model.sessionEnded)
     }
 }
 

@@ -31,9 +31,20 @@ final class DeviceListModel {
     var isLoading = false
     var isLoadingMore = false
     var hasMore = false
-    var errorMessage: String?
+    var errorMessage: String? {
+        didSet { if errorMessage == nil { sessionEnded = false } }
+    }
     /// Sign in again, for a list Microsoft refused with a claims challenge.
     let signInAgain = SignInAgain()
+    /// True when `errorMessage` is Microsoft's end of the session (`AuthError.sessionEnded`),
+    /// met by the first page, a refresh, a page by hand or the background fill alike. The list
+    /// then offers the window's sign-in (`signInAfterSessionEnded()`) in place of Try again,
+    /// as the BitLocker list does (fix 5b). Before Q17b the fill's was asked again three
+    /// times and said as a failed connection.
+    private(set) var sessionEnded = false
+    /// The window's sign-in, as its sign-in screen offers it: says why first when nothing has
+    /// yet, then signs in, asking for credentials after an ended session. Nil in demo.
+    @ObservationIgnored private let signInAfterEnd: (@MainActor () async -> Void)?
 
     /// Which read `errorMessage` is about, so Try again repeats that one: the first page or
     /// a refresh, a page loaded by hand, or the background fill.
@@ -187,9 +198,11 @@ final class DeviceListModel {
         nameResolver: (any UserNameResolving)? = nil,
         settings: AppSettings? = nil,
         shortcutStore: (any DeviceShortcutStoring)? = nil,
-        tenantId: String? = nil
+        tenantId: String? = nil,
+        signInAfterEnd: (@MainActor () async -> Void)? = nil
     ) {
         self.inventory = inventory
+        self.signInAfterEnd = signInAfterEnd
         self.nameResolver = nameResolver
         self.settings = settings
         self.shortcutStore = shortcutStore
@@ -447,6 +460,7 @@ final class DeviceListModel {
             // before it on screen. The fill it stopped above is not running any more.
             if refreshing { fill = refreshingWholeList ? .refreshFailed : .incomplete(loaded: devices.count) }
             errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? Self.describe(error)
+            sessionEnded = Self.endsTheSession(error)
             await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
         }
     }
@@ -546,9 +560,11 @@ final class DeviceListModel {
                     replaceDevices(refreshBuffer, sorted: true)
                 case .cancelled:
                     return
-                case .failed(let error):
+                case .failed, .signInRefused:
                     // The list on screen is kept rather than replaced by part of a tenant.
-                    await Self.record(.deviceListNextPage, Self.outcome(for: error), since: Date())
+                    if let error = outcome.failure {
+                        await Self.record(.deviceListNextPage, Self.outcome(for: error), since: Date())
+                    }
                 }
                 refreshBuffer = []
             }
@@ -561,7 +577,10 @@ final class DeviceListModel {
                 if failedRead != .firstPage { signInAgain.readAnswered() }
             case .cancelled:
                 return
-            case .failed(let error):
+            case .failed, .signInRefused:
+                // The sign-in's own refusal arrives as the sign-in said it, the error the
+                // first page gives, so an ended session says so here too (Q17b).
+                guard let error = outcome.failure else { return }
                 // Said above the devices on screen, which stay, with Try again or Sign in
                 // again (fix 3, CAE-PLAN.md, section 6, finding 5). It was not said at all,
                 // so after a revoke with the list open nobody met Sign in again. Recorded,
@@ -574,10 +593,11 @@ final class DeviceListModel {
                 // read the tenant again from the first page. Carrying on its walk into the
                 // list from before it would mix the two (fix 3's first review, R1-12).
                 failedRead = refreshing ? .firstPage : .fill
-                if !refreshing { nextLinkRefused = error.refusesTheLink }
+                if !refreshing { nextLinkRefused = (error as? InventoryError)?.refusesTheLink ?? false }
                 errorMessage = signInAgain.readFailed(error) { [weak self] in
                     if refreshing { await self?.load() } else { await self?.resumeFill() }
                 } ?? Self.describe(error)
+                sessionEnded = Self.endsTheSession(error)
                 if !refreshing {
                     await Self.record(.deviceListNextPage, Self.outcome(for: error), since: Date())
                 }
@@ -618,6 +638,7 @@ final class DeviceListModel {
             // tenant again from the first page (Q16).
             nextLinkRefused = (error as? InventoryError)?.refusesTheLink ?? false
             errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.loadMore() } ?? Self.describe(error)
+            sessionEnded = Self.endsTheSession(error)
             await Self.record(.deviceListNextPage, Self.outcome(for: error), since: started)
         }
     }
@@ -657,12 +678,37 @@ final class DeviceListModel {
         }
     }
 
+    /// Whether a read's failure is Microsoft's end of the session.
+    static func endsTheSession(_ error: Error) -> Bool {
+        (error as? AuthError) == .sessionEnded
+    }
+
+    /// The list's control after Microsoft ended the session: what the session check gives.
+    /// The window's sign-in, which says why on the sign-in screen when nothing has yet and
+    /// otherwise signs in, with credentials after the end (fix 5b). Nothing in demo.
+    func signInAfterSessionEnded() async {
+        guard sessionEnded, let signInAfterEnd else { return }
+        await signInAfterEnd()
+    }
+
+    /// Whether the list offers the window's sign-in in place of Try again: after an ended
+    /// session, and not in demo.
+    var offersSignInAfterEnd: Bool { sessionEnded && signInAfterEnd != nil }
+
+    /// The control `RowsProblemRow` offers in place of Try again, nil when it is not offered.
+    var signInAfterEndControl: (@MainActor () async -> Void)? {
+        guard offersSignInAfterEnd else { return nil }
+        return { [weak self] in await self?.signInAfterSessionEnded() }
+    }
+
     /// What the list says when Intune refuses the account: the roles that can read it.
     static let notAuthorizedLine = "Your account can't read Intune's managed devices. It needs an Intune role that can, such as Read Only Operator or Help Desk Operator, or Intune Administrator or Global Reader in Entra ID, and an Intune licence unless your organization lets unlicensed administrators in."
 
     /// Error copy that says what happened and what to do (§8). No apologies, no
     /// error codes in the user's face.
     static func describe(_ error: Error) -> String {
+        // Microsoft ended the session: the sentence every screen says for it (Q17b).
+        if endsTheSession(error) { return SessionStanding.endedSentence }
         guard let e = error as? InventoryError else {
             return "Couldn't load devices. Check your connection and try again."
         }
@@ -780,7 +826,8 @@ struct DeviceListView: View {
             // here, above them, with what fits, unless it was a page asked for by hand at the
             // end of the list, which is answered there. It used to show nothing at all.
             if let problem = model.problemOverRows, model.problemPlace == .aboveRows {
-                RowsProblemRow(message: problem, signIn: model.signInAgain) { await model.tryAgain() }
+                RowsProblemRow(message: problem, signIn: model.signInAgain,
+                               signInAfterEnd: model.signInAfterEndControl) { await model.tryAgain() }
             }
 
             // Scrolls away with the content rather than pinning to the top. Present on
@@ -906,7 +953,8 @@ struct DeviceListView: View {
             .padding(.vertical, 8)
         } else if model.problemPlace == .atTheEnd, let problem = model.problemOverRows {
             // Not asked again by itself on appearing: Try again or Sign in again is a tap.
-            RowsProblemRow(message: problem, signIn: model.signInAgain) { await model.tryAgain() }
+            RowsProblemRow(message: problem, signIn: model.signInAgain,
+                           signInAfterEnd: model.signInAfterEndControl) { await model.tryAgain() }
         } else if let note = model.endOfListNote {
             // The failure is said above the devices. No Load more here, which would ask for
             // a page by itself as it came on screen.
@@ -1015,7 +1063,12 @@ struct DeviceListView: View {
         } actions: {
             // Try again is for a read that can work on its own when asked again. One that met
             // a claims challenge needs the sign-in renewed first.
-            if model.signInAgain.offer.metChallenge {
+            if model.offersSignInAfterEnd {
+                // Microsoft ended the session: the sign-in, as the session check gives it.
+                // Try again would ask for a token nobody can be given.
+                Button("Sign in") { Task { await model.signInAfterSessionEnded() } }
+                    .accessibilityHint("Goes to the sign-in screen, which says why, then opens Microsoft's sign-in.")
+            } else if model.signInAgain.offer.metChallenge {
                 SignInAgainButton(signIn: model.signInAgain)
             } else {
                 Button("Try again") { Task { await model.load() } }

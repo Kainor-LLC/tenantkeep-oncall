@@ -37,6 +37,11 @@ public enum InventoryFill {
         case cancelled
         /// A page failed after its retries. Everything loaded so far is kept and usable.
         case failed(InventoryError)
+        /// The sign-in refused a page's token: the session ended, nobody is signed in, or it
+        /// needs a prompt or a permission. Never asked again, and handed on as the sign-in
+        /// said it, the error a first page meets the same way, so the list says what it says
+        /// there. Everything loaded so far is kept.
+        case signInRefused(AuthError)
     }
 
     /// Pages onward from wherever `inventory` currently is, calling `onPage` after every
@@ -50,7 +55,8 @@ public enum InventoryFill {
     /// for again, as `FillRetry` says: up to three more times, waiting as long as Graph
     /// asked, and stopping instead when Graph asks for longer than a minute. A page that
     /// fails four times, or for a lasting reason, stops the fill: whatever is loaded stays,
-    /// the manual "load more" remains, and search says it is incomplete.
+    /// the manual "load more" remains, and search says it is incomplete. A token the sign-in
+    /// refused stops it at once (`signInRefused`).
     ///
     /// Run again after it stopped, it carries on from the inventory's next link, never the
     /// first page. After stopping at the cap it is given another cap's worth, so asking for
@@ -76,6 +82,10 @@ public enum InventoryFill {
                 await onPage(page.devices, total)
             } catch is CancellationError {
                 return .cancelled
+            } catch let refusal as AuthError where Self.stopsTheFill(refusal) {
+                // Before Q17b these became a transport failure and were asked again three
+                // times, and the list said the connection had failed.
+                return .signInRefused(refusal)
             } catch {
                 // A dropped connection, a timeout or a body cut off arrives as the URL
                 // system's own error, or as a body that does not parse, never as an
@@ -100,6 +110,14 @@ public enum InventoryFill {
         return more ? .capped : .complete
     }
 
+    /// Whether the sign-in's refusal of a page's token stops the fill. Every one does but
+    /// `underlying`, which is the sign-in library's own failure, a dropped connection among
+    /// them, and is asked again as a transport failure, as before.
+    static func stopsTheFill(_ refusal: AuthError) -> Bool {
+        if case .underlying = refusal { return false }
+        return true
+    }
+
     /// What a failure that is not an `InventoryError` means to the fill: a cancelled
     /// request is a cancellation, and anything else (the URL system's errors, a body that
     /// does not parse) is a transport failure, which the fill asks again for.
@@ -109,6 +127,17 @@ public enum InventoryFill {
     }
 }
 
+
+extension InventoryFill.Outcome {
+    /// The error the fill stopped on, nil when it did not stop on one.
+    public var failure: Error? {
+        switch self {
+        case .failed(let error): return error
+        case .signInRefused(let refusal): return refusal
+        case .complete, .capped, .cancelled: return nil
+        }
+    }
+}
 
 extension InventoryError {
     /// A refusal of the request rather than of the person: a 400, 404 or other 4xx that is

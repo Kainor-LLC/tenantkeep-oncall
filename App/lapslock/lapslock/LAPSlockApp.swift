@@ -2181,7 +2181,10 @@ struct AppRootView: View {
                                 // Keyed by the tenant being OPERATED in, not the signed-in
                                 // one, so an MSP's favourites follow the customer they
                                 // switched to.
-                                tenantId: root.operatingTenantId ?? root.signedInTenantId
+                                tenantId: root.operatingTenantId ?? root.signedInTenantId,
+                                // After Microsoft ended the session, the list's control is
+                                // the session check's sign-in, as the BitLocker list's is.
+                                signInAfterEnd: { await root.signInAfterSessionEnded() }
                             )
                         },
                         tenantSwitcher: root.canSwitchTenants ? {

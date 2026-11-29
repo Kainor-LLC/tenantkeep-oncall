@@ -103,6 +103,9 @@ struct RowsProblemRow: View {
     var consentRequired = false
     /// The screen's permission request. Nil where it has none.
     var requestConsent: (() async -> String?)? = nil
+    /// The window's sign-in, for a read that met Microsoft's end of the session: offered in
+    /// place of Try again, which would ask for a token nobody can be given. Nil otherwise.
+    var signInAfterEnd: (@MainActor () async -> Void)? = nil
     let tryAgain: @MainActor () async -> Void
 
     /// Why the permission request did not finish.
@@ -122,33 +125,44 @@ struct RowsProblemRow: View {
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
-            switch offer {
-            case .signInAgain:
-                SignInAgainButton(signIn: signIn)
+            if let signInAfterEnd {
+                Button("Sign in") { Task { await signInAfterEnd() } }
                     .font(.footnote.weight(.medium))
-            case .requestPermission:
-                if let requestConsent {
-                    ConsentRequestButton(request: requestConsent) { refusal in
-                        consentRefusal = refusal
-                        if refusal == nil { await tryAgain() }
-                    }
-                    .font(.footnote.weight(.medium))
-                    .accessibilityHint("Opens Microsoft's sign-in to ask for the permission, then loads this again.")
-                }
-                if let consentRefusal {
-                    Text(consentRefusal)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            case .tryAgain:
-                Button("Try again") { Task { await tryAgain() } }
-                    .font(.footnote.weight(.medium))
-                    .accessibilityHint("Asks Microsoft again. What is on screen stays until it answers.")
+                    .accessibilityHint("Goes to the sign-in screen, which says why, then opens Microsoft's sign-in.")
+            } else {
+                offerControl
             }
         }
         .padding(.vertical, 4)
         .listRowSeparator(.hidden)
         .selectionDisabled()
+    }
+
+    @ViewBuilder
+    private var offerControl: some View {
+        switch offer {
+        case .signInAgain:
+            SignInAgainButton(signIn: signIn)
+                .font(.footnote.weight(.medium))
+        case .requestPermission:
+            if let requestConsent {
+                ConsentRequestButton(request: requestConsent) { refusal in
+                    consentRefusal = refusal
+                    if refusal == nil { await tryAgain() }
+                }
+                .font(.footnote.weight(.medium))
+                .accessibilityHint("Opens Microsoft's sign-in to ask for the permission, then loads this again.")
+            }
+            if let consentRefusal {
+                Text(consentRefusal)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        case .tryAgain:
+            Button("Try again") { Task { await tryAgain() } }
+                .font(.footnote.weight(.medium))
+                .accessibilityHint("Asks Microsoft again. What is on screen stays until it answers.")
+        }
     }
 }
 
