@@ -766,6 +766,98 @@ final class GraphClientTests: XCTestCase {
         XCTAssertEqual(StubProtocol.requests.count, 2)
     }
 
+    // Q7's review: a 429, 503 or 504 is asked again with the token already in hand, after a
+    // wait. Once the session that token belongs to has ended, it is not sent again.
+    func test_aRetryIsNotSentOnceTheSessionHasEnded() async {
+        for status in [429, 503, 504] {
+            StubProtocol.reset()
+            StubProtocol.replies = ["policies": [
+                .init(status: status, body: "", headers: ["Retry-After": "1"]),
+                .init(status: 200, body: policyBody),
+            ]]
+            let ledger = self.ledger!
+            StubProtocol.onRequest = { count in if count == 1 { ledger.endSession() } }
+            await assertThrows(.consentRequired) { try await client.send(policies()) }
+            XCTAssertEqual(StubProtocol.requests.count, 1, "not sent again after the end: \(status)")
+        }
+    }
+
+    /// A page of a walk retries only while the walk's session stands, the first page and a
+    /// later one alike.
+    func test_aPagesRetryIsNotSentOnceTheWalksSessionHasEnded() async {
+        let first = #"{"value":[{"id":"p1","displayName":"A"}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies?$skiptoken=abc"}"#
+        let second = #"{"value":[{"id":"p2","displayName":"B"}]}"#
+        StubProtocol.replies = ["policies": [
+            .init(status: 200, body: first),
+            .init(status: 429, body: "", headers: ["Retry-After": "1"]),
+            .init(status: 200, body: second),
+        ]]
+        let ledger = self.ledger!
+        StubProtocol.onRequest = { count in if count == 2 { ledger.endSession() } }
+        await assertThrows(.consentRequired) { try await client.collection(Policy.self, from: policies()) }
+        XCTAssertEqual(StubProtocol.requests.count, 2, "the held token is not sent again")
+        XCTAssertEqual(auth.calls.count, 1)
+    }
+
+    /// A session begun after the end, the same person's included, is not the request's.
+    func test_aRetryDoesNotCarryOnIntoASessionBegunAfterItsOwnEnded() async {
+        StubProtocol.replies = ["policies": [
+            .init(status: 503, body: "", headers: ["Retry-After": "1"]),
+            .init(status: 200, body: policyBody),
+        ]]
+        let ledger = self.ledger!
+        let person = auth.account.id
+        StubProtocol.onRequest = { count in
+            if count == 1 { ledger.endSession(); _ = ledger.began(for: person, holder: UUID()) }
+        }
+        await assertThrows(.consentRequired) { try await client.send(policies()) }
+        XCTAssertEqual(StubProtocol.requests.count, 1)
+    }
+
+    /// In a standing session the retry goes as before, a sign-in beginning elsewhere
+    /// included.
+    func test_aRetryInAStandingSessionGoesAsBefore() async throws {
+        StubProtocol.replies = ["policies": [
+            .init(status: 429, body: "", headers: ["Retry-After": "1"]),
+            .init(status: 200, body: policyBody),
+        ]]
+        let ledger = self.ledger!
+        let person = auth.account.id
+        StubProtocol.onRequest = { count in if count == 1 { _ = ledger.began(for: person, holder: UUID()) } }
+        let response = try await client.send(policies())
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(StubProtocol.requests.count, 2)
+    }
+
+    /// A page waits out its workload's hold, up to a minute, with the walk's token in hand.
+    /// A session that ended during that wait sends nothing more (Q23a review, R1-2).
+    func test_aPageWaitingOutAHoldIsNotSentOnceTheWalksSessionHasEnded() async {
+        let first = #"{"value":[{"id":"p1","displayName":"A"}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/security/secureScores?$skiptoken=abc"}"#
+        let second = #"{"value":[{"id":"p2","displayName":"B"}]}"#
+        StubProtocol.replies = [
+            "incidents": [.init(status: 429, body: "", headers: ["Retry-After": "30"])],
+            "secureScores": [.init(status: 200, body: first), .init(status: 200, body: second)],
+        ]
+        let ledger = self.ledger!
+        let waits = SleepLog()
+        let counted = waits.sleeper()
+        // The second wait is page two's: the session ends while it waits.
+        let sleeper: GraphClient.Sleeper = { seconds in
+            try await counted(seconds)
+            if waits.recorded.count == 2 { ledger.endSession() }
+        }
+        let client = GraphClient(
+            auth: auth, session: StubProtocol.session(),
+            retryPolicy: GraphRetryPolicy(maxRetries: 2, maxWait: 10, defaultWait: 2),
+            observer: records.observer(), tracer: tracer, sleep: sleeper, jitter: { _ in 0 }, ledger: ledger)
+        await assertThrows(.throttled(retryAfter: 30)) { try await client.send(get("/security/incidents")) }
+        await assertThrows(.consentRequired) {
+            try await client.collection(Policy.self, from: get("/security/secureScores"))
+        }
+        XCTAssertEqual(waits.recorded.count, 2, "both pages waited out the incidents hold")
+        XCTAssertEqual(StubProtocol.requests.count, 2, "the incidents read and page one; page two is not sent")
+    }
+
     func test_aNextLinkToAnotherHostIsNeverFollowed() async {
         let first = #"{"value":[{"id":"p1","displayName":"A"}],"@odata.nextLink":"https://graph.microsoft.com.example.net/v1.0/identity/conditionalAccess/policies?$skiptoken=abc"}"#
         StubProtocol.replies = ["policies": [.init(status: 200, body: first)]]

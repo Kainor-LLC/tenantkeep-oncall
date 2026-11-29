@@ -113,8 +113,10 @@ public final class RevealMeter {
         return max(0, policy.freeRevealsPerWindow - ledger.entries.count)
     }
 
-    /// Wipes the ledger. Not reachable from the UI; present for tests and for support to
-    /// talk somebody through if the meter is ever provably wrong.
+    /// Wipes the ledger. Reached from two places: an organization's Intune wipe, which
+    /// erases it with the rest of the app's Keychain items, and the Settings debug section,
+    /// which is compiled out of Release builds. Nothing a person can tap in a Release build
+    /// resets it.
     ///
     /// Returns whether the ledger is gone: true when it was deleted or was never there,
     /// false when the store could not delete it. An Intune wipe is not complete without it

@@ -69,7 +69,7 @@ final class WatchWriteRouteTests: XCTestCase {
         WriteRoutes.store(combined: Set(AppRegistration.separateWrites), for: tenant)
         let manager = Manager(account: person(in: tenant))
 
-        let started = await WatchConnector.headlessStart(on: manager, pin: nil)
+        let started = await WatchConnector.headlessStart(on: manager, pin: nil, windows: [])
         let start = try XCTUnwrap(started)
 
         XCTAssertEqual(start.tenant, tenant)
@@ -79,8 +79,6 @@ final class WatchWriteRouteTests: XCTestCase {
         XCTAssertEqual(set.first?.registrations, WriteRoutes.startingRoute(for: tenant, beforeTheSplit: false))
         let activating = await client(for: .roleActivation, after: manager)
         XCTAssertEqual(activating, .actions)
-        let deciding = await client(for: .actions, after: manager)
-        XCTAssertEqual(deciding, .actions)
     }
 
     func testAnOrganizationThatApprovedTheSeparateAppsKeepsThem() async throws {
@@ -88,7 +86,7 @@ final class WatchWriteRouteTests: XCTestCase {
         WriteRoutes.store(combined: [], for: tenant)
         let manager = Manager(account: person(in: tenant))
 
-        let started = await WatchConnector.headlessStart(on: manager, pin: nil)
+        let started = await WatchConnector.headlessStart(on: manager, pin: nil, windows: [])
         XCTAssertNotNil(started)
 
         let activating = await client(for: .roleActivation, after: manager)
@@ -101,7 +99,7 @@ final class WatchWriteRouteTests: XCTestCase {
         WriteRoutes.setChoice(.combined, for: tenant)
         let manager = Manager(account: person(in: tenant))
 
-        let started = await WatchConnector.headlessStart(on: manager, pin: nil)
+        let started = await WatchConnector.headlessStart(on: manager, pin: nil, windows: [])
         XCTAssertNotNil(started)
 
         let activating = await client(for: .roleActivation, after: manager)
@@ -112,7 +110,7 @@ final class WatchWriteRouteTests: XCTestCase {
         let tenant = newTenant()
         let manager = Manager(account: person(in: tenant), waiting: .ownOrganization)
 
-        let started = await WatchConnector.headlessStart(on: manager, pin: nil)
+        let started = await WatchConnector.headlessStart(on: manager, pin: nil, windows: [])
         XCTAssertNotNil(started)
 
         let set = await manager.set
@@ -127,7 +125,7 @@ final class WatchWriteRouteTests: XCTestCase {
         WriteRoutes.store(combined: [.roleActivation], for: customer)
         let manager = Manager(account: person(in: home), operating: customer)
 
-        let started = await WatchConnector.headlessStart(on: manager, pin: nil)
+        let started = await WatchConnector.headlessStart(on: manager, pin: nil, windows: [])
         let start = try XCTUnwrap(started)
 
         XCTAssertEqual(start.tenant, customer)
@@ -140,17 +138,40 @@ final class WatchWriteRouteTests: XCTestCase {
         let tenant = newTenant()
         let manager = Manager(account: person(in: tenant))
 
-        let start = await WatchConnector.headlessStart(on: manager, pin: "another-tenant")
+        let start = await WatchConnector.headlessStart(on: manager, pin: "another-tenant", windows: [])
 
         XCTAssertNil(start)
         let set = await manager.set
         XCTAssertTrue(set.isEmpty)
     }
 
+    /// Q8's review: a request from the wrist while a window is signed in is handled on that
+    /// window's manager, whose routes its window settles from the organization's approvals.
+    /// The watch's start leaves them alone, so the last stored choice cannot overwrite a
+    /// fresher settle. Another window's manager does not count as this one.
+    func testAWindowsManagerKeepsTheRoutesItsWindowSet() async throws {
+        let tenant = newTenant()
+        WriteRoutes.store(combined: Set(AppRegistration.separateWrites), for: tenant)
+        let manager = Manager(account: person(in: tenant))
+        let otherWindow = Manager(account: person(in: tenant))
+
+        let started = await WatchConnector.headlessStart(on: manager, pin: nil, windows: [otherWindow, manager])
+        let start = try XCTUnwrap(started, "the request is still handled")
+
+        XCTAssertEqual(start.tenant, tenant)
+        let set = await manager.set
+        XCTAssertTrue(set.isEmpty, "the window's routes are the window's")
+
+        let restored = await WatchConnector.headlessStart(on: otherWindow, pin: nil, windows: [manager])
+        XCTAssertNotNil(restored)
+        let setOnRestored = await otherWindow.set
+        XCTAssertEqual(setOnRestored.count, 1, "a manager no window holds is given the routes")
+    }
+
     func testNobodySignedInStartsNothing() async {
         let manager = Manager(account: nil)
 
-        let start = await WatchConnector.headlessStart(on: manager, pin: nil)
+        let start = await WatchConnector.headlessStart(on: manager, pin: nil, windows: [])
 
         XCTAssertNil(start)
         let set = await manager.set

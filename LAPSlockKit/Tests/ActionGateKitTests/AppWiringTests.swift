@@ -38,7 +38,7 @@ final class AppWiringTests: XCTestCase {
     /// a suspension, the new tenant's shell is built on the old tenant's session and keeps
     /// it: customer A's devices under customer B's name.
     func testATenantSwitchChangesTheSessionAndTheTenantTogether() throws {
-        let function = body(of: "func switchTenant(to tenantId: String?) async -> SwitchAnswer {", in: try appSource("LAPSlockApp.swift"))
+        let function = body(of: "private func tail(of session: LiveSession, asked: String, rebuildingWhereItIs: Bool) async -> SwitchAnswer {", in: try appSource("LAPSlockApp.swift"))
         let session = try XCTUnwrap(function.range(of: "liveSession = LiveSession("))
         let tenant = try XCTUnwrap(function.range(of: "operatingTenantId = tenant"))
         let between = session.lowerBound < tenant.lowerBound
@@ -247,7 +247,7 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(signIn.contains("await enter(auth, signed, policy: policy, justSignedIn: true)"), "the tenant pin is checked before going live")
         XCTAssertFalse(signIn.contains("goLive("), "sign-in never goes live around the pin")
 
-        let enter = body(of: "justSignedIn: Bool = false) async {", in: mac)
+        let enter = body(of: "justSignedIn: Bool) async {", in: mac)
         XCTAssertTrue(enter.contains("guard policy.allows(tenant: signed.tenantId) else {"))
         XCTAssertTrue(enter.contains("try? await auth.refuseRestore(account: signed)"), "a refused restore, Q3")
         XCTAssertTrue(enter.contains("try? await auth.refuseSignIn(account: signed)"), "a refused sign-in, fix 7")
@@ -260,11 +260,11 @@ final class AppWiringTests: XCTestCase {
     /// each refusal does is `SessionStarts.refuse`, run by SessionStartsTests.
     func testTheIPhoneRefusesARestoreOutsideThePinAsARestore() throws {
         let app = try appSource("LAPSlockApp.swift")
-        let refuse = body(of: "justSignedIn: Bool = false) async -> String? {", in: app)
+        let refuse = body(of: "justSignedIn: Bool) async -> String? {", in: app)
         XCTAssertTrue(refuse.contains("try? await auth.refuseRestore(account: account)"), "a refused restore, Q3")
         XCTAssertTrue(refuse.contains("try? await auth.refuseSignIn(account: account)"), "a refused sign-in, fix 7")
         XCTAssertFalse(refuse.contains("auth.signOut("), "neither is the person's own sign-out")
-        XCTAssertEqual(app.components(separatedBy: "refuseIfOutsidePin(account, auth: auth)").count - 1, 1, "the restore's")
+        XCTAssertEqual(app.components(separatedBy: "refuseIfOutsidePin(account, auth: auth, justSignedIn: false)").count - 1, 1, "the restore's")
         XCTAssertEqual(app.components(separatedBy: "refuseIfOutsidePin(account, auth: auth, justSignedIn: true)").count - 1, 1,
                        "the sign-in's")
     }
@@ -399,7 +399,7 @@ final class AppWiringTests: XCTestCase {
     /// reads it before it decides where the customer's writes start.
     func testWhatIsWaitingIsReadPerOrganization() throws {
         let app = try appSource("LAPSlockApp.swift")
-        let switching = body(of: "func switchTenant(to tenantId: String?) async -> SwitchAnswer {", in: app)
+        let switching = body(of: "private func tail(of session: LiveSession, asked: String, rebuildingWhereItIs: Bool) async -> SwitchAnswer {", in: app)
         let read = try XCTUnwrap(switching.range(of: "await refreshUpdateWaiting(from: session.auth)"))
         let writes = try XCTUnwrap(switching.range(of: "WriteRoutes.startingRoute(for: tenant, beforeTheSplit: readsThroughOriginalRegistration)"))
         XCTAssertLessThan(read.lowerBound, writes.lowerBound)

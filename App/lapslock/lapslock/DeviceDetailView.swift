@@ -573,8 +573,10 @@ final class DeviceDetailModel {
     }
 
     /// The key list's control after Microsoft ended the session: what the session check
-    /// gives. The window's sign-in, which says why on the sign-in screen when nothing has
-    /// yet and otherwise signs in, with credentials after the end (fix 5b). Nothing in demo.
+    /// gives, the window's `signInAfterSessionEnded()`. While the window is live it acts on
+    /// the recorded end, so the window's session ends and the sign-in screen says why, and
+    /// never starts a sign-in over a live session; signed out, it is the sign-in screen's
+    /// sign-in, with credentials after the end (fix 5b; fix 8). Nothing in demo.
     func signInAfterSessionEnded() async {
         guard bitLockerListSessionEnded, let signInAfterEnd else { return }
         await signInAfterEnd()

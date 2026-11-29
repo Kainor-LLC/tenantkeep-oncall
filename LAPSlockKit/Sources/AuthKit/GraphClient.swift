@@ -421,7 +421,7 @@ public final class GraphClient: Sendable {
         while let pageURL = next, pages < max(1, maxPages) {
             guard Self.isPageLink(pageURL, on: base) else { throw GraphError.decodeFailure }
             if pages > 0, ledger.ended != session { throw GraphError.consentRequired }
-            let sent = try await perform(url: pageURL, request: request, token: token)
+            let sent = try await perform(url: pageURL, request: request, token: token, session: session)
             token = sent.token
             let response = sent.response
             let page: Page<T>
@@ -459,10 +459,20 @@ public final class GraphClient: Sendable {
 
     /// Sends one request, with a token already held for it or a fresh one, and hands back
     /// the token it used so a paged walk can use it again.
+    ///
+    /// A 429, 503 or 504 is asked again with the same token, after a wait of up to
+    /// `retryPolicy.maxWait`. After a read waits out its workload's hold, and before each
+    /// retry, the ledger is asked whether the session the
+    /// token belongs to still stands: `session` for a page of a walk, which is the walk's,
+    /// and otherwise the session when this request began, before its token was asked for.
+    /// Once that session has ended (a sign-out, Microsoft's end, an erase, in any window),
+    /// nothing more goes out with its token, and this throws `consentRequired`, as the walk
+    /// does between pages (Q7's review).
     private func perform(
         url: URL, request: GraphRequest, validate: Bool = true, token held: String?,
-        stillValid: (@Sendable () -> Bool)? = nil
+        stillValid: (@Sendable () -> Bool)? = nil, session began: Int? = nil
     ) async throws -> (response: GraphResponse, token: String) {
+        let tokensSession = began ?? ledger.ended
         let started = Date()
         var retries = 0
         var throttledRetries = 0
@@ -482,9 +492,16 @@ public final class GraphClient: Sendable {
             let workload = Self.workload(of: request.path)
             if request.isRetryable {
                 let pause = await throttle.remaining(workload)
-                if pause > 0 { try await sleep(pause + jitter(pause)) }
+                if pause > 0 {
+                    try await sleep(pause + jitter(pause))
+                    // That wait can be up to a minute: the token goes only while its session
+                    // stands, as on a retry (Q23a review, R1-2).
+                    if ledger.ended != tokensSession { throw GraphError.consentRequired }
+                }
             }
             while true {
+                // A retry, after a wait: only while the token's session stands.
+                if retries > 0, ledger.ended != tokensSession { throw GraphError.consentRequired }
                 var urlRequest = URLRequest(url: url)
                 urlRequest.httpMethod = request.method.rawValue
                 urlRequest.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
@@ -635,20 +652,20 @@ public final class GraphClient: Sendable {
         }
     }
 
-    /// Seconds from `Retry-After`. Graph sends an integer; the HTTP-date form is ignored
-    /// and falls back to the policy default.
-    /// A request stopped while it was out: a cancelled read is a cancellation, but a write
-    /// may already have reached Microsoft, so it is "no answer", which says the request may
-    /// have arrived. Before the second review (R2-21, 2026-11-24) a write cut off by a
-    /// sign-out or a switch of organization was shown and logged as cancelled.
     /// The longest a workload's reads are held back after a 429: a minute, as a fill's own
     /// wait.
     static let longestHold: TimeInterval = 60
 
+    /// A request stopped while it was out: a cancelled read is a cancellation, but a write
+    /// may already have reached Microsoft, so it is "no answer", which says the request may
+    /// have arrived. Before the second review (R2-21, 2026-11-24) a write cut off by a
+    /// sign-out or a switch of organization was shown and logged as cancelled.
     static func cutOff(_ request: GraphRequest) -> GraphError {
         request.isRetryable ? .cancelled : .transport(status: 0)
     }
 
+    /// Seconds from `Retry-After`. Graph sends an integer; the HTTP-date form is ignored
+    /// and falls back to the policy default.
     static func retryAfter(_ http: HTTPURLResponse) -> TimeInterval? {
         guard let raw = http.value(forHTTPHeaderField: "Retry-After")?
                 .trimmingCharacters(in: .whitespacesAndNewlines),

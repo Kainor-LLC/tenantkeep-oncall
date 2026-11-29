@@ -240,7 +240,8 @@ public enum PrivilegedAccessError: Error, Sendable, Equatable, SignInRenewalCarr
     /// finding 8).
     case signInRenewal(SignInRenewal)
     /// A read's silent token request met a refused refresh (`AuthError.sessionEnded`):
-    /// Microsoft has ended the session. `scopes` are the read's, for Sign in again. Before
+    /// Microsoft has ended the session. `scopes` are the read's; the screen offers what the
+    /// session check gives, not Sign in again, which is for a claims challenge. Before
     /// 2026-11-25 this was `consentRequired`, "Permission not granted yet" (fix 3,
     /// CAE-PLAN.md, section 6, finding 8).
     case sessionEnded(scopes: [String])

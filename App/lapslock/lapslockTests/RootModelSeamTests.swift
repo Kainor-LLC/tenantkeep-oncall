@@ -3,6 +3,7 @@ import CryptoKit
 import AuthKit
 import NotificationsKit
 import RelayKit
+import SavedSearchKit
 @testable import lapslock
 
 // The root model run against stand-ins (V2.1-PLAN.md, item 1; second review, R2-30): its
@@ -79,6 +80,17 @@ private actor StandInSignIn: AppSignIn {
     private var holdNextReadUpdate = false
     private var heldReadUpdate: CheckedContinuation<Void, Never>?
 
+    /// A switch is validated and committed as the sign-in library's manager does it, by
+    /// `TenantSwitch`: the latest request wins. Its validation is held when asked, as
+    /// Microsoft's answer can take a while.
+    private let tenantSwitch = TenantSwitch()
+    private var holdNextValidation = false
+    private var heldValidation: CheckedContinuation<Void, Never>?
+    private(set) var validations = 0
+    /// The manager's tenant is read and then held before it is handed back, when asked.
+    private var holdNextTenantRead = false
+    private var heldTenantRead: CheckedContinuation<Void, Never>?
+
     private(set) var drops = 0
     /// How many times a session's write routes were set: once for each session the root
     /// began to build.
@@ -110,12 +122,34 @@ private actor StandInSignIn: AppSignIn {
     func holdTheNextTail() { holdNextReadUpdate = true }
     var isHoldingTail: Bool { heldReadUpdate != nil }
     func releaseTail() { heldReadUpdate?.resume(); heldReadUpdate = nil }
+    func holdTheNextValidation() { holdNextValidation = true }
+    var isHoldingValidation: Bool { heldValidation != nil }
+    func releaseValidation() { heldValidation?.resume(); heldValidation = nil }
+    func holdTheNextTenantRead() { holdNextTenantRead = true }
+    var isHoldingTenantRead: Bool { heldTenantRead != nil }
+    func releaseTenantRead() { heldTenantRead?.resume(); heldTenantRead = nil }
+    /// The manager acts as nobody, as when another window signed out, while this window's
+    /// root still holds its session.
+    func actAsNobody() { person = nil }
 
     // MARK: - AppSignIn
 
     var currentAccount: AdminAccount? { person }
     var currentSession: (account: AdminAccount, session: Int)? { person.map { ($0, ledger.ended) } }
-    var operatingTenantId: String? { operating ?? person?.tenantId.lowercased() }
+    var operatingTenantId: String? {
+        get async {
+            let value = operating ?? person?.tenantId.lowercased()
+            // Held after the value is taken, when asked: whatever commits meanwhile lands
+            // just after the reader looked.
+            if holdNextTenantRead {
+                holdNextTenantRead = false
+                await withCheckedContinuation { heldTenantRead = $0 }
+            }
+            return value
+        }
+    }
+    /// Whether the manager is at home, read without the hold.
+    var committedHome: Bool { operating == nil }
     var registrationRoute: RegistrationRoute { RegistrationRoute() }
     var customersWaitingToMove: Set<String> { [] }
     var lastAuthFailure: AuthFailureDetail? { nil }
@@ -156,7 +190,24 @@ private actor StandInSignIn: AppSignIn {
     func refuseRestore(account: AdminAccount) async throws { person = nil }
 
     func setActiveTenant(_ tenantId: String?) async throws {
-        operating = tenantId?.lowercased()
+        guard let asking = person else { throw AuthError.noAccount }
+        guard let tenantId else {
+            tenantSwitch.goHome { operating = nil }
+            return
+        }
+        guard let pin = TenantPin(expected: tenantId) else { throw AuthError.underlying("not a tenant id") }
+        try await tenantSwitch.move(
+            to: pin,
+            current: operatingTenantId.flatMap(TenantPin.init(expected:)),
+            validate: { _ in
+                validations += 1
+                if holdNextValidation {
+                    holdNextValidation = false
+                    await withCheckedContinuation { heldValidation = $0 }
+                }
+            },
+            sessionStands: { person?.id == asking.id },
+            commit: { operating = $0.expected })
     }
 
     func setCombinedWrites(_ registrations: Set<AppRegistration>, inTenant tenantId: String) async { sessionsBegun += 1 }
@@ -618,5 +669,230 @@ final class OverlappingSwitchesOnTheRootTests: RootModelSeamTestCase {
 
         XCTAssertEqual(root.liveSession?.tenantId, home)
         XCTAssertEqual(root.operatingTenantId, home)
+    }
+}
+
+// MARK: - a switch's tail reads the manager again (Q1b review, R1-1)
+
+final class SwitchTailReadsAgainOnTheRootTests: RootModelSeamTestCase {
+
+    /// A switch to customer A commits and its tail reads A, then waits; a switch to customer
+    /// B commits meanwhile. The first switch's answer is that it was replaced, not that it
+    /// switched: whoever asked for it (an alert, a search) does not open in A.
+    func testATailWhoseManagerMovedDuringItsAwaitsAnswersReplaced() async throws {
+        makeRoot()
+        await restored()
+
+        await signIn.holdTheNextTail()
+        let first = Task { await root.switchTenant(to: customerA) }
+        try await waitUntil { await self.signIn.isHoldingTail }
+
+        let second = Task { await root.switchTenant(to: customerB) }
+        try await waitUntil { await self.signIn.operatingTenantId == customerB }
+        await settle()
+
+        await signIn.releaseTail()
+        let firstAnswer = await first.value
+        let secondAnswer = await second.value
+
+        XCTAssertEqual(firstAnswer, .replaced, "the tenant it read was left during its awaits")
+        XCTAssertEqual(secondAnswer, .switched)
+        XCTAssertEqual(root.liveSession?.tenantId, customerB)
+        XCTAssertEqual(root.operatingTenantId, customerB)
+    }
+
+    /// The same through a saved search's row: the search asked for in A is not put on screen,
+    /// and nothing says it switched to A.
+    func testASearchWhoseSwitchWasOvertakenDuringItsTailIsNotOpened() async throws {
+        makeRoot()
+        await restored()
+        let search = SavedSearch(name: "Laptops", scope: .devices, query: "LAP")
+
+        await signIn.holdTheNextTail()
+        let opening = Task { await root.openSavedSearch(search, in: CrossTenantTarget(tenantId: customerA, label: "Customer A")) }
+        try await waitUntil { await self.signIn.isHoldingTail }
+
+        let other = Task { await root.switchTenant(to: customerB) }
+        try await waitUntil { await self.signIn.operatingTenantId == customerB }
+        await settle()
+
+        await signIn.releaseTail()
+        await opening.value
+        _ = await other.value
+
+        XCTAssertNil(root.pendingSearch, "not opened in a tenant the manager left")
+        XCTAssertNil(root.alertNotice, "and not said to have switched")
+        XCTAssertNil(root.searchFailure, "a replaced switch is not a failure")
+        XCTAssertEqual(root.liveSession?.tenantId, customerB)
+    }
+}
+
+// MARK: - staying put is a request (Q1b review, R1-3)
+
+final class StayingPutOnTheRootTests: RootModelSeamTestCase {
+
+    private func alert(about tenant: String) -> AlertRoute {
+        AlertRoute(["module": AppModule.security.rawValue, "tenantId": tenant])!
+    }
+
+    override func tearDown() async throws {
+        AlertRoute.pending = nil
+        try await super.tearDown()
+    }
+
+    /// The picker's switch to customer A is out, waiting on Microsoft; an alert about the
+    /// organization the app is in is tapped. It opens where it is, and the picker's switch
+    /// commits nothing under it, as a later request replaces it.
+    func testAnAlertAboutTheCurrentOrganizationReplacesASwitchStillOut() async throws {
+        makeRoot()
+        await restored()
+        let begun = await signIn.sessionsBegun
+
+        await signIn.holdTheNextValidation()
+        let picker = Task { await root.switchTenant(to: customerA) }
+        try await waitUntil { await self.signIn.isHoldingValidation }
+
+        AlertRoute.pending = alert(about: home)
+        await root.handlePendingAlert()
+        XCTAssertEqual(root.openRoute, alert(about: home), "opened where it is")
+        XCTAssertNil(root.alertNotice, "no switch to speak of")
+
+        await signIn.releaseValidation()
+        let answer = await picker.value
+
+        XCTAssertEqual(answer, .replaced, "the picker's switch was asked for before the alert")
+        let manager = await signIn.operatingTenantId
+        XCTAssertEqual(manager, home)
+        XCTAssertEqual(root.liveSession?.tenantId, home, "the session stays under the opened alert")
+        XCTAssertEqual(root.operatingTenantId, home)
+        let after = await signIn.sessionsBegun
+        XCTAssertEqual(after, begun, "staying put builds no new session")
+    }
+
+    /// The same for a saved search's row in the organization the app is in.
+    func testASearchInTheCurrentOrganizationReplacesASwitchStillOut() async throws {
+        makeRoot()
+        await restored()
+        let search = SavedSearch(name: "Laptops", scope: .devices, query: "LAP")
+
+        await signIn.holdTheNextValidation()
+        let picker = Task { await root.switchTenant(to: customerA) }
+        try await waitUntil { await self.signIn.isHoldingValidation }
+
+        await root.openSavedSearch(search, in: CrossTenantTarget(tenantId: home, label: "Contoso"))
+        XCTAssertEqual(root.pendingSearch, search)
+
+        await signIn.releaseValidation()
+        let answer = await picker.value
+
+        XCTAssertEqual(answer, .replaced)
+        let manager = await signIn.operatingTenantId
+        XCTAssertEqual(manager, home)
+        XCTAssertEqual(root.liveSession?.tenantId, home)
+    }
+
+    /// Q23a review, R1-1: the app is in customer A; the picker's switch to B commits and its
+    /// tail is held after reading B; a saved search in A is opened, and its stay is held in
+    /// validation, since the manager is in B. The tail builds the session in B, then the
+    /// stay commits A. The session ends where the manager is, and the search opens there.
+    func testAStayThatCommitsAfterASwitchsTailBuiltElsewhereBringsTheSessionBack() async throws {
+        makeRoot()
+        await restored()
+        _ = await root.switchTenant(to: customerA)
+        let search = SavedSearch(name: "Laptops", scope: .devices, query: "LAP")
+
+        await signIn.holdTheNextTail()
+        let picker = Task { await root.switchTenant(to: customerB) }
+        try await waitUntil { await self.signIn.isHoldingTail }
+
+        await signIn.holdTheNextValidation()
+        let opening = Task { await root.openSavedSearch(search, in: CrossTenantTarget(tenantId: customerA, label: "Customer A")) }
+        try await waitUntil { await self.signIn.isHoldingValidation }
+
+        await signIn.releaseTail()
+        _ = await picker.value
+        XCTAssertEqual(root.liveSession?.tenantId, customerB, "the picker's tail built B before the stay committed")
+
+        await signIn.releaseValidation()
+        await opening.value
+
+        let manager = await signIn.operatingTenantId
+        XCTAssertEqual(manager, customerA)
+        XCTAssertEqual(root.liveSession?.tenantId, manager, "the session is where the manager is")
+        XCTAssertEqual(root.operatingTenantId, manager)
+        XCTAssertEqual(root.pendingSearch, search, "opened in A, where both are")
+        XCTAssertNil(root.searchFailure)
+    }
+
+    /// The same at home with an alert: the return home lands just after the picker's tail
+    /// read the manager again, so that tail builds the session in B. The alert's stay
+    /// brings the session home, where the manager is, and opens the alert there.
+    func testAnAlertWhoseStayLandsJustAfterATailsReadBringsTheSessionHome() async throws {
+        makeRoot()
+        await restored()
+
+        await signIn.holdTheNextTail()
+        let picker = Task { await root.switchTenant(to: customerB) }
+        try await waitUntil { await self.signIn.isHoldingTail }
+
+        // The next read of the manager's tenant is the tail's second one.
+        await signIn.holdTheNextTenantRead()
+        await signIn.releaseTail()
+        try await waitUntil { await self.signIn.isHoldingTenantRead }
+
+        AlertRoute.pending = alert(about: home)
+        let opening = Task { await root.handlePendingAlert() }
+        try await waitUntil { await self.signIn.committedHome }
+
+        await signIn.releaseTenantRead()
+        _ = await picker.value
+        await opening.value
+
+        let manager = await signIn.operatingTenantId
+        XCTAssertEqual(manager, home)
+        XCTAssertEqual(root.liveSession?.tenantId, manager, "the session is where the manager is")
+        XCTAssertEqual(root.operatingTenantId, manager)
+        XCTAssertEqual(root.openRoute, alert(about: home), "opened at home, where both are")
+    }
+
+    /// Q23a review, R1-4: staying put now asks the manager. When it acts as nobody (another
+    /// window signed out), the alert is not opened, the failure says so, and the session
+    /// is left as it was for the sign-out to clear.
+    func testAnAlertWhoseStayFailsIsNotOpenedAndSaysSo() async throws {
+        makeRoot()
+        await restored()
+        let begun = await signIn.sessionsBegun
+        await signIn.actAsNobody()
+
+        AlertRoute.pending = alert(about: home)
+        await root.handlePendingAlert()
+
+        XCTAssertNil(root.openRoute, "not opened")
+        XCTAssertNil(root.alertNotice)
+        let failure = try XCTUnwrap(root.alertFailure)
+        XCTAssertTrue(failure.hasSuffix(". The alert was not opened."), failure)
+        XCTAssertEqual(root.liveSession?.tenantId, home, "nothing was rebuilt")
+        let after = await signIn.sessionsBegun
+        XCTAssertEqual(after, begun)
+    }
+
+    /// In a customer, staying put asks Microsoft nothing: the manager is already there.
+    func testStayingInACustomerAsksNothing() async throws {
+        makeRoot()
+        await restored()
+        _ = await root.switchTenant(to: customerA)
+        let validated = await signIn.validations
+        let begun = await signIn.sessionsBegun
+
+        let search = SavedSearch(name: "Laptops", scope: .devices, query: "LAP")
+        await root.openSavedSearch(search, in: CrossTenantTarget(tenantId: customerA, label: "Customer A"))
+
+        XCTAssertEqual(root.pendingSearch, search)
+        XCTAssertNil(root.alertNotice)
+        let validatedAfter = await signIn.validations
+        let begunAfter = await signIn.sessionsBegun
+        XCTAssertEqual(validatedAfter, validated, "no validation for the tenant it is in")
+        XCTAssertEqual(begunAfter, begun, "no new session")
+        XCTAssertEqual(root.liveSession?.tenantId, customerA)
     }
 }

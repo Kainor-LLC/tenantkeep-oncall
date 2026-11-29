@@ -1185,6 +1185,97 @@ final class PrivilegedAccessSaysWhatHappenedTests: XCTestCase {
         XCTAssertEqual(Graph.posts, 1)
     }
 
+    /// Reads that answer what can be activated with `eligible`, and a request's status with
+    /// Microsoft's end of the session.
+    private func standInReads(_ eligible: Result<[EligibleAccess], PrivilegedAccessError>) -> ActivateFormReads {
+        ActivateFormReads(
+            eligible: { eligible },
+            policy: { _ in .unknown },
+            recheck: { _, access in .failure(.sessionEnded(scopes: [access.activateScope])) })
+    }
+
+    /// What a read answers once nobody is signed in for it: no account to ask with, which the
+    /// service reads as "Permission not granted yet" (a silent request's interactionRequired)
+    /// or a refusal (noAccount).
+    private let readsWithNobodySignedIn: [PrivilegedAccessError] = [.consentRequired, .notAuthorized]
+
+    /// Q6's review, R1-1: Check again heard the end, then "Activate something else" read the
+    /// list again. The status read's ended state outlived the failure it went with, so the
+    /// form could show a disabled Activate with no Sign in beside it. A reload clears it
+    /// with the failure, and a reload that then finds nobody signed in keeps the ended
+    /// failure, with its Sign in.
+    func testAReloadAfterCheckAgainHeardTheEndNeverLeavesADisabledActivateWithNoSignIn() async throws {
+        for answer in readsWithNobodySignedIn {
+            let state = readyForm()
+            state.outcome = .pendingApproval(requestId: "r1")
+            state.phase = .finished
+            await state.recheck("r1", for: role, standInReads(.success([role])))
+            XCTAssertTrue(state.offersSignInAfterEnd, "Check again heard the end")
+
+            state.outcome = nil
+            await state.load(standInReads(.failure(answer)), defaultJustification: "On-call work")
+
+            XCTAssertEqual(state.phase, .ready)
+            XCTAssertNil(state.recheckEndedScopes, "cleared with the failure: \(answer)")
+            let failure = try XCTUnwrap(state.failure)
+            XCTAssertEqual(failure.title, "Microsoft ended your sign-in", "\(answer)")
+            XCTAssertNotNil(failure.endedScopes, "the failure section offers Sign in: \(answer)")
+            XCTAssertFalse(failure.isConsent, "no Request permission: \(answer)")
+            XCTAssertTrue(state.offersSignInAfterEnd)
+            XCTAssertFalse(state.canActivate)
+        }
+
+        // A reload that reads the list clears the status read's ended state too: nothing
+        // is left disabling Activate with no failure on screen.
+        let state = readyForm()
+        await state.recheck("r1", for: role, standInReads(.success([role])))
+        XCTAssertNotNil(state.recheckEndedScopes)
+        await state.load(standInReads(.success([role])), defaultJustification: "On-call work")
+        XCTAssertNil(state.recheckEndedScopes)
+        XCTAssertNil(state.failure)
+        XCTAssertFalse(state.offersSignInAfterEnd)
+        XCTAssertTrue(state.canActivate, "nothing disables Activate that the screen does not show")
+    }
+
+    /// Q6's review, R1-2: Activate itself, or the list's read, heard the end, and a pull to
+    /// refresh read the list again before the window ended. It showed "Permission not granted
+    /// yet" with Request permission and an Activate that could only fail. It keeps the ended
+    /// failure, Activate stays disabled, and Sign in is still offered.
+    func testAPullToRefreshThatFindsNobodySignedInKeepsTheEndedFailure() async throws {
+        for answer in readsWithNobodySignedIn {
+            for heardBy in ["activate", "read"] {
+                let state = readyForm()
+                if heardBy == "activate" {
+                    await state.activate(using: { _, _, _, _, _ in .failure(.signInDidNotFinish(.sessionEnded)) })
+                } else {
+                    await state.load(standInReads(.failure(.sessionEnded(scopes: [PrivilegedAccessGraph.roleReadScope]))),
+                                     defaultJustification: "On-call work")
+                    state.eligible = [role]
+                    state.selected = role
+                }
+                XCTAssertTrue(state.offersSignInAfterEnd, "\(heardBy) heard the end")
+
+                await state.load(standInReads(.failure(answer)), defaultJustification: "On-call work")
+
+                let failure = try XCTUnwrap(state.failure)
+                XCTAssertEqual(failure.title, "Microsoft ended your sign-in", "\(heardBy), then \(answer)")
+                XCTAssertEqual(failure.explanation, SessionStanding.endedSentence)
+                XCTAssertFalse(failure.isConsent, "no Request permission: \(heardBy), then \(answer)")
+                XCTAssertTrue(state.offersSignInAfterEnd, "Sign in still offered: \(heardBy), then \(answer)")
+                XCTAssertFalse(state.canActivate, "no enabled Activate: \(heardBy), then \(answer)")
+            }
+        }
+    }
+
+    /// A form that has not heard the end reads a refusal as before.
+    func testAReloadThatHeardNoEndSaysWhatTheReadSays() async throws {
+        let state = readyForm()
+        await state.load(standInReads(.failure(.consentRequired)), defaultJustification: "On-call work")
+        XCTAssertEqual(state.failure?.title, PrivilegedFailure(.consentRequired).title)
+        XCTAssertEqual(state.failure?.isConsent, true)
+        XCTAssertFalse(state.offersSignInAfterEnd)
+    }
+
     /// Every Privileged Access line follows the rules for words.
     func testTheWordsFollowTheRules() {
         var errors: [PrivilegedAccessError] = [

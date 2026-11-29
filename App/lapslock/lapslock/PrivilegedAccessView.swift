@@ -42,11 +42,12 @@ struct PrivilegedAccessView: View {
     /// Re-reads a request PIM already created, for the "Check again" button. Optional so a
     /// preview or a caller that cannot re-check simply does not offer one.
     var recheck: ((String, EligibleAccess) async -> Result<ActivationOutcome, PrivilegedAccessError>)?
-    /// After Microsoft ended the session a read met: what the session check gives, the
-    /// window's `signInAfterSessionEnded()`. The window ends, the sign-in screen says why, and
-    /// a disabled or deleted account is erased. Nil where nobody can sign in, which then
-    /// offers nothing. It was one interactive request for the read's scopes, which could only
-    /// answer `noAccount`, since the session had ended where the refusal was heard (fix 8).
+    /// After a read or Activate's own sign-in met Microsoft's end of the session: what the
+    /// session check gives, the window's `signInAfterSessionEnded()`. The window ends, the
+    /// sign-in screen says why, and a disabled or deleted account is erased. Nil where
+    /// nobody can sign in, which then offers nothing. It was one interactive request for the
+    /// read's scopes, which could only answer `noAccount`, since the session had ended where
+    /// the refusal was heard (fix 8).
     var signInAfterEnd: (() async -> Void)?
     /// True when this is a column of the module shell rather than a sheet. A column has no
     /// Cancel or Done, the shell's navigation bar is already there, and a nested
@@ -366,10 +367,10 @@ struct PrivilegedAccessView: View {
         }
     }
 
-    /// After Microsoft ended the session a read met: the sign-in, as the session check gives
-    /// it, as the BitLocker list offers it (fix 5b). Not Sign in again, which asked for the
-    /// read's scopes from a sign-in manager that acts as nobody (fix 8). Nothing where nobody
-    /// can sign in.
+    /// After a read or Activate's own sign-in met Microsoft's end of the session: the
+    /// sign-in, as the session check gives it, as the BitLocker list offers it (fix 5b).
+    /// Not Sign in again, which asked for the read's scopes from a sign-in manager that acts
+    /// as nobody (fix 8). Nothing where nobody can sign in.
     @ViewBuilder
     private var endedSignInButton: some View {
         if let signInAfterEnd {
@@ -416,8 +417,8 @@ struct PrivilegedAccessView: View {
             if problem.isSignInRenewal {
                 SignInAgainButton(signIn: s.signInAgain)
             }
-            // Reading what can be activated met a refused refresh: Microsoft ended the
-            // session. What the session check gives.
+            // Reading what can be activated, or Activate's own sign-in, met a refused
+            // refresh: Microsoft ended the session. What the session check gives.
             if problem.endedScopes != nil { endedSignInButton }
         } header: {
             Text("Couldn't Activate")
@@ -520,11 +521,23 @@ final class ActivateFormState {
     // MARK: - the reads, here so a test can run them (fix 2's last review, R4-1 and R4-2)
 
     /// Reads what can be activated. A claims challenge offers Sign in again, which reads
-    /// it once more; a refused refresh says the session ended and offers to sign in again.
+    /// it once more; a refused refresh says the session ended and offers what the session
+    /// check gives (`offersSignInAfterEnd`).
+    ///
+    /// Once the form has heard that the session ended, from a read or from Activate's own
+    /// sign-in, nobody is signed in for it any more: the window's session ends with it, and
+    /// a later sign-in gets a new form. So a reload or a pull to refresh before the window
+    /// ends, whose read can then only fail (no account to ask with, which reads as
+    /// "Permission not granted yet" or a refusal), keeps the ended failure and its Sign in,
+    /// rather than offering Request permission beside an Activate that can only fail. A
+    /// status read's ended state is cleared with the failure, so the form never shows a
+    /// disabled Activate with no Sign in beside it (Q6's review, R1-1 and R1-2).
     func load(_ reads: ActivateFormReads, defaultJustification: String) async {
+        let endedBefore = failure?.endedScopes ?? recheckEndedScopes
         hasLoaded = true
         phase = .loading
         failure = nil
+        recheckEndedScopes = nil
         switch await reads.eligible() {
         case .success(let access):
             signInAgain.readAnswered()
@@ -536,7 +549,9 @@ final class ActivateFormState {
             phase = .ready
             if let only = selected { await loadPolicy(for: only, using: reads.policy) }
         case .failure(let error):
-            if let line = signInAgain.readFailed(error, readAgain: { [weak self] in
+            if let endedBefore {
+                failure = PrivilegedFailure(.sessionEnded(scopes: endedBefore))
+            } else if let line = signInAgain.readFailed(error, readAgain: { [weak self] in
                 await self?.load(reads, defaultJustification: defaultJustification)
             }) {
                 failure = PrivilegedFailure(signInLine: line)
@@ -595,14 +610,14 @@ final class ActivateFormState {
         isChecking = false
     }
 
-    /// Whether a read here met Microsoft's end of the session, what can be activated or a
-    /// request's status, so the form offers what the session check gives. Never Sign in
-    /// again, which is for a claims challenge (fix 8).
+    /// Whether a read here (what can be activated, a request's status) or Activate's own
+    /// sign-in met Microsoft's end of the session, so the form offers what the session check
+    /// gives. Never Sign in again, which is for a claims challenge (fix 8; Q6).
     var offersSignInAfterEnd: Bool { failure?.endedScopes != nil || recheckEndedScopes != nil }
 
     /// The control beside the ended sentence: `signIn` is the window's
     /// `signInAfterSessionEnded()`, which acts on the recorded end and never signs in over a
-    /// live session. Nothing when no read here met the end.
+    /// live session. Nothing when neither a read here nor Activate's sign-in met the end.
     func signInAfterEnd(using signIn: () async -> Void) async {
         guard offersSignInAfterEnd else { return }
         await signIn()

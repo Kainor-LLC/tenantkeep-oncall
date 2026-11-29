@@ -214,7 +214,7 @@ final class MacModel {
         // An end kept from before, found with the person still cached: the session ends
         // before anything is read, and a disabled or deleted account is erased.
         if let session, await session.actOnRecordedEnd() { return }
-        await enter(auth, restored, policy: policy)
+        await enter(auth, restored, policy: policy, justSignedIn: false)
     }
 
     /// The sign-in manager and the session check, made once.
@@ -239,7 +239,7 @@ final class MacModel {
     /// restore, which leaves what Microsoft's end keeps and the customers waiting to move as
     /// they were before it (fix 7, and Q3).
     private func enter(_ auth: MSALAuthManager, _ signed: AdminAccount, policy: Policy,
-                       justSignedIn: Bool = false) async {
+                       justSignedIn: Bool) async {
         guard policy.allows(tenant: signed.tenantId) else {
             if justSignedIn {
                 try? await auth.refuseSignIn(account: signed)

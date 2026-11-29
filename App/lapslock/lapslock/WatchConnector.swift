@@ -175,7 +175,8 @@ final class WatchConnector: NSObject {
     private func headlessHandlers() async -> Handlers? {
         if let headless { return headless }
         guard let manager = await SessionAuth.shared.restoredManager(),
-              let start = await Self.headlessStart(on: manager, pin: ManagedConfigStore.read().tenantPin) else { return nil }
+              let start = await Self.headlessStart(on: manager, pin: ManagedConfigStore.read().tenantPin,
+                                                   windows: SessionAuth.shared.windowSignInManagers) else { return nil }
         let account = start.account
         let tenant = start.tenant
         let session = AppRootModel.LiveSession(auth: manager, tenantId: tenant, home: account)
@@ -197,12 +198,20 @@ final class WatchConnector: NSObject {
     /// its own registration, which an organization that approved only TenantKeep Actions
     /// never approved (AUTH-5, the watch half). Nil when nobody is signed in or the account
     /// is outside the tenant pin. Apart from the sign-in library so a test runs it.
-    static func headlessStart<Auth: WriteRouteSetting>(
-        on auth: Auth, pin: String?
+    ///
+    /// The routes are set only on a manager the background launch restored. A window's
+    /// manager, which `restoredManager()` hands back when a window is signed in (a request
+    /// from the wrist during a foreground launch, or with the app open), has its routes set
+    /// by its window, which settles them from the organization's approvals as they are read:
+    /// setting them here from the last stored choice could overwrite a fresher settle (Q8's
+    /// review). `windows` are the windows' managers.
+    static func headlessStart<Auth: WriteRouteSetting & AnyObject>(
+        on auth: Auth, pin: String?, windows: [AnyObject]
     ) async -> (account: AdminAccount, tenant: String)? {
         guard let account = await auth.currentAccount else { return nil }
         if let pin, account.tenantId.lowercased() != pin { return nil }
         let tenant = await auth.operatingTenantId ?? account.tenantId
+        guard !windows.contains(where: { $0 === auth }) else { return (account, tenant) }
         let beforeTheSplit = await auth.pendingReadUpdate != nil
         await auth.setCombinedWrites(
             WriteRoutes.startingRoute(for: tenant, beforeTheSplit: beforeTheSplit), inTenant: tenant)

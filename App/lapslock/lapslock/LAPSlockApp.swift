@@ -703,22 +703,42 @@ final class AppRootModel {
             return answer
         }
 
-        // One at a time, each after the switch it follows has committed (Q1b). A switch or
-        // a return home that commits while this one awaits below queues its own behind
-        // this, and reads the manager's tenant afresh, so the last to run leaves the app's
-        // session in the tenant the manager is in, whatever order the three callers (the
-        // picker, a tapped alert, a saved search) asked in.
-        return await switchTails.run { [self] in
+        return await tail(of: session, asked: tenantId ?? session.home.tenantId, rebuildingWhereItIs: true)
+    }
+
+    /// The app's side of a committed switch or stay, the part that builds the session.
+    ///
+    /// One at a time, each after the request it follows has committed (Q1b). A switch, a
+    /// stay or a return home that commits while this one awaits below queues its own behind
+    /// this, and reads the manager's tenant afresh, so the last to run leaves the app's
+    /// session in the tenant the manager is in, whatever order the three callers (the
+    /// picker, a tapped alert, a saved search) asked in. A stay passes
+    /// `rebuildingWhereItIs: false`: when the session is already where the manager is, it
+    /// is kept as it is, and when another tail built it elsewhere meanwhile, it is built
+    /// again where the manager is (Q23a review, R1-1).
+    private func tail(of session: LiveSession, asked: String, rebuildingWhereItIs: Bool) async -> SwitchAnswer {
+        await switchTails.run { [self] in
             // A new session rather than a reset of each service: every module's cache goes
             // with the old one, including caches a later module adds and nobody remembers
             // to reset. The module shell is keyed by the operating tenant, so every screen
             // model is rebuilt from the new session as well.
             let tenant = await session.auth.operatingTenantId ?? session.tenantId
+            if !rebuildingWhereItIs, let now = liveSession, now.auth === session.auth,
+               now.home.id == session.home.id, now.tenantId.lowercased() == tenant.lowercased() {
+                return SwitchAnswer.afterTail(asked: asked, builtIn: tenant)
+            }
             // Per organization: a customer that has not moved to the read-only app keeps
             // the earlier sign-in, and one that has moved does not.
             await refreshUpdateWaiting(from: session.auth)
             await auth?.setCombinedWrites(
                 WriteRoutes.startingRoute(for: tenant, beforeTheSplit: readsThroughOriginalRegistration), inTenant: tenant)
+            // A later switch or a return home committed during the awaits above: the manager
+            // is no longer where this tail read it. That request's own tail is queued behind
+            // this one and builds the session where it went, so nothing is built here, and
+            // an alert or a search asked for with this switch is not opened in a tenant the
+            // manager has left (Q1b review, R1-1).
+            let stillThere = await session.auth.operatingTenantId ?? session.tenantId
+            guard stillThere.lowercased() == tenant.lowercased() else { return .replaced }
             // Signed out, or somebody else signed in, while this waited: no session to build,
             // and what replaced the switch is what shows.
             guard let now = liveSession, now.auth === session.auth, now.home.id == session.home.id else { return .replaced }
@@ -731,12 +751,34 @@ final class AppRootModel {
             Task { await settleAllWriteRoutes() }
             // A later switch committed before this tail's turn came: the session is where
             // that one went, so an alert or a search asked for here is not opened in it.
-            return SwitchAnswer.afterTail(asked: tenantId ?? session.home.tenantId, builtIn: tenant)
+            return SwitchAnswer.afterTail(asked: asked, builtIn: tenant)
         }
     }
 
     /// The app's side of each committed switch, run one at a time.
     @ObservationIgnored private let switchTails = OneAtATime()
+
+    /// A request to stay in the organization the app is in, for a tapped alert or a saved
+    /// search about it. It asks for no switch, and still counts as the latest request, as
+    /// the manager counts a switch to the tenant it is in: a switch elsewhere that the
+    /// picker still has out commits nothing under the screen this opens (Q1b review, R1-3).
+    /// It runs the same tail as a switch, behind any tail still running, so the app's session
+    /// ends where the manager is: kept as it is when it is already there, and built there
+    /// again when a switch's tail built it elsewhere while this waited (Q23a review, R1-1).
+    /// `.replaced` when the session changed hands meanwhile, or the manager is elsewhere.
+    func stayInCurrentTenant() async -> SwitchAnswer {
+        guard let session = liveSession else { return .failed(.noAccount) }
+        let here = session.tenantId.lowercased()
+        let home = session.home.tenantId.lowercased()
+        do {
+            try await session.auth.setActiveTenant(here == home ? nil : here)
+        } catch {
+            let answer = SwitchAnswer(error: error)
+            if case .failed(let failure) = answer { await recordTenantSwitchFailure(failure) }
+            return answer
+        }
+        return await tail(of: session, asked: here, rebuildingWhereItIs: false)
+    }
 
     /// The ONE calendar-shaped trigger for the scheduled refresh, contract section 7.3.
     /// Called from launch and from nothing a user does. The manager's 24-hour floor turns
@@ -800,7 +842,7 @@ final class AppRootModel {
         if await actOnRecordedEnd(for: account) { return }
         // The restore asked Microsoft just now.
         lastSessionCheck = Date()
-        if let refusal = await refuseIfOutsidePin(account, auth: auth) {
+        if let refusal = await refuseIfOutsidePin(account, auth: auth, justSignedIn: false) {
             signInError = refusal
             return
         }
@@ -832,7 +874,7 @@ final class AppRootModel {
     /// restore, which leaves what Microsoft's end keeps and the customers waiting to move as
     /// they were before it (fix 7, and Q3).
     private func refuseIfOutsidePin(_ account: AdminAccount, auth: any AppSignIn,
-                                    justSignedIn: Bool = false) async -> String? {
+                                    justSignedIn: Bool) async -> String? {
         guard let pin = ManagedConfigStore.read().tenantPin, account.tenantId.lowercased() != pin else { return nil }
         if justSignedIn {
             try? await auth.refuseSignIn(account: account)
@@ -1459,7 +1501,22 @@ final class AppRootModel {
         }
         let home = signedInTenantId?.lowercased()
         let current = (operatingTenantId ?? signedInTenantId)?.lowercased()
-        if let target = route.tenantId, target != current {
+        if let target = route.tenantId, target == current {
+            // Stays where it is, as the latest request, so a switch still out does not
+            // move the session from under the alert (R1-3).
+            switch await stayInCurrentTenant() {
+            case .switched:
+                break
+            case .replaced:
+                return
+            case .failed(let error):
+                let label = target == home
+                    ? (signedInDomain ?? "your own organization")
+                    : (savedTenants.first { $0.tenantId == target }?.label ?? target)
+                alertFailure = SwitchFailure(auth: error, typed: label).title + ". The alert was not opened."
+                return
+            }
+        } else if let target = route.tenantId {
             await refreshTenants()
             let label = target == home
                 ? (signedInDomain ?? "your own organization")
@@ -1546,7 +1603,19 @@ final class AppRootModel {
         let home = signedInTenantId?.lowercased()
         let current = (operatingTenantId ?? signedInTenantId)?.lowercased()
         let wanted = target.tenantId.lowercased()
-        if wanted != current {
+        if wanted == current {
+            // Stays where it is, as the latest request, so a switch still out does not
+            // move the session from under the search (R1-3).
+            switch await stayInCurrentTenant() {
+            case .switched:
+                break
+            case .replaced:
+                return
+            case .failed(let error):
+                searchFailure = SwitchFailure(auth: error, typed: target.label).title + ". The search was not opened."
+                return
+            }
+        } else {
             switch await switchTenant(to: wanted == home ? nil : wanted) {
             case .switched:
                 alertNotice = "Switched to " + target.label

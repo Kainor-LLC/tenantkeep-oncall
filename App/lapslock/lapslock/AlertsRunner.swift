@@ -520,6 +520,10 @@ final class SessionAuth {
         windows.compactMap(\.manager)
     }
 
+    /// Each window's sign-in manager, for the watch's background start to tell a window's
+    /// manager from one it restored itself (Q8's review).
+    var windowSignInManagers: [AnyObject] { windowManagers }
+
     /// For an organization's wipe: a window that still exists, the one whose sign-in
     /// manager acts as the person Intune names before any other, and nil only when no window
     /// does (fix 5a's third review, R3-5). The erase is the app's, not the window's.
