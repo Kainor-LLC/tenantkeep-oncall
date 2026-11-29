@@ -114,6 +114,9 @@ struct RelayDependencies {
     var notificationSettings: @MainActor () async -> UNAuthorizationStatus = {
         await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
     }
+    /// Asks iOS whether this app may show notifications, as turning on asks before anything
+    /// else, and says whether it may. The app's asks iOS; a test says.
+    var askToNotify: @MainActor () async -> Bool = { await AlertsRunner.requestAuthorization() }
 
     static func live() -> RelayDependencies {
         let prefix = (Bundle.main.object(forInfoDictionaryKey: "TKAppIdentifierPrefix") as? String).flatMap { $0.isEmpty || $0.contains("$(") ? nil : $0 }
@@ -462,7 +465,7 @@ final class RelayCoordinator {
         // Before anything else. iOS gives an app no push address until it may show
         // notifications: it calls neither registration callback, so the wait below would
         // only time out. And an alert that did arrive would not be shown.
-        guard await AlertsRunner.requestAuthorization() else {
+        guard await dependencies.askToNotify() else {
             notificationsAllowed = false
             status = .problem(Self.notificationsOffMessage)
             return

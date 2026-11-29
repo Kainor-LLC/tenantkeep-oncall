@@ -328,7 +328,7 @@ final class AppRootModel {
     /// is the one bug this app cannot ship. Hoisting the check up to a place that can
     /// branch removes the possibility rather than documenting it.
     struct LiveSession {
-        let auth: MSALAuthManager
+        let auth: any AppSignIn
         let inventory: DeviceInventoryService
         /// Display-name lookups, in memory for the session. Only consulted when the
         /// Settings toggle is on; constructing it costs nothing and requests nothing.
@@ -384,7 +384,7 @@ final class AppRootModel {
         private let macLaps: MacOSLapsProvider
         private let bitLockerKeys: BitLockerService
 
-        init(auth: MSALAuthManager, tenantId: String, home: AdminAccount) {
+        init(auth: any AppSignIn, tenantId: String, home: AdminAccount) {
             self.auth = auth
             self.home = home
             let sessionTenant = tenantId.lowercased()
@@ -460,7 +460,7 @@ final class AppRootModel {
 
     /// The authenticated manager. Exposed (read-only) so provider construction can
     /// share the same session rather than creating a second one.
-    private(set) var auth: MSALAuthManager?
+    private(set) var auth: (any AppSignIn)?
 
     /// For an install that signed in before TenantKeep's sign-in was split into a
     /// read-only app and separate apps for actions: what has not moved to the read-only
@@ -474,7 +474,7 @@ final class AppRootModel {
     var readsThroughOriginalRegistration: Bool { updateWaiting != nil }
 
     /// Read again whenever it can have changed: a restore, a switch, a finished update.
-    private func refreshUpdateWaiting(from auth: MSALAuthManager) async {
+    private func refreshUpdateWaiting(from auth: any AppSignIn) async {
         updateWaiting = await auth.pendingReadUpdate
         customersWaitingToMove = await auth.customersWaitingToMove
     }
@@ -490,7 +490,7 @@ final class AppRootModel {
             }
             // Instant alerts register as the person's own organization, whichever one the
             // session is for (V2.1-PLAN.md, item 5, D1); none without a session.
-            RelayCoordinator.shared.setup = liveSession.map { session in
+            relay.setup = liveSession.map { session in
                 InstantAlertsSetup.ownOrganization(
                     signIn: session.auth,
                     home: session.home,
@@ -612,7 +612,7 @@ final class AppRootModel {
         // once the App Store has answered: before that "none" means not yet asked (R2-8).
         if case .live = mode, !merged.isPro, subscriptions.hasAnswered { AlertsRunner.disableAll() }
         // Instant alerts are Pro too. The phone is what checks, so it is told every time.
-        RelayCoordinator.shared.planChanged(allows: merged.isPro)
+        relay.planChanged(allows: merged.isPro)
     }
 
     /// Customer organizations, most recently used first.
@@ -822,7 +822,7 @@ final class AppRootModel {
         Task { await settleAllWriteRoutes() }
         Task { await settleAppProtection(for: account) }
         cameToFront()
-        await RelayCoordinator.shared.sessionStarted(for: account.id)
+        await relay.sessionStarted(for: account.id)
         await refreshTenants()
     }
 
@@ -831,7 +831,7 @@ final class AppRootModel {
     /// that has just signed in is refused as a sign-in, and one restored at launch as a
     /// restore, which leaves what Microsoft's end keeps and the customers waiting to move as
     /// they were before it (fix 7, and Q3).
-    private func refuseIfOutsidePin(_ account: AdminAccount, auth: MSALAuthManager,
+    private func refuseIfOutsidePin(_ account: AdminAccount, auth: any AppSignIn,
                                     justSignedIn: Bool = false) async -> String? {
         guard let pin = ManagedConfigStore.read().tenantPin, account.tenantId.lowercased() != pin else { return nil }
         if justSignedIn {
@@ -863,7 +863,7 @@ final class AppRootModel {
             // sign-in is removed: only theirs removes this phone from the alert service for
             // their organization, should this be someone else (Q12).
             let signedIn = try await auth.signIn(handingOver: [InstantAlertsScope.register],
-                                                 from: RelayCoordinator.shared.registrant)
+                                                 from: relay.registrant)
             let account = signedIn.account
             if let refusal = await refuseIfOutsidePin(account, auth: auth, justSignedIn: true) {
                 signInError = refusal
@@ -889,7 +889,7 @@ final class AppRootModel {
             // Signed in just now, so the first check is ten minutes away.
             lastSessionCheck = Date()
             cameToFront()
-            await RelayCoordinator.shared.sessionStarted(for: account.id, earlierToken: signedIn.earlierToken)
+            await relay.sessionStarted(for: account.id, earlierToken: signedIn.earlierToken)
         } catch let error as AuthError {
             // Consent problems get a recovery path, not just an error (§8).
             if let state = ConsentDiagnostics.state(from: error) {
@@ -981,7 +981,7 @@ final class AppRootModel {
             // Before the sign-in goes: unregistering from Instant alerts needs it. Only from
             // a live session: leaving the demo after a sign-in that could not be restored
             // deleted the real alert key and told no one (second review, R2-17).
-            await RelayCoordinator.shared.turnOffForSignOut()
+            await relay.turnOffForSignOut()
             // Before the tokens go: Microsoft's SDK needs one to tell Intune the account left.
             if let objectId = account.objectId {
                 await AppProtection.shared.signingOut(objectId: objectId)
@@ -1026,7 +1026,8 @@ final class AppRootModel {
     /// The process's one ledger, which every sign-in manager ends its sessions in, and
     /// whose count says which session this window is showing.
     let ledger: SharedSessionLedger
-    /// Instant alerts, told when Microsoft ended the session (`act`). The app's one
+    /// Instant alerts: given the session's setup, told of each session that begins, turned
+    /// off at sign-out, and told when Microsoft ended the session (`act`). The app's one
     /// coordinator; a test gives its own.
     @ObservationIgnored private let relay: RelayCoordinator
     @ObservationIgnored private var sessionEndObserver: ObserverToken?
@@ -1045,6 +1046,9 @@ final class AppRootModel {
     @ObservationIgnored var eraseStandIn: (@MainActor () async -> Bool)?
     /// And for whether the app is in front, which a test host always is.
     @ObservationIgnored var inFrontStandIn: (@MainActor () -> Bool)?
+    /// How many of the session check's answers have come back to this window and been
+    /// dealt with, acted on or not: a test waits for it before it looks at what was done.
+    @ObservationIgnored private(set) var sessionChecksAnswered = 0
     #endif
 
     init(sessionEnds: SessionEndRecord = .standard, ledger: SharedSessionLedger = .process, relay: RelayCoordinator? = nil) {
@@ -1052,6 +1056,16 @@ final class AppRootModel {
         self.ledger = ledger
         self.relay = relay ?? .shared
     }
+
+    #if DEBUG
+    /// A window's root with a stand-in for the sign-in manager (`AppSignIn`), for the app's
+    /// own tests. The app never calls it, and `prepare()` makes the sign-in library's own.
+    convenience init(sessionEnds: SessionEndRecord, ledger: SharedSessionLedger, relay: RelayCoordinator,
+                     signIn: any AppSignIn) {
+        self.init(sessionEnds: sessionEnds, ledger: ledger, relay: relay)
+        auth = signIn
+    }
+    #endif
 
     /// The person signed in, while the app is live.
     private var liveAccount: AdminAccount? {
@@ -1169,6 +1183,9 @@ final class AppRootModel {
         guard sessionCheckIsDue(within: gap) else { return }
         lastSessionCheck = Date()
         let standing = await auth.checkSession()
+        #if DEBUG
+        defer { sessionChecksAnswered += 1 }
+        #endif
         // The person may have signed out, or someone else signed in, while it was out.
         guard isSignedIn(as: account) else { return }
         await act(on: standing, for: account)
@@ -2656,3 +2673,28 @@ private struct SceneChanges: ViewModifier {
 /// Instant alerts ask the sign-in library for their token at the person's own organization
 /// (V2.1-PLAN.md, item 5, D1).
 extension MSALAuthManager: InstantAlertsSignIn {}
+
+/// What `AppRootModel` asks of its sign-in manager: the sign-in library's in the app, a
+/// stand-in in the app's tests, so the session check's answers, sign-out, a switch and
+/// Instant alerts run there without signing anyone in (R2-30). Each member is the
+/// manager's own, unchanged.
+nonisolated protocol AppSignIn: AnyObject, WriteRouteSetting, InstantAlertsSignIn {
+    var currentSession: (account: AdminAccount, session: Int)? { get async }
+    var registrationRoute: RegistrationRoute { get async }
+    var customersWaitingToMove: Set<String> { get async }
+    var lastAuthFailure: AuthFailureDetail? { get async }
+    var lastSessionStanding: SessionStanding? { get async }
+    func restoreSession() async -> AdminAccount?
+    func signIn(handingOver scopes: [String], from earlier: (@Sendable (String) -> Bool)?)
+        async throws -> (account: AdminAccount, earlierToken: String?)
+    func refuseSignIn(account: AdminAccount) async throws
+    func refuseRestore(account: AdminAccount) async throws
+    func setActiveTenant(_ tenantId: String?) async throws
+    func checkSession() async -> SessionStanding
+    func dropSession() async
+    func forgetEveryone() async -> Bool
+    func forgetReadRoute(for tenantId: String) async
+    func moveReadsToReadRegistration(customers: [String]) async throws
+}
+
+extension MSALAuthManager: AppSignIn {}

@@ -111,16 +111,21 @@ final class AppWiringTests: XCTestCase {
         XCTAssertEqual(source.components(separatedBy: "approvals.decide(").count - 1, 1)
     }
 
-    // MARK: - signing out
+    // MARK: - the root's stand-ins stay in the tests
 
-    /// A phone registered for an organization's Instant alerts keeps receiving them, and
-    /// can read them, until it is unregistered. Signing out has to do that, before the
-    /// sign-in it needs is gone.
-    func testSigningOutTurnsInstantAlertsOffFirst() throws {
-        let function = body(of: "func signOut() async {", in: try appSource("LAPSlockApp.swift"))
-        let off = try XCTUnwrap(function.range(of: "RelayCoordinator.shared.turnOffForSignOut()"))
-        let signOut = try XCTUnwrap(function.range(of: "auth.signOut(account: account)"))
-        XCTAssertLessThan(off.lowerBound, signOut.lowerBound)
+    /// What the root does with the session check's answers, at sign-out, with two switches
+    /// at once and with Instant alerts at a session's start is run by the app's own tests
+    /// (RootModelSeamTests), against a stand-in sign-in manager and coordinator given to its
+    /// initializer. Text, not proof: the app's root is given neither, so it makes the sign-in
+    /// library's manager and uses the one coordinator.
+    func testTheAppsRootUsesItsOwnSignInAndTheOneCoordinator() throws {
+        let app = try appSource("LAPSlockApp.swift")
+        XCTAssertTrue(app.contains("@State private var root = AppRootModel()"))
+        XCTAssertTrue(app.contains("self.relay = relay ?? .shared"))
+        let prepare = body(of: "func prepare() {", in: app)
+        XCTAssertTrue(prepare.contains("guard auth == nil else { return }"))
+        XCTAssertTrue(prepare.contains("auth = made"))
+        XCTAssertTrue(app.contains("extension MSALAuthManager: AppSignIn {}"))
     }
 
     // MARK: - Instant alerts stay with the plan
@@ -140,7 +145,7 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(changed.contains("checkInIfDue()"), "a check-in that waited for the plan is made once it is confirmed")
 
         let apply = body(of: "private func apply(subscription: SubscriptionEntitlement) {", in: try appSource("LAPSlockApp.swift"))
-        XCTAssertTrue(apply.contains("RelayCoordinator.shared.planChanged(allows: merged.isPro)"))
+        XCTAssertTrue(apply.contains("relay.planChanged(allows: merged.isPro)"))
 
         // The gated check-in is the only registration nobody asked for.
         XCTAssertEqual(relay.components(separatedBy: "interactive: false").count - 1, 1)
@@ -151,15 +156,13 @@ final class AppWiringTests: XCTestCase {
     /// alerts on used to register without asking. On a phone that had never been asked it
     /// timed out with "Apple didn't give this phone a push address", and a phone that was
     /// already registered stayed silent while the screen said On.
+    ///
+    /// The order, the question before the key and the push address, is run by the app's
+    /// InstantAlertsOnTheRootTests through the coordinator's `askToNotify`. Text, not proof:
+    /// the app's own question is iOS's.
     func testTurningOnInstantAlertsAsksToNotifyBeforeAnythingElse() throws {
         let relay = try appSource("RelaySettingsView.swift")
-        let turnOn = body(of: "func turnOn() async {", in: relay)
-        let asked = try XCTUnwrap(turnOn.range(of: "guard await AlertsRunner.requestAuthorization() else {"))
-        let key = try XCTUnwrap(turnOn.range(of: "try phone.turnOn(environment: Self.environment)"))
-        let push = try XCTUnwrap(turnOn.range(of: "dependencies.push(true)"))
-        XCTAssertLessThan(asked.lowerBound, key.lowerBound, "no key is made for a phone that cannot be alerted")
-        XCTAssertLessThan(asked.lowerBound, push.lowerBound)
-        XCTAssertTrue(turnOn.contains("status = .problem(Self.notificationsOffMessage)"))
+        XCTAssertTrue(relay.contains("var askToNotify: @MainActor () async -> Bool = { await AlertsRunner.requestAuthorization() }"))
         // The app's own `push` is Apple's registration (item 6 put it behind a seam for tests).
         XCTAssertTrue(body(of: "static func live() -> RelayDependencies {", in: relay)
             .contains("if on { UIApplication.shared.registerForRemoteNotifications() } else { UIApplication.shared.unregisterForRemoteNotifications() }"))
@@ -453,21 +456,19 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(loop.contains("checkSession(unlessWithin: SessionCheck.foregroundGap)"))
         XCTAssertTrue(loop.contains("Task.sleep(for: .seconds(SessionCheck.interval))"))
 
+        // Who is asked, and what is done with each answer, is run by the app's
+        // SessionCheckOnTheRootTests. The switch for the measurement is in debug builds only.
         let check = body(of: "private func checkSession(unlessWithin gap: TimeInterval) async {", in: app)
-        XCTAssertTrue(check.contains("guard case .live(let account) = mode"), "never in the demo or signed out")
-        XCTAssertTrue(check.contains("guard isSignedIn(as: account) else { return }"), "the answer is for the person it was asked about")
-        // The switch for the measurement is in debug builds only.
         let skip = try XCTUnwrap(check.range(of: "-LAPSlockNoSessionCheck"))
         let debug = try XCTUnwrap(check.range(of: "#if DEBUG"))
         XCTAssertLessThan(debug.lowerBound, skip.lowerBound)
 
         let act = body(of: "private func act(on standing: SessionStanding, for account: AdminAccount?) async {", in: app)
-        XCTAssertTrue(act.contains("_ = await eraseForOrganization()"), "a disabled or deleted account is erased")
-        XCTAssertTrue(act.contains("await auth?.dropSession()"))
         XCTAssertTrue(act.contains("endSession(forgetting: false)"), "a revoke leaves what is on disk")
-        XCTAssertTrue(act.contains("signInError = standing.sentence"))
 
-        // At a launch, the restore asks, and its answer is acted on the same way.
+        // At a launch, the restore asks, and its answer is acted on the same way. The outcome
+        // is run by SessionCheckOnTheRootTests, where the stand-in keeps the answer as the
+        // manager does, so the end kept is acted on as well: these hold the branch itself.
         let restore = body(of: "func restoreSession() async {", in: app)
         XCTAssertTrue(restore.contains("if let standing = await auth.lastSessionStanding, standing.endsTheSession {"))
         XCTAssertTrue(restore.contains("await act(on: standing, for: nil)"))
@@ -477,23 +478,18 @@ final class AppWiringTests: XCTestCase {
 
     /// Fix 5a. Text, not proof: what acting on a kept end does, in front, in the background,
     /// in several windows and at a sign-in, is run by the app's own tests
-    /// (SessionEndedAnywhereTests). These are the call sites no test reaches, because they
-    /// need the real sign-in manager: the restore at launch acts on an end kept while the app
-    /// was not in front, whether or not anyone could be restored, before any screen loads;
-    /// the window's manager keeps answers where the window reads them; every window hears
-    /// every end in the process; a live session is shown from the ledger's count; and "in
-    /// front" outside the tests is the app's own state.
+    /// (SessionEndedAnywhereTests), and at the launch restore by RootModelSeamTests. These
+    /// are the call sites no test reaches, because they need the real sign-in manager or
+    /// the app's own state: the window's manager keeps answers where the window reads
+    /// them; every window hears every end in the process; a sign-in's live session is
+    /// shown from the ledger's count; and "in front" outside the tests is the app's own
+    /// state.
     func testAnEndKeptAnywhereIsActedOnAtTheLaunchRestore() throws {
         let app = try appSource("LAPSlockApp.swift")
-        let restore = body(of: "func restoreSession() async {", in: app)
-        let nobody = try XCTUnwrap(restore.range(of: "await actOnRecordedEnd(for: nil)\n            return\n        }"))
-        let someone = try XCTUnwrap(restore.range(of: "if await actOnRecordedEnd(for: account) { return }"))
-        let live = try XCTUnwrap(restore.range(of: "liveSession = LiveSession("))
-        XCTAssertLessThan(nobody.lowerBound, someone.lowerBound)
-        XCTAssertLessThan(someone.lowerBound, live.lowerBound, "before any screen loads")
-        // A window goes live only on the session its manager has (R4-2), which the app's
-        // GoLiveTests run.
-        XCTAssertTrue(restore.contains("guard goLive(account, now: await auth.currentSession) else {"))
+        // The restore acting on a kept end before any session is built, whether or not
+        // anyone was found, and going live only on the session its manager has, are run by
+        // the app's SessionCheckOnTheRootTests. A sign-in goes live the same way (R4-2),
+        // which the app's GoLiveTests run.
         XCTAssertTrue(body(of: "func signIn() async {", in: app).contains("guard goLive(account, now: await auth.currentSession) else {"))
         let prepare = body(of: "func prepare() {", in: app)
         XCTAssertTrue(prepare.contains("observeSessionEnds()"))
@@ -550,12 +546,9 @@ final class AppWiringTests: XCTestCase {
 
     func testInstantAlertsEndWithTheSessionThatTurnedThemOn() throws {
         let app = try appSource("LAPSlockApp.swift")
-        let signOut = body(of: "func signOut() async {", in: app)
-        let live = try XCTUnwrap(signOut.range(of: "if case .live(let account) = mode, let auth {"))
-        let off = try XCTUnwrap(signOut.range(of: "await RelayCoordinator.shared.turnOffForSignOut()"))
-        XCTAssertLessThan(live.lowerBound, off.lowerBound, "leaving the demo touches no real alert key (R2-17)")
-        // Each session says whose it is, after a restore and after a sign-in.
-        XCTAssertEqual(app.components(separatedBy: "await RelayCoordinator.shared.sessionStarted(for: account.id").count - 1, 2)
+        // Leaving the demo touches no real alert key (R2-17), and each session says whose it
+        // is, after a restore and after a sign-in: run by the app's SignOutOnTheRootTests and
+        // InstantAlertsOnTheRootTests.
         // The setup's person is the session's sign-in manager's (D1 moved it into the setup's
         // builder, which the app's InstantAlertsOwnOrganizationTests run).
         XCTAssertTrue(app.contains("signIn: session.auth,"))
