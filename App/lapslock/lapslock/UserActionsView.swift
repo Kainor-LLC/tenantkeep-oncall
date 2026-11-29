@@ -31,8 +31,22 @@ final class UserActionsModel {
     /// A write that stopped for a sign-in step, with the moment the person confirmed it:
     /// the resume is sent only within `ResumeWindow` of then (V2.1-PLAN.md, item 5, D3).
     private(set) var pendingChallenge: (kind: UserActionKind, challenge: ClaimsChallenge, confirmedAt: Date)?
+    /// A step whose waiting sign-in step was dropped because another action started, so
+    /// the checklist says so beside it (Q9b review, R1-1). Cleared when that step starts
+    /// again or is skipped.
+    private(set) var droppedStep: UserActionKind?
+    /// The app went to the background while a write was being sent: a sign-in step it
+    /// comes back with is dropped as one waiting then would have been (Q15b review, R1-1).
+    @ObservationIgnored private var abandonedWhileWorking = false
+    /// The step was skipped in the checklist while its own write was being sent: a sign-in
+    /// step that write comes back with is dropped, as a skip drops one already waiting.
+    /// Only then: a step skipped earlier and run later from Actions keeps its sign-in step.
+    @ObservationIgnored private var skippedWhileWorking = false
     private(set) var lastEntry: ShiftLogEntry?
     private(set) var wipeResult: AuthenticationWipeResult?
+    /// Every method a wipe from this sheet removed, across a wipe and its resumes, for the
+    /// summary of a step skipped after some were removed (Q9b review, R1-2).
+    private(set) var methodsRemoved: [String] = []
     var confirming: UserActionKind?
     var destructive: UserActionKind?
     var typedUPN = ""
@@ -142,9 +156,15 @@ final class UserActionsModel {
     }
 
     func error(for step: LeaverStep) -> String? {
-        guard let kind = step.action, messageKind == kind else { return nil }
-        return errorMessage
+        guard let kind = step.action else { return nil }
+        if messageKind == kind { return errorMessage }
+        if droppedStep == kind { return Self.notSentLine }
+        return nil
     }
+
+    /// A sign-in step dropped without being sent: on leaving the app, or when another
+    /// action started while it waited.
+    static let notSentLine = "Not sent. Start the action again when you are ready."
 
     /// The step was refused because a role is not active, and a role can be activated:
     /// the checklist offers the same Activate your role as Actions.
@@ -155,17 +175,34 @@ final class UserActionsModel {
 
     /// Skip, from the checklist. A sign-in step waiting on the skipped step is dropped, so
     /// a skipped step is never sent from a Continue sign-in found later.
+    /// A skip while that step's write is being sent is remembered, and a sign-in step the
+    /// write comes back with is then dropped (`handle`).
     func skip(_ step: LeaverStep) {
         skipped.insert(step)
-        if let kind = step.action, pendingChallenge?.kind == kind { clearMessages() }
+        guard let kind = step.action else { return }
+        if working == kind { skippedWhileWorking = true }
+        if pendingChallenge?.kind == kind {
+            pendingChallenge = nil
+            clearMessages()
+        }
+        if droppedStep == kind { droppedStep = nil }
     }
 
     func summary() -> String {
-        LeaverSummary.text(
+        // Remove all sign-in methods skipped after some were removed says how many went, so
+        // the ticket does not read as if nothing was removed (Q9b review, R1-2).
+        var skippedDetail: [LeaverStep: String] = [:]
+        if !methodsRemoved.isEmpty {
+            let count = methodsRemoved.count
+            skippedDetail[.removeMethods] = "after " + String(count) + (count == 1 ? " method was" : " methods were")
+                + " removed: " + methodsRemoved.joined(separator: ", ")
+        }
+        return LeaverSummary.text(
             person: target,
             statuses: LeaverStep.allCases.map { ($0, status(of: $0)) },
             devices: deviceOutcomes.sorted { $0.key < $1.key }.map { ($0.key, $0.value.words) },
-            at: Date())
+            at: Date(),
+            skippedDetail: skippedDetail)
     }
 
     func tapped(_ kind: UserActionKind) {
@@ -191,7 +228,7 @@ final class UserActionsModel {
                   let self, self.confirming == kind || self.destructive == kind else { return }
             self.confirming = nil
             self.destructive = nil
-            self.clearMessages()
+            self.clearMessages(startingFor: kind)
             self.handle(outcome, kind: kind)
         }
     }
@@ -225,7 +262,7 @@ final class UserActionsModel {
         destructive = nil
         guard typedUPNMatches else { return }
         typedUPN = ""
-        clearMessages()
+        clearMessages(startingFor: kind)
         messageKind = kind
         guard await faceID(for: .userAction(title: kind.title, person: target.label)) else { return }
         // Confirmed: the address typed back and Face ID passed. The undo window follows.
@@ -264,24 +301,31 @@ final class UserActionsModel {
 
     /// Leaving the app drops a waiting sign-in step. The tap that sends should follow the
     /// confirmation it belongs to, not be found on the screen later with nothing asked.
+    /// While a write is being sent, the drop is remembered and applied to a sign-in step
+    /// the write comes back with.
     func abandonChallenge() {
+        if working != nil { abandonedWhileWorking = true }
         guard let pending = pendingChallenge else { return }
         pendingChallenge = nil
         messageKind = pending.kind
-        errorMessage = "Not sent. Start the action again when you are ready."
+        errorMessage = Self.notSentLine
     }
 
     /// The person's tap after a challenge, never automatic. Five minutes after the
     /// confirmation it sends nothing and says to start again, from the confirmation.
+    /// Nothing is resumed while another action is being sent or counting down, as on the
+    /// device screen since Q9b: the wipe would return at its guard with the step dropped.
     func continueSignIn() async {
-        guard let pending = pendingChallenge else { return }
+        guard working == nil, undoing == nil, let pending = pendingChallenge else { return }
         pendingChallenge = nil
         if pending.kind == .authenticationWipe {
             await wipe(challenge: pending.challenge, confirmedAt: pending.confirmedAt)
         } else {
             working = pending.kind
+            abandonedWhileWorking = false
+            skippedWhileWorking = false
             // The sign-in step's sentence goes, so a resume that is sent shows only its note.
-            clearMessages()
+            clearMessages(startingFor: pending.kind)
             defer { working = nil }
             let outcome = await provider.resume(pending.kind, on: target, satisfying: pending.challenge, confirmedAt: pending.confirmedAt)
             lastEntry = await provider.lastLogEntry(userId: target.userId)
@@ -293,7 +337,9 @@ final class UserActionsModel {
     private func run(_ kind: UserActionKind, confirmedAt: Date) async {
         guard working == nil else { return }
         working = kind
-        clearMessages()
+        abandonedWhileWorking = false
+        skippedWhileWorking = false
+        clearMessages(startingFor: kind)
         defer { working = nil }
         let outcome = await provider.run(kind, on: target)
         lastEntry = await provider.lastLogEntry(userId: target.userId)
@@ -307,9 +353,12 @@ final class UserActionsModel {
     private func wipe(challenge: ClaimsChallenge?, confirmedAt: Date) async {
         guard working == nil else { return }
         working = .authenticationWipe
-        clearMessages()
+        abandonedWhileWorking = false
+        skippedWhileWorking = false
+        clearMessages(startingFor: .authenticationWipe)
         defer { working = nil }
         let result = await provider.authenticationWipe(target, satisfying: challenge, confirmedAt: confirmedAt)
+        methodsRemoved += result.removed
         lastEntry = await provider.lastLogEntry(userId: target.userId)
         // As in `run`: the outcome last, so a challenge is offered only once the wipe is done.
         wipeResult = result
@@ -322,7 +371,7 @@ final class UserActionsModel {
 
     private func issuePass(confirmedByFaceID: Bool = false) async {
         guard working == nil else { return }
-        clearMessages()
+        clearMessages(startingFor: .issueTemporaryAccessPass)
         messageKind = .issueTemporaryAccessPass
         if let gate = await provider.checkRoles(.issueTemporaryAccessPass, on: target) {
             handle(gate, kind: .issueTemporaryAccessPass)
@@ -437,7 +486,11 @@ final class UserActionsModel {
         }
     }
 
-    private func clearMessages() {
+    /// `kind` is the action starting, when one is: a sign-in step another action was
+    /// waiting on is dropped here, and the checklist says so beside that step.
+    private func clearMessages(startingFor kind: UserActionKind? = nil) {
+        if let waiting = pendingChallenge, waiting.kind != kind { droppedStep = waiting.kind }
+        if let kind, droppedStep == kind { droppedStep = nil }
         note = nil
         errorMessage = nil
         eligibleForActivation = []
@@ -470,6 +523,15 @@ final class UserActionsModel {
                 : "Your account can't do this yet. Activate an eligible role, then try again."
             results[kind] = .failed("not authorized")
         case .challenged(let challenge):
+            // Skipped, or the app left, while the write was out: the sign-in step is dropped,
+            // as it would have been had it already been waiting (Q15b review, R1-1).
+            if skippedWhileWorking, let step = LeaverStep.allCases.first(where: { $0.action == kind }), skipped.contains(step) {
+                break
+            }
+            if abandonedWhileWorking {
+                errorMessage = Self.notSentLine
+                break
+            }
             pendingChallenge = (kind, challenge, confirmedAt ?? .distantPast)
             errorMessage = Self.challengeLine
         case .failed(let failure):
@@ -539,6 +601,8 @@ struct PersonActionsView: View {
                     Button { Task { await model.continueSignIn() } } label: {
                         Label("Continue sign-in and send: " + (model.pendingChallenge?.kind.title ?? "the action"), systemImage: "person.crop.circle.badge.checkmark").font(.footnote.weight(.medium))
                     }
+                    // Not while another action is sent or counts down; the model refuses then too.
+                    .disabled(model.working != nil || model.undoing != nil)
                 }
                 if let entry = model.lastEntry {
                     Text("Last from this app: " + entry.actionTitle + ", " + entry.outcome)

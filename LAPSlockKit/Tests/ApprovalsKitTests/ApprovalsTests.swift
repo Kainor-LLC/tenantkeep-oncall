@@ -74,6 +74,34 @@ final class ApprovalsTests: XCTestCase {
         XCTAssertNil(first.access)
     }
 
+    /// Q23 item (4): under strict an approval asks for the requester's name typed back. A
+    /// request whose principal Graph sent without a name or address is never asked to be
+    /// typed back as "Someone": the role's or group's name is asked for instead, and the
+    /// word "approve" when Graph named that neither.
+    func testWhatAnApprovalAsksToBeTypedBackWhenGraphNamesNobody() throws {
+        let json = #"""
+        {"value":[
+         {"id":"named","approvalId":"a1","status":"PendingApproval",
+          "principal":{"displayName":"Sam Reyes","userPrincipalName":"sam@c.com"},"roleDefinition":{"displayName":"Global Reader"}},
+         {"id":"address","approvalId":"a2","status":"PendingApproval",
+          "principal":{"displayName":" ","userPrincipalName":"sam@c.com"},"roleDefinition":{"displayName":"Global Reader"}},
+         {"id":"nobody","approvalId":"a3","status":"PendingApproval","principal":{},"roleDefinition":{"displayName":"Global Reader"}},
+         {"id":"nothing","approvalId":"a4","status":"PendingApproval"}
+        ]}
+        """#
+        struct Page: Decodable { let value: [RequestRecord] }
+        let page = try JSONDecoder().decode(Page.self, from: Data(json.utf8))
+        let models = Dictionary(uniqueKeysWithValues: page.value.compactMap { $0.model(.role) }.map { ($0.id, $0) })
+
+        XCTAssertEqual(models["named"]?.typedBack, "Sam Reyes")
+        XCTAssertEqual(models["address"]?.typedBack, "sam@c.com", "a blank name falls to the address")
+        XCTAssertEqual(models["nobody"]?.requester, "Someone", "still shown as Someone")
+        XCTAssertEqual(models["nobody"]?.typedBack, "Global Reader", "the role's name, not Someone")
+        XCTAssertEqual(models["nothing"]?.target, "A directory role")
+        XCTAssertEqual(models["nothing"]?.typedBack, PendingApproval.typedBackWord, "neither named: the word approve")
+        XCTAssertFalse(models.values.contains { $0.typedBack == "Someone" })
+    }
+
     func testDemoDecisionsRemoveTheRequestAndAreLogged() async throws {
         let demo = DemoApprovalsProvider(latency: .zero)
         let before = try await demo.pending()

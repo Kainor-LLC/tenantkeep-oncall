@@ -37,6 +37,9 @@ final class DeviceActionsModel {
     /// A write that stopped for a sign-in step, with the moment the person confirmed it:
     /// the resume is sent only within `ResumeWindow` of then (V2.1-PLAN.md, item 5, D3).
     private(set) var pendingChallenge: (kind: DeviceActionKind, challenge: ClaimsChallenge, confirmedAt: Date)?
+    /// The app went to the background while an action was being sent: a sign-in step it
+    /// comes back with is dropped as one waiting then would have been (Q15b review, R1-1).
+    @ObservationIgnored private var abandonedWhileWorking = false
     private(set) var lastEntry: ShiftLogEntry?
     var confirming: DeviceActionKind?
     /// The destructive tier's first step: the sheet asking for the device name.
@@ -215,6 +218,7 @@ final class DeviceActionsModel {
     func run(_ kind: DeviceActionKind, confirmedAt: Date) async {
         guard working == nil else { return }
         working = kind
+        abandonedWhileWorking = false
         note = nil
         errorMessage = nil
         eligibleForActivation = []
@@ -226,11 +230,16 @@ final class DeviceActionsModel {
 
     /// Leaving the app drops a waiting sign-in step. The tap that sends should follow the
     /// confirmation it belongs to, not be found on the screen later with nothing asked.
+    /// While an action is being sent, the drop is remembered and applied to a sign-in step
+    /// the action comes back with.
     func abandonChallenge() {
+        if working != nil { abandonedWhileWorking = true }
         guard pendingChallenge != nil else { return }
         pendingChallenge = nil
-        errorMessage = "Not sent. Start the action again when you are ready."
+        errorMessage = Self.notSentLine
     }
+
+    static let notSentLine = "Not sent. Start the action again when you are ready."
 
     /// The person's tap after a challenge, never automatic. Five minutes after the
     /// confirmation it sends nothing and says to start again, from the confirmation.
@@ -238,6 +247,7 @@ final class DeviceActionsModel {
     func continueSignIn() async {
         guard working == nil, undoing == nil, let pending = pendingChallenge else { return }
         working = pending.kind
+        abandonedWhileWorking = false
         pendingChallenge = nil
         // The sign-in step's sentence goes, so a resume that is sent shows only its note.
         errorMessage = nil
@@ -262,8 +272,12 @@ final class DeviceActionsModel {
                 ? "Your account can't do this. It needs a role such as Intune Administrator."
                 : "Your account can't do this yet. Activate an eligible role, then try again."
         case .challenged(let challenge):
-            pendingChallenge = (kind, challenge, confirmedAt)
-            errorMessage = "Your organization requires another sign-in step for this action."
+            if abandonedWhileWorking {
+                errorMessage = Self.notSentLine
+            } else {
+                pendingChallenge = (kind, challenge, confirmedAt)
+                errorMessage = "Your organization requires another sign-in step for this action."
+            }
         case .failed(let failure):
             errorMessage = failure.description
         }

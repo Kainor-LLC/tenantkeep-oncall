@@ -49,6 +49,9 @@ final class PersonGroupsModel {
     /// A change that stopped for a sign-in step, with the moment the person confirmed it:
     /// the resume is sent only within `ResumeWindow` of then (V2.1-PLAN.md, item 5, D3).
     private(set) var pendingChallenge: (action: WriteAction, pending: Pending, challenge: ClaimsChallenge, confirmedAt: Date)?
+    /// The app went to the background while a change was being sent: a sign-in step it
+    /// comes back with is dropped as one waiting then would have been (Q15b review, R1-1).
+    @ObservationIgnored private var abandonedWhileWorking = false
     private(set) var lastEntry: ShiftLogEntry?
     /// The role check made when the review sheet opened, for the change it shows. Nil
     /// while it runs and when it says go ahead.
@@ -251,32 +254,47 @@ final class PersonGroupsModel {
 
     /// Leaving the app drops a waiting sign-in step. The tap that sends should follow the
     /// confirmation it belongs to, not be found on the screen later with nothing asked.
+    /// While a change is being sent, the drop is remembered and applied to a sign-in step
+    /// the change comes back with.
     func abandonChallenge() {
+        if working != nil { abandonedWhileWorking = true }
         guard pendingChallenge != nil else { return }
         pendingChallenge = nil
-        errorMessage = "Not sent. Start the action again when you are ready."
+        errorMessage = Self.notSentLine
     }
+
+    static let notSentLine = "Not sent. Start the action again when you are ready."
 
     /// The person's tap after a challenge, never automatic. Five minutes after the
     /// confirmation it sends nothing and says to start again, from the confirmation.
+    /// Nothing is resumed while another change is being sent or counting down.
     func continueSignIn() async {
-        guard let waiting = pendingChallenge else { return }
+        guard working == nil, undoing == nil, let waiting = pendingChallenge else { return }
         pendingChallenge = nil
         working = waiting.pending.group.id
+        abandonedWhileWorking = false
+        // The sign-in step's sentence goes, so a resume that is sent shows only its note.
+        note = nil
+        errorMessage = nil
         defer { working = nil }
-        handle(await provider.resume(waiting.action, satisfying: waiting.challenge, confirmedAt: waiting.confirmedAt),
-               waiting.pending, waiting.action, confirmedAt: waiting.confirmedAt)
+        let outcome = await provider.resume(waiting.action, satisfying: waiting.challenge, confirmedAt: waiting.confirmedAt)
         lastEntry = await provider.lastLogEntry(userId: member.userId)
+        // The outcome last, with no wait after it, as in `UserActionsModel.run` (Q15b): a
+        // challenge it keeps is offered only once `working` is clear.
+        handle(outcome, waiting.pending, waiting.action, confirmedAt: waiting.confirmedAt)
     }
 
     /// `confirmedAt` is the moment the person confirmed it, kept with a challenge it meets.
     private func send(_ pending: Pending, confirmedAt: Date) async {
         guard working == nil else { return }
         working = pending.group.id
+        abandonedWhileWorking = false
         defer { working = nil }
         let action = pending.kind.action(group: pending.group, member: member, decision: pending.decision, strict: strict)
-        handle(await provider.run(action), pending, action, confirmedAt: confirmedAt)
+        let outcome = await provider.run(action)
         lastEntry = await provider.lastLogEntry(userId: member.userId)
+        // The outcome last, as in `continueSignIn`.
+        handle(outcome, pending, action, confirmedAt: confirmedAt)
     }
 
     private func handle(_ outcome: ActionOutcome, _ pending: Pending, _ action: WriteAction, confirmedAt: Date) {
@@ -295,8 +313,12 @@ final class PersonGroupsModel {
         case .notAuthorized:
             errorMessage = "Your account can't change this group. Groups Administrator, scoped to the group's administrative unit, or ownership of the group, is needed."
         case .challenged(let challenge):
-            pendingChallenge = (action, pending, challenge, confirmedAt)
-            errorMessage = "Microsoft wants a fresh sign-in step before changing this group."
+            if abandonedWhileWorking {
+                errorMessage = Self.notSentLine
+            } else {
+                pendingChallenge = (action, pending, challenge, confirmedAt)
+                errorMessage = "Microsoft wants a fresh sign-in step before changing this group."
+            }
         case .failed(let failure):
             errorMessage = failure.description
         }
@@ -347,6 +369,7 @@ struct PersonGroupsView: View {
                     if let error = model.errorMessage { Text(error).font(.footnote).foregroundStyle(.red) }
                     if model.pendingChallenge != nil {
                         Button("Continue sign-in and send: " + (model.pendingChallenge?.pending.kind.title ?? "the change")) { Task { await model.continueSignIn() } }
+                            .disabled(model.working != nil || model.undoing != nil)
                     }
                 }
             }

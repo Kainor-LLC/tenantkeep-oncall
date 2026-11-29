@@ -20,7 +20,10 @@ final class ApprovalsModel {
     private(set) var loaded = false
     private(set) var errorMessage: String?
     private(set) var deciding: String?
+    /// What a decision that was sent came to, shown with the success mark.
     private(set) var notes: [String: String] = [:]
+    /// An approval undone in its window: nothing was sent, so it is not shown as a success.
+    private(set) var cancelled: [String: String] = [:]
     private(set) var failures: [String: String] = [:]
     private(set) var decided: [PendingApproval] = []
     /// Sign in again, for a list Microsoft refused with a claims challenge.
@@ -88,9 +91,11 @@ final class ApprovalsModel {
         return false
     }
 
-    /// The name typed back matches the requester's, ignoring case and the spaces around it.
+    /// What is typed back matches what the sheet asks for (`PendingApproval.typedBack`: the
+    /// requester's name, or when Graph named nobody, the role or group, or the word
+    /// "approve"), ignoring case and the spaces around it.
     func typedNameMatches(_ approval: PendingApproval) -> Bool {
-        typedName.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(approval.requester) == .orderedSame
+        typedName.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(approval.typedBack) == .orderedSame
     }
 
     /// An approval under strict, after the requester's name is typed back: Face ID even if
@@ -105,6 +110,7 @@ final class ApprovalsModel {
         typedName = ""
         failures[approval.id] = nil
         notes[approval.id] = nil
+        cancelled[approval.id] = nil
         guard await confirmedItIsYou(approval, .approve) else { return false }
         let countdown = UndoCountdown(key: approval.id, seconds: DeviceActionsModel.undoSeconds)
         self.countdown = countdown
@@ -113,7 +119,7 @@ final class ApprovalsModel {
         undoing = nil
         self.countdown = nil
         guard proceed else {
-            notes[approval.id] = "Approval cancelled. Nothing was sent."
+            cancelled[approval.id] = "Approval cancelled. Nothing was sent."
             return false
         }
         return await send(approval, .approve, justification: justification)
@@ -137,6 +143,7 @@ final class ApprovalsModel {
     func decide(_ approval: PendingApproval, _ decision: ApprovalDecision, justification: String) async -> Bool {
         guard deciding == nil, undoing == nil else { return false }
         failures[approval.id] = nil
+        cancelled[approval.id] = nil
         let needs = requirements(decision)
         guard !needs.contains(.typedName) else {
             failures[approval.id] = "Your organization asks for the requester's name typed back first. Nothing was sent."
@@ -263,6 +270,9 @@ struct ApprovalDetailView: View {
             if let note = model.notes[approval.id] {
                 Section { Label(note, systemImage: "checkmark.circle").foregroundStyle(.green) }
             }
+            if let cancelled = model.cancelled[approval.id] {
+                Section { Label(cancelled, systemImage: "arrow.uturn.backward.circle").foregroundStyle(.secondary) }
+            }
             if let failure = model.failures[approval.id] {
                 Section { Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.footnote) }
             }
@@ -355,12 +365,12 @@ struct ApproveTypedNameSheet: View {
                     Text("Approve " + approval.requester)
                 }
                 Section {
-                    TextField(approval.requester, text: $model.typedName)
+                    TextField(approval.typedBack, text: $model.typedName)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .focused($focused)
                 } header: {
-                    Text("Type the Requester's Name to Continue")
+                    Text(typedBackHeader)
                 } footer: {
                     Text("Your organization asks for this. Then \(confirm.name), then ten seconds in which you can undo, or send right away.")
                 }
@@ -381,5 +391,13 @@ struct ApproveTypedNameSheet: View {
             .onAppear { focused = true }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    /// What the field asks for. Graph can send a request without the requester's name or
+    /// address; the sheet then asks for the role or group, or for the word approve.
+    private var typedBackHeader: String {
+        if approval.requesterNamed { return "Type the Requester's Name to Continue" }
+        if approval.targetNamed { return approval.kind == .role ? "Type the Role's Name to Continue" : "Type the Group's Name to Continue" }
+        return "Type Approve to Continue"
     }
 }

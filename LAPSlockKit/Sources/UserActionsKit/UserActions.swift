@@ -440,7 +440,10 @@ public enum LeaverStepStatus: Sendable, Equatable {
 /// The text a leaver checklist leaves behind for the ticket: what was done, what was not,
 /// and when. Never a credential; nothing in a step's status could hold one.
 public enum LeaverSummary {
-    public static func text(person: UserActionTarget, statuses: [(LeaverStep, LeaverStepStatus)], devices: [(String, String)], at: Date) -> String {
+    /// `skippedDetail` is said after a skipped step, as "skipped (detail)": what the step
+    /// had done before it was skipped, such as the methods a wipe removed first.
+    public static func text(person: UserActionTarget, statuses: [(LeaverStep, LeaverStepStatus)], devices: [(String, String)], at: Date,
+                            skippedDetail: [LeaverStep: String] = [:]) -> String {
         let stamp: String = {
             let f = DateFormatter()
             f.locale = Locale(identifier: "en_US_POSIX")
@@ -454,6 +457,8 @@ public enum LeaverSummary {
             switch status {
             case .done(let detail) where !detail.isEmpty: line += " (" + detail + ")"
             case .failed(let detail): line += " (" + detail + ")"
+            case .skipped:
+                if let detail = skippedDetail[step], !detail.isEmpty { line += " (" + detail + ")" }
             default: break
             }
             lines.append(line)

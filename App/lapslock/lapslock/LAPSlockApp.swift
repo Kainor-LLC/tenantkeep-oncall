@@ -725,6 +725,10 @@ final class AppRootModel {
             let tenant = await session.auth.operatingTenantId ?? session.tenantId
             if !rebuildingWhereItIs, let now = liveSession, now.auth === session.auth,
                now.home.id == session.home.id, now.tenantId.lowercased() == tenant.lowercased() {
+                // Read again where the manager is: a switch's tail stopped by this stay may
+                // have read them in the organization the manager has since left (Q23a
+                // review, R2-1), and the Finish updating banner would name the wrong one.
+                await refreshUpdateWaiting(from: session.auth)
                 return SwitchAnswer.afterTail(asked: asked, builtIn: tenant)
             }
             // Per organization: a customer that has not moved to the read-only app keeps

@@ -106,6 +106,20 @@ final class UserActionsTests: XCTestCase {
         XCTAssertTrue(text.hasSuffix("The tenant audit log is authoritative."))
     }
 
+    /// Q23 item (13): a skipped step can say what it had done first, and only a skipped one.
+    func test_leaverSummarySaysWhatASkippedStepHadDone() {
+        let text = LeaverSummary.text(
+            person: jane,
+            statuses: [(.blockSignIn, .done("Sign-in blocked.")), (.revokeSessions, .skipped), (.removeMethods, .skipped)],
+            devices: [],
+            at: Date(timeIntervalSince1970: 1_800_000_000),
+            skippedDetail: [.removeMethods: "after 1 method was removed: Phone", .blockSignIn: "not said for a done step"])
+        XCTAssertTrue(text.contains("- Remove all sign-in methods: skipped (after 1 method was removed: Phone)"))
+        XCTAssertTrue(text.contains("- Revoke sessions: skipped\n"), "nothing added where nothing was given")
+        XCTAssertTrue(text.contains("- Block sign-in: done (Sign-in blocked.)\n"))
+        XCTAssertFalse(text.contains("not said for a done step"))
+    }
+
     func test_userDeviceEntraIdentity() {
         XCTAssertTrue(UserDevice(id: "1", deviceName: nil, operatingSystem: nil, managedDeviceOwnerType: nil, azureADDeviceId: "abc").hasEntraIdentity)
         XCTAssertFalse(UserDevice(id: "1", deviceName: nil, operatingSystem: nil, managedDeviceOwnerType: nil, azureADDeviceId: "00000000-0000-0000-0000-000000000000").hasEntraIdentity)

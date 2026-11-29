@@ -175,8 +175,56 @@ final class StrictApprovalTests: XCTestCase {
         let sent = await sending.value
         XCTAssertFalse(sent)
         XCTAssertEqual(ApprovalGraph.sent, 0)
-        XCTAssertEqual(model.notes[request.id], "Approval cancelled. Nothing was sent.")
+        // Q23 item (3): an undone approval is not a success. `notes` is what the screen shows
+        // with the green success mark; the cancellation is kept apart from it.
+        XCTAssertNil(model.notes[request.id], "not shown with the success mark")
+        XCTAssertEqual(model.cancelled[request.id], "Approval cancelled. Nothing was sent.")
         XCTAssertEqual(model.pending.map(\.id), [request.id], "still waiting for a decision")
+
+        // Approved afterwards: the success shows, and the cancellation no longer does.
+        _ = model.tapped(request, .approve)
+        model.typedName = request.requester
+        let again = Task { await model.typedNameConfirmed(request, justification: reason) }
+        await settle { model.undoing == request.id }
+        XCTAssertNil(model.cancelled[request.id], "cleared once confirmed again")
+        model.sendNow()
+        let sentAgain = await again.value
+        XCTAssertTrue(sentAgain)
+        XCTAssertNotNil(model.notes[request.id])
+        XCTAssertNil(model.cancelled[request.id])
+    }
+
+    /// Q23 item (4): Graph sent the request without the requester's name or address, so the
+    /// screen shows "Someone". Under strict the sheet never asks for "Someone" typed back:
+    /// it asks for the role's name, and only that matches.
+    func testUnderStrictARequesterGraphDidNotNameIsNeverTypedBackAsSomeone() async {
+        strict()
+        let nameless = PendingApproval(id: "r-x", kind: .role, approvalId: "a-x", requester: "Someone", requesterUPN: nil,
+                                       target: "Global Reader", justification: nil, ticket: nil, requested: Date(),
+                                       start: nil, duration: "PT1H", requesterNamed: false)
+        let approvals = CountingDecisions(waiting: [nameless])
+        let model = ApprovalsModel(provider: approvals, authenticate: { [faceID] in await faceID!.authenticate($0) })
+        await model.load()
+        XCTAssertEqual(model.pending.map(\.id), ["r-x"])
+
+        XCTAssertFalse(model.tapped(nameless, .approve))
+        XCTAssertEqual(model.typingName, nameless.id)
+        model.typedName = "Someone"
+        XCTAssertFalse(model.typedNameMatches(nameless), "Someone names nobody")
+        let refused = await model.typedNameConfirmed(nameless, justification: reason)
+        XCTAssertFalse(refused)
+        XCTAssertTrue(faceID.prompts.isEmpty, "no Face ID before what is asked for matches")
+
+        XCTAssertFalse(model.tapped(nameless, .approve))
+        model.typedName = " global reader "
+        XCTAssertTrue(model.typedNameMatches(nameless))
+        let sending = Task { await model.typedNameConfirmed(nameless, justification: reason) }
+        await settle { model.undoing == nameless.id }
+        model.sendNow()
+        let sent = await sending.value
+        XCTAssertTrue(sent)
+        let decisions = await approvals.decisions
+        XCTAssertEqual(decisions, 1)
     }
 
     func testUnderStrictAnApprovalWithoutFaceIDIsNotSentAndNoWindowRuns() async {

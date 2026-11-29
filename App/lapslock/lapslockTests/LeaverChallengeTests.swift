@@ -47,6 +47,9 @@ private final class ChallengeOnePath: URLProtocol {
     static let lock = NSLock()
     static let claims = #"{"access_token":{"acrs":{"essential":true,"value":"c1"}}}"#
     static let oneMethod = ##"{"value":[{"id":"m-1","@odata.type":"#microsoft.graph.phoneAuthenticationMethod"}]}"##
+    static let twoMethods = ##"{"value":[{"id":"m-1","@odata.type":"#microsoft.graph.phoneAuthenticationMethod"},{"id":"m-2","@odata.type":"#microsoft.graph.emailAuthenticationMethod"}]}"##
+    /// The person's methods, as Graph lists them. One unless a test asks for two.
+    nonisolated(unsafe) static var methodList = oneMethod
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -71,7 +74,7 @@ private final class ChallengeOnePath: URLProtocol {
         } else {
             status = isWrite ? 204 : 200
         }
-        let body = isWrite ? "" : (path.hasSuffix("/authentication/methods") ? Self.oneMethod : "{}")
+        let body = isWrite ? "" : (path.hasSuffix("/authentication/methods") ? Self.lock.withLock { Self.methodList } : "{}")
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
@@ -80,7 +83,7 @@ private final class ChallengeOnePath: URLProtocol {
     override func stopLoading() {}
     static var sent: [String] { lock.withLock { writes } }
     static func reset(challenging suffix: String) {
-        lock.withLock { challengedSuffix = suffix; challenged = false; writes = [] }
+        lock.withLock { challengedSuffix = suffix; challenged = false; writes = []; methodList = oneMethod }
     }
     static func session() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
@@ -106,6 +109,7 @@ private final class HeldLogRead: UserActionsProviding, @unchecked Sendable {
     init(_ inner: any UserActionsProviding) { self.inner = inner }
     var waiting: Int { lock.withLock { waits } }
     func release() { lock.withLock { held = false } }
+    func hold() { lock.withLock { held = true } }
     func run(_ kind: UserActionKind, on target: UserActionTarget) async -> ActionOutcome { await inner.run(kind, on: target) }
     func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
         await inner.resume(kind, on: target, satisfying: challenge, confirmedAt: confirmedAt)
@@ -305,5 +309,82 @@ final class LeaverChallengeTests: XCTestCase {
         await settle { model.pendingChallenge != nil }
         XCTAssertNil(model.working)
         XCTAssertEqual(model.leaverControl(for: .revokeSessions), .continueSignIn)
+    }
+
+    // MARK: - Q23 items (13) and (16)
+
+    /// Q15b review, R1-1: the step is skipped while its write has answered with a challenge
+    /// and is still finishing. The skip is kept and the challenge is dropped when the write
+    /// is done, so the skipped step is never offered Continue sign-in nor resumed.
+    func testASkipWhileAChallengedWriteIsFinishingDropsTheChallenge() async {
+        let held = HeldLogRead(service(challenging: "/revokeSignInSessions"))
+        let model = UserActionsModel(target: jane, provider: held, tapIssuer: DemoTemporaryAccessPassService())
+        model.confirmed(.revokeSessions)
+        await settle { held.waiting > 0 }
+        XCTAssertEqual(model.working, .revokeSessions, "the answer is in hand and the write is finishing")
+
+        model.skip(.revokeSessions)
+        held.release()
+        await settle { model.working == nil }
+        XCTAssertNil(model.pendingChallenge, "the skip is applied to the challenge the write came back with")
+        XCTAssertEqual(model.status(of: .revokeSessions), .skipped)
+        XCTAssertEqual(model.leaverControl(for: .revokeSessions), .undoSkip)
+        await model.continueSignIn()
+        XCTAssertEqual(ChallengeOnePath.sent, [revokePath], "nothing resumed")
+    }
+
+    /// A step skipped earlier and then run from Actions keeps the sign-in step its write
+    /// meets: only a skip made while that write was out drops it.
+    func testAStepSkippedEarlierAndRunFromActionsKeepsItsSignInStep() async {
+        let model = model(challenging: "/revokeSignInSessions")
+        model.skip(.revokeSessions)
+        model.confirmed(.revokeSessions)
+        await settle { model.working == nil && model.errorMessage != nil }
+        XCTAssertEqual(model.pendingChallenge?.kind, .revokeSessions, "Continue sign-in is offered in Actions")
+        XCTAssertEqual(model.errorMessage, UserActionsModel.challengeLine)
+    }
+
+    /// The same for leaving the app: the drop is remembered and applied, and the step says
+    /// that nothing was sent.
+    func testLeavingTheAppWhileAChallengedWriteIsFinishingDropsTheChallenge() async {
+        let held = HeldLogRead(service(challenging: "/revokeSignInSessions"))
+        let model = UserActionsModel(target: jane, provider: held, tapIssuer: DemoTemporaryAccessPassService())
+        model.confirmed(.revokeSessions)
+        await settle { held.waiting > 0 }
+
+        model.abandonChallenge()
+        held.release()
+        await settle { model.working == nil }
+        XCTAssertNil(model.pendingChallenge, "dropped as one already waiting would have been")
+        XCTAssertEqual(model.leaverControl(for: .revokeSessions), .run)
+        XCTAssertEqual(model.error(for: .revokeSessions), UserActionsModel.notSentLine)
+        await model.continueSignIn()
+        XCTAssertEqual(ChallengeOnePath.sent, [revokePath], "nothing resumed")
+
+        // The next write is not dropped for a background that came before it.
+        ChallengeOnePath.reset(challenging: "/revokeSignInSessions")
+        held.hold()
+        model.confirmed(.revokeSessions)
+        await settle { held.waiting > 1 }
+        held.release()
+        await settle { model.pendingChallenge != nil }
+        XCTAssertEqual(model.leaverControl(for: .revokeSessions), .continueSignIn)
+    }
+
+    /// Q9b review, R1-2: the wipe removes the first method and meets a challenge on the
+    /// second; the step is then skipped. The summary says one method was removed, not only
+    /// that the step was skipped.
+    func testSkippingTheMethodWipeAfterSomeWereRemovedSaysHowManyInTheSummary() async {
+        let model = model(challenging: "/m-2")
+        ChallengeOnePath.methodList = ChallengeOnePath.twoMethods
+        model.confirmed(.authenticationWipe)
+        await settle { model.pendingChallenge != nil }
+        XCTAssertEqual(model.wipeResult?.removed, ["Phone"], "the first removal went")
+        XCTAssertEqual(model.leaverControl(for: .removeMethods), .continueSignIn)
+
+        model.skip(.removeMethods)
+        let summary = model.summary()
+        XCTAssertTrue(summary.contains("- Remove all sign-in methods: skipped (after 1 method was removed: Phone)"), summary)
+        XCTAssertTrue(summary.contains("- Revoke sessions: not done"), "other steps as before")
     }
 }

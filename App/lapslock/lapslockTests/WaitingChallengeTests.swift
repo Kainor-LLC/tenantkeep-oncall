@@ -225,6 +225,29 @@ final class WaitingChallengeTests: XCTestCase {
         XCTAssertNil(model.error(for: .devices), "not a user action")
     }
 
+    /// Q9b review, R1-1: Revoke sessions waits on a sign-in step and the person runs Block
+    /// sign-in. The wait is dropped, and the checklist says so beside Revoke sessions while
+    /// Block sign-in shows its own outcome. Running Revoke again clears the line.
+    func testAWaitingStepDroppedBecauseAnotherStepRanSaysSoBesideIt() async {
+        let model = userModel(challenging: "/revokeSignInSessions")
+        model.confirmed(.revokeSessions)
+        await settle { model.pendingChallenge != nil }
+
+        model.confirmed(.blockSignIn)
+        await settle { model.status(of: .blockSignIn) != .pending }
+        XCTAssertNil(model.pendingChallenge)
+        XCTAssertEqual(model.leaverControl(for: .revokeSessions), .run)
+        XCTAssertEqual(model.error(for: .revokeSessions), UserActionsModel.notSentLine, "said beside the dropped step")
+        XCTAssertEqual(model.note(for: .blockSignIn), UserActionKind.blockSignIn.successCopy)
+        XCTAssertNil(model.error(for: .blockSignIn))
+        XCTAssertNil(model.error(for: .removeMethods))
+
+        model.confirmed(.revokeSessions)
+        await settle { model.status(of: .revokeSessions) != .pending }
+        XCTAssertNil(model.error(for: .revokeSessions), "started again: the line goes")
+        XCTAssertEqual(OnePathChallenged.sent, [revokePath, "PATCH /users/u-jane", revokePath])
+    }
+
     // MARK: - (c) a step refused for a role offers Activate your role
 
     func testAStepRefusedForARoleOffersActivationBesideThatStep() async {

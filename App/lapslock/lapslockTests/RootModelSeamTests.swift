@@ -79,6 +79,9 @@ private actor StandInSignIn: AppSignIn {
     private var operating: String?
     private var holdNextReadUpdate = false
     private var heldReadUpdate: CheckedContinuation<Void, Never>?
+    /// Customers still on the earlier sign-in: `pendingReadUpdate` answers `.thisCustomer`
+    /// while the manager is in one of them, and nil anywhere else.
+    private var waitingCustomers: Set<String> = []
 
     /// A switch is validated and committed as the sign-in library's manager does it, by
     /// `TenantSwitch`: the latest request wins. Its validation is held when asked, as
@@ -120,6 +123,7 @@ private actor StandInSignIn: AppSignIn {
     var isHoldingCheck: Bool { heldCheck != nil }
     func releaseCheck() { heldCheck?.resume(); heldCheck = nil }
     func holdTheNextTail() { holdNextReadUpdate = true }
+    func customersWaiting(_ tenants: Set<String>) { waitingCustomers = Set(tenants.map { $0.lowercased() }) }
     var isHoldingTail: Bool { heldReadUpdate != nil }
     func releaseTail() { heldReadUpdate?.resume(); heldReadUpdate = nil }
     func holdTheNextValidation() { holdNextValidation = true }
@@ -156,11 +160,14 @@ private actor StandInSignIn: AppSignIn {
 
     var pendingReadUpdate: ReadUpdate? {
         get async {
+            // Taken where the manager is when asked, then held when asked: whatever commits
+            // meanwhile lands after the reader looked.
+            let value: ReadUpdate? = operating.map { waitingCustomers.contains($0.lowercased()) } == true ? .thisCustomer : nil
             if holdNextReadUpdate {
                 holdNextReadUpdate = false
                 await withCheckedContinuation { heldReadUpdate = $0 }
             }
-            return nil
+            return value
         }
     }
 
@@ -853,6 +860,35 @@ final class StayingPutOnTheRootTests: RootModelSeamTestCase {
         XCTAssertEqual(root.liveSession?.tenantId, manager, "the session is where the manager is")
         XCTAssertEqual(root.operatingTenantId, manager)
         XCTAssertEqual(root.openRoute, alert(about: home), "opened at home, where both are")
+    }
+
+    /// Q23 item (23), from Q23a review R2-1: the picker's switch to customer B, which has
+    /// not moved to the read-only registration, commits and its tail reads Finish updating
+    /// in B; an alert about home is tapped and its return home lands before the tail reads
+    /// the manager again. The tail stops, and the stay finds the session already home. What
+    /// is waiting is read again at home, so the banner does not name B's update there.
+    func testAStayThatStopsASwitchsTailReadsWhatIsWaitingWhereTheManagerIs() async throws {
+        makeRoot()
+        await restored()
+        XCTAssertNil(root.updateWaiting, "nothing waiting at home")
+        await signIn.customersWaiting([customerB])
+
+        await signIn.holdTheNextTail()
+        let picker = Task { await root.switchTenant(to: customerB) }
+        try await waitUntil { await self.signIn.isHoldingTail }
+
+        AlertRoute.pending = alert(about: home)
+        let opening = Task { await root.handlePendingAlert() }
+        try await waitUntil { await self.signIn.committedHome }
+
+        await signIn.releaseTail()
+        let answer = await picker.value
+        await opening.value
+
+        XCTAssertEqual(answer, .replaced, "the tail read B and the manager went home")
+        XCTAssertEqual(root.liveSession?.tenantId, home)
+        XCTAssertEqual(root.openRoute, alert(about: home))
+        XCTAssertNil(root.updateWaiting, "read again at home, not left as customer B's")
     }
 
     /// Q23a review, R1-4: staying put now asks the manager. When it acts as nobody (another

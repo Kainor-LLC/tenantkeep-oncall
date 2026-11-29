@@ -45,10 +45,16 @@ public struct PendingApproval: Sendable, Equatable, Identifiable {
     /// ISO 8601 duration as Graph sent it, "PT8H".
     public let duration: String?
     public let end: Date?
+    /// Whether Graph gave the requester's name or address. When it gave neither,
+    /// `requester` is the stand-in "Someone", which is never asked to be typed back.
+    public let requesterNamed: Bool
+    /// Whether Graph gave the role's or the group's name. When it did not, `target` is a
+    /// stand-in such as "A directory role".
+    public let targetNamed: Bool
 
     public init(id: String, kind: Kind, approvalId: String, requester: String, requesterUPN: String?, target: String,
                 access: String? = nil, justification: String?, ticket: String?, requested: Date?, start: Date?,
-                duration: String?, end: Date? = nil) {
+                duration: String?, end: Date? = nil, requesterNamed: Bool = true, targetNamed: Bool = true) {
         self.id = id
         self.kind = kind
         self.approvalId = approvalId
@@ -62,7 +68,21 @@ public struct PendingApproval: Sendable, Equatable, Identifiable {
         self.start = start
         self.duration = duration
         self.end = end
+        self.requesterNamed = requesterNamed
+        self.targetNamed = targetNamed
     }
+
+    /// What an approval under strict asks to be typed back: the requester's name; with no
+    /// name or address from Graph, the role's or the group's name; with neither, the word
+    /// "approve". Never the stand-in "Someone", which names nobody.
+    public var typedBack: String {
+        if requesterNamed { return requester }
+        if targetNamed { return target }
+        return Self.typedBackWord
+    }
+
+    /// What is typed back when Graph named neither the requester nor what they asked for.
+    public static let typedBackWord = "approve"
 
     /// "Global Reader", "Ops On-Call (PIM), member".
     public var targetLabel: String { access.map { target + ", " + $0 } ?? target }
@@ -182,18 +202,27 @@ struct RequestRecord: Decodable, Sendable {
     func model(_ kind: PendingApproval.Kind) -> PendingApproval? {
         guard let approvalId, !approvalId.isEmpty, (status ?? "PendingApproval") == "PendingApproval" else { return nil }
         let ticket = [ticketInfo?.ticketSystem, ticketInfo?.ticketNumber].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " ")
+        // A name of only spaces names nobody, and could not be typed back to match.
+        func named(_ value: String?) -> String? {
+            guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return value
+        }
+        let requester = named(principal?.displayName) ?? named(principal?.userPrincipalName)
+        let target = named(kind == .role ? roleDefinition?.displayName : group?.displayName)
         return PendingApproval(
             id: id, kind: kind, approvalId: approvalId,
-            requester: principal?.displayName ?? principal?.userPrincipalName ?? "Someone",
+            requester: requester ?? "Someone",
             requesterUPN: principal?.userPrincipalName,
-            target: (kind == .role ? roleDefinition?.displayName : group?.displayName) ?? (kind == .role ? "A directory role" : "A PIM group"),
+            target: target ?? (kind == .role ? "A directory role" : "A PIM group"),
             access: kind == .group ? accessId : nil,
             justification: justification?.isEmpty == false ? justification : nil,
             ticket: ticket.isEmpty ? nil : ticket,
             requested: createdDateTime,
             start: scheduleInfo?.startDateTime,
             duration: scheduleInfo?.expiration?.duration,
-            end: scheduleInfo?.expiration?.endDateTime)
+            end: scheduleInfo?.expiration?.endDateTime,
+            requesterNamed: requester != nil,
+            targetNamed: target != nil)
     }
 }
 
