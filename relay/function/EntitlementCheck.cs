@@ -53,7 +53,7 @@ public sealed class EntitlementCheck
                 return (Result.Invalid, null);
             using var claims = JsonDocument.Parse(B64(parts[1]));
             var c = claims.RootElement;
-            if (Str(c, "iss") != "https://kainor.com/lapslock" || Str(c, "aud") != "com.kainor.lapslock") return (Result.Invalid, null);
+            if (Str(c, "iss") != "https://kainor.com/lapslock" || Str(c, "aud") != "com.kainor.tenantkeep.oncall") return (Result.Invalid, null);
             var now = _time.GetUtcNow();
             if (!c.TryGetProperty("nbf", out var nbf) || DateTimeOffset.FromUnixTimeSeconds(nbf.GetInt64()) > now + Skew) return (Result.Invalid, null);
             if (!c.TryGetProperty("exp", out var exp) || DateTimeOffset.FromUnixTimeSeconds(exp.GetInt64()) < now - Skew) return (Result.Invalid, null);

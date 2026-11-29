@@ -38,7 +38,7 @@ memory keyed by an HMAC under a key made at start-up (`RelayRateLimiter`), gone 
 | `APNS_KEY_ID` | The APNs authentication key's id, from the Apple Developer account |
 | `APNS_TEAM_ID` | The Apple team id |
 | `APNS_KEYVAULT_KEY_ID` | The Key Vault key holding the APNs `.p8` key, imported as an EC P-256 key, non-exportable |
-| `APNS_TOPIC` | `com.kainor.lapslock` (the default) |
+| `APNS_TOPIC` | `com.kainor.tenantkeep.oncall` (the default), the On-Call app's bundle ID |
 | `SERVICE_TENANT_ID` | Kainor's tenant ID: the only tenant whose tokens `POST /relay/service` accepts |
 | `SERVICE_CLIENT_ID` | The client ID of the "TenantKeep Relay" app registration, which those tokens must be issued for |
 

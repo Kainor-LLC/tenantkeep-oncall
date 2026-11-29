@@ -145,7 +145,7 @@ In this order, all in memory, before anything is sent to Apple:
 2. The header `kid` names a key in the keyring compiled into the relay. The relay never
    fetches a key.
 3. The signature verifies.
-4. `iss` is `https://kainor.com/lapslock` and `aud` is `com.kainor.lapslock`.
+4. `iss` is `https://kainor.com/lapslock` and `aud` is `com.kainor.tenantkeep.oncall`.
 5. `nbf` is not in the future and `exp` is not in the past, with five minutes of skew
    allowed either way.
 6. `tier` is `pro`, `msp` or `enterprise`. `free`, or anything unrecognized, is refused
@@ -530,3 +530,8 @@ the app from the App Store receives what it sends.
 - 2026-11-24, section 15.2, step 6: the relay can be told the alert service's identity, and
   then accepts no other identity in Kainor's tenant that holds the role. A setting, so the
   route is unchanged until it is set.
+- 2026-11-29, not yet published. TenantKeep On-Call becomes its own app, with the bundle ID
+  `com.kainor.tenantkeep.oncall`. The relay pushes to that topic and accepts only entitlement
+  tokens whose `aud` is that ID (section 4, step 4); tokens for `com.kainor.lapslock` are
+  refused. No phone on the old ID uses Instant alerts outside Kainor's own test build, so the
+  version is unchanged.

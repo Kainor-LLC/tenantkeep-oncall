@@ -13,7 +13,7 @@ public sealed record RelayOptions(string ApnsKeyId, string TeamId, string KeyVau
         Require("APNS_KEY_ID"),
         Require("APNS_TEAM_ID"),
         Require("APNS_KEYVAULT_KEY_ID"),
-        Environment.GetEnvironmentVariable("APNS_TOPIC") ?? "com.kainor.lapslock",
+        Environment.GetEnvironmentVariable("APNS_TOPIC") ?? "com.kainor.tenantkeep.oncall",
         Optional("SERVICE_TENANT_ID"),
         Optional("SERVICE_CLIENT_ID"),
         Optional("SERVICE_CALLER_ID"));

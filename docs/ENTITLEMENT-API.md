@@ -230,7 +230,7 @@ A compact JWS (RFC 7515), ES256, three base64url segments separated by dots.
 ```json
 {
   "iss": "https://kainor.com/lapslock",
-  "aud": "com.kainor.lapslock",
+  "aud": "com.kainor.tenantkeep.oncall",
   "sub": "c0ffee00-1111-2222-3333-444455556666",
   "tier": "enterprise",
   "iat": 1788307200,
@@ -243,7 +243,7 @@ A compact JWS (RFC 7515), ES256, three base64url segments separated by dots.
 | Claim | Type | Value |
 |---|---|---|
 | `iss` | string | Exactly `https://kainor.com/lapslock`. A **logical** issuer identifier, not a URL the client fetches, so moving the API to another host does not invalidate tokens in the field. |
-| `aud` | string | The iOS bundle identifier, `com.kainor.lapslock`. |
+| `aud` | string | The iOS bundle identifier, `com.kainor.tenantkeep.oncall`. |
 | `sub` | string | The licensed tenant GUID, lowercase. Equal to the request's `tenantId`. |
 | `tier` | string | One of `free`, `pro`, `msp`, `enterprise`. See §5.3. |
 | `iat` | number | Issued-at, seconds since epoch. |
@@ -771,3 +771,4 @@ stale client must degrade to `free`, never to broken.
 | 2026-09-01 | §8 tightened before implementation: tenant IDs out of request logs, purchaser contact details out of the license table, rate limiting moved to ephemeral state, running cost stated. No wire-format change. |
 | 2026-09-02 | §7.1 records why automatic activation on tenant switch is rejected: it would send Kainor the identifier of every customer tenant an MSP signs into. No wire-format change. |
 | 2026-09-02 | §2 corrected after measuring the deployed endpoint: plain HTTP is redirected, not refused. No wire-format change. The implementation was corrected to match this document in two other places rather than the reverse, the Functions host's default `/api` route prefix was removed so the path is `/entitlement` as published, and a non-POST now returns 405 as the error table promises instead of the host's default 404. |
+| 2026-11-29 | Not yet published. TenantKeep On-Call becomes its own app, and `aud` (§5.2) becomes its bundle ID, `com.kainor.tenantkeep.oncall`, in place of `com.kainor.lapslock`. §12 calls a change to `aud` breaking. There is no version 2 because the only client on the old value is LAPSlock 1.0, which nobody subscribes to: once this is published, it refuses each new token, keeps the one it holds until that expires (at most 30 days, §5.4), and is then free. |

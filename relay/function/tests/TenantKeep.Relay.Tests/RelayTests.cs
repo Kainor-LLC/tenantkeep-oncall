@@ -50,7 +50,7 @@ static class Fixtures
 
     static string B64(byte[] b) => Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-    public static string Jwt(string tier = "pro", string kid = "test-key", string aud = "com.kainor.lapslock", long? exp = null, ECDsa? signer = null)
+    public static string Jwt(string tier = "pro", string kid = "test-key", string aud = "com.kainor.tenantkeep.oncall", long? exp = null, ECDsa? signer = null)
     {
         var header = B64(JsonSerializer.SerializeToUtf8Bytes(new { alg = "ES256", typ = "JWT", kid }));
         var claims = B64(JsonSerializer.SerializeToUtf8Bytes(new
@@ -181,6 +181,9 @@ public class EntitlementTests
 
     [Fact]
     public void AnotherAudienceIsInvalid() => Assert.Equal(EntitlementCheck.Result.Invalid, _check.Verify(Fixtures.Jwt(aud: "com.example.other")).Result);
+
+    [Fact]
+    public void TheOldAppsAudienceIsInvalid() => Assert.Equal(EntitlementCheck.Result.Invalid, _check.Verify(Fixtures.Jwt(aud: "com.kainor.lapslock")).Result);
 
     [Fact]
     public void GarbageIsInvalid() => Assert.Equal(EntitlementCheck.Result.Invalid, _check.Verify("a.b.c").Result);
@@ -359,10 +362,12 @@ sealed class ScriptedApple(params (int Status, string? Reason)[] answers) : Http
 {
     readonly Queue<(int Status, string? Reason)> _answers = new(answers);
     public readonly List<string> Tokens = [];
+    public readonly List<string> Topics = [];
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
     {
         Tokens.Add(request.Headers.Authorization?.ToString() ?? request.Headers.GetValues("authorization").First());
+        Topics.Add(request.Headers.GetValues("apns-topic").First());
         var (status, reason) = _answers.Count > 0 ? _answers.Dequeue() : (200, null);
         var response = new HttpResponseMessage((System.Net.HttpStatusCode)status);
         if (reason is not null) response.Content = new StringContent("{\"reason\":\"" + reason + "\"}");
@@ -371,9 +376,38 @@ sealed class ScriptedApple(params (int Status, string? Reason)[] answers) : Http
     }
 }
 
+public class RelayOptionsTests
+{
+    /// With no APNS_TOPIC setting, the relay pushes to the On-Call app's own bundle ID, the
+    /// only app that registers with Instant alerts (NEW-APP-PLAN.md, N2). No other test in this
+    /// assembly reads these settings, so setting them here races with nothing.
+    [Fact]
+    public async Task WithNoTopicSetThePushGoesToTheOnCallApp()
+    {
+        string[] names = ["APNS_KEY_ID", "APNS_TEAM_ID", "APNS_KEYVAULT_KEY_ID", "APNS_TOPIC"];
+        var before = names.ToDictionary(n => n, Environment.GetEnvironmentVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable("APNS_KEY_ID", "KEYID12345");
+            Environment.SetEnvironmentVariable("APNS_TEAM_ID", "TEAMID1234");
+            Environment.SetEnvironmentVariable("APNS_KEYVAULT_KEY_ID", "https://vault.example/keys/apns/1");
+            Environment.SetEnvironmentVariable("APNS_TOPIC", null);
+            var options = RelayOptions.FromEnvironment();
+            var apple = new ScriptedApple();
+            var sender = new ApnsSender(new HttpClient(apple), new FakeSigner(), options, new FixedTime(Fixtures.Now));
+            await sender.SendAsync(Fixtures.Token, false, true, "ENC", "CT", CancellationToken.None);
+            Assert.Equal(["com.kainor.tenantkeep.oncall"], apple.Topics);
+        }
+        finally
+        {
+            foreach (var (name, value) in before) Environment.SetEnvironmentVariable(name, value);
+        }
+    }
+}
+
 public class ApnsSenderTests
 {
-    static RelayOptions Options => new("KEYID12345", "TEAMID1234", "https://vault.example/keys/apns/1", "com.kainor.lapslock");
+    static RelayOptions Options => new("KEYID12345", "TEAMID1234", "https://vault.example/keys/apns/1", "com.kainor.tenantkeep.oncall");
 
     static (ApnsSender Sender, ScriptedApple Apple, FakeSigner Signer, FixedTime Time) Make(params (int, string?)[] answers)
     {
