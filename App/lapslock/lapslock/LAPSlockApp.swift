@@ -2063,6 +2063,8 @@ struct AppRootView: View {
     private let settings = AppSettings.shared
     @State private var showingSignedOutSettings = false
     @State private var lockPresenter = AppLockPresenter()
+    /// The first-launch tour, before the sign-in screen and again from Settings (Q25).
+    @State private var tour = FirstLaunchTour()
 
     /// The shell's identity: a new value is a new shell, for a switch of organization or
     /// sample customer, or a sign-in.
@@ -2073,6 +2075,8 @@ struct AppRootView: View {
     var body: some View {
         let _ = PerfProbe.body("AppRootView")
         content
+            // Settings, wherever it opens, offers the tour again through this.
+            .environment(tour)
             // A switch cross-fades the old organization's shell into the new one instead of
             // cutting. The order is unchanged: the new shell is built from the new session.
             .animation(.easeInOut(duration: 0.25), value: shellKey)
@@ -2104,9 +2108,19 @@ struct AppRootView: View {
                 await root.refreshEntitlementIfDue()
                 await root.handlePendingAlert()
             }
-            .onChange(of: root.mode) { _, _ in
+            .onChange(of: root.mode) { _, mode in
+                switch mode {
+                case .live: tour.sessionBegan()
+                case .signedOut: tour.signedOut(withReason: root.signInError != nil)
+                case .demo: break
+                }
                 configureWatch()
                 Task { await root.handlePendingAlert() }
+            }
+            // A reason for the sign-in screen, heard while signed out, as at the launch
+            // restore: the sign-in screen shows it, not the tour.
+            .onChange(of: root.signInError) { _, error in
+                if error != nil, case .signedOut = root.mode { tour.reasonShown() }
             }
             .onReceive(NotificationCenter.default.publisher(for: .openModuleFromAlert)) { _ in
                 Task { await root.handlePendingAlert() }
@@ -2466,7 +2480,9 @@ struct AppRootView: View {
 
     @ViewBuilder
     private var signedOut: some View {
-        if root.isRestoringSession {
+        switch FirstLaunchTour.signedOutScreen(restoring: root.isRestoringSession, tourShowing: tour.isShowing,
+                                               hasReason: root.signInError != nil) {
+        case .restoring:
             // A brief, quiet placeholder rather than the sign-in screen. Flashing "Sign in
             // with Microsoft" at somebody who is already signed in reads as having been
             // logged out, which is alarming for no reason.
@@ -2477,9 +2493,25 @@ struct AppRootView: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
+        case .tour:
+            // The whole window, on iPhone and iPad alike: nothing else is on screen yet.
+            firstLaunchTour
+        case .signIn:
             signInScreen
         }
+    }
+
+    private var firstLaunchTour: some View {
+        let startingPage: Int
+        #if DEBUG
+        startingPage = FirstLaunchTour.requestedPage
+        #else
+        startingPage = 0
+        #endif
+        return TourView(
+            ending: .firstLaunch(signIn: { tour.signIn() }, tryDemo: { tour.tryDemo(root) }),
+            onSkip: { tour.skip() },
+            startingPage: startingPage)
     }
 
     private var signInScreen: some View {

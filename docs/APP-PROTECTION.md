@@ -98,7 +98,12 @@ token for that one service and for nothing else.
   organization. It tells Kainor's alert service the phone has left first, and shows no
   Microsoft sign-out page. A wipe that arrives while no window is open, as in a launch for
   the background check, removes the same things; the alert service may not be told then,
-  and removes the phone 30 days after it last checked in.
+  and removes the phone 30 days after it last checked in. The settings a wipe removes include
+  the note that the first-launch tour was seen, so a wiped app shows the tour again before
+  the sign-in screen. When the sign-in screen has a reason to give, as after Microsoft ended
+  the session or an erase for a disabled or deleted account, the sign-in screen shows with
+  its reason instead, and the tour waits for a later time the app is signed out with nothing
+  to say, or the next launch.
 
 Settings, General shows whether a policy is applied and what it is doing to notifications
 and the watch.

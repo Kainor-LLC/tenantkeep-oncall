@@ -259,6 +259,10 @@ struct SettingsView: View {
     var hasSession: Bool = true
 
     @Environment(\.dismiss) private var dismiss
+    /// The first-launch tour, shown again from About. Nil in previews.
+    @Environment(FirstLaunchTour.self) private var tour: FirstLaunchTour?
+    /// The tour shown again from About. View state, so it ends with this Settings (R2-1).
+    @State private var tourReplay = TourReplay()
 
     // Free tier
     @State private var remainingReveals = 0
@@ -316,6 +320,14 @@ struct SettingsView: View {
             // On the NavigationStack, not a Section: a Section re-renders on every form
             // state change, which dismissed a sheet the instant it opened once before.
             .manageSubscriptionsSheet(isPresented: $showingManageSubscriptions)
+            // The tour again, over Settings, whole-screen on iPad too. Here rather than on
+            // the About page, for the reason above.
+            .fullScreenCover(isPresented: Binding(
+                get: { tourReplay.isShowing },
+                set: { if !$0 { tourReplay.end(recordingIn: tour) } })) {
+                TourView(ending: .replay(done: { tourReplay.end(recordingIn: tour) }),
+                         onSkip: { tourReplay.end(recordingIn: tour) })
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -392,7 +404,8 @@ struct SettingsView: View {
         case .diagnostics:
             SettingsDiagnosticsPage(tenantId: tenantId, lastAuthFailure: lastAuthFailure)
         case .about:
-            SettingsAboutPage(tenantId: tenantId, isDemo: isDemo)
+            SettingsAboutPage(tenantId: tenantId, isDemo: isDemo,
+                              showTourAgain: tour == nil ? nil : { tourReplay.begin() })
         }
     }
 
