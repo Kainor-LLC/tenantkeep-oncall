@@ -8,7 +8,10 @@
     Run in Kainor's tenant, signed in with the Azure CLI (az login --tenant kainor.com), by an
     account that can create app registrations, assign app roles, and change the two function
     apps' settings. Without -Apply it only prints what it would do. Safe to run again: it
-    finds what exists, and changes only what differs.
+    finds what exists, and changes only what differs. One rerun asks for more: after an
+    -Apply that stopped partway, having made the registration but not yet set the relay's
+    settings to name it, the next run stops and prints the new registration's application
+    ID. Run it again with -RelayClientId and that ID.
 
     1. "TenantKeep Relay": an app registration in Kainor's tenant only. It holds no
        permission to anything. It exists so a token can be issued for the relay and nothing
@@ -32,7 +35,9 @@
 
     An existing registration is used only when its display name is exactly "TenantKeep Relay"
     and its application ID is the one the relay already names (SERVICE_CLIENT_ID), or the one
-    given with -RelayClientId. A registration whose name only starts with it is never used.
+    given with -RelayClientId. A registration whose name only starts with it, or differs from
+    it only in case, is never used; one that differs only in case is named in a warning
+    whenever the run does not stop at choosing the registration.
     When the relay names none and none is given, an existing registration of that name is
     not adopted: the script stops and prints its application ID, to pass with -RelayClientId.
 
@@ -102,15 +107,33 @@ foreach ($setting in (Read-Az functionapp config appsettings list --name $RelayF
 # --display-name matches the start of a name, so the filter is an exact one, and the name is
 # compared again here, case and all.
 $expectedAppId = if ($RelayClientId) { $RelayClientId } else { $relayNow['SERVICE_CLIENT_ID'] }
-$named = @(Read-Az ad app list --filter "displayName eq '$appName'" | Where-Object { $_.displayName -ceq $appName })
+# Graph's filter ignores case, so what it lists can include a name that differs only in case:
+# never used, and said.
+$listed = @(Read-Az ad app list --filter "displayName eq '$appName'")
+$named = @($listed | Where-Object { $_.displayName -ceq $appName })
+$otherCase = @($listed | Where-Object { $_.displayName -cne $appName })
 $app = $null
 if ($expectedAppId) {
     $app = $named | Where-Object { $_.appId -eq $expectedAppId } | Select-Object -First 1
-    if (-not $app) { throw "No app registration named exactly '$appName' has the application ID $expectedAppId. Nothing was changed. Check the relay's SERVICE_CLIENT_ID, or pass -RelayClientId." }
+    if (-not $app) {
+        $casedAs = $otherCase | Where-Object { $_.appId -eq $expectedAppId } | Select-Object -First 1
+        if ($casedAs) { throw "The registration with the application ID $expectedAppId is named '$($casedAs.displayName)', not exactly '$appName'. Nothing was changed. Rename it to '$appName' in Microsoft Entra ID, then run this again." }
+        if (-not $RelayClientId -and $named.Count -eq 0) {
+            # The same listing is what a run signed in to another tenant sees, so the tenant is
+            # compared first: deleting the setting is the wrong advice there.
+            $relayTenant = $relayNow['SERVICE_TENANT_ID']
+            if ($relayTenant -and $relayTenant -ne $tenantId) { throw "The relay's SERVICE_CLIENT_ID names $expectedAppId, and no app registration is named exactly '$appName' in this tenant, $tenantId. The relay's SERVICE_TENANT_ID is $relayTenant, a different tenant. Nothing was changed. Sign in to the relay's tenant (az login --tenant $relayTenant), then run this again." }
+            throw "The relay's SERVICE_CLIENT_ID names $expectedAppId, and no app registration is named exactly '$appName', so that registration may have been deleted or renamed. Nothing was changed. If it was renamed, give it its name back and run this again. If it was deleted, remove that setting from the relay (az functionapp config appsettings delete --name $RelayFunction --resource-group $RelayResourceGroup --setting-names SERVICE_CLIENT_ID), then run this again, which makes a new one."
+        }
+        throw "No app registration named exactly '$appName' has the application ID $expectedAppId. Nothing was changed. Check the relay's SERVICE_CLIENT_ID, or pass -RelayClientId."
+    }
     $extra = @($named | Where-Object { $_.appId -ne $expectedAppId })
     if ($extra.Count -gt 0) { Write-Warning "Also named '$appName', and not used: $(($extra | ForEach-Object { $_.appId }) -join ', ')." }
+    if ($otherCase.Count -gt 0) { Write-Warning "Named '$appName' but for case, and not used: $(($otherCase | ForEach-Object { "'$($_.displayName)' $($_.appId)" }) -join ', ')." }
 } elseif ($named.Count -gt 0) {
     throw "The relay names no registration, and one named '$appName' already exists ($(($named | ForEach-Object { $_.appId }) -join ', ')). Nothing was changed. To use one, run this again with -RelayClientId and its application ID."
+} elseif ($otherCase.Count -gt 0) {
+    Write-Warning "Named '$appName' but for case, and not used: $(($otherCase | ForEach-Object { "'$($_.displayName)' $($_.appId)" }) -join ', '). A new registration named '$appName' is made beside it. To use one of these instead, rename it to '$appName' and run this again with -RelayClientId and its application ID."
 }
 if (-not $app) {
     Write-Step "Create app '$appName' (this tenant only, no permissions) with the application role $roleValue"

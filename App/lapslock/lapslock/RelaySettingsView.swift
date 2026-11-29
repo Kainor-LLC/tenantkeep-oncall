@@ -201,11 +201,17 @@ final class RelayCoordinator {
     }
     @ObservationIgnored private var planAllows = false
     @ObservationIgnored private var checkingIn = false
+    /// True when Apple gave a new push address while a check-in with the old one was out, so
+    /// the new one is registered once that check-in ends, unless that check-in was refused:
+    /// the refusal is then shown as Update shows it, there being no check-in date
+    /// (`stillHeld`), and Update registers the new address.
+    @ObservationIgnored private var addressChangedWhileCheckingIn = false
     /// Why the last quiet check-in was refused while the service still holds the phone, said
     /// under On, which it leaves as it is: no role active, a break-glass account the service
     /// would not take, or an approval it could not confirm (Q11). No other check-in is made
-    /// in this launch, as none was when a refusal turned the status from On. Cleared when a
-    /// registration is accepted, and at a turn-off.
+    /// in this launch, as none was when a refusal turned the status from On, unless Apple
+    /// gives a new push address. Cleared when a registration is accepted, at a turn-off, and
+    /// when Apple gives a new address, which is then registered.
     private(set) var checkInRefusal: String?
     /// True once Apple has given this phone its push address in this launch. The address
     /// kept with the key is there to open what arrives, and it outlives the app: the
@@ -719,8 +725,13 @@ final class RelayCoordinator {
         // kept from whichever build first turned Instant alerts on.
         guard phone.isOn, let changed = try? phone.setDeviceToken(token, environment: Self.environment) else { return }
         // A new push address, or one kept under the wrong service, makes a check-in due
-        // now, whenever it can next be made.
+        // now, whenever it can next be made. That holds after a check-in refused earlier in
+        // this launch too: the service holds only the old address, so the new one is
+        // registered now rather than at Update (Q11 review R2-4), and a refusal of it is
+        // shown as Update shows it, there being no check-in date (`stillHeld`).
         if changed { defaults.removeObject(forKey: Self.checkInKey) }
+        if changed { checkInRefusal = nil }
+        if changed, checkingIn { addressChangedWhileCheckingIn = true }
         addressConfirmed = true
         checkInIfDue()
     }
@@ -744,6 +755,20 @@ final class RelayCoordinator {
         Task {
             await register(code, setup: setup, interactive: false, quiet: true)
             checkingIn = false
+            // That check-in carried the old address. An accepted one wrote today's date, so
+            // without this the new address would wait a day (Q23d review R1-3). Only then:
+            // a check-in that got no answer writes nothing, and checking again at once
+            // after every one would not stop.
+            // While the organization has Notifications off, the date that check-in wrote is
+            // left alone: the waiting turn-off reads it, as in `registered(token:)` (Q23d
+            // review R2-2).
+            if addressChangedWhileCheckingIn {
+                addressChangedWhileCheckingIn = false
+                guard !turnedOffByOrganization else { return }
+                defaults.removeObject(forKey: Self.checkInKey)
+                checkInRefusal = nil
+                checkInIfDue()
+            }
         }
     }
 

@@ -144,6 +144,18 @@ final class ManagedConfigurationTests: XCTestCase {
         XCTAssertTrue(config.problems.isEmpty, "the default marker is not reported as a setting")
     }
 
+    /// The trace of the configuration keys kept lists TenantKeep's keys, once each, and not
+    /// the default marker the app adds to the default policy (Q14 review).
+    func test_theKeptKeysLeaveOutTheDefaultMarker() {
+        let kept = ManagedConfiguration.appChannelPolicies([
+            ["confirmation.level": "strict", "__PolicyId": "b"],
+            ["__IsDefault": true, "confirmation.level": "standard", "appLock.required": "true"]
+        ])
+        XCTAssertEqual(kept[0]["__IsDefault"] as? Bool, true, "the default policy is still marked")
+        XCTAssertEqual(ManagedConfiguration.keptKeyNames(kept), ["appLock.required", "confirmation.level"])
+        XCTAssertEqual(ManagedConfiguration.keptKeyNames([]), [])
+    }
+
     /// Intune configures its own SDK through the same channel, with keys no administrator
     /// typed. Seen on a phone: two of them listed in Settings as "not a TenantKeep
     /// setting". Only keys in TenantKeep's families are taken, so those are neither applied

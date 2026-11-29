@@ -123,6 +123,52 @@ Describe 'New-RelayServiceTrust.ps1' {
             $global:FakeAz.Calls | Where-Object { $_ -like '*appsettings set*' -or $_ -like 'rest --method P*' -or $_ -like 'ad app create*' } | Should -BeNullOrEmpty
         }
 
+        It 'stops, changing nothing, when the registration the relay names differs from the name only in case' {
+            $global:FakeAz.Apps.Add((New-FakeApp 'abcdabcd-0000-0000-0000-000000000008' 'tenantkeep relay'))
+            $global:FakeAz.RelaySettings['SERVICE_TENANT_ID'] = $global:FakeTenant
+            $global:FakeAz.RelaySettings['SERVICE_CLIENT_ID'] = 'abcdabcd-0000-0000-0000-000000000008'
+            $global:FakeAz.RelaySettings['SERVICE_CALLER_ID'] = $global:FakePrincipal
+            { & $script:Trust -Apply *>&1 | Out-Null } | Should -Throw "*named 'tenantkeep relay', not exactly 'TenantKeep Relay'*"
+            $global:FakeAz.Calls | Where-Object { $_ -like '*appsettings set*' -or $_ -like 'rest --method P*' -or $_ -like 'ad app create*' -or $_ -like 'ad sp create*' } | Should -BeNullOrEmpty
+        }
+
+        It 'warns of a registration differing only in case when the relay names none, and does not use it' {
+            $global:FakeAz.Apps.Add((New-FakeApp 'abcdabcd-0000-0000-0000-000000000009' 'tenantkeep relay'))
+            $out = Invoke-Trust -Apply
+            $out | Should -Match "but for case, and not used: 'tenantkeep relay' abcdabcd-0000-0000-0000-000000000009"
+            $out | Should -Match 'relayClientId\s+44444444-4444-4444-4444-444444444444'
+        }
+
+        It 'says how to go on when the relay names a registration that no longer exists' {
+            $global:FakeAz.RelaySettings['SERVICE_TENANT_ID'] = $global:FakeTenant
+            $global:FakeAz.RelaySettings['SERVICE_CLIENT_ID'] = 'deadbeef-0000-0000-0000-00000000000a'
+            { & $script:Trust -Apply *>&1 | Out-Null } | Should -Throw '*deadbeef-0000-0000-0000-00000000000a*remove that setting from the relay*SERVICE_CLIENT_ID*'
+            $global:FakeAz.Calls | Where-Object { $_ -like '*appsettings set*' -or $_ -like '*appsettings delete*' -or $_ -like 'rest --method P*' -or $_ -like 'ad app create*' } | Should -BeNullOrEmpty
+        }
+
+        It 'says the tenant differs, and gives no delete, when the relay names a registration not found in the tenant signed in to' {
+            $global:FakeAz.RelaySettings['SERVICE_TENANT_ID'] = '55555555-5555-5555-5555-555555555555'
+            $global:FakeAz.RelaySettings['SERVICE_CLIENT_ID'] = 'deadbeef-0000-0000-0000-00000000000a'
+            $thrown = $null
+            try { & $script:Trust -Apply *>&1 | Out-Null } catch { $thrown = $_.Exception.Message }
+            $thrown | Should -BeLike "*SERVICE_TENANT_ID is 55555555-5555-5555-5555-555555555555, a different tenant*az login --tenant 55555555-5555-5555-5555-555555555555*"
+            $thrown | Should -BeLike "*this tenant, $($global:FakeTenant)*"
+            $thrown | Should -Not -BeLike '*appsettings delete*'
+            $global:FakeAz.Calls | Where-Object { $_ -like '*appsettings set*' -or $_ -like '*appsettings delete*' -or $_ -like 'rest --method P*' -or $_ -like 'ad app create*' } | Should -BeNullOrEmpty
+        }
+
+        It 'warns of a registration differing only in case beside the one it adopts, and does not use it' {
+            $global:FakeAz.Apps.Add((New-FakeApp 'dddddddd-0000-0000-0000-000000000004' 'TenantKeep Relay'))
+            $global:FakeAz.Apps.Add((New-FakeApp 'abcdabcd-0000-0000-0000-000000000009' 'tenantkeep relay'))
+            $global:FakeAz.RelaySettings['SERVICE_TENANT_ID'] = $global:FakeTenant
+            $global:FakeAz.RelaySettings['SERVICE_CLIENT_ID'] = 'dddddddd-0000-0000-0000-000000000004'
+            $global:FakeAz.RelaySettings['SERVICE_CALLER_ID'] = $global:FakePrincipal
+            $out = Invoke-Trust -Apply
+            $out | Should -Match "but for case, and not used: 'tenantkeep relay' abcdabcd-0000-0000-0000-000000000009"
+            $out | Should -Match 'relayClientId\s+dddddddd-0000-0000-0000-000000000004'
+            $global:FakeAz.Calls | Where-Object { $_ -like 'ad app create*' -or $_ -like '*abcdabcd-0000-0000-0000-000000000009*' } | Should -BeNullOrEmpty
+        }
+
         It 'adopts the one with the exact name and the application ID given' {
             $global:FakeAz.Apps.Add((New-FakeApp 'dddddddd-0000-0000-0000-000000000004' 'TenantKeep Relay'))
             $out = Invoke-Trust -RelayClientId 'dddddddd-0000-0000-0000-000000000004'

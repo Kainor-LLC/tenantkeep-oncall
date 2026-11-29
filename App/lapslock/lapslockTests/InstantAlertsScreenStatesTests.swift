@@ -23,6 +23,7 @@ private final class RefusingAlertService: @unchecked Sendable {
     }
     private let lock = NSLock()
     private var posts = 0
+    private var sent: [String] = []
     private var reply = Answer.registered
     private let senderKey = P256.KeyAgreement.PrivateKey().publicKey.x963Representation.base64EncodedString()
         .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
@@ -32,10 +33,17 @@ private final class RefusingAlertService: @unchecked Sendable {
         set { lock.withLock { reply = newValue } }
     }
     var registrations: Int { lock.withLock { posts } }
+    /// The push address each registration carried, in order.
+    var addresses: [String] { lock.withLock { sent } }
 
     func send(_ request: URLRequest) throws -> (Data, URLResponse) {
         let reply = lock.withLock {
-            if request.httpMethod == "POST" { posts += 1 }
+            if request.httpMethod == "POST" {
+                posts += 1
+                if let body = request.httpBody, let carried = try? JSONDecoder().decode(InstantAlertsRegistration.self, from: body) {
+                    sent.append(carried.deviceToken)
+                }
+            }
             return self.reply
         }
         let status: Int
@@ -62,6 +70,28 @@ private final class RefusingAlertService: @unchecked Sendable {
     }
 }
 
+/// Holds the service's answer to a registration until released, so a test can do something
+/// while a check-in is out. Open unless held.
+private actor HeldAnswer {
+    private var holding = false
+    private var arrived = 0
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func hold() { holding = true }
+    func release() {
+        holding = false
+        waiting.forEach { $0.resume() }
+        waiting = []
+    }
+    var registrationsOut: Int { arrived }
+    func pass(_ request: URLRequest) async {
+        guard request.httpMethod == "POST" else { return }
+        arrived += 1
+        guard holding else { return }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+}
+
 /// An alert key store whose delete fails, as a Keychain delete can.
 private final class UndeletableRelayStateStore: RelayStateStoring, @unchecked Sendable {
     private let lock = NSLock()
@@ -81,6 +111,7 @@ final class InstantAlertsScreenStatesTests: XCTestCase {
     }
 
     private let service = RefusingAlertService()
+    private let held = HeldAnswer()
     private let recorder = Recorder()
     private static let on = RelayCoordinator.Status.on(label: "Contoso", accounts: 1, canConfigure: true)
     /// The push address the key holds, as Apple gives it again in a launch where it has not changed.
@@ -110,11 +141,11 @@ final class InstantAlertsScreenStatesTests: XCTestCase {
             defaults.set(RelayCoordinator.digest("person-1"), forKey: RelayCoordinator.personKey)
         }
         if let lastCheckIn { defaults.set(lastCheckIn, forKey: RelayCoordinator.checkInKey) }
-        let service = service, recorder = recorder
+        let service = service, recorder = recorder, held = held
         return RelayCoordinator(RelayDependencies(
             phone: RelayPhone(store: store ?? MemoryRelayStateStore(Self.state())), defaults: defaults,
             preferences: InMemoryNotificationPreferencesStore(),
-            send: { try service.send($0) }, push: { recorder.asked.append($0) }, reminder: { _ in },
+            send: { await held.pass($0); return try service.send($0) }, push: { recorder.asked.append($0) }, reminder: { _ in },
             turnedOffByOrganization: { recorder.off },
             withholdAlertContent: { _ in },
             notificationSettings: { .authorized }))
@@ -227,6 +258,132 @@ final class InstantAlertsScreenStatesTests: XCTestCase {
         alerts.planChanged(allows: true)
         await waitForRegistrations(2)
         XCTAssertEqual(service.registrations, 1, "no second check-in in this launch")
+    }
+
+    /// A launch where Apple gave a new push address has no check-in date, and the service
+    /// holds only the old address, so a quiet refusal there is shown as Update shows it, not
+    /// as a line under On (Q11 review R2-2).
+    func testAQuietRefusalWithNoCheckInDateIsShownAsUpdateShowsIt() async throws {
+        service.answer = .role
+        let alerts = relay(lastCheckIn: nil)
+        XCTAssertEqual(alerts.status, Self.on, "the kept answer shows On")
+        await alerts.register(try alerts.phone.pairingCode(), setup: session(), interactive: false, quiet: true)
+        XCTAssertNotNil(alerts.problem, "the refusal is shown")
+        XCTAssertNil(alerts.checkInRefusal)
+    }
+
+    /// A check-in refused at launch, then a new push address later in the same launch: the
+    /// new address is registered then, without waiting for Update (Q11 review R2-4).
+    func testANewAddressAfterARefusedCheckInIsRegisteredInThatLaunch() async {
+        service.answer = .role
+        let alerts = relay()
+        alerts.setup = session()
+        alerts.registered(token: Self.sameAddress)
+        alerts.planChanged(allows: true)
+        await waitForRegistrations(1)
+        XCTAssertNotNil(alerts.checkInRefusal, "the first check-in was refused quietly")
+
+        service.answer = .registered
+        alerts.registered(token: Data(repeating: 0xcd, count: 32))
+        await waitForRegistrations(2)
+        XCTAssertEqual(service.registrations, 2, "the new address is registered in this launch")
+        XCTAssertNil(alerts.checkInRefusal)
+        XCTAssertEqual(alerts.status, Self.on)
+        XCTAssertNotNil(alerts.serviceRemovesThePhoneBy, "the check-in was taken")
+    }
+
+    /// The same, refused again: the service holds only the old address, so the refusal is
+    /// shown as Update shows it.
+    func testANewAddressRefusedAfterARefusedCheckInIsShown() async {
+        service.answer = .role
+        let alerts = relay()
+        alerts.setup = session()
+        alerts.registered(token: Self.sameAddress)
+        alerts.planChanged(allows: true)
+        await waitForRegistrations(1)
+        XCTAssertNotNil(alerts.checkInRefusal)
+
+        alerts.registered(token: Data(repeating: 0xcd, count: 32))
+        await waitForRegistrations(2)
+        XCTAssertEqual(service.registrations, 2)
+        XCTAssertNotNil(alerts.problem, "the refusal of the new address is shown")
+        XCTAssertNil(alerts.checkInRefusal)
+    }
+
+    /// A new push address while a check-in with the old one is out: once the service takes
+    /// that check-in, which writes today's date, the new address is registered in the same
+    /// launch rather than a day later (Q23d review R1-3).
+    func testANewAddressWhileACheckInIsOutIsRegisteredWhenItEnds() async {
+        let alerts = relay()
+        alerts.setup = session()
+        await held.hold()
+        alerts.registered(token: Self.sameAddress)
+        alerts.planChanged(allows: true)
+        let until = Date().addingTimeInterval(2)
+        while await held.registrationsOut < 1, Date() < until { try? await Task.sleep(for: .milliseconds(20)) }
+        let out = await held.registrationsOut
+        XCTAssertEqual(out, 1, "the check-in with the old address is out")
+
+        alerts.registered(token: Data(repeating: 0xcd, count: 32))
+        await held.release()
+        await waitForRegistrations(2)
+        XCTAssertEqual(service.registrations, 2, "the new address is registered once the first check-in ends")
+        XCTAssertEqual(service.addresses, [String(repeating: "ab", count: 32), String(repeating: "cd", count: 32)])
+        XCTAssertEqual(alerts.status, Self.on)
+        XCTAssertNotNil(alerts.serviceRemovesThePhoneBy, "the second check-in was taken")
+    }
+
+    /// A new push address while a check-in with the old one is out, and the service refuses
+    /// that check-in: the new address was never registered, so the refusal is shown as
+    /// Update shows it, no second check-in is made, and Update registers the new address
+    /// (Q23d review R2-1).
+    func testANewAddressWhileARefusedCheckInIsOutIsShownAndUpdateRegistersIt() async throws {
+        service.answer = .role
+        let alerts = relay()
+        alerts.setup = session()
+        await held.hold()
+        alerts.registered(token: Self.sameAddress)
+        alerts.planChanged(allows: true)
+        let until = Date().addingTimeInterval(2)
+        while await held.registrationsOut < 1, Date() < until { try? await Task.sleep(for: .milliseconds(20)) }
+        let out = await held.registrationsOut
+        XCTAssertEqual(out, 1, "the check-in with the old address is out")
+
+        alerts.registered(token: Data(repeating: 0xcd, count: 32))
+        await held.release()
+        await waitForRegistrations(2)
+        XCTAssertEqual(service.registrations, 1, "no second check-in after the refusal")
+        XCTAssertEqual(service.addresses, [String(repeating: "ab", count: 32)])
+        XCTAssertNotNil(alerts.problem, "the refusal is shown as Update shows it")
+        XCTAssertNil(alerts.checkInRefusal, "not as a line under On")
+
+        service.answer = .registered
+        await alerts.register(try alerts.phone.pairingCode(), setup: session(), interactive: true)
+        XCTAssertEqual(service.addresses.last, String(repeating: "cd", count: 32), "Update registers the new address")
+        XCTAssertEqual(alerts.status, Self.on)
+    }
+
+    /// A new push address while a check-in with the old one is out, and the organization
+    /// turns Notifications off before the service takes it: the date that check-in wrote is
+    /// left alone, since the waiting turn-off reads it, and no second check-in is made
+    /// (Q23d review R2-2).
+    func testANewAddressWhileACheckInIsOutLeavesTheDateWhenTheOrganizationTurnsOff() async {
+        let alerts = relay()
+        alerts.setup = session()
+        await held.hold()
+        alerts.registered(token: Self.sameAddress)
+        alerts.planChanged(allows: true)
+        let until = Date().addingTimeInterval(2)
+        while await held.registrationsOut < 1, Date() < until { try? await Task.sleep(for: .milliseconds(20)) }
+        let out = await held.registrationsOut
+        XCTAssertEqual(out, 1, "the check-in with the old address is out")
+
+        alerts.registered(token: Data(repeating: 0xcd, count: 32))
+        recorder.off = true
+        await held.release()
+        await waitForRegistrations(2)
+        XCTAssertEqual(service.registrations, 1, "no second check-in while the organization is off")
+        XCTAssertNotNil(alerts.serviceRemovesThePhoneBy, "the date the accepted check-in wrote is left alone")
     }
 
     /// Once the service has removed the phone by its own rule, the registration is gone: a

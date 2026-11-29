@@ -72,11 +72,17 @@ pwsh ./watch/infra/New-WatchSenderKey.ps1 -VaultName kainor-watch-prod-kv
 az role assignment delete --role "Key Vault Secrets Officer" --assignee connor@kainor.com --scope /subscriptions/<subscription id>/resourceGroups/kainor-watch-prod-rg/providers/Microsoft.KeyVault/vaults/kainor-watch-prod-kv
 ```
 
-6. The relay's trust in this service. Read the plan it prints, then run it again with `-Apply`. It makes the "TenantKeep Relay" registration, gives this function's identity the `Alerts.Send` role on it, and sets the relay's two settings. It uses an existing registration only when its name is exactly "TenantKeep Relay" and its application ID is the one the relay's `SERVICE_CLIENT_ID` names, or the one given with `-RelayClientId`; otherwise it stops and changes nothing. It sets this function's `RELAY_SERVICE_AUDIENCE` only once the relay answers 401 on `/relay/service` and already had its settings when the run began, since a relay without them answers the same 401. So publish the relay, run it again, and once more after the settings are applied. Whether the relay accepts this function's token is not something it can check: a refused alert shows in `Get-WatchRuns.ps1` as `401`. It prints `relayAudience`.
+6. The relay's trust in this service. Read the plan it prints, then run it again with `-Apply`. It makes the "TenantKeep Relay" registration, gives this function's identity the `Alerts.Send` role on it, and sets the relay's two settings. It uses an existing registration only when its name is exactly "TenantKeep Relay" and its application ID is the one the relay's `SERVICE_CLIENT_ID` names, or the one given with `-RelayClientId`; otherwise it stops and changes nothing, and says what to do. A registration whose name differs only in case is never used, and is named in a warning whenever the run does not stop at choosing the registration. It sets this function's `RELAY_SERVICE_AUDIENCE` only once the relay answers 401 on `/relay/service` and already had its settings when the run began, since a relay without them answers the same 401. So publish the relay, run it again, and once more after the settings are applied. Whether the relay accepts this function's token is not something it can check: a refused alert shows in `Get-WatchRuns.ps1` as `401`. It prints `relayAudience`.
 
 ```
 pwsh ./watch/infra/New-RelayServiceTrust.ps1
 pwsh ./watch/infra/New-RelayServiceTrust.ps1 -Apply
+```
+
+Its tests run it against a stand-in Azure CLI and relay, so nothing signs in or calls Azure, Entra or the relay. They need Pester 5 or later:
+
+```
+pwsh -Command "Invoke-Pester ./watch/infra/tests"
 ```
 
 7. The rule that keeps locations out of the log: `pwsh ./watch/infra/Set-LogLocationBlanking.ps1 -ResourceGroup kainor-watch-prod-rg -Workspace kainor-watch-prod-law`. It prints nothing to keep; the rule's ID is read below.
@@ -215,8 +221,10 @@ quietly, with no failure, nothing written back and no alert to its phones. Only 
 registering adds the organization again. This holds at the run's first write, before any
 alert, and at the write of a non-interactive hour after a 202, where the alerts after that
 one are not sent and the one that went stays counted. The organization's reads have already
-been counted by then, so `found=`, `held=`, `failed=` and `skipped=` can include an
-organization that `organizations=` and `failures=` leave out.
+been counted by then, in `found=`, `held=`, `failed=` and `skipped=`. A stop at the run's
+first write also leaves the organization out of `organizations=` and `failures=`, so those
+can count an organization these two do not. A stop at the hour's write keeps it counted in
+`organizations=`, and `failures=` keeps any failed read or unsent alert from before the stop.
 
 `RegisterDevice refused reason=Expired` is a phone whose Microsoft
 sign-in the service would not accept, which the phone shows as "answered 401". The reason

@@ -258,7 +258,7 @@ final class AppProtection {
             fromAppChannel = ManagedConfiguration.appChannelPolicies(policies)
         }
         let seen = "policy " + (managed ? "in force" : "none") + ", notifications " + detail.rawValue
-            + ", configuration keys kept " + Set(fromAppChannel.flatMap(\.keys)).sorted().joined(separator: " ")
+            + ", configuration keys kept " + ManagedConfiguration.keptKeyNames(fromAppChannel).joined(separator: " ")
             + ", arrived " + arrived.sorted().joined(separator: " ")
         if seen != lastSeen {
             lastSeen = seen

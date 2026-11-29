@@ -171,7 +171,8 @@ public sealed class WatchStore
             }
         }
         // The table's own answer to the last write: 412 for a row changed since it was read,
-        // 409 for one added meanwhile. The run line then says "store 412", a status the table
+        // 409 for one added meanwhile, or 404 for an update of a row gone by the time it was
+        // written. The run line then says "store 412", a status the table
         // gave, not "store body", which is what an InvalidOperationException means for a read.
         throw new RequestFailedException(refused, "An organization's row kept changing while it was written.");
     }

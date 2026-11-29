@@ -215,8 +215,13 @@ public class LimiterTests
         var limiter = new RelayRateLimiter(time);
         for (int i = 0; i < RelayRateLimiter.SandboxPerService; i++) Assert.True(limiter.TryAcquireService(i.ToString("x64"), true));
         Assert.False(limiter.TryAcquireService("ab".PadLeft(64, '0'), true));
-        // Past the point where every counter used to be cleared, all in the same minute.
-        for (int i = 0; i < 50_100; i++) limiter.TryAcquireService((i + 1_000_000).ToString("x64"), true);
+        // Just past the point where every counter used to be cleared, all in the same minute.
+        // The old clear came at the flood's 49,880th phone, once the ceiling's key, the 121
+        // phones above and the flood passed 50,000 keys. It must end soon after: the 50,100
+        // used before Q20 counted the ceiling back past its 120 after that clear, so the check
+        // below held with the old code too. With 49,900 the ceiling counts about 21 after the
+        // clear, under its limit, so the old code fails the check.
+        for (int i = 0; i < 49_900; i++) limiter.TryAcquireService((i + 1_000_000).ToString("x64"), true);
         Assert.False(limiter.TryAcquireService("cd".PadLeft(64, '0'), true));
         time.Now = time.Now.AddMinutes(1);
         Assert.True(limiter.TryAcquireService("ef".PadLeft(64, '0'), true));

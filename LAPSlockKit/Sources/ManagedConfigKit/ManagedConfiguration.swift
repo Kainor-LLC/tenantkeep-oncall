@@ -269,6 +269,13 @@ public struct ManagedConfiguration: Sendable, Equatable {
         return kept
     }
 
+    /// The configuration keys `appChannelPolicies` kept, sorted, as the app's trace lists them:
+    /// TenantKeep's keys only, without the `__IsDefault` marker it adds, which no
+    /// administrator set.
+    public static func keptKeyNames(_ kept: [[String: Any]]) -> [String] {
+        Set(kept.flatMap(\.keys)).subtracting([defaultMarker]).sorted()
+    }
+
     /// The app channel's policies as the app keeps them in its defaults. An earlier build
     /// kept one dictionary, already flattened; that still reads, as one policy, until the
     /// app channel is next read.
