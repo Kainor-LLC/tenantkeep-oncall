@@ -199,3 +199,23 @@ public final class MenuBarDeviceReads {
         if running?.task == task { running = nil }
     }
 }
+
+/// The Mac menu bar app's status read: what the fifteen-minute timer and opening the menu
+/// when the status is due read (`MacModel.refreshStatus`). The session line, then service
+/// health, but not while Tenant Pulse's own Sign in again is open with Microsoft: a read
+/// sent then runs beside the prompt and is refused, and Sign in again reads service health
+/// itself once the sign-in ends (`MacModel.signInAgain`). The status read reads neither the
+/// devices nor the roles. Here rather than in the Mac app, which has no test bundle, so a
+/// test runs it (L2 R1-2).
+@MainActor
+public enum MenuBarStatusRead {
+    /// Runs one status read. `pulseSignInOpen` is asked after the session line is read, so a
+    /// sign-in that opened while it was read is waited for too.
+    public static func run(checkSession: () async -> Void,
+                           pulseSignInOpen: () -> Bool,
+                           readPulse: () async -> Void) async {
+        await checkSession()
+        guard !pulseSignInOpen() else { return }
+        await readPulse()
+    }
+}

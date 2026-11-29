@@ -391,3 +391,49 @@ final class MenuBarDeviceReadsTests: XCTestCase {
         XCTAssertTrue(controls().refresh, "every sign-in has ended")
     }
 }
+
+/// L2 review R1-2: the Mac's fifteen-minute status read, and opening the menu when the status
+/// is due, read service health while Tenant Pulse's Sign in again was open, costing a refused
+/// read. `MacModel.refreshStatus` hands its reads to `MenuBarStatusRead`, which these run.
+@MainActor
+final class MenuBarStatusReadTests: XCTestCase {
+
+    private var log: [String] = []
+
+    private func statusRead(pulseSignInOpen: @escaping () -> Bool,
+                            duringSessionCheck: () -> Void = {}) async {
+        await MenuBarStatusRead.run(
+            checkSession: { log.append("session"); duringSessionCheck() },
+            pulseSignInOpen: pulseSignInOpen,
+            readPulse: { log.append("pulse") })
+    }
+
+    /// With Tenant Pulse's Sign in again open, the session line is read and service health
+    /// is not.
+    func testTheStatusReadSkipsServiceHealthWhileItsSignInIsOpen() async {
+        await statusRead(pulseSignInOpen: { true })
+        XCTAssertEqual(log, ["session"])
+    }
+
+    /// With no sign-in open, the status read reads both, the session line first, as before.
+    func testTheStatusReadReadsServiceHealthWhenNoSignInIsOpen() async {
+        await statusRead(pulseSignInOpen: { false })
+        XCTAssertEqual(log, ["session", "pulse"])
+    }
+
+    /// A sign-in that opens while the session line is read is waited for too.
+    func testASignInThatOpensDuringTheSessionCheckIsWaitedFor() async {
+        var open = false
+        await statusRead(pulseSignInOpen: { open }, duringSessionCheck: { open = true })
+        XCTAssertEqual(log, ["session"])
+    }
+
+    /// Once the sign-in has ended, the next status read reads service health again.
+    func testTheNextStatusReadAfterTheSignInEndsReadsServiceHealth() async {
+        var open = true
+        await statusRead(pulseSignInOpen: { open })
+        open = false
+        await statusRead(pulseSignInOpen: { open })
+        XCTAssertEqual(log, ["session", "session", "pulse"])
+    }
+}

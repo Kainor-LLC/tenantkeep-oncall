@@ -429,12 +429,16 @@ final class MacModel {
     }
 
     /// The session line and service health: what the menu bar icon shows. Never the devices.
+    /// Service health is not read while Tenant Pulse's Sign in again is open, which reads it
+    /// itself once the sign-in ends (`MenuBarStatusRead`, L2 R1-2).
     func refreshStatus() async {
         statusCheckedAt = Date()
         await applyPolicy()
         guard mode != .signedOut else { return }
-        await checkSession()
-        await loadPulse()
+        await MenuBarStatusRead.run(
+            checkSession: { await checkSession() },
+            pulseSignInOpen: { offer(.pulse).isSigningIn },
+            readPulse: { await loadPulse() })
     }
 
     /// The menu opened. Signed in, Microsoft is asked whether the session still stands, at
