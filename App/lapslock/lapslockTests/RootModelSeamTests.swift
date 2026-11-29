@@ -51,13 +51,23 @@ private func standInToken(issuedIn tenant: String) -> String {
 /// the sign-in library's manager does when Microsoft's refusal reaches it. It never gives a
 /// token for Microsoft Graph, so nothing the root starts in the background reaches the
 /// network.
+///
+/// One that `followsTheLedger` holds its person as the sign-in library's manager does
+/// (`SignedInPerson`): its sign-out ends the session in the ledger, and once any manager on
+/// the ledger ends a session it acts as nobody, as a second iPad window's manager does.
 private actor StandInSignIn: AppSignIn {
     private let ledger: SharedSessionLedger
     private let kept: SessionEndRecord
     private let events: Events
+    private let followsTheLedger: Bool
 
     /// Who it acts as.
-    private var person: AdminAccount?
+    private var person: AdminAccount? {
+        get { followsTheLedger ? signedIn.current(in: ledger) : held }
+        set { if followsTheLedger { signedIn.set(newValue, in: ledger) } else { held = newValue } }
+    }
+    private var held: AdminAccount?
+    private var signedIn = SignedInPerson()
     /// What a restore at launch finds, and what Microsoft said at it.
     private var restores: AdminAccount?
     private(set) var lastSessionStanding: SessionStanding?
@@ -99,10 +109,11 @@ private actor StandInSignIn: AppSignIn {
     /// began to build.
     private(set) var sessionsBegun = 0
 
-    init(ledger: SharedSessionLedger, kept: SessionEndRecord, events: Events) {
+    init(ledger: SharedSessionLedger, kept: SessionEndRecord, events: Events, followsTheLedger: Bool = false) {
         self.ledger = ledger
         self.kept = kept
         self.events = events
+        self.followsTheLedger = followsTheLedger
     }
 
     // MARK: - what a test sets
@@ -139,7 +150,9 @@ private actor StandInSignIn: AppSignIn {
     // MARK: - AppSignIn
 
     var currentAccount: AdminAccount? { person }
-    var currentSession: (account: AdminAccount, session: Int)? { person.map { ($0, ledger.ended) } }
+    var currentSession: (account: AdminAccount, session: Int)? {
+        followsTheLedger ? signedIn.currentSession(in: ledger) : person.map { ($0, ledger.ended) }
+    }
     var operatingTenantId: String? {
         get async {
             let value = operating ?? person?.tenantId.lowercased()
@@ -155,7 +168,7 @@ private actor StandInSignIn: AppSignIn {
     /// Whether the manager is at home, read without the hold.
     var committedHome: Bool { operating == nil }
     var registrationRoute: RegistrationRoute { RegistrationRoute() }
-    var customersWaitingToMove: Set<String> { [] }
+    var customersWaitingToMove: Set<String> { waitingCustomers }
     var lastAuthFailure: AuthFailureDetail? { nil }
 
     var pendingReadUpdate: ReadUpdate? {
@@ -190,6 +203,7 @@ private actor StandInSignIn: AppSignIn {
 
     func signOut(account: AdminAccount) async throws {
         events.add("signOut")
+        if followsTheLedger { ledger.endSession() }
         person = nil
     }
 
@@ -300,14 +314,14 @@ class RootModelSeamTestCase: XCTestCase {
 
     /// A window's root with every stand-in. Instant alerts are on and were turned on by
     /// `registeredBy`, or off when nil.
-    fileprivate func makeRoot(registeredBy registrant: AdminAccount? = person) {
+    fileprivate func makeRoot(registeredBy registrant: AdminAccount? = person, followingTheLedger: Bool = false) {
         let suite = "lapslockTests.rootSeams." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
         events = Events()
         ledger = SharedSessionLedger()
         kept = SessionEndRecord(defaults: defaults)
-        signIn = StandInSignIn(ledger: ledger, kept: kept, events: events)
+        signIn = StandInSignIn(ledger: ledger, kept: kept, events: events, followsTheLedger: followingTheLedger)
         service = AlertService(events: events)
         asked = Asked()
 
@@ -367,6 +381,17 @@ class RootModelSeamTestCase: XCTestCase {
         await signIn.restoring(account)
         await root.restoreSession()
         XCTAssertEqual(root.mode, .live(account), "restored")
+    }
+
+    /// A second iPad window's root: its own sign-in manager, which follows the ledger, on the
+    /// first window's ledger and record, with the app's one alert coordinator. The test
+    /// sends it to the background when it is done with it.
+    fileprivate func secondWindow() -> (AppRootModel, StandInSignIn) {
+        let manager = StandInSignIn(ledger: ledger, kept: kept, events: events, followsTheLedger: true)
+        let window = AppRootModel(sessionEnds: kept, ledger: ledger, relay: alerts, signIn: manager)
+        window.eraseStandIn = { true }
+        window.inFrontStandIn = { true }
+        return (window, manager)
     }
 
     fileprivate func waitUntil(_ condition: () async -> Bool) async throws {
@@ -780,6 +805,53 @@ final class UpdateWaitingAcrossASignOutOnTheRootTests: RootModelSeamTestCase {
         XCTAssertEqual(answer, .replaced)
         XCTAssertNil(root.updateWaiting, "not written after the session went")
         XCTAssertFalse(root.readsThroughOriginalRegistration)
+        // The manager says A is waiting to move: not written either (L1 review, R1-2).
+        let waiting = await signIn.customersWaitingToMove
+        XCTAssertEqual(waiting, [customerA])
+        XCTAssertTrue(root.customersWaitingToMove.isEmpty, "the organization list names nobody waiting")
+    }
+
+    /// L1 review, R1-1: two iPad windows, each with its own sign-in manager on the process's
+    /// one ledger. The second window's switch to customer A, which has not moved, commits,
+    /// and its tail is held at its read of the manager's tenant, before it reads what is
+    /// waiting. The first window signs out, which ends the session for both managers, and
+    /// the second window's session ends with it. The read then starts with nobody signed
+    /// in, and its answer is about no session: nothing is written, so the second window's
+    /// sign-in screen names no update waiting and its organization list nobody to move.
+    func testAReadThatStartsAfterAnotherWindowSignedOutWritesNothing() async throws {
+        makeRoot(followingTheLedger: true)
+        await restored()
+        let (second, manager) = secondWindow()
+        defer { second.wentToBackground() }
+        await manager.restoring(person)
+        await second.restoreSession()
+        XCTAssertEqual(second.mode, .live(person), "both windows show the session")
+        second.observeSessionEnds()
+        await manager.customersWaiting([customerA])
+
+        await manager.holdTheNextValidation()
+        let picker = Task { await second.switchTenant(to: customerA) }
+        try await waitUntil { await manager.isHoldingValidation }
+        // The next read of the manager's tenant is the tail's first.
+        await manager.holdTheNextTenantRead()
+        await manager.releaseValidation()
+        try await waitUntil { await manager.isHoldingTenantRead }
+
+        await root.signOut()
+        try await waitUntil { second.mode == .signedOut }
+        XCTAssertEqual(second.mode, .signedOut, "the sign-out in the first window ended the second's session")
+        let during = await manager.currentSession
+        XCTAssertNil(during, "the second window's manager acts as nobody before the read starts")
+
+        await manager.releaseTenantRead()
+        let answer = await picker.value
+
+        XCTAssertEqual(answer, .replaced)
+        let pending = await manager.pendingReadUpdate
+        XCTAssertEqual(pending, .thisCustomer, "the manager still answers that A's update is waiting")
+        XCTAssertNil(second.updateWaiting, "not written for a session that had gone before the read")
+        XCTAssertFalse(second.readsThroughOriginalRegistration)
+        XCTAssertTrue(second.customersWaitingToMove.isEmpty)
     }
 
     /// With nothing landing during the read, the same switch says A's update is waiting.
@@ -796,6 +868,7 @@ final class UpdateWaitingAcrossASignOutOnTheRootTests: RootModelSeamTestCase {
 
         XCTAssertEqual(answer, .switched)
         XCTAssertEqual(root.updateWaiting, .thisCustomer)
+        XCTAssertEqual(root.customersWaitingToMove, [customerA])
     }
 }
 

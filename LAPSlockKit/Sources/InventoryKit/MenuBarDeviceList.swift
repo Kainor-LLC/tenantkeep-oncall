@@ -139,10 +139,10 @@ public final class MenuBarDeviceList {
 
     /// Whether a sign-in other than the devices' own, that Refresh would read beside, is open
     /// with Microsoft: the roles' Sign in again, Tenant Pulse's Sign in again, or Privileged
-    /// Access's own sign-in during an activation. Each is named, so the Mac cannot leave one
-    /// out without a compile error. Until Q23e R1-2 the Mac left out Tenant Pulse's, so
-    /// Refresh read service health beside its open sign-in. The sign-in reads again itself
-    /// once it ends (`MacModel.signInAgain`).
+    /// Access's own sign-in during an activation. Each sign-in is named at the call, as its
+    /// own argument, so the call shows which ones the Mac passes. Until Q23e R1-2 the Mac
+    /// left out Tenant Pulse's, so Refresh read service health beside its open sign-in. The
+    /// sign-in reads again itself once it ends (`MacModel.signInAgain`).
     public static func otherSignInOpen(roles: Bool, pulse: Bool, activating: Bool) -> Bool {
         roles || pulse || activating
     }

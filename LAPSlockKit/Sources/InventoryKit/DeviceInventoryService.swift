@@ -138,10 +138,21 @@ public actor DeviceInventoryService {
     /// Whether Graph accepted `startswith` on deviceName, once asked. Nil until then.
     private var prefixLookupWorks: Bool?
 
-    /// Moves on every first-page load and every reset. A page that was asked for under an
-    /// older generation is dropped when it arrives, so a refresh or a reset can never be
-    /// followed by a stale page appended to the fresh list or overwriting its next link.
-    private var generation = 0
+    /// Moves on every first-page load and every reset. A next page that was asked for under
+    /// an older generation is dropped when it arrives.
+    ///
+    /// A first-page load is counted as its caller asks for it (`countFirstPage()`), not as
+    /// it reaches this actor: two loads can reach it in the other order from the one they
+    /// were asked in, and the device list takes the one asked for last as the list's. When
+    /// the inventory took the one that reached it last, the list showed one load and the
+    /// cache under it held the other's (L3 implementer's note).
+    private let generation = Generation()
+    /// Moves when the latest counted first-page load reaches this actor. A next page that
+    /// starts after that load was counted but before it arrived reads the new generation
+    /// and the old walk's link, so it is checked against this as well (L3 review, R1-1).
+    /// With the two, a refresh or a reset is never followed by a stale page appended to the
+    /// fresh list or overwriting its next link.
+    private var arrivals = 0
 
     /// - pageSize: the first page. 100 keeps it fast on a phone.
     /// - fillPageSize: every page after it. Larger pages are fewer round trips: 20,000
@@ -161,12 +172,21 @@ public actor DeviceInventoryService {
     /// Call on initial load and on pull-to-refresh.
     @discardableResult
     public func loadFirstPage() async throws -> DevicePage {
-        generation += 1
-        let asked = generation
+        try await loadFirstPage(counted: countFirstPage())
+    }
+
+    /// Counts a first-page load now, from any thread, without waiting for this actor.
+    public nonisolated func countFirstPage() -> Int { generation.next() }
+
+    /// The first page, for a load counted by `countFirstPage()`. One counted before another
+    /// load or a reset writes nothing to the cache, whenever it arrives here.
+    @discardableResult
+    public func loadFirstPage(counted asked: Int) async throws -> DevicePage {
+        if asked == generation.current { arrivals += 1 }
         let tenantId = try await currentTenantId()
         let page = try await fetch(url: InventoryHTTP.firstPageURL(pageSize: pageSize), pageSize: pageSize)
         // A newer load or a reset happened while this one was out. It owns the cache now.
-        guard asked == generation else { return page }
+        guard asked == generation.current else { return page }
         let unique = Self.unique(page.devices, known: [])
         cache[tenantId] = unique.devices
         knownIds[tenantId] = unique.ids
@@ -188,7 +208,8 @@ public actor DeviceInventoryService {
     /// size it was made with, so the small walk cannot simply be continued in large pages.
     @discardableResult
     public func loadNextPage() async throws -> DevicePage? {
-        let asked = generation
+        let asked = generation.current
+        let arrived = arrivals
         let tenantId = try await currentTenantId()
         let url: URL
         if freshWalkPending.contains(tenantId) {
@@ -202,7 +223,7 @@ public actor DeviceInventoryService {
             url = next
         }
         let page = try await fetch(url: url, pageSize: fillPageSize)
-        guard asked == generation else { throw CancellationError() }
+        guard asked == generation.current, arrived == arrivals else { throw CancellationError() }
         let unique = Self.unique(page.devices, known: knownIds[tenantId] ?? [])
         cache[tenantId, default: []].append(contentsOf: unique.devices)
         knownIds[tenantId] = unique.ids
@@ -310,7 +331,7 @@ public actor DeviceInventoryService {
 
     /// Full teardown. MUST be called on sign-out and on account switch (§7).
     public func reset() {
-        generation += 1
+        _ = generation.next()
         cache.removeAll()
         nextLinkByTenant.removeAll()
         knownIds.removeAll()
@@ -321,6 +342,15 @@ public actor DeviceInventoryService {
         guard let account = await auth.currentAccount else { throw InventoryError.consentRequired }
         return (await auth.operatingTenantId ?? account.tenantId).lowercased()
     }
+}
+
+/// The inventory's generation, read and moved under a lock, so a caller can count a
+/// first-page load without waiting for the actor.
+private final class Generation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    var current: Int { lock.withLock { value } }
+    func next() -> Int { lock.withLock { value += 1; return value } }
 }
 
 // MARK: - search

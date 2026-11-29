@@ -1051,6 +1051,64 @@ final class DevicePartialListTests: XCTestCase {
         XCTAssertEqual(model.fill, .complete)
     }
 
+    /// L3 implementer's note: two loads that reach the inventory in the other order from the
+    /// one they started in. The model takes the load that started last as the list's; the
+    /// inventory takes the one that reached it last as the cache's. The inventory is kept
+    /// busy reading a large first page while both loads wait for it, the earlier at low
+    /// priority and the later at high, so the later one reaches it first. When both are done
+    /// the list on screen and the cache under it are the same load's.
+    func testTwoLoadsReachingTheInventoryInTheOtherOrderLeaveTheListAndTheCacheOnOneLoad() async throws {
+        let auth = OrderingAuth()
+        let inventory = DeviceInventoryService(auth: auth, pageSize: 1, fillPageSize: 1, session: PartialGraph.session())
+        let model = DeviceListModel(inventory: inventory)
+        let large = "{\"value\":[" + (1 ... 200_000).map { #"{"id":"o\#($0)","deviceName":"OCC-\#($0)"}"# }.joined(separator: ",") + "]}"
+        PartialGraph.reset { request, seen in
+            guard Self.isFirstPage(request) else { return (200, #"{"value":[]}"#) }
+            switch seen {
+            case 1: return (200, large)
+            case 2: return (200, #"{"value":[{"id":"a1","deviceName":"LT-A-1"}]}"#)
+            default: return (200, #"{"value":[{"id":"b1","deviceName":"LT-B-1"}]}"#)
+            }
+        }
+        let firstPages = Counter()
+        PartialGraph.lock.withLock {
+            PartialGraph.holdWhen = { Self.isFirstPage($0) && firstPages.next() == 1 }
+        }
+
+        // A read that keeps the inventory busy once its large page arrives.
+        let busy = Task.detached { _ = try? await inventory.loadFirstPage() }
+        await settle { heldCount == 1 }
+        XCTAssertEqual(heldCount, 1)
+        PartialGraph.release()
+        // Long enough for the page to reach the inventory, well short of the time it takes
+        // to read it.
+        try await Task.sleep(for: .milliseconds(100))
+
+        var started: [String] = []
+        let earlier = Task(priority: .background) {
+            started.append("earlier")
+            await LoadTag.$name.withValue("earlier") { await model.load() }
+        }
+        let later = Task(priority: .high) {
+            started.append("later")
+            await LoadTag.$name.withValue("later") { await model.load() }
+        }
+        // Waited for without awaiting the tasks, which would raise the earlier one's priority
+        // to this test's own.
+        await settle { auth.reached.count == 2 }
+        await earlier.value
+        await later.value
+        await busy.value
+
+        XCTAssertEqual(started, ["earlier", "later"], "the model counts the later load as the list's")
+        XCTAssertEqual(auth.reached, ["later", "earlier"], "the later load reached the inventory first")
+        let cached = try await inventory.cachedDevices().map(\.id)
+        XCTAssertEqual(model.devices.count, 1, "one of the two loads' pages, not the large one")
+        XCTAssertEqual(model.devices.map(\.id), cached, "the list on screen is the cache's load")
+        let more = try await inventory.hasMore()
+        XCTAssertEqual(model.hasMore, more)
+    }
+
     /// A refresh started over a running fill, whose own first page fails: it is the latest
     /// load, so its failure is said, and the fill it stopped puts nothing back.
     func testARefreshOverARunningFillWhoseFirstPageFailsSaysSo() async {
@@ -1189,6 +1247,31 @@ final class DevicePartialListTests: XCTestCase {
 }
 
 /// Counts calls, for a stand-in that answers differently the first time.
+/// Which load is asking, carried by each load's task, so the sign-in can tell them apart.
+nonisolated private enum LoadTag {
+    @TaskLocal static var name: String?
+}
+
+/// The sign-in a device list is built on, keeping the order the loads first asked it for
+/// the account. A first-page load asks for it first, straight after the inventory has
+/// counted the load, so this is the order the loads reached the inventory in.
+nonisolated private final class OrderingAuth: AuthManaging, @unchecked Sendable {
+    private let lock = NSLock()
+    private var order: [String] = []
+    var reached: [String] { lock.withLock { order } }
+
+    var currentAccount: AdminAccount? {
+        get async {
+            if let name = LoadTag.name { lock.withLock { if !order.contains(name) { order.append(name) } } }
+            return AdminAccount(id: "acct", tenantId: "tenant-1", username: "tech@example.com", objectId: "oid-1")
+        }
+    }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { "token" }
+    func token(scopes: [String], claims: String?, allowInteractive: Bool) async throws -> String { "token" }
+    func signIn() async throws -> AdminAccount { throw AuthError.interactionRequired }
+    func signOut(account: AdminAccount) async throws {}
+}
+
 private final class Counter: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0

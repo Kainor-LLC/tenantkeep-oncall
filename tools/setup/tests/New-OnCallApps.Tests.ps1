@@ -254,6 +254,12 @@ Describe 'New-OnCallApps.ps1' {
             { Invoke-Apps -Apply } | Should -Throw "*shared read app ($($script:ReadId))*Nothing was changed*"
             $global:FakeGraph.Changes | Should -BeNullOrEmpty
         }
+
+        It 'stops before any change when the On-Call registration is not in the tenant' {
+            $global:FakeGraph.Apps.RemoveAll({ param($a) $a.AppId -eq $script:OnCallId }) | Out-Null
+            { Invoke-Apps -Apply } | Should -Throw "*does not own the On-Call registration ($($script:OnCallId))*"
+            $global:FakeGraph.Changes | Should -BeNullOrEmpty
+        }
     }
 
     It 'names the same read and original registrations as docs/app-registrations.json' {

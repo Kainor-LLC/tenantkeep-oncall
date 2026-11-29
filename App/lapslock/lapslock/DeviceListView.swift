@@ -439,6 +439,9 @@ final class DeviceListModel {
         fillTask?.cancel()
         loadGeneration += 1
         let generation = loadGeneration
+        // Counted by the inventory in this same turn, so the load the list takes as the
+        // latest is the one the inventory keeps in the cache, whichever reaches it first.
+        let counted = inventory.countFirstPage()
         isLoading = true
         errorMessage = nil
         nextLinkRefused = false
@@ -447,7 +450,7 @@ final class DeviceListModel {
         defer { if generation == loadGeneration { isLoading = false } }
         do {
             let firstPageStarted = ContinuousClock.now
-            let first = try await inventory.loadFirstPage().devices
+            let first = try await inventory.loadFirstPage(counted: counted).devices
             PerfProbe.mark("deviceFirstPage", since: firstPageStarted, "devices=" + String(first.count))
             let more = try await inventory.hasMore()
             // A later load started while this one was out: its answer or its failure is

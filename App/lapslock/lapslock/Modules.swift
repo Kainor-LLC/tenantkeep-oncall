@@ -650,6 +650,10 @@ struct ModuleShell: View {
             if let user = await directoryModel.person(withAddress: address) {
                 directoryModel.query = ""
                 triageModel.select(user)
+                // Told here as well as by the onChange, which runs a view update later: a
+                // capped refresh finishing in this turn keeps them (L3 review, R1-1). The
+                // onChange still forgets them when the page closes.
+                directoryModel.openPersonId = user.id
                 selectedPersonId = user.id
             } else {
                 directoryModel.query = address

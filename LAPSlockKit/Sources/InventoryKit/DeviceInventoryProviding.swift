@@ -20,6 +20,14 @@ public protocol DeviceInventoryProviding: Sendable {
     /// Fetches the first page, replacing whatever was cached.
     @discardableResult
     func loadFirstPage() async throws -> DevicePage
+    /// Counts a first-page load now, as its caller asks for it, without waiting for the
+    /// source: the number to pass to `loadFirstPage(counted:)`. Two loads then stand in the
+    /// order they were asked for, whatever order they reach the source in.
+    func countFirstPage() -> Int
+    /// The first page, for a load counted by `countFirstPage()`. A load counted before
+    /// another, or before a reset, replaces nothing.
+    @discardableResult
+    func loadFirstPage(counted: Int) async throws -> DevicePage
     /// Fetches and appends the next page. Nil when exhausted.
     @discardableResult
     func loadNextPage() async throws -> DevicePage?
@@ -36,6 +44,10 @@ public protocol DeviceInventoryProviding: Sendable {
 
 extension DeviceInventoryProviding {
     public func lookup(_ query: String) async -> [ManagedDeviceSummary] { [] }
+    /// A source with no count of its own loads each first page as it is asked.
+    public func countFirstPage() -> Int { 0 }
+    @discardableResult
+    public func loadFirstPage(counted: Int) async throws -> DevicePage { try await loadFirstPage() }
 }
 
 extension DeviceInventoryService: DeviceInventoryProviding {}

@@ -490,16 +490,18 @@ final class AppRootModel {
     var readsThroughOriginalRegistration: Bool { updateWaiting != nil }
 
     /// Read again whenever it can have changed: a restore, a switch, a finished update.
-    /// Written only when the manager still acts in the session it read in, by the ledger's
-    /// count that a window goes live on: a sign-out, or another sign-in, landing during the
-    /// read has already cleared these, and the answer is about a session that has gone
-    /// (Q23e implementer's note).
+    /// Written only when the manager acts as someone after the reads, in the same session it
+    /// acted in before them, by the ledger's count that a window goes live on: a sign-out, or
+    /// another sign-in, landing during the read has already cleared these, and the answer is
+    /// about a session that has gone (Q23e implementer's note). A read that starts after
+    /// another window signed out finds nobody before and after, and writes nothing either
+    /// (L1 review, R1-1).
     private func refreshUpdateWaiting(from auth: any AppSignIn) async {
         let before = await auth.currentSession
         let waiting = await auth.pendingReadUpdate
         let customers = await auth.customersWaitingToMove
         let after = await auth.currentSession
-        guard before?.account.id == after?.account.id, before?.session == after?.session else { return }
+        guard let after, before?.account.id == after.account.id, before?.session == after.session else { return }
         updateWaiting = waiting
         customersWaitingToMove = customers
     }
