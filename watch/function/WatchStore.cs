@@ -33,6 +33,13 @@ public sealed class TenantRecord : ITableEntity
     public DateTimeOffset? NonInteractiveCursor { get; set; }
     /// <summary>The ids of the non-interactive sign-ins already seen in the overlap window, comma separated.</summary>
     public string SeenNonInteractiveIds { get; set; } = "";
+    /// <summary>
+    /// The named accounts whose non-interactive sign-ins alerted within the last hour, in an
+    /// alert at least one phone took, as objectId:unix seconds, comma separated: while an
+    /// account is here, its further non-interactive sign-ins raise no alert. Kept with the row, so a restart does not
+    /// alert again inside the hour.
+    /// </summary>
+    public string NonInteractiveAlerted { get; set; } = "";
     /// <summary>The newest Conditional Access audit time seen. Null until that check's baseline.</summary>
     public DateTimeOffset? PolicyCursor { get; set; }
     public string SeenPolicyIds { get; set; } = "";

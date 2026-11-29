@@ -38,7 +38,8 @@ public sealed partial class DeviceFunctions(WatchOptions options, PhoneToken tok
     /// What a registration writes to its organization's row: the name, and from an
     /// administrator who may configure, the break-glass accounts. Whether the accounts changed.
     /// The same accounts in another order are not a change: each change starts the sign-in
-    /// baselines again, interactive and non-interactive (second review, R2-13, 2026-11-24).
+    /// baselines again, interactive and non-interactive (second review, R2-13, 2026-11-24),
+    /// and cuts the non-interactive hold to the accounts still named (Q19 review, R1-1).
     /// </summary>
     internal static bool Apply(TenantRecord tenant, string label, IReadOnlyCollection<string>? breakGlass)
     {
@@ -49,6 +50,9 @@ public sealed partial class DeviceFunctions(WatchOptions options, PhoneToken tok
         tenant.SeenSignInIds = "";
         tenant.NonInteractiveCursor = null;
         tenant.SeenNonInteractiveIds = "";
+        // The non-interactive hold keeps only the accounts still named, so a removed
+        // account's object ID and time are not kept, and one named again starts afresh.
+        tenant.NonInteractiveAlerted = TenantWatch.HoldsFor(tenant.NonInteractiveAlerted, breakGlass);
         return true;
     }
 

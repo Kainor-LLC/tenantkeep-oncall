@@ -175,13 +175,36 @@ or the reverse. The service drops such an address after the one refusal, as it d
 address Apple answers 410 for, and a phone still in use registers again at its next
 check-in.
 
-`found=` comes last on the line and says how many new break-glass sign-ins each read found,
+`found=` comes after `outcomes=` and says how many new break-glass sign-ins each read found,
 by the read's name, or `none`: `found=nonInteractiveSignIns x2, signIns x1` is two
 non-interactive sign-ins and one interactive one, which are two alerts to each phone, one
 for each kind. It counts what was found whether or not the alert reached a phone, so a
 non-interactive sign-in shows here even when `alerts=` says nothing about its kind. A
-read's first run, which only sets its starting point, finds nothing. Being last, it moves
-none of the parts `Get-WatchRuns.ps1` looks for.
+read's first run, which only sets its starting point, finds nothing. It and `held=` after
+it come last, so they move none of the parts `Get-WatchRuns.ps1` looks for.
+
+`held=` comes after it and counts, in the same words, the found sign-ins that raised no
+alert because their account's hour was not up, or `none`. Non-interactive sign-ins alert
+once for each account, then at most once an hour for that account while they continue
+(decided by Connor, 2026-11-28); interactive ones alert every time, so only
+`nonInteractiveSignIns` appears here. `found=nonInteractiveSignIns x3 held=nonInteractiveSignIns x2`
+is three found, one alert, two held. The hour is kept on the organization's row as
+`NonInteractiveAlerted` (each account's object ID and the time it last alerted), so a
+restart or a publish does not alert again inside it. The hour counts only from an alert at
+least one phone took, a 202 from the relay: the run's first write, before the sends,
+carries none of the hours its read started, and they are written to the row only once that
+alert has gone to every phone and one answered 202 (decided 2026-11-28, after the Q19
+review). An alert no phone took, a run stopped before that write, or a write the store
+refuses leaves no hour, so the account's next sign-in alerts: it fails towards a second
+alert, never a lost one. A refused write is counted as `failed=store`. On a row a
+registration wrote meanwhile the hour is written only if the accounts are the ones the run
+checked. A hold time up to five minutes ahead of the host's clock still holds, so a
+restart on a host whose clock is behind errs towards holding. An entry is dropped at the
+first non-interactive read after its hour is up, and at once when a registration changes
+the accounts and its account is no longer named (`DeviceFunctions.Apply`). While that read
+keeps failing, or Entra says the app is not in the tenant, an expired entry stays on the row
+until a read succeeds or the nightly cleanup removes the organization. A run whose only news is held sign-ins still says `alerts=0 failures=0`,
+so `Get-WatchRuns.ps1` leaves it out of its list, as it does a run whose only news is a skip.
 
 `RegisterDevice refused reason=Expired` is a phone whose Microsoft
 sign-in the service would not accept, which the phone shows as "answered 401". The reason

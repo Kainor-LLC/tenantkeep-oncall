@@ -37,6 +37,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         var whatFailed = new Failed();
         var whatSkipped = new Skipped();
         var whatFound = new Found();
+        var whatHeld = new Found();
         var secondTries = new Budget(10);
         foreach (var tenant in await store.TenantsAsync(ct))
         {
@@ -45,7 +46,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             // registered key that cannot be used once stopped everyone later in the list.
             try
             {
-                var (watched, sent, failed) = await WatchOneAsync(tenant, slow, notSent, outcomes, whatFailed, whatSkipped, whatFound, secondTries, ct);
+                var (watched, sent, failed) = await WatchOneAsync(tenant, slow, notSent, outcomes, whatFailed, whatSkipped, whatFound, whatHeld, secondTries, ct);
                 if (watched) organizations++;
                 alerts += sent;
                 failures += failed;
@@ -65,19 +66,20 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         // for. `failed` says which read or step failed and how, in fixed words. `skipped` says
         // which reads were skipped on purpose, in the same words, and is no failure. `found`
         // says how many new sign-ins each break-glass read found, so a non-interactive one is
-        // told apart from an interactive one.
-        LogRun(log, organizations, alerts, failures, whatFailed, whatSkipped, notSent, outcomes, whatFound);
+        // told apart from an interactive one. `held` says how many of those found sign-ins
+        // raised no alert because their account's hour was not up.
+        LogRun(log, organizations, alerts, failures, whatFailed, whatSkipped, notSent, outcomes, whatFound, whatHeld);
     }
 
     /// <summary>
     /// The run's one line. Get-WatchRuns.ps1 finds it by its start, "TenantWatch
     /// organizations", leaves out a quiet run by "alerts=0 failures=0", and counts a run that
     /// skipped a read by " skipped=" without " skipped=none", so none of these may change.
-    /// "found=" comes last, so it moves none of them.
+    /// "found=" and then "held=" come last, so they move none of them.
     /// </summary>
-    internal static void LogRun(ILogger log, int organizations, int alerts, int failures, Failed failed, Skipped skipped, Dictionary<int, int> notSent, Outcomes outcomes, Found found) =>
-        log.LogInformation("TenantWatch organizations={Organizations} alerts={Alerts} failures={Failures} failed={Failed} skipped={Skipped} notSent={NotSent} outcomes={Outcomes} found={Found}",
-            organizations, alerts, failures, failed.ToString(), skipped.ToString(), NotSent(notSent), outcomes.ToString(), found.ToString());
+    internal static void LogRun(ILogger log, int organizations, int alerts, int failures, Failed failed, Skipped skipped, Dictionary<int, int> notSent, Outcomes outcomes, Found found, Found held) =>
+        log.LogInformation("TenantWatch organizations={Organizations} alerts={Alerts} failures={Failures} failed={Failed} skipped={Skipped} notSent={NotSent} outcomes={Outcomes} found={Found} held={Held}",
+            organizations, alerts, failures, failed.ToString(), skipped.ToString(), NotSent(notSent), outcomes.ToString(), found.ToString(), held.ToString());
 
     // The reads and steps, as the run line names them. Fixed words: nothing on the line comes
     // from an organization, an account, a phone or an exception's message.
@@ -134,7 +136,8 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
     /// The new break-glass sign-ins a run found, by the read that found them and how many,
     /// in the words <see cref="Failed"/> uses: "nonInteractiveSignIns x3, signIns x1", or
     /// "none". Counted whether or not the alert then reached a phone, so the line says what
-    /// each kind of read found even when alerts= is the same.
+    /// each kind of read found even when alerts= is the same. The same counts, under held=,
+    /// are the found sign-ins that raised no alert because of <see cref="NonInteractiveHold"/>.
     /// </summary>
     internal sealed class Found
     {
@@ -254,7 +257,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         }
     }
 
-    async Task<(bool Watched, int Alerts, int Failures)> WatchOneAsync(TenantRecord tenant, bool slow, Dictionary<int, int> notSent, Outcomes outcomes, Failed whatFailed, Skipped whatSkipped, Found whatFound, Budget secondTries, CancellationToken ct)
+    async Task<(bool Watched, int Alerts, int Failures)> WatchOneAsync(TenantRecord tenant, bool slow, Dictionary<int, int> notSent, Outcomes outcomes, Failed whatFailed, Skipped whatSkipped, Found whatFound, Found whatHeld, Budget secondTries, CancellationToken ct)
     {
         // No more phones than an organization may register, so no organization's alerts can
         // hold the run, or the relay's one ceiling, for long (second review, R2-5).
@@ -263,6 +266,10 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         if (devices.Count == 0) return (false, 0, 0);
         var pending = new List<(string Kind, string Title, string Body, string Link, bool Urgent)>();
         bool failed = false, notInTenant = false, ran = false;
+        // The non-interactive alert's place in pending, and the hold entries its read would
+        // start: written to the row only once a phone has taken that alert.
+        var nonInteractiveAlert = -1;
+        string[] holdsStarted = [];
 
         async Task Check(string read, Func<Task> check)
         {
@@ -276,7 +283,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         {
             await Check(SignIns, async () =>
             {
-                if (await NewBreakGlassAsync(tenant, nonInteractive: false, ct) is > 0 and var n)
+                if ((await NewBreakGlassAsync(tenant, nonInteractive: false, ct)).Alert is > 0 and var n)
                 {
                     whatFound.Add(SignIns, n);
                     pending.Add(BreakGlassAlert(tenant.Label, n, nonInteractive: false));
@@ -288,11 +295,22 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             if (!notInTenant)
                 await Check(NonInteractiveSignIns, async () =>
                 {
-                    if (await NewBreakGlassAsync(tenant, nonInteractive: true, ct) is > 0 and var n)
+                    // found= counts every new one; an account whose hour is not up adds to
+                    // held= instead of the alert.
+                    var holdsBefore = tenant.NonInteractiveAlerted;
+                    var (n, held) = await NewBreakGlassAsync(tenant, nonInteractive: true, ct);
+                    if (n + held > 0) whatFound.Add(NonInteractiveSignIns, n + held);
+                    if (held > 0) whatHeld.Add(NonInteractiveSignIns, held);
+                    if (n > 0)
                     {
-                        whatFound.Add(NonInteractiveSignIns, n);
+                        nonInteractiveAlert = pending.Count;
                         pending.Add(BreakGlassAlert(tenant.Label, n, nonInteractive: true));
                     }
+                    // The hours the read started are kept off the row until a phone takes
+                    // the alert; what the read dropped (an hour that is up, an account no
+                    // longer named) is dropped now.
+                    holdsStarted = Started(holdsBefore, tenant.NonInteractiveAlerted);
+                    tenant.NonInteractiveAlerted = TakeBack(tenant.NonInteractiveAlerted, holdsStarted);
                 });
         }
         if (slow && !notInTenant)
@@ -321,15 +339,22 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         if (!await store.SaveAsync(tenant, now => Reapply(outcome, ranFor, to: now), addIfGone: false, ct)) return (false, 0, 0);
 
         int alerts = 0, failures = failed ? 1 : 0;
-        foreach (var alert in pending)
+        var nonInteractiveTaken = false;
+        for (var a = 0; a < pending.Count; a++)
+        {
             foreach (var device in devices)
             {
+                var alert = pending[a];
                 // Each phone on its own too: one that cannot be sent to does not cost the others their alert.
                 try
                 {
                     var (status, reason) = await sender.SendAsync(tenant.TenantId, device, alert.Kind, alert.Title, alert.Body, alert.Link, alert.Urgent, ct, secondTries.Take);
                     outcomes.Add(status, reason, device.Environment, device.LastSeen);
-                    if (status == 202) alerts++;
+                    if (status == 202)
+                    {
+                        alerts++;
+                        if (a == nonInteractiveAlert) nonInteractiveTaken = true;
+                    }
                     // Anything but Apple's own 410 is an alert that did not go. Counted, so a
                     // relay that refuses every one shows in the run's line instead of passing
                     // as quiet: a 402 for every subscriber once went unnoticed for exactly that reason.
@@ -369,6 +394,32 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                     whatFailed.Add(Send, Kind(e));
                 }
             }
+            // An account's hour counts only from an alert a phone took, a 202 from the relay
+            // (decided 2026-11-28, after the Q19 review). So it is written to the row only now,
+            // once that alert has been sent to every phone and one took it. A run stopped
+            // before this point, a refused write, or an alert no phone took leaves no hour,
+            // and the next sign-in alerts: it fails towards a second alert, never a lost one.
+            if (a == nonInteractiveAlert && nonInteractiveTaken && holdsStarted.Length > 0)
+            {
+                // On a row a registration wrote meanwhile, only if the accounts are the ones
+                // the run checked, as Reapply does: new accounts started the baselines again.
+                void Start(TenantRecord row)
+                {
+                    if (row.BreakGlassIds == ranFor) row.NonInteractiveAlerted = WithHolds(row.NonInteractiveAlerted, holdsStarted);
+                }
+                whatFailed.At = Store;
+                try
+                {
+                    Start(tenant);
+                    await store.SaveAsync(tenant, Start, addIfGone: false, ct);
+                }
+                catch (Exception e) when (!ct.IsCancellationRequested)
+                {
+                    failures++;
+                    whatFailed.Add(Store, Kind(e));
+                }
+            }
+        }
         return (true, alerts, failures);
     }
 
@@ -407,6 +458,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         SeenSignInIds = ran.SeenSignInIds,
         NonInteractiveCursor = ran.NonInteractiveCursor,
         SeenNonInteractiveIds = ran.SeenNonInteractiveIds,
+        NonInteractiveAlerted = ran.NonInteractiveAlerted,
         PolicyCursor = ran.PolicyCursor,
         SeenPolicyIds = ran.SeenPolicyIds,
         IncidentCursor = ran.IncidentCursor,
@@ -419,7 +471,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
     /// <summary>
     /// A run's outcome applied to a row someone else wrote meanwhile. The name and the
     /// break-glass accounts stay as they are now. The sign-in cursors, interactive and
-    /// non-interactive, are the run's only if
+    /// non-interactive, and the non-interactive hold, are the run's only if
     /// the accounts are the ones it checked: a registration that changed them started that
     /// baseline again, and the run's cursor belongs to the accounts before.
     /// </summary>
@@ -431,6 +483,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             to.SeenSignInIds = outcome.SeenSignInIds;
             to.NonInteractiveCursor = outcome.NonInteractiveCursor;
             to.SeenNonInteractiveIds = outcome.SeenNonInteractiveIds;
+            to.NonInteractiveAlerted = outcome.NonInteractiveAlerted;
         }
         to.PolicyCursor = outcome.PolicyCursor;
         to.SeenPolicyIds = outcome.SeenPolicyIds;
@@ -466,6 +519,8 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
     /// non-interactive read: beta, the only version with the signInEventTypes filter, so a
     /// refresh token used on a break-glass account is seen too (V2.1-PLAN.md, item 5, D2).
     /// Both need only AuditLog.Read.All and Directory.Read.All, which TenantKeep Watch holds.
+    /// The non-interactive read also selects userId, the account's object ID, which the
+    /// service already keeps: its hold is per account.
     /// </summary>
     internal static (string Version, string PathAndQuery) BreakGlassRequest(string[] accounts, DateTimeOffset since, bool nonInteractive)
     {
@@ -473,28 +528,138 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         var filter = $"({users}) and createdDateTime ge {since.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}";
         if (nonInteractive) filter += " and signInEventTypes/any(t: t eq 'nonInteractiveUser')";
         return (nonInteractive ? GraphReader.Beta : GraphReader.V1,
-            "/auditLogs/signIns?$select=id,createdDateTime&$top=100&$filter=" + Uri.EscapeDataString(filter));
+            "/auditLogs/signIns?$select=" + (nonInteractive ? "id,createdDateTime,userId" : "id,createdDateTime") + "&$top=100&$filter=" + Uri.EscapeDataString(filter));
     }
 
-    /// <summary>Sign-ins of one kind by the named break-glass accounts not seen before, each kind with its own cursor.</summary>
-    async Task<int> NewBreakGlassAsync(TenantRecord tenant, bool nonInteractive, CancellationToken ct)
+    /// <summary>
+    /// Sign-ins of one kind by the named break-glass accounts not seen before, each kind with
+    /// its own cursor: how many to alert on, and how many are held. An interactive sign-in
+    /// always alerts. A non-interactive one is held when its account alerted for one within
+    /// <see cref="NonInteractiveHold"/> (decided by Connor, 2026-11-28).
+    /// </summary>
+    async Task<(int Alert, int Held)> NewBreakGlassAsync(TenantRecord tenant, bool nonInteractive, CancellationToken ct)
     {
         var cursor = nonInteractive ? tenant.NonInteractiveCursor : tenant.SignInCursor;
         var (since, baseline) = Since(cursor);
         var (version, pathAndQuery) = BreakGlassRequest(tenant.BreakGlass, since, nonInteractive);
         using var page = await graph.GetAsync(tenant.TenantId, pathAndQuery, ct, version);
-        var (fresh, newest, seen) = Fresh(page, "createdDateTime", cursor, nonInteractive ? tenant.SeenNonInteractiveIds : tenant.SeenSignInIds);
-        if (nonInteractive)
-        {
-            tenant.NonInteractiveCursor = newest;
-            tenant.SeenNonInteractiveIds = seen;
-        }
-        else
+        var before = nonInteractive ? tenant.SeenNonInteractiveIds : tenant.SeenSignInIds;
+        var (fresh, newest, seen) = Fresh(page, "createdDateTime", cursor, before);
+        if (!nonInteractive)
         {
             tenant.SignInCursor = newest;
             tenant.SeenSignInIds = seen;
+            return (baseline ? 0 : fresh, 0);
         }
-        return baseline ? 0 : fresh;
+        tenant.NonInteractiveCursor = newest;
+        tenant.SeenNonInteractiveIds = seen;
+        if (baseline) return (0, 0);
+        var (alert, held, holds) = Hold(FreshUsers(page, before), tenant.NonInteractiveAlerted, tenant.BreakGlass, DateTimeOffset.UtcNow);
+        tenant.NonInteractiveAlerted = holds;
+        return (alert, held);
+    }
+
+    /// <summary>
+    /// The most often one account's non-interactive sign-ins alert while they continue. A
+    /// refresh token in use signs in again every few minutes, and an alert for each one would
+    /// ring the phones all night for one event.
+    /// </summary>
+    internal static readonly TimeSpan NonInteractiveHold = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// Which of a read's new non-interactive sign-ins alert and which are held, given each
+    /// one's account and the hold kept on the row, <paramref name="holds"/>: the named
+    /// accounts that alerted within the hour, as objectId:unix seconds, comma separated. An
+    /// account held when the read began has all its new sign-ins held; any other account's
+    /// alert, and its hold starts at <paramref name="now"/>. A sign-in with no account given
+    /// alerts and holds nothing. A time up to <see cref="HoldClockSkew"/> ahead of
+    /// <paramref name="now"/> still holds. What is written back keeps only named accounts
+    /// whose hour is not up, so the row holds no more than one entry for each named account.
+    /// </summary>
+    internal static (int Alert, int Held, string Holds) Hold(IEnumerable<string?> freshUsers, string holds, string[] accounts, DateTimeOffset now)
+    {
+        var named = accounts.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var since = new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in holds.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = entry.Split(':');
+            if (parts.Length == 2 && named.Contains(parts[0])
+                && long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var seconds) && seconds <= MaxUnixSeconds
+                && DateTimeOffset.FromUnixTimeSeconds(seconds) is var at && at - now <= HoldClockSkew && now - at < NonInteractiveHold)
+                since[parts[0]] = at;
+        }
+        var heldAtStart = since.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        int alert = 0, held = 0;
+        foreach (var user in freshUsers)
+        {
+            if (user is { Length: > 0 } && heldAtStart.Contains(user))
+            {
+                held++;
+                continue;
+            }
+            alert++;
+            if (user is { Length: > 0 } && named.Contains(user)) since[user] = now;
+        }
+        return (alert, held, string.Join(',', since.Select(kv => kv.Key + ":" + kv.Value.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture))));
+    }
+
+    /// <summary>
+    /// How far ahead of this host's clock a hold's time may be and still hold. A restart can
+    /// move the timer to a host whose clock is a little behind the one that wrote it; a few
+    /// minutes either way errs towards holding, not towards a second alert.
+    /// </summary>
+    internal static readonly TimeSpan HoldClockSkew = TimeSpan.FromMinutes(5);
+
+    /// <summary>The entries of <paramref name="after"/> that were not in <paramref name="before"/>: the holds a read started.</summary>
+    internal static string[] Started(string before, string after)
+    {
+        var kept = before.Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+        return after.Split(',', StringSplitOptions.RemoveEmptyEntries).Where(e => !kept.Contains(e)).ToArray();
+    }
+
+    /// <summary>
+    /// <paramref name="holds"/> without the exact entries a read started, so the row does not
+    /// carry them before a phone has taken the alert. Only those entries: any other stays.
+    /// </summary>
+    internal static string TakeBack(string holds, IEnumerable<string> started)
+    {
+        var gone = started.ToHashSet(StringComparer.Ordinal);
+        return string.Join(',', holds.Split(',', StringSplitOptions.RemoveEmptyEntries).Where(e => !gone.Contains(e)));
+    }
+
+    /// <summary>
+    /// <paramref name="holds"/> with the hours a read started, for an alert a phone took: each
+    /// replaces any entry for its account, so the row keeps one entry for each account.
+    /// </summary>
+    internal static string WithHolds(string holds, string[] started)
+    {
+        var accounts = started.Select(e => e.Split(':')[0]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return string.Join(',', holds.Split(',', StringSplitOptions.RemoveEmptyEntries).Where(e => !accounts.Contains(e.Split(':')[0])).Concat(started));
+    }
+
+    /// <summary>
+    /// <paramref name="holds"/> cut to the entries for <paramref name="accounts"/>, for a
+    /// registration that changed the named accounts: a removed account's object ID and time
+    /// go at once, and one named again later starts with no hold.
+    /// </summary>
+    internal static string HoldsFor(string holds, IEnumerable<string> accounts)
+    {
+        var named = accounts.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return string.Join(',', holds.Split(',', StringSplitOptions.RemoveEmptyEntries).Where(e => named.Contains(e.Split(':')[0])));
+    }
+
+    /// <summary>The last second a <see cref="DateTimeOffset"/> can hold, so a damaged hold cannot throw.</summary>
+    const long MaxUnixSeconds = 253402300799;
+
+    /// <summary>The account of each item <see cref="Fresh"/> counts as new, in the same order, or null where none is given.</summary>
+    internal static List<string?> FreshUsers(JsonDocument page, string seenIds)
+    {
+        var seen = seenIds.Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+        var users = new List<string?>();
+        foreach (var item in page.RootElement.GetProperty("value").EnumerateArray())
+            if (!seen.Contains(item.GetProperty("id").GetString() ?? ""))
+                users.Add(item.TryGetProperty("userId", out var user) && user.ValueKind == JsonValueKind.String ? user.GetString() : null);
+        return users;
     }
 
     /// <summary>Conditional Access policies added, updated or deleted, from the directory audit log.</summary>

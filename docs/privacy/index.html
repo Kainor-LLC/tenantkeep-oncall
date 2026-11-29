@@ -368,7 +368,9 @@
     <p><strong>What our service keeps.</strong> For your organization: your tenant ID and name, whether the
     approval is in place, the Microsoft object IDs of the break-glass accounts you named, and, for each
     kind of alert, the time and identifiers of the last events already seen, so nothing is announced
-    twice, with interactive and non-interactive sign-ins kept apart. For a security incident its severity is kept beside its identifier, so that a raised severity
+    twice, with interactive and non-interactive sign-ins kept apart. For a break-glass account whose non-interactive sign-ins
+    alerted in the last hour, the time of that alert beside the account's object ID, because those alert at most once an hour
+    for each account; it is dropped at the first check after the hour is up, or at once when that account is no longer named. For a security incident its severity is kept beside its identifier, so that a raised severity
     can be announced. For each registered phone: its Apple push token, which of Apple's two push services
     that token belongs to, its public encryption key, and when it last checked in. It does not keep who
     registered a phone: the administrator's sign-in is checked when the phone registers, and nothing from
