@@ -9,10 +9,16 @@ import AuthKit
 /// (`DeviceListModel.describe`). A read's claims challenge is not here: the view offers
 /// Sign in again for it (`SignInRenewalOffer`).
 public enum MenuBarDeviceLine {
+    public static let needsSignInLine = "Microsoft needs you to sign in again before the device list can load, or this organization hasn't approved TenantKeep reading Intune's managed devices. Sign out and sign in again, or ask an administrator."
+
     public static func describe(_ error: Error) -> String {
         switch error as? AuthError {
         case .sessionEnded?: return SessionStanding.endedSentence
         case .noAccount?:    return "You're signed out, so the device list can't load."
+        // The sign-in could not give the read a token without asking: a new sign-in is due,
+        // or the organization has not approved the permission. Asked silently, the two
+        // look the same. The phone's words (`DeviceListModel.needsSignInLine`, Q23).
+        case .interactionRequired?, .consentRequired?: return needsSignInLine
         default:             break
         }
         switch error as? InventoryError {

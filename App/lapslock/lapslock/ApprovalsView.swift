@@ -146,13 +146,22 @@ final class ApprovalsModel {
         cancelled[approval.id] = nil
         let needs = requirements(decision)
         guard !needs.contains(.typedName) else {
-            failures[approval.id] = "Your organization asks for the requester's name typed back first. Nothing was sent."
+            failures[approval.id] = "Your organization asks for " + Self.typedBackWhat(approval) + " typed back first. Nothing was sent."
             return false
         }
         if needs.contains(.appLockReprompt) {
             guard await confirmedItIsYou(approval, decision) else { return false }
         }
         return await send(approval, decision, justification: justification)
+    }
+
+    /// What the strict approval asks to be typed back, in a sentence, as the sheet's header
+    /// says it (`typedBackHeader`): the requester's name, or when Graph named nobody, the
+    /// role's or the group's name, or the word approve (Q23b review, R1-2).
+    static func typedBackWhat(_ approval: PendingApproval) -> String {
+        if approval.requesterNamed { return "the requester's name" }
+        if approval.targetNamed { return approval.kind == .role ? "the role's name" : "the group's name" }
+        return "the word " + PendingApproval.typedBackWord
     }
 
     private func confirmedItIsYou(_ approval: PendingApproval, _ decision: ApprovalDecision) async -> Bool {

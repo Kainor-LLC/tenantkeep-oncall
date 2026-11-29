@@ -891,6 +891,55 @@ final class StayingPutOnTheRootTests: RootModelSeamTestCase {
         XCTAssertNil(root.updateWaiting, "read again at home, not left as customer B's")
     }
 
+    /// Q23 item (26), from Q23b review R1-3: an alert about home is tapped and its stay finds
+    /// the session already home, then reads what is waiting; the person signs out during
+    /// that read. The stay answers that it was replaced, so the alert is not opened under a
+    /// session that has gone.
+    func testAStaySignedOutDuringItsReadOfWhatIsWaitingDoesNotOpenTheAlert() async throws {
+        makeRoot()
+        await restored()
+
+        await signIn.holdTheNextTail()
+        AlertRoute.pending = alert(about: home)
+        let opening = Task { await root.handlePendingAlert() }
+        try await waitUntil { await self.signIn.isHoldingTail }
+
+        await root.signOut()
+        XCTAssertNil(root.liveSession)
+        await signIn.releaseTail()
+        await opening.value
+
+        XCTAssertNil(root.openRoute, "not opened once the session has gone")
+        XCTAssertNil(root.alertNotice)
+        XCTAssertNil(root.alertFailure, "a replaced stay is not a failure")
+    }
+
+    /// The same when a switch to customer A commits during that read: the stay is replaced,
+    /// the alert about home is not opened while the manager is in A, and A's own tail builds
+    /// the session there.
+    func testAStayReplacedByASwitchDuringItsReadOfWhatIsWaitingDoesNotOpenTheAlert() async throws {
+        makeRoot()
+        await restored()
+
+        await signIn.holdTheNextTail()
+        AlertRoute.pending = alert(about: home)
+        let opening = Task { await root.handlePendingAlert() }
+        try await waitUntil { await self.signIn.isHoldingTail }
+
+        let picker = Task { await root.switchTenant(to: customerA) }
+        try await waitUntil { await self.signIn.operatingTenantId == customerA }
+        await settle()
+
+        await signIn.releaseTail()
+        await opening.value
+        let answer = await picker.value
+
+        XCTAssertNil(root.openRoute, "not opened at home while the manager is in A")
+        XCTAssertEqual(answer, .switched)
+        XCTAssertEqual(root.liveSession?.tenantId, customerA)
+        XCTAssertEqual(root.operatingTenantId, customerA)
+    }
+
     /// Q23a review, R1-4: staying put now asks the manager. When it acts as nobody (another
     /// window signed out), the alert is not opened, the failure says so, and the session
     /// is left as it was for the sign-out to clear.

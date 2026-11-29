@@ -125,9 +125,10 @@ final class PeopleDirectoryModel {
     /// The search Graph was last asked about, so a page arriving does not ask it again.
     @ObservationIgnored private var lookedUpQuery: String?
     /// Everyone a lookup in Graph found, by id: a search, either of its two lookups, or a
-    /// person asked for by address. A refresh stopped at the cap keeps them, since its walk
-    /// is not everyone; it dropped them while the search that found them stood, and that
-    /// search is not asked again (`lookedUpQuery`). Cleared by a refresh that read everyone.
+    /// person asked for by address. A refresh stopped at the cap keeps those the search that
+    /// stands matches, since its walk is not everyone; it dropped them while the search that
+    /// found them stood, and that search is not asked again (`lookedUpQuery`). Cleared by a
+    /// refresh that read everyone, and when the search is cleared.
     @ObservationIgnored private var foundByLookup: Set<String> = []
     /// Where the list's own fill stopped, at the cap or on a failure, to carry on from
     /// (V2.1-PLAN.md, item 2). Nil when it is complete, never got a page, or the read that
@@ -349,8 +350,12 @@ final class PeopleDirectoryModel {
         if everyone {
             foundByLookup = []
         } else {
+            // Only those the search that stands still matches (Q23c review, R1-1): someone
+            // found by an earlier search, or deleted or renamed since, is not kept for good.
             let walked = Set(kept.map(\.id))
-            let beyond = entries.filter { foundByLookup.contains($0.id) && !walked.contains($0.id) }
+            let found = entries.filter { foundByLookup.contains($0.id) && !walked.contains($0.id) }
+            let beyond = appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? [] : DirectorySearch.filter(found, query: appliedQuery)
             if !beyond.isEmpty { kept = DirectorySearch.merged(kept, adding: beyond) }
         }
         entries = kept
@@ -382,6 +387,11 @@ final class PeopleDirectoryModel {
         lookupFailureWasConsent = false
         let query = appliedQuery
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            // The search is cleared: who its lookups found is forgotten, and a search typed
+            // later asks Graph again, so a capped refresh keeps what that search finds.
+            foundByLookup = []
+            lookedUpQuery = nil
+            secondAddressQuery = nil
             visible = entries
             return
         }

@@ -290,4 +290,44 @@ final class WaitingChallengeTests: XCTestCase {
         XCTAssertEqual(model.pendingChallenge?.kind, .revokeSessions)
         XCTAssertEqual(model.leaverControl(for: .revokeSessions), .continueSignIn)
     }
+
+    // MARK: - Q23 item (28): an undone action is not shown as a success
+
+    /// A retire undone in its ten seconds says it was cancelled apart from the success note,
+    /// which the screen shows with the success mark, and nothing is sent.
+    func testAnUndoneDeviceActionIsSaidApartFromTheSuccessNote() async {
+        let model = deviceModel(challenging: "/never")
+        await startDestructive(.retire, on: model)
+        model.undo()
+        await settle { model.undoing == nil && model.cancelled != nil }
+        XCTAssertEqual(model.cancelled, "Retire cancelled. Nothing was sent.")
+        XCTAssertNil(model.note, "not shown with the success mark")
+        XCTAssertEqual(OnePathChallenged.sent, [], "nothing sent")
+
+        // The next action clears it.
+        model.confirmed(.restart)
+        await settle { model.note != nil }
+        XCTAssertNil(model.cancelled)
+    }
+
+    /// The same for a person's sign-in method wipe, in Actions and beside the checklist step.
+    func testAnUndoneUserActionIsSaidApartFromTheSuccessNote() async {
+        OnePathChallenged.reset(challenging: "/never")
+        let (graph, runner, log) = runner()
+        let model = UserActionsModel(target: jane, provider: UserActionsService(graph: graph, runner: runner, log: log, tenantId: { "tenant-1" }),
+                                     tapIssuer: DemoTemporaryAccessPassService(), authenticate: { _ in .authenticated })
+        model.tapped(.authenticationWipe)
+        XCTAssertEqual(model.destructive, .authenticationWipe)
+        model.typedUPN = jane.userPrincipalName
+        let confirming = Task { await model.destructiveConfirmed(.authenticationWipe) }
+        await settle { model.undoing == .authenticationWipe }
+        XCTAssertEqual(model.undoing, .authenticationWipe, "the undo countdown runs")
+        model.undo()
+        await confirming.value
+        let line = UserActionKind.authenticationWipe.title + " cancelled. Nothing was sent."
+        XCTAssertEqual(model.cancelled, line)
+        XCTAssertNil(model.note, "not shown with the success mark")
+        XCTAssertEqual(model.note(for: .removeMethods), line, "said beside the step")
+        XCTAssertEqual(OnePathChallenged.sent, [], "nothing sent")
+    }
 }

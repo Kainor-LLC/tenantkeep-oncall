@@ -227,6 +227,54 @@ final class StrictApprovalTests: XCTestCase {
         XCTAssertEqual(decisions, 1)
     }
 
+    /// Q23 item (25): the confirmation sheet's refusal under strict says what is to be typed
+    /// back, as the typed-name sheet's header does: not the requester's name when Graph sent
+    /// none.
+    func testUnderStrictTheSheetsRefusalNamesWhatIsToBeTypedBack() async {
+        strict()
+        let cases: [(PendingApproval, String)] = [
+            (PendingApproval(id: "r-n", kind: .role, approvalId: "a-n", requester: "Sam Rivera", requesterUPN: nil, target: "Global Reader",
+                             justification: nil, ticket: nil, requested: nil, start: nil, duration: nil), "the requester's name"),
+            (PendingApproval(id: "r-r", kind: .role, approvalId: "a-r", requester: "Someone", requesterUPN: nil, target: "Global Reader",
+                             justification: nil, ticket: nil, requested: nil, start: nil, duration: nil, requesterNamed: false), "the role's name"),
+            (PendingApproval(id: "r-g", kind: .group, approvalId: "a-g", requester: "Someone", requesterUPN: nil, target: "Ops",
+                             justification: nil, ticket: nil, requested: nil, start: nil, duration: nil, requesterNamed: false), "the group's name"),
+            (PendingApproval(id: "r-w", kind: .role, approvalId: "a-w", requester: "Someone", requesterUPN: nil, target: "A directory role",
+                             justification: nil, ticket: nil, requested: nil, start: nil, duration: nil, requesterNamed: false, targetNamed: false),
+             "the word approve"),
+        ]
+        let approvals = CountingDecisions(waiting: cases.map(\.0))
+        let model = ApprovalsModel(provider: approvals, authenticate: { [faceID] in await faceID!.authenticate($0) })
+        await model.load()
+        for (approval, what) in cases {
+            let sent = await model.decide(approval, .approve, justification: reason)
+            XCTAssertFalse(sent)
+            XCTAssertEqual(model.failures[approval.id], "Your organization asks for " + what + " typed back first. Nothing was sent.")
+        }
+        let decisions = await approvals.decisions
+        XCTAssertEqual(decisions, 0, "nothing sent")
+        XCTAssertTrue(faceID.prompts.isEmpty)
+    }
+
+    /// Q23 item (27): a requester's name Graph sent with spaces around it is matched by the
+    /// name typed without them, and the approval goes on to Face ID and the undo window.
+    func testUnderStrictANameSentWithSpacesCanBeTypedBack() async {
+        strict()
+        let spaced = PendingApproval(id: "r-s", kind: .role, approvalId: "a-s", requester: " Sam Rivera  ", requesterUPN: nil,
+                                     target: "Global Reader", justification: nil, ticket: nil, requested: Date(), start: nil, duration: "PT1H")
+        let approvals = CountingDecisions(waiting: [spaced])
+        let model = ApprovalsModel(provider: approvals, authenticate: { [faceID] in await faceID!.authenticate($0) })
+        await model.load()
+        XCTAssertFalse(model.tapped(spaced, .approve))
+        model.typedName = "Sam Rivera"
+        XCTAssertTrue(model.typedNameMatches(spaced))
+        let sending = Task { await model.typedNameConfirmed(spaced, justification: reason) }
+        await settle { model.undoing == spaced.id }
+        model.sendNow()
+        let sent = await sending.value
+        XCTAssertTrue(sent)
+    }
+
     func testUnderStrictAnApprovalWithoutFaceIDIsNotSentAndNoWindowRuns() async {
         strict()
         faceID.answers(.cancelledByUser)

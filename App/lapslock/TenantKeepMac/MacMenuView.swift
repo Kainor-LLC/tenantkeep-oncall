@@ -57,8 +57,9 @@ struct MacMenuView: View {
                 .onAppear { model.menuOpened() }
             HStack {
                 if model.mode != .signedOut, !model.turnedOffByOrganization {
-                    // Not while the devices' Sign in again is open with Microsoft, which
-                    // reads the list again itself once it is done (Q23).
+                    // Not while the devices' or the roles' Sign in again is open with
+                    // Microsoft, which reads again itself once it is done, nor during an
+                    // activation's sign-in (Q23).
                     Button("Refresh") { Task { await model.refreshAll() } }
                         .disabled(!model.deviceControls.refresh)
 

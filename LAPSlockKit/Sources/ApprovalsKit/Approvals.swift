@@ -75,9 +75,11 @@ public struct PendingApproval: Sendable, Equatable, Identifiable {
     /// What an approval under strict asks to be typed back: the requester's name; with no
     /// name or address from Graph, the role's or the group's name; with neither, the word
     /// "approve". Never the stand-in "Someone", which names nobody.
+    /// Without the spaces around it, so a name Graph sends with them can still be matched
+    /// by what is typed, which is trimmed too (Q23b review, R1-4).
     public var typedBack: String {
-        if requesterNamed { return requester }
-        if targetNamed { return target }
+        if requesterNamed { return requester.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if targetNamed { return target.trimmingCharacters(in: .whitespacesAndNewlines) }
         return Self.typedBackWord
     }
 
@@ -202,10 +204,11 @@ struct RequestRecord: Decodable, Sendable {
     func model(_ kind: PendingApproval.Kind) -> PendingApproval? {
         guard let approvalId, !approvalId.isEmpty, (status ?? "PendingApproval") == "PendingApproval" else { return nil }
         let ticket = [ticketInfo?.ticketSystem, ticketInfo?.ticketNumber].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " ")
-        // A name of only spaces names nobody, and could not be typed back to match.
+        // A name of only spaces names nobody, and could not be typed back to match. The
+        // spaces around a name are dropped, so it can be typed back.
         func named(_ value: String?) -> String? {
-            guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return value
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+            return trimmed
         }
         let requester = named(principal?.displayName) ?? named(principal?.userPrincipalName)
         let target = named(kind == .role ? roleDefinition?.displayName : group?.displayName)

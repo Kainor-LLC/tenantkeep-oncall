@@ -362,4 +362,16 @@ final class MenuBarDeviceReadsTests: XCTestCase {
                                               hasDevices: true, metChallenge: true, signingIn: false)
         XCTAssertTrue(done.refresh)
     }
+
+    /// Q23 item (31): Refresh also reads the roles, so it waits while the roles' Sign in
+    /// again or an activation's sign-in is open, as it waits for the devices' one.
+    func testRefreshIsNotOfferedWhileAnotherSignInItWouldReadBesideIsOpen() {
+        let open = MenuBarDeviceList.controls(failed: false, query: "", unfinished: false, loading: false,
+                                              hasDevices: true, metChallenge: false, signingIn: false, otherSignInOpen: true)
+        XCTAssertFalse(open.refresh)
+        XCTAssertEqual(open.tryAgain, false)
+        let none = MenuBarDeviceList.controls(failed: false, query: "", unfinished: false, loading: false,
+                                              hasDevices: true, metChallenge: false, signingIn: false, otherSignInOpen: false)
+        XCTAssertTrue(none.refresh)
+    }
 }

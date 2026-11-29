@@ -442,12 +442,20 @@ final class DeviceListModel {
         errorMessage = nil
         nextLinkRefused = false
         let started = Date()
-        defer { isLoading = false }
+        // A load a later one overtook leaves the indicator to that one.
+        defer { if generation == loadGeneration { isLoading = false } }
         do {
             let firstPageStarted = ContinuousClock.now
             let first = try await inventory.loadFirstPage().devices
             PerfProbe.mark("deviceFirstPage", since: firstPageStarted, "devices=" + String(first.count))
-            hasMore = try await inventory.hasMore()
+            let more = try await inventory.hasMore()
+            // A later load started while this one was out: its answer or its failure is
+            // what the list shows, and this one writes nothing over it (Q23c review, R1-2).
+            guard generation == loadGeneration else {
+                await Self.record(.deviceListFirstPage, .success, since: started)
+                return
+            }
+            hasMore = more
             signInAgain.readAnswered()
             endedWithNoAnswerSince = false
             await Self.record(.deviceListFirstPage, .success, since: started)

@@ -93,7 +93,8 @@ public final class MenuBarDeviceList {
         public var reading = false
         /// The menu's Refresh. Not while the devices' Sign in again is open with Microsoft:
         /// a read sent then runs beside the prompt, and Sign in again reads the list again
-        /// itself once the sign-in is done (Q23).
+        /// itself once the sign-in is done (Q23). Nor while another sign-in that Refresh's
+        /// reads would run beside is open: the roles' Sign in again, or a role activation's.
         public var refresh = true
 
         public init(tryAgain: Bool = false, loadTheRest: Bool = false, reading: Bool = false, refresh: Bool = true) {
@@ -119,19 +120,22 @@ public final class MenuBarDeviceList {
     ///   again reads again itself once the sign-in is done, and Refresh reads from the start.
     /// - `signingIn`: the devices' Sign in again is open with Microsoft
     ///   (`SignInRenewalOffer.isSigningIn`). Refresh is not offered then.
+    /// - `otherSignInOpen`: a sign-in Refresh also reads beside is open: the roles' Sign in
+    ///   again, or Privileged Access's own sign-in during an activation. Refresh waits for
+    ///   it too (Q23, item 31).
     ///
     /// Load the rest is for what was typed that may be part of a serial number on a list that
     /// stopped short: the Mac searches only what is loaded, so such a search can miss a device.
     public static func controls(failed: Bool, query: String, unfinished: Bool, loading: Bool,
-                                hasDevices: Bool, metChallenge: Bool, signingIn: Bool = false) -> Controls {
+                                hasDevices: Bool, metChallenge: Bool, signingIn: Bool = false,
+                                otherSignInOpen: Bool = false) -> Controls {
         let mayReadAgain = !loading && !metChallenge
         return Controls(
             tryAgain: failed && mayReadAgain,
             loadTheRest: unfinished && mayReadAgain && DeviceSearch.looksLikePartOfASerial(query),
             reading: loading && hasDevices,
-            refresh: !signingIn)
+            refresh: !signingIn && !otherSignInOpen)
     }
-
 
     public static let serialNote = "Not every device is loaded, so a device with this serial number may not be in the list yet. Load the rest to search every serial number."
 }

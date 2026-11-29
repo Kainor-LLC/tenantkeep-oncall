@@ -321,7 +321,6 @@ final class MacModel {
         // A read still out for this session leaves the indicator alone (`readDevices`).
         devicesLoading = false
         eligible = []
-
         rolesError = nil
         degraded = []
         expiringSoon = nil
@@ -562,8 +561,9 @@ final class MacModel {
         MenuBarDeviceList.controls(
             failed: devicesError != nil, query: query, unfinished: devicesUnfinished,
             loading: devicesLoading, hasDevices: !devices.isEmpty,
-            metChallenge: offer(.devices).metChallenge, signingIn: offer(.devices).isSigningIn)
-
+            metChallenge: offer(.devices).metChallenge, signingIn: offer(.devices).isSigningIn,
+            // Refresh reads the roles too, and an activation signs in to Privileged Access.
+            otherSignInOpen: offer(.roles).isSigningIn || busy)
     }
 
     /// Whether the organization turned Privileged Access off, read when asked.

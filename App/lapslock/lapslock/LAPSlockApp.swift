@@ -729,6 +729,13 @@ final class AppRootModel {
                 // have read them in the organization the manager has since left (Q23a
                 // review, R2-1), and the Finish updating banner would name the wrong one.
                 await refreshUpdateWaiting(from: session.auth)
+                // Checked again after that read, as the full path below checks: a switch, a
+                // sign-out or another person's sign-in landing during it answers `.replaced`,
+                // so nothing is opened under a session that has gone (Q23b review, R1-3).
+                let stillThere = await session.auth.operatingTenantId ?? session.tenantId
+                guard stillThere.lowercased() == tenant.lowercased(),
+                      let after = liveSession, after.auth === session.auth, after.home.id == session.home.id,
+                      after.tenantId.lowercased() == tenant.lowercased() else { return .replaced }
                 return SwitchAnswer.afterTail(asked: asked, builtIn: tenant)
             }
             // Per organization: a customer that has not moved to the read-only app keeps

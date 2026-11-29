@@ -102,6 +102,32 @@ final class ApprovalsTests: XCTestCase {
         XCTAssertFalse(models.values.contains { $0.typedBack == "Someone" })
     }
 
+    /// Q23 item (27): a name Graph sends with spaces around it is asked for without them,
+    /// from the list and from a request made with them, so what is typed can match it.
+    func testANameSentWithSurroundingSpacesIsTypedBackWithoutThem() throws {
+        let json = #"""
+        {"value":[
+         {"id":"spaced","approvalId":"a1","status":"PendingApproval",
+          "principal":{"displayName":"  Sam Reyes ","userPrincipalName":"sam@c.com"},"roleDefinition":{"displayName":"Global Reader"}},
+         {"id":"spacedRole","approvalId":"a2","status":"PendingApproval","principal":{},"roleDefinition":{"displayName":" Global Reader  "}}
+        ]}
+        """#
+        struct Page: Decodable { let value: [RequestRecord] }
+        let page = try JSONDecoder().decode(Page.self, from: Data(json.utf8))
+        let models = Dictionary(uniqueKeysWithValues: page.value.compactMap { $0.model(.role) }.map { ($0.id, $0) })
+        XCTAssertEqual(models["spaced"]?.typedBack, "Sam Reyes")
+        XCTAssertEqual(models["spaced"]?.requester, "Sam Reyes")
+        XCTAssertEqual(models["spacedRole"]?.typedBack, "Global Reader")
+
+        let made = PendingApproval(id: "r", kind: .group, approvalId: "a", requester: " Jo Okafor ", requesterUPN: nil,
+                                   target: "Ops", justification: nil, ticket: nil, requested: nil, start: nil, duration: nil)
+        XCTAssertEqual(made.typedBack, "Jo Okafor")
+        let groupOnly = PendingApproval(id: "g", kind: .group, approvalId: "a", requester: "Someone", requesterUPN: nil,
+                                        target: " Ops On-Call ", justification: nil, ticket: nil, requested: nil, start: nil,
+                                        duration: nil, requesterNamed: false)
+        XCTAssertEqual(groupOnly.typedBack, "Ops On-Call")
+    }
+
     func testDemoDecisionsRemoveTheRequestAndAreLogged() async throws {
         let demo = DemoApprovalsProvider(latency: .zero)
         let before = try await demo.pending()

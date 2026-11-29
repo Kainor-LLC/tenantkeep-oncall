@@ -387,4 +387,69 @@ final class LeaverChallengeTests: XCTestCase {
         XCTAssertTrue(summary.contains("- Remove all sign-in methods: skipped (after 1 method was removed: Phone)"), summary)
         XCTAssertTrue(summary.contains("- Revoke sessions: not done"), "other steps as before")
     }
+
+    // MARK: - Q23 item (24): a dropped wipe says what it removed
+
+    private var removedLine: String { UserActionsModel.notSentLine + " Removed before the sign-in step: Phone." }
+
+    /// The wipe removes the first method and meets a challenge on the second; the app then
+    /// leaves the front. The step says nothing more was sent and which method went.
+    func testAnAbandonedMethodWipeSaysWhatItRemovedBesideTheNotSentLine() async {
+        let model = model(challenging: "/m-2")
+        ChallengeOnePath.methodList = ChallengeOnePath.twoMethods
+        model.confirmed(.authenticationWipe)
+        await settle { model.pendingChallenge != nil }
+        model.abandonChallenge()
+        XCTAssertEqual(model.leaverControl(for: .removeMethods), .run)
+        XCTAssertEqual(model.error(for: .removeMethods), removedLine)
+        XCTAssertEqual(model.errorMessage, removedLine, "in Actions too")
+    }
+
+    /// The same when the app left while the wipe was still finishing.
+    func testAMethodWipeAbandonedWhileFinishingSaysWhatItRemoved() async {
+        let held = HeldLogRead(service(challenging: "/m-2"))
+        ChallengeOnePath.methodList = ChallengeOnePath.twoMethods
+        let model = UserActionsModel(target: jane, provider: held, tapIssuer: DemoTemporaryAccessPassService())
+        model.confirmed(.authenticationWipe)
+        await settle { held.waiting > 0 }
+        model.abandonChallenge()
+        held.release()
+        await settle { model.working == nil }
+        XCTAssertNil(model.pendingChallenge)
+        XCTAssertEqual(model.error(for: .removeMethods), removedLine)
+    }
+
+    /// Skipped while its sign-in step waited: the step says which method went before the skip.
+    func testASkippedMethodWipeSaysWhatItRemovedBesideTheStep() async {
+        let model = model(challenging: "/m-2")
+        ChallengeOnePath.methodList = ChallengeOnePath.twoMethods
+        model.confirmed(.authenticationWipe)
+        await settle { model.pendingChallenge != nil }
+        model.skip(.removeMethods)
+        XCTAssertEqual(model.status(of: .removeMethods), .skipped)
+        XCTAssertEqual(model.note(for: .removeMethods), "Removed before the step was skipped: Phone.")
+    }
+
+    /// Skipped while the wipe was still finishing: the same.
+    func testAMethodWipeSkippedWhileFinishingSaysWhatItRemoved() async {
+        let held = HeldLogRead(service(challenging: "/m-2"))
+        ChallengeOnePath.methodList = ChallengeOnePath.twoMethods
+        let model = UserActionsModel(target: jane, provider: held, tapIssuer: DemoTemporaryAccessPassService())
+        model.confirmed(.authenticationWipe)
+        await settle { held.waiting > 0 }
+        model.skip(.removeMethods)
+        held.release()
+        await settle { model.working == nil }
+        XCTAssertNil(model.pendingChallenge)
+        XCTAssertEqual(model.note(for: .removeMethods), "Removed before the step was skipped: Phone.")
+    }
+
+    /// A wipe that removed nothing before its challenge keeps the plain line.
+    func testAnAbandonedWipeThatRemovedNothingKeepsThePlainLine() async {
+        let model = model(challenging: "/m-1")
+        model.confirmed(.authenticationWipe)
+        await settle { model.pendingChallenge != nil }
+        model.abandonChallenge()
+        XCTAssertEqual(model.error(for: .removeMethods), UserActionsModel.notSentLine)
+    }
 }

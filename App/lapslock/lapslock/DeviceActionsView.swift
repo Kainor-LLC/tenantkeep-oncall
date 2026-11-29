@@ -32,6 +32,9 @@ final class DeviceActionsModel {
     @ObservationIgnored var afterSignIn: (@MainActor () async -> Void)?
     private(set) var working: DeviceActionKind?
     private(set) var note: String?
+    /// A retire or wipe undone in its ten seconds: said apart from `note`, so it is not
+    /// shown with the success mark (Q23b review, R1-5).
+    private(set) var cancelled: String?
     private(set) var errorMessage: String?
     private(set) var eligibleForActivation: [EligibleAccess] = []
     /// A write that stopped for a sign-in step, with the moment the person confirmed it:
@@ -132,6 +135,7 @@ final class DeviceActionsModel {
             self.confirming = nil
             self.destructive = nil
             self.note = nil
+            self.cancelled = nil
             self.eligibleForActivation = eligible
             self.errorMessage = "Your role for this isn't active. Activate it first, then try again."
         }
@@ -153,6 +157,7 @@ final class DeviceActionsModel {
         typedName = ""
         errorMessage = nil
         note = nil
+        cancelled = nil
         // A retire or wipe waiting on a sign-in step is dropped here, as a person's actions
         // drop theirs: its Continue sign-in during this countdown would send it beside this
         // one, or leave this one unsent with no word (Q9's review).
@@ -178,7 +183,7 @@ final class DeviceActionsModel {
         if proceed {
             await run(kind, confirmedAt: confirmedAt)
         } else {
-            note = kind.title + " cancelled. Nothing was sent."
+            cancelled = kind.title + " cancelled. Nothing was sent."
         }
     }
 
@@ -220,6 +225,7 @@ final class DeviceActionsModel {
         working = kind
         abandonedWhileWorking = false
         note = nil
+        cancelled = nil
         errorMessage = nil
         eligibleForActivation = []
         pendingChallenge = nil
@@ -252,6 +258,7 @@ final class DeviceActionsModel {
         // The sign-in step's sentence goes, so a resume that is sent shows only its note.
         errorMessage = nil
         note = nil
+        cancelled = nil
         defer { working = nil }
         await handle(await provider.resume(pending.kind, on: target, satisfying: pending.challenge, confirmedAt: pending.confirmedAt),
                      kind: pending.kind, confirmedAt: pending.confirmedAt)
@@ -387,6 +394,11 @@ struct DeviceActionsSections: View {
             }
             if let note = model.note {
                 Label(note, systemImage: "checkmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let cancelled = model.cancelled {
+                Label(cancelled, systemImage: "arrow.uturn.backward.circle")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

@@ -76,6 +76,16 @@ final class MenuBarDeviceLineTests: XCTestCase {
         XCTAssertEqual(line, "You're signed out, so the device list can't load.")
     }
 
+    /// Q23 item (31): a token the sign-in could not give without asking says what that
+    /// means, as the phone's list does, not "Couldn't read the device list."
+    func testASignInThatNeedsAskingSaysWhatItMeans() async {
+        for refusal in [AuthError.interactionRequired, .consentRequired] {
+            let line = await lineAfterReading(status: 200, refusal: refusal)
+            XCTAssertEqual(line, MenuBarDeviceLine.needsSignInLine, "\(refusal)")
+        }
+        XCTAssertTrue(MenuBarDeviceLine.needsSignInLine.hasPrefix("Microsoft needs you to sign in again"))
+    }
+
     func testAnythingElseKeepsTheGeneralLine() {
         XCTAssertEqual(MenuBarDeviceLine.describe(InventoryError.decodeFailure), "Couldn't read the device list.")
     }

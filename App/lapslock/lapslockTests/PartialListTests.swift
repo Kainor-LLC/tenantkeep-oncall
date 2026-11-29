@@ -434,6 +434,55 @@ final class PeoplePartialListTests: XCTestCase {
         XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 1, "kept, not asked again")
     }
 
+    /// Q23 item (29): a capped refresh keeps only the people a lookup found who match the
+    /// search that stands. Found by an earlier search and not matched by this one, they
+    /// are not kept for good.
+    func testACappedRefreshKeepsOnlyTheFoundPeopleTheStandingSearchMatches() async {
+        PartialGraph.reset(directory(secondPage: { _ in lastPeoplePage }))
+        let model = model(maxPeople: 1)
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+
+        model.query = "jsmith"
+        await settle { model.visible.contains { $0.id == "u-jo" } }
+        XCTAssertEqual(model.visible.map(\.id), ["u-jo"])
+
+        model.query = "abbott"
+        await settle { model.visible.map(\.id) == ["u-al"] && !model.isLookingUp }
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.visible.map(\.id), ["u-al"])
+
+        await model.refresh()
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.entries.map(\.id), ["u-al"], "the person found by the earlier search is not kept")
+        XCTAssertEqual(model.visible.map(\.id), ["u-al"])
+    }
+
+    /// Clearing the search forgets who its lookups found: a capped refresh then keeps none
+    /// of them, and the same search typed again asks Graph again, so what it finds is kept.
+    func testClearingTheSearchForgetsWhoItsLookupsFound() async {
+        PartialGraph.reset(directory(secondPage: { _ in lastPeoplePage }))
+        let model = model(maxPeople: 1)
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+
+        model.query = "jsmith"
+        await settle { model.visible.contains { $0.id == "u-jo" } }
+        model.query = ""
+        try? await Task.sleep(for: .milliseconds(300))
+        await model.refresh()
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.entries.map(\.id), ["u-al"], "nobody kept with no search standing")
+
+        model.query = "jsmith"
+        await settle { PartialGraph.count("proxyAddresses/any") == 2 && model.visible.contains { $0.id == "u-jo" } }
+        XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 2, "asked again, not taken as already asked")
+        XCTAssertEqual(model.visible.map(\.id), ["u-jo"])
+        await model.refresh()
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "kept while the search that found them stands")
+    }
+
     /// R1-3: the name lookup's people show when it answers, without waiting for the second
     /// lookup, which joins when it answers.
     func testTheNameLookupDoesNotWaitForTheSecondAddress() async {
@@ -893,6 +942,43 @@ final class DevicePartialListTests: XCTestCase {
         XCTAssertEqual(model.devices.map(\.id), ["m1", "m2"])
     }
 
+    /// Q23 item (30): the same with the two answers swapped. The first refresh's first page
+    /// answers after the second refresh has failed: the list is the second one's, failed,
+    /// with its line still said, and the first one starts no fill and writes nothing over it.
+    func testAnOvertakenLoadsAnswerLeavesTheLaterLoadsFailure() async {
+        PartialGraph.reset { request, seen in
+            if Self.isFirstPage(request) { return seen == 3 ? (400, "{}") : (200, firstDevicePage) }
+            return (200, lastDevicePage)
+        }
+        let firstPages = Counter()
+        PartialGraph.lock.withLock {
+            PartialGraph.holdWhen = { Self.isFirstPage($0) && firstPages.next() == 2 }
+        }
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .complete)
+        let requestsBefore = PartialGraph.requests.count
+
+        let overtaken = Task { await model.load() }
+        await settle { heldCount == 1 }
+        XCTAssertEqual(heldCount, 1, "the first refresh's first page is out")
+        await model.load()
+        XCTAssertEqual(model.fill, .refreshFailed, "the later refresh failed")
+        let failure = model.errorMessage
+        XCTAssertNotNil(failure)
+
+        PartialGraph.release()
+        // A refresh returns once its fill is done, so this is after anything it would write.
+        await overtaken.value
+        XCTAssertEqual(model.fill, .refreshFailed, "the later load's failure, not the overtaken one's list")
+        XCTAssertEqual(model.errorMessage, failure)
+        XCTAssertEqual(model.failedRead, .firstPage)
+        XCTAssertFalse(model.isFilling, "no fill started by the overtaken load")
+        XCTAssertFalse(model.isLoading)
+        XCTAssertEqual(model.devices.map(\.id), ["m1", "m2"], "the list from before both")
+        XCTAssertEqual(PartialGraph.requests.count, requestsBefore + 2, "the two first pages and nothing after them")
+    }
+
     /// A refresh started over a running fill, whose own first page fails: it is the latest
     /// load, so its failure is said, and the fill it stopped puts nothing back.
     func testARefreshOverARunningFillWhoseFirstPageFailsSaysSo() async {
@@ -987,7 +1073,6 @@ final class DevicePartialListTests: XCTestCase {
     }
 
     /// A refresh after the ended sentence that answers clears it and the Sign in with it.
-
     func testAnAnsweredReadClearsTheEndedSentence() async {
         PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
         let (model, _) = list(refusing: [2: .sessionEnded], signIns: Counter())

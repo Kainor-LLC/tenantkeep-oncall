@@ -23,6 +23,9 @@ import DeviceActionsKit
 final class UserActionsModel {
     private(set) var working: UserActionKind?
     private(set) var note: String?
+    /// A destructive action undone in its ten seconds: said apart from `note`, so it is not
+    /// shown with the success mark (Q23b review, R1-5).
+    private(set) var cancelled: String?
     private(set) var errorMessage: String?
     private(set) var eligibleForActivation: [EligibleAccess] = []
     /// The action `note`, `errorMessage` and `eligibleForActivation` are about, so the
@@ -72,12 +75,17 @@ final class UserActionsModel {
     let target: UserActionTarget
     private let provider: any UserActionsProviding
     private let tapIssuer: any TemporaryAccessPassIssuing
+    /// Face ID before a destructive action or a pass. A stand-in only in the app's tests, as
+    /// the device actions' is.
+    private let authenticate: @Sendable (BiometricPurpose) async -> BiometricGateOutcome
     static let passVisibleSeconds = 60
 
-    init(target: UserActionTarget, provider: any UserActionsProviding, tapIssuer: any TemporaryAccessPassIssuing) {
+    init(target: UserActionTarget, provider: any UserActionsProviding, tapIssuer: any TemporaryAccessPassIssuing,
+         authenticate: (@Sendable (BiometricPurpose) async -> BiometricGateOutcome)? = nil) {
         self.target = target
         self.provider = provider
         self.tapIssuer = tapIssuer
+        self.authenticate = authenticate ?? { await BiometricGate().authenticate(for: $0) }
     }
 
     var kinds: [UserActionKind] { UserActionKind.allCases }
@@ -152,19 +160,35 @@ final class UserActionsModel {
     /// back to Run with nothing said (Q9's review).
     func note(for step: LeaverStep) -> String? {
         guard let kind = step.action, messageKind == kind else { return nil }
-        return note
+        return note ?? cancelled
     }
 
     func error(for step: LeaverStep) -> String? {
         guard let kind = step.action else { return nil }
         if messageKind == kind { return errorMessage }
-        if droppedStep == kind { return Self.notSentLine }
+        if droppedStep == kind { return notSentLine(for: kind) }
         return nil
     }
 
     /// A sign-in step dropped without being sent: on leaving the app, or when another
     /// action started while it waited.
     static let notSentLine = "Not sent. Start the action again when you are ready."
+
+    /// The not-sent line for `kind`. A method wipe that removed some methods before its
+    /// sign-in step was dropped names them beside it, since those were sent (Q23b review,
+    /// R1-1): the row went back to Run saying only that nothing was sent.
+    func notSentLine(for kind: UserActionKind) -> String {
+        guard kind == .authenticationWipe, !methodsRemoved.isEmpty else { return Self.notSentLine }
+        return Self.notSentLine + " Removed before the sign-in step: " + methodsRemoved.joined(separator: ", ") + "."
+    }
+
+    /// A method wipe skipped while its sign-in step waited, or while it was out, after it
+    /// removed some methods: the step says which went, as the summary does.
+    private func sayWhatWentBeforeTheSkip() {
+        guard !methodsRemoved.isEmpty else { return }
+        messageKind = .authenticationWipe
+        note = "Removed before the step was skipped: " + methodsRemoved.joined(separator: ", ") + "."
+    }
 
     /// The step was refused because a role is not active, and a role can be activated:
     /// the checklist offers the same Activate your role as Actions.
@@ -184,6 +208,7 @@ final class UserActionsModel {
         if pendingChallenge?.kind == kind {
             pendingChallenge = nil
             clearMessages()
+            if kind == .authenticationWipe { sayWhatWentBeforeTheSkip() }
         }
         if droppedStep == kind { droppedStep = nil }
     }
@@ -284,7 +309,7 @@ final class UserActionsModel {
                 await run(kind, confirmedAt: confirmedAt)
             }
         } else {
-            note = kind.title + " cancelled. Nothing was sent."
+            cancelled = kind.title + " cancelled. Nothing was sent."
         }
     }
 
@@ -308,7 +333,7 @@ final class UserActionsModel {
         guard let pending = pendingChallenge else { return }
         pendingChallenge = nil
         messageKind = pending.kind
-        errorMessage = Self.notSentLine
+        errorMessage = notSentLine(for: pending.kind)
     }
 
     /// The person's tap after a challenge, never automatic. Five minutes after the
@@ -479,7 +504,7 @@ final class UserActionsModel {
     // MARK: - helpers
 
     private func faceID(for purpose: BiometricPurpose) async -> Bool {
-        switch await BiometricGate().authenticate(for: purpose) {
+        switch await authenticate(purpose) {
         case .authenticated: return true
         case .unavailable(let reason): errorMessage = reason; return false
         default: errorMessage = "Not confirmed. Nothing was sent."; return false
@@ -492,6 +517,7 @@ final class UserActionsModel {
         if let waiting = pendingChallenge, waiting.kind != kind { droppedStep = waiting.kind }
         if let kind, droppedStep == kind { droppedStep = nil }
         note = nil
+        cancelled = nil
         errorMessage = nil
         eligibleForActivation = []
         pendingChallenge = nil
@@ -526,10 +552,11 @@ final class UserActionsModel {
             // Skipped, or the app left, while the write was out: the sign-in step is dropped,
             // as it would have been had it already been waiting (Q15b review, R1-1).
             if skippedWhileWorking, let step = LeaverStep.allCases.first(where: { $0.action == kind }), skipped.contains(step) {
+                if kind == .authenticationWipe { sayWhatWentBeforeTheSkip() }
                 break
             }
             if abandonedWhileWorking {
-                errorMessage = Self.notSentLine
+                errorMessage = notSentLine(for: kind)
                 break
             }
             pendingChallenge = (kind, challenge, confirmedAt ?? .distantPast)
@@ -588,6 +615,9 @@ struct PersonActionsView: View {
                 }
                 if let note = model.note {
                     Label(note, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(.secondary)
+                }
+                if let cancelled = model.cancelled {
+                    Label(cancelled, systemImage: "arrow.uturn.backward.circle").font(.footnote).foregroundStyle(.secondary)
                 }
                 if let error = model.errorMessage {
                     Text(error).font(.footnote).foregroundStyle(.red)
@@ -945,6 +975,7 @@ struct LeaverDeviceRow: View {
                 }
             }
             if let note = model.note { Text(note).font(.caption).foregroundStyle(.secondary) }
+            if let cancelled = model.cancelled { Text(cancelled).font(.caption).foregroundStyle(.secondary) }
             if let error = model.errorMessage { Text(error).font(.caption).foregroundStyle(.red) }
             if !model.eligibleForActivation.isEmpty, let activate {
                 Button { activate() } label: {
