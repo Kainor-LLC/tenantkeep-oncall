@@ -58,7 +58,7 @@ names above, type String for every key, and comma-separated values for the lists
 The keys above reach an enrolled device through iOS. They also reach a phone your
 organization does not manage, through Intune's app channel, once an app protection policy
 applies to the person (see [APP-PROTECTION.md](APP-PROTECTION.md)). In Intune that is an app
-configuration policy for **managed apps**, targeted at the custom app `com.kainor.lapslock`,
+configuration policy for **managed apps**, targeted at the custom app `com.kainor.tenantkeep.oncall`,
 with the same key names and values under General configuration settings.
 
 Both channels feed one configuration. Each is read on its own, a key only one of them sets is

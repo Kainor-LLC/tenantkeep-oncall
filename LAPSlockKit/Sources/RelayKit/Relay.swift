@@ -22,7 +22,7 @@ public enum RelayContract {
     public static let titleLimit = 80
     public static let bodyLimit = 400
     /// The Keychain access group the app and its notification extension share.
-    public static let accessGroupSuffix = "com.kainor.lapslock.relay"
+    public static let accessGroupSuffix = "com.kainor.tenantkeep.oncall.relay"
 }
 
 public enum RelayError: Error, Sendable, Equatable {
@@ -196,7 +196,7 @@ public protocol RelayStateStoring: Sendable {
 /// only, readable after first unlock so a locked phone can still decrypt.
 public struct KeychainRelayStateStore: RelayStateStoring {
     let accessGroup: String?
-    static let service = "com.kainor.lapslock.relay"
+    static let service = "com.kainor.tenantkeep.oncall.relay"
     static let account = "relay-state"
 
     /// `teamPrefix` is the app identifier prefix, such as "72C7PQBP52."; nil uses the

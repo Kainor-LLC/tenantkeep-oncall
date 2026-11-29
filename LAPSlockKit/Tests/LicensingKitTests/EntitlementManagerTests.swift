@@ -17,7 +17,7 @@ struct TestTokenFactory {
         let iat = Int(issuedAt.timeIntervalSince1970)
         let claims: [String: Any] = [
             "iss": "https://kainor.com/lapslock",
-            "aud": "com.kainor.lapslock",
+            "aud": "com.kainor.tenantkeep.oncall",
             "sub": tenant,
             "tier": tier,
             "iat": iat,

@@ -156,7 +156,7 @@ public struct KeychainNotificationPreferencesStore: NotificationPreferencesStori
     private let service: String
     private let account: String
 
-    public init(service: String = "com.kainor.lapslock.notifications", account: String = "preferences") {
+    public init(service: String = "com.kainor.tenantkeep.oncall.notifications", account: String = "preferences") {
         self.service = service
         self.account = account
     }

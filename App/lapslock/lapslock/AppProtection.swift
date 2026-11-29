@@ -92,7 +92,7 @@ final class AppProtection {
     /// Library/.IntuneMAM and its Keychain group, and its settings are left alone.
     nonisolated static func eraseFilesAndSettings() -> Bool {
         let files = FileManager.default
-        let group = "group.com.kainor.lapslock"
+        let group = "group.com.kainor.tenantkeep.oncall"
         var complete = true
         var doomed: [URL] = []
         for folder in [FileManager.SearchPathDirectory.applicationSupportDirectory, .cachesDirectory] {
@@ -204,7 +204,7 @@ final class AppProtection {
                 if let size { lines.append("  file " + file.path.replacingOccurrences(of: url.path, with: url.lastPathComponent) + " \(size) bytes") }
             }
         }
-        let group = "group.com.kainor.lapslock"
+        let group = "group.com.kainor.tenantkeep.oncall"
         if let shared = files.containerURL(forSecurityApplicationGroupIdentifier: group) {
             for item in (try? files.contentsOfDirectory(atPath: shared.path)) ?? [] where item != "Library" { lines.append("  shared " + item) }
         }
@@ -385,7 +385,7 @@ private nonisolated final class Bridge: NSObject, IntuneMAMEnrollmentDelegate, I
                 answer.oid = token.objectId
                 answer.tenantId = token.tenantId
             } else {
-                answer.error = NSError(domain: "com.kainor.lapslock.appProtection", code: 1, userInfo: [
+                answer.error = NSError(domain: "com.kainor.tenantkeep.oncall.appProtection", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: "No sign-in for the TenantKeep App Protection registration."
                 ])
             }

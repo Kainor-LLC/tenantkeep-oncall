@@ -11,9 +11,9 @@ final class SubscriptionCatalogueTests: XCTestCase {
         // other, ever. A typo that ships is a product line that must be abandoned and
         // recreated under a new name, and existing subscribers do not follow. These strings
         // must match App Store Connect exactly, so they are asserted rather than trusted.
-        XCTAssertEqual(SubscriptionProduct.proMonthly.rawValue, "com.kainor.lapslock.pro.monthly")
-        XCTAssertEqual(SubscriptionProduct.proYearly.rawValue, "com.kainor.lapslock.pro.yearly")
-        XCTAssertEqual(SubscriptionProduct.mspYearly.rawValue, "com.kainor.lapslock.msp.yearly")
+        XCTAssertEqual(SubscriptionProduct.proMonthly.rawValue, "com.kainor.tenantkeep.oncall.pro.monthly")
+        XCTAssertEqual(SubscriptionProduct.proYearly.rawValue, "com.kainor.tenantkeep.oncall.pro.yearly")
+        XCTAssertEqual(SubscriptionProduct.mspYearly.rawValue, "com.kainor.tenantkeep.oncall.msp.yearly")
         XCTAssertEqual(SubscriptionProduct.allIdentifiers.count, 3)
     }
 
@@ -41,7 +41,7 @@ final class SubscriptionCatalogueTests: XCTestCase {
     func test_anUnknownIdentifierGrantsNothing() {
         // A transaction for something we do not sell, a renamed product, another app's ID,
         // a tampered payload, must not resolve to a paid tier.
-        XCTAssertNil(SubscriptionProduct(identifier: "com.kainor.lapslock.pro"))
+        XCTAssertNil(SubscriptionProduct(identifier: "com.kainor.tenantkeep.oncall.pro"))
         XCTAssertNil(SubscriptionProduct(identifier: ""))
         XCTAssertNil(SubscriptionProduct(identifier: "com.someone.else.pro.monthly"))
     }

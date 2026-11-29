@@ -22,7 +22,7 @@ UDID="${1:?simulator udid}"
 OUT="${2:?output folder}"
 DISPLAY_ARGS=()
 if [[ -n "${3:-}" ]]; then DISPLAY_ARGS=(--display="$3"); fi
-BUNDLE="com.kainor.lapslock"
+BUNDLE="com.kainor.tenantkeep.oncall"
 mkdir -p "$OUT"
 
 xcrun simctl status_bar "$UDID" override --time "9:41" --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3 >/dev/null 2>&1

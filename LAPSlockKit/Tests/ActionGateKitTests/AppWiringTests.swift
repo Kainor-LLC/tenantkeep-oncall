@@ -371,10 +371,10 @@ final class AppWiringTests: XCTestCase {
         let removed = try XCTUnwrap(forget.range(of: "AccountSweep.erase("))
         let emptied = try XCTUnwrap(forget.range(of: "emptyGroup: { emptyCacheGroup() },"))
         XCTAssertLessThan(removed.lowerBound, emptied.lowerBound)
-        XCTAssertTrue(msal.contains("pcaConfig.cacheConfig.keychainSharingGroup = Bundle.main.bundleIdentifier ?? \"com.kainor.lapslock\""))
+        XCTAssertTrue(msal.contains("pcaConfig.cacheConfig.keychainSharingGroup = Bundle.main.bundleIdentifier ?? \"com.kainor.tenantkeep.oncall\""))
         // The group emptied is named from the same bundle identifier (`CacheGroupErase`, run
         // by AuthKitTests, takes it and matches the group by that suffix).
-        XCTAssertTrue(msal.contains("bundleIdentifier: Bundle.main.bundleIdentifier ?? \"com.kainor.lapslock\","))
+        XCTAssertTrue(msal.contains("bundleIdentifier: Bundle.main.bundleIdentifier ?? \"com.kainor.tenantkeep.oncall\","))
     }
 
     /// Approval is per organization, so the move to the read-only app is too. Finishing

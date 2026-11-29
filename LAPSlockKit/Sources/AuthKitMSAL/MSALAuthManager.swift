@@ -49,7 +49,7 @@ public struct AuthConfiguration: Sendable {
 
     /// The iPhone and iPad app.
     ///
-    /// The bundle identifier of the app target MUST be com.kainor.lapslock, because the
+    /// The bundle identifier of the app target MUST be com.kainor.tenantkeep.oncall, because the
     /// redirect URI below is derived from it. A mismatch produces an MSAL redirect error.
     ///
     /// The registrations themselves are multi-tenant public clients with no secret and
@@ -57,7 +57,7 @@ public struct AuthConfiguration: Sendable {
     /// references them, and every customer tenant's consent creates a service principal
     /// pointing at them. Changing or deleting one breaks every install.
     public static let vendorDefault = AuthConfiguration(
-        redirectUri: "msauth.com.kainor.lapslock://auth",
+        redirectUri: "msauth.com.kainor.tenantkeep.oncall://auth",
         authorityTenant: nil    // multi-tenant: /common for selection, then pin per account
     )
 }
@@ -185,7 +185,7 @@ public actor MSALAuthManager: AuthManaging {
             authority: authority
         )
         // Keep tokens on this device only; never sync to iCloud Keychain (§4).
-        pcaConfig.cacheConfig.keychainSharingGroup = Bundle.main.bundleIdentifier ?? "com.kainor.lapslock"
+        pcaConfig.cacheConfig.keychainSharingGroup = Bundle.main.bundleIdentifier ?? "com.kainor.tenantkeep.oncall"
         return try MSALPublicClientApplication(configuration: pcaConfig)
     }
 
@@ -942,7 +942,7 @@ public actor MSALAuthManager: AuthManaging {
     /// to (which on a Mac keeps the delete off the login keychain), are `CacheGroupErase`'s.
     private func emptyCacheGroup() -> Bool {
         CacheGroupErase.run(
-            bundleIdentifier: Bundle.main.bundleIdentifier ?? "com.kainor.lapslock",
+            bundleIdentifier: Bundle.main.bundleIdentifier ?? "com.kainor.tenantkeep.oncall",
             list: { query in
                 var found: CFTypeRef?
                 let status = SecItemCopyMatching(query as CFDictionary, &found)

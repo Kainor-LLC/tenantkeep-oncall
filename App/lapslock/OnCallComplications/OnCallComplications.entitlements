@@ -4,7 +4,7 @@
 <dict>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.com.kainor.lapslock.watch</string>
+		<string>group.com.kainor.tenantkeep.oncall.watch</string>
 	</array>
 </dict>
 </plist>

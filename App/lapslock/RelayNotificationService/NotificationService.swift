@@ -26,7 +26,7 @@ final class NotificationService: UNNotificationServiceExtension {
         }
         let prefix = (Bundle.main.object(forInfoDictionaryKey: "TKAppIdentifierPrefix") as? String).flatMap { $0.isEmpty || $0.contains("$(") ? nil : $0 }
         let phone = RelayPhone(store: KeychainRelayStateStore(teamPrefix: prefix))
-        let seenURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.kainor.lapslock")?.appendingPathComponent("relay-seen.json")
+        let seenURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.kainor.tenantkeep.oncall")?.appendingPathComponent("relay-seen.json")
         do {
             let alert = try phone.open(enc: enc, ct: ct, seen: RelaySeenStore(url: seenURL))
             // What the organization's Intune policy lets a notification show. The app

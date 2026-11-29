@@ -19,7 +19,7 @@ public enum NotificationDetail: String, Sendable, CaseIterable {
     case none
 
     public static let defaultsKey = "appProtection.notificationDetail"
-    public static let appGroup = "group.com.kainor.lapslock"
+    public static let appGroup = "group.com.kainor.tenantkeep.oncall"
 
     /// What every notification says in place of its details.
     public static let withheldTitle = "TenantKeep"

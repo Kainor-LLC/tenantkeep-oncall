@@ -1013,7 +1013,7 @@ final class RelayCoordinator {
     /// any other alert, and returned so the tap can be routed. Same key, same pinned senders
     /// and the same one-day repeat check as the extension.
     func openDeferred(enc: String, ct: String) async -> RelayAlert? {
-        let seenURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.kainor.lapslock")?
+        let seenURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.kainor.tenantkeep.oncall")?
             .appendingPathComponent("relay-seen.json")
         guard let alert = try? phone.open(enc: enc, ct: ct, seen: RelaySeenStore(url: seenURL)) else { return nil }
         // Opened in the app, so the alert is returned for the tap either way. What is shown
@@ -1051,7 +1051,7 @@ extension RelayCoordinator {
     /// ago, which the phone shows with its age.
     func runSelfTestIfAsked() {
         guard CommandLine.arguments.contains("-LAPSlockRelaySelfTest"),
-              let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.kainor.lapslock") else { return }
+              let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.kainor.tenantkeep.oncall") else { return }
         do {
             try phone.turnOn(environment: "sandbox")
             try phone.setDeviceToken(Data((0..<32).map { UInt8($0) }), environment: "sandbox")

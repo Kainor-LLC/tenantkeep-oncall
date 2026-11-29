@@ -63,7 +63,7 @@ enum DigestAlerts {
         let seenBefore = (UserDefaults.standard.array(forKey: seenKey) as? [String])?.count
         let posted = await check()
         let remembered = (UserDefaults.standard.array(forKey: seenKey) as? [String])?.count ?? 0
-        Logger(subsystem: "com.kainor.lapslock", category: "perf")
+        Logger(subsystem: "com.kainor.tenantkeep.oncall", category: "perf")
             .info("digestAlerts on=\(isOn) seenBefore=\(seenBefore.map(String.init) ?? "none") posted=\(posted) remembered=\(remembered)")
     }
     #endif

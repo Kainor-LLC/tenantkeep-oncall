@@ -30,7 +30,7 @@ public struct KeychainRevealLedgerStore: RevealLedgerStore {
     private let account: String
 
     public init(
-        service: String = "com.kainor.lapslock.reveal-meter",
+        service: String = "com.kainor.tenantkeep.oncall.reveal-meter",
         account: String = "ledger"
     ) {
         self.service = service

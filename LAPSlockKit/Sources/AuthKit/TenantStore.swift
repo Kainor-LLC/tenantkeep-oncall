@@ -96,7 +96,7 @@ public struct KeychainTenantStore: TenantStoring {
     private let account: String
 
     public init(
-        service: String = "com.kainor.lapslock.tenants",
+        service: String = "com.kainor.tenantkeep.oncall.tenants",
         account: String = "list"
     ) {
         self.service = service

@@ -38,7 +38,7 @@ final class EntitlementVerifierTests: XCTestCase {
 
         var claims: [String: Any] = [
             "iss": "https://kainor.com/lapslock",
-            "aud": "com.kainor.lapslock",
+            "aud": "com.kainor.tenantkeep.oncall",
             "sub": tenant,
             "tier": "enterprise",
             "iat": Int(now.timeIntervalSince1970),
@@ -80,7 +80,7 @@ final class EntitlementVerifierTests: XCTestCase {
         XCTAssertEqual(entitlement.tier, .enterprise)
         XCTAssertEqual(entitlement.subject, tenant)
         XCTAssertEqual(entitlement.issuer, "https://kainor.com/lapslock")
-        XCTAssertEqual(entitlement.audience, "com.kainor.lapslock")
+        XCTAssertEqual(entitlement.audience, "com.kainor.tenantkeep.oncall")
         XCTAssertEqual(entitlement.expiresAt, now.addingTimeInterval(30 * 86_400))
     }
 

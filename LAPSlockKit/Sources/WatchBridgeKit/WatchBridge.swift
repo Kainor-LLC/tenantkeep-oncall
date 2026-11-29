@@ -189,7 +189,7 @@ public struct ComplicationSnapshot: Codable, Sendable, Equatable {
     public var nextRoleEnds: Date?
     public var isDemo: Bool
 
-    public static let appGroup = "group.com.kainor.lapslock.watch"
+    public static let appGroup = "group.com.kainor.tenantkeep.oncall.watch"
     static let storageKey = "complication.snapshot"
 
     public init(updatedAt: Date, approvalsWaiting: Int, degradedServices: Int?, openIncidents: Int?, nextRoleEnds: Date?, isDemo: Bool) {

@@ -27,7 +27,7 @@ import RelayKit
 
 enum AlertsRunner {
 
-    static let taskIdentifier = "com.kainor.lapslock.notifications.refresh"
+    static let taskIdentifier = "com.kainor.tenantkeep.oncall.notifications.refresh"
     /// The earliest iOS may run the next check. It will usually be later.
     static let interval: TimeInterval = 15 * 60
 

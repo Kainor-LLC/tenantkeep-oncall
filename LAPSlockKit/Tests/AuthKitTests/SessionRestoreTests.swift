@@ -172,7 +172,7 @@ final class SessionRestoreTests: XCTestCase {
         // is not, and both queries stay in the data protection keychain. Here, the manager
         // hands it the real Keychain calls and the group MSAL is told to use.
         for hand in ["CacheGroupErase.run(",
-                     "bundleIdentifier: Bundle.main.bundleIdentifier ?? \"com.kainor.lapslock\",",
+                     "bundleIdentifier: Bundle.main.bundleIdentifier ?? \"com.kainor.tenantkeep.oncall\",",
                      "let status = SecItemCopyMatching(query as CFDictionary, &found)",
                      "return (status, found as? [[String: Any]])",
                      "delete: { SecItemDelete($0 as CFDictionary) })"] {

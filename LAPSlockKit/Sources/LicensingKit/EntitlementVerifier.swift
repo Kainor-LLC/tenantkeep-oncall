@@ -28,7 +28,7 @@ public struct EntitlementVerifier: Sendable {
     public init(
         keyring: EntitlementKeyring = .shipping,
         expectedIssuer: String = "https://kainor.com/lapslock",
-        expectedAudience: String = "com.kainor.lapslock"
+        expectedAudience: String = "com.kainor.tenantkeep.oncall"
     ) {
         self.keyring = keyring
         self.expectedIssuer = expectedIssuer

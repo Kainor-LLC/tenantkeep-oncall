@@ -4,7 +4,7 @@
 <dict>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>com.kainor.lapslock.notifications.refresh</string>
+		<string>com.kainor.tenantkeep.oncall.notifications.refresh</string>
 	</array>
 	<key>CFBundleURLTypes</key>
 	<array>
@@ -13,23 +13,23 @@
 			<string>Editor</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>msauth.com.kainor.lapslock</string>
+				<string>msauth.com.kainor.tenantkeep.oncall</string>
 			</array>
 		</dict>
 	</array>
 	<key>IntuneMAMSettings</key>
 	<dict>
 		<key>ADALCacheKeychainGroupOverride</key>
-		<string>com.kainor.lapslock</string>
+		<string>com.kainor.tenantkeep.oncall</string>
 		<key>ADALClientId</key>
 		<string>eaea8770-7305-4806-ae1c-7a03d2ef28fe</string>
 		<key>ADALLogOverrideDisabled</key>
 		<true/>
 		<key>ADALRedirectUri</key>
-		<string>msauth.com.kainor.lapslock://auth</string>
+		<string>msauth.com.kainor.tenantkeep.oncall://auth</string>
 		<key>AppGroupIdentifiers</key>
 		<array>
-			<string>group.com.kainor.lapslock</string>
+			<string>group.com.kainor.tenantkeep.oncall</string>
 		</array>
 		<key>FinishLaunchingAtStartup</key>
 		<true/>

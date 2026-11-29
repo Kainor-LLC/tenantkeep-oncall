@@ -47,7 +47,7 @@ enum PerfProbe {
     /// Built once: a demo provider is made per shell, and the fleet must not be rebuilt with it.
     static let largeFleet: [ManagedDeviceSummary] = largeDemo ? DemoInventoryProvider.largeFleet() : []
 
-    private static let log = Logger(subsystem: "com.kainor.lapslock", category: "perf")
+    private static let log = Logger(subsystem: "com.kainor.tenantkeep.oncall", category: "perf")
 
     /// Records one evaluation of a view's body. Used as `let _ = PerfProbe.body("Name")`.
     @discardableResult

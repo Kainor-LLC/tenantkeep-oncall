@@ -19,9 +19,9 @@ import LicensingKit
 /// app or any other, ever. They are pinned by a test for that reason: a typo that ships is
 /// a product line that has to be abandoned and recreated under a new name.
 public enum SubscriptionProduct: String, CaseIterable, Sendable {
-    case proMonthly = "com.kainor.lapslock.pro.monthly"
-    case proYearly  = "com.kainor.lapslock.pro.yearly"
-    case mspYearly  = "com.kainor.lapslock.msp.yearly"
+    case proMonthly = "com.kainor.tenantkeep.oncall.pro.monthly"
+    case proYearly  = "com.kainor.tenantkeep.oncall.pro.yearly"
+    case mspYearly  = "com.kainor.tenantkeep.oncall.msp.yearly"
 
     /// What owning this grants.
     ///

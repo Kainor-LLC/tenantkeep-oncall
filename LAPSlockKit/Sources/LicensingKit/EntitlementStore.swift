@@ -77,7 +77,7 @@ public struct KeychainEntitlementStore: EntitlementStoring {
     private let account: String
 
     public init(
-        service: String = "com.kainor.lapslock.entitlement",
+        service: String = "com.kainor.tenantkeep.oncall.entitlement",
         account: String = "record"
     ) {
         self.service = service

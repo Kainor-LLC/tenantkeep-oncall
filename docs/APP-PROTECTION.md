@@ -62,7 +62,7 @@ host was contacted in testing.
    permissions only, and an organization that does not use app protection never approves it.
 2. **Create an iOS app protection policy** in Intune. TenantKeep On-Call is not in
    Microsoft's list of apps, so add it as a custom app by its bundle ID,
-   `com.kainor.lapslock`, and assign the policy to a group. Each person needs an Intune
+   `com.kainor.tenantkeep.oncall`, and assign the policy to a group. Each person needs an Intune
    licence. `tools/setup/New-AppProtectionTestPolicy.ps1` makes a small one to try.
 3. **Sign in.** Where the organization approved the registration for everyone, the app signs
    the person in to it and asks Intune by itself. Otherwise the person turns it on once in

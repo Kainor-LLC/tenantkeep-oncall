@@ -1,6 +1,6 @@
 # Slices the debug perf log (-LAPSlockPerfLog, category "perf") by the phases of a scripted run.
 # phases.txt: one line per phase, "YYYY-MM-DD HH:MM:SS name", then a line starting END.
-# log: xcrun simctl spawn <device> log show --start ... --end ... --predicate 'subsystem == "com.kainor.lapslock" AND category == "perf"' --style compact
+# log: xcrun simctl spawn <device> log show --start ... --end ... --predicate 'subsystem == "com.kainor.tenantkeep.oncall" AND category == "perf"' --style compact
 # python3 -I scripts/perf/perf_phases.py phases.txt perf.log
 import sys, re, collections, datetime
 
