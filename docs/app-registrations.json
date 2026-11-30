@@ -56,7 +56,8 @@
         "IdentityRiskyUser.ReadWrite.All",
         "UserAuthenticationMethod.ReadWrite.All",
         "UserAuthMethod-TAP.ReadWrite.All",
-        "GroupMember.ReadWrite.All"
+        "GroupMember.ReadWrite.All",
+        "Device.Read.All"
       ],
       "ownScopes": [],
       "serviceScopes": []
@@ -120,9 +121,10 @@
       "name": "TenantKeep Group Membership",
       "clientId": "8642d2ad-9722-42c5-959c-3058a3cc1f60",
       "readOnly": false,
-      "summary": "Adds and removes group members.",
+      "summary": "Adds and removes group members, people and devices.",
       "scopes": [
-        "GroupMember.ReadWrite.All"
+        "GroupMember.ReadWrite.All",
+        "Device.Read.All"
       ],
       "ownScopes": [],
       "serviceScopes": []

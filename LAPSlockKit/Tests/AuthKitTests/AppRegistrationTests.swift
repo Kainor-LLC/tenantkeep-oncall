@@ -245,6 +245,33 @@ final class AppRegistrationTests: XCTestCase {
         XCTAssertEqual(requests[1].scopes, ["GroupMember.ReadWrite.All"])
     }
 
+    /// G3 (Connor, 2026-11-29): adding a device to a group needs `Device.Read.All` on the
+    /// same token as the membership write, so TenantKeep Group Membership holds both, and
+    /// nothing else: never `Group.ReadWrite.All`. A device add goes there whole, or through
+    /// the combined registration where the organization chose it; a removal asks for the
+    /// write alone; `Device.Read.All` alone is still a read.
+    func testGroupMembershipHoldsTheDeviceReadBesideTheWriteAndNothingMore() throws {
+        XCTAssertEqual(AppRegistration.groupMembership.scopes, ["GroupMember.ReadWrite.All", "Device.Read.All"])
+        XCTAssertFalse(AppRegistration.allCases.contains { $0.scopes.contains("Group.ReadWrite.All") })
+        XCTAssertTrue(AppRegistration.actions.scopes.contains("Device.Read.All"), "the combined registration holds what the separate ones hold")
+
+        let deviceAdd = ["GroupMember.ReadWrite.All", "Device.Read.All"]
+        XCTAssertEqual(try ScopeRouter.registration(for: deviceAdd), .groupMembership)
+        XCTAssertEqual(RegistrationRoute(combined: [.groupMembership]).client(for: try ScopeRouter.registration(for: deviceAdd)), .actions)
+        XCTAssertEqual(try ScopeRouter.registration(for: ["GroupMember.ReadWrite.All"]), .groupMembership)
+        XCTAssertEqual(try ScopeRouter.registration(for: ["Device.Read.All"]), .read)
+
+        // The group-writes switch: the reads through the read-only registration, the write
+        // and the device read together through Group Membership.
+        let requests = try ScopeRouter.requests(for: ["GroupMember.ReadWrite.All", "Directory.Read.All", "Policy.Read.All",
+                                                      "PrivilegedEligibilitySchedule.Read.AzureADGroup", "Device.Read.All"])
+        XCTAssertEqual(requests.map(\.registration), [.read, .groupMembership])
+        XCTAssertEqual(requests[1].scopes, ["GroupMember.ReadWrite.All", "Device.Read.All"])
+        for request in requests {
+            XCTAssertEqual(try ScopeRouter.registration(for: request.scopes), request.registration)
+        }
+    }
+
     /// The user actions switch covers two registrations. Each is asked for what was named
     /// and belongs to it, and the read Graph wants beside "block sign-in" goes with it.
     func testAWriteRegistrationIsAskedForWhatWasNamedAndTheReadItMustCarry() throws {

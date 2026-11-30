@@ -23,8 +23,14 @@ public enum GroupWriteScopes {
     public static let policies = "Policy.Read.All"
     /// Whether a group is onboarded to PIM for groups.
     public static let pim = "PrivilegedEligibilitySchedule.Read.AzureADGroup"
+    /// On the same token as the write, to add a device (Microsoft's group-post-members, read
+    /// 2026-11-29). Held by TenantKeep Group Membership for that alone; removing a member,
+    /// a device among them, never asks for it (G3, decided by Connor on 2026-11-29).
+    public static let device = "Device.Read.All"
 
-    public static let module = [write, directory, policies, pim]
+    /// What the group-writes switch asks for: the write and the device read on TenantKeep
+    /// Group Membership, the three reads on the read-only registration.
+    public static let module = [write, directory, policies, pim, device]
     public static let reads = [directory]
 }
 
@@ -225,7 +231,12 @@ public struct GroupWritePolicy: Sendable, Equatable {
     ///
     /// - people: how many are being added in one review, from the group's side. Only the
     ///   licence line reads differently for several: each one added uses a licence.
-    public func decide(_ group: DirectoryGroup, _ facts: GroupFacts, adding: Bool, people: Int = 1) -> GroupWriteDecision {
+    ///
+    /// - member: who is changed. Devices can be in security groups only, never in a
+    ///   Microsoft 365 group, so adding one there is refused; and a group's licences go to
+    ///   people, so the licence line is not said for a device (G3).
+    public func decide(_ group: DirectoryGroup, _ facts: GroupFacts, adding: Bool, people: Int = 1,
+                       member: GroupMemberKind = .person) -> GroupWriteDecision {
         let badges = badges(group, facts)
         let roles = facts.ownedByYou ? [] : GroupWriteRoles.all
         func blocked(_ reason: String) -> GroupWriteDecision {
@@ -233,6 +244,7 @@ public struct GroupWritePolicy: Sendable, Equatable {
         }
 
         if mode == .none { return blocked("Your organization has turned off group changes in this app.") }
+        if member == .device, adding, group.isMicrosoft365 { return blocked(Self.devicesInSecurityGroupsOnly) }
         if group.isRoleAssignable { return blocked("Role-assignable groups grant admin roles. Change them in Entra, with PIM.") }
         if facts.pim == .eligible { return blocked("This group is managed with PIM. Membership comes through PIM, not a direct change.") }
         if group.isDynamic { return blocked("Dynamic group: its rule decides the members.") }
@@ -261,7 +273,7 @@ public struct GroupWritePolicy: Sendable, Equatable {
             warnings.append("Couldn't check whether PIM manages this group.")
             typed = true
         }
-        if group.assignsLicenses {
+        if group.assignsLicenses, member == .person {
             warnings.append(!adding ? "This group assigns licenses. Removing them takes the license away."
                             : people > 1 ? "This group assigns licenses. Adding them uses a license for each person."
                             : "This group assigns licenses. Adding them uses a license.")
@@ -271,16 +283,28 @@ public struct GroupWritePolicy: Sendable, Equatable {
         if group.isTeam { warnings.append(adding ? "Teams-connected: they join the team and its files." : "Teams-connected: they leave the team and lose its files.") }
         return GroupWriteDecision(blockedReason: nil, warnings: warnings, requiresTypedName: typed, requiredRoleTemplateIds: roles, badges: badges)
     }
+
+    /// Adding a device to a Microsoft 365 group, which Entra does not allow.
+    public static let devicesInSecurityGroupsOnly = "Devices can only be in security groups."
 }
 
 // MARK: - the write
 
+/// Who a membership change is for: a person, or, from a group's page, a device (G3).
+public enum GroupMemberKind: String, Sendable, Equatable {
+    case person, device
+}
+
 public struct GroupMember: Sendable, Equatable {
+    /// The member's directory object id: a person's, or a device's Entra object id (never
+    /// the Intune managed device id).
     public let userId: String
     public let label: String
-    public init(userId: String, label: String) {
+    public let kind: GroupMemberKind
+    public init(userId: String, label: String, kind: GroupMemberKind = .person) {
         self.userId = userId
         self.label = label
+        self.kind = kind
     }
 }
 
@@ -300,15 +324,20 @@ public enum GroupWriteKind: String, Sendable, Equatable {
     public func title(from side: GroupWriteSide) -> String { side == .group ? groupSideTitle : title }
     public var actionId: String { "group." + rawValue + "Member" }
 
-    /// POST /groups/{id}/members/$ref, or DELETE /groups/{id}/members/{userId}/$ref.
+    /// POST /groups/{id}/members/$ref, or DELETE /groups/{id}/members/{userId}/$ref, for a
+    /// person or a device alike: the body names the member's directory object.
+    ///
+    /// Adding a device asks for `GroupWriteScopes.device` on the same token as the write,
+    /// as Microsoft requires; adding a person, and removing anyone, asks for the write alone.
     public func action(group: DirectoryGroup, member: GroupMember, decision: GroupWriteDecision, strict: Bool,
                        side: GroupWriteSide = .person) -> WriteAction {
         let request: GraphRequest
         switch self {
         case .add:
             let body = try? JSONSerialization.data(withJSONObject: ["@odata.id": "https://graph.microsoft.com/v1.0/directoryObjects/" + member.userId])
+            let scopes = member.kind == .device ? [GroupWriteScopes.write, GroupWriteScopes.device] : [GroupWriteScopes.write]
             request = GraphRequest(method: .post, path: "/groups/" + group.id + "/members/$ref",
-                                   template: "/groups/{id}/members/$ref", body: body, scopes: [GroupWriteScopes.write])
+                                   template: "/groups/{id}/members/$ref", body: body, scopes: scopes)
         case .remove:
             request = GraphRequest(method: .delete, path: "/groups/" + group.id + "/members/" + member.userId + "/$ref",
                                    template: "/groups/{id}/members/{userId}/$ref", scopes: [GroupWriteScopes.write])
@@ -471,11 +500,13 @@ public actor GroupWritesService: GroupWritesProviding {
         if own.consentMissing { heard?.noteConsentMissing() }
         if let end = own.heard {
             heard?.note(end)
-        } else if !own.consentMissing, !Task.isCancelled {
-            // Not kept when a permission was missing either: once it is granted, the next
-            // read should find the policies, not ten minutes of "could not be read". Nor
-            // when the read was cancelled (a page left while loading, or read again): what
-            // the cancelled reads did not finish would stand as "could not be read" (G2 R2-2).
+        } else if !own.anyFailed, !own.consentMissing, !Task.isCancelled {
+            // Kept only when all three reads answered (G2 R3-1, folded into G3). Not when one
+            // failed for a passing reason (no connection, throttling, a 5xx): what it could not
+            // read would stand for ten minutes as "could not be read", or as no helpdesk groups
+            // and none owned. Not when a permission was missing either: once it is granted, the
+            // next read should find the policies. Nor when the read was cancelled (a page left
+            // while loading, or read again), for the same reason (G2 R2-2).
             cachedContext = (administrativeUnit, context, now())
         }
         return context
@@ -671,8 +702,11 @@ public actor DemoGroupWritesProvider: GroupWritesProviding {
         let parts = action.target.id.split(separator: "/").map(String.init)
         if parts.count == 2 {
             // A person the demo has not seen starts from the groups it would have shown them.
-            if action.id.hasSuffix("addMember") { memberships[parts[1], default: Self.defaultGroupIds].insert(parts[0]) }
-            else { memberships[parts[1], default: Self.defaultGroupIds].remove(parts[0]) }
+            // A device has no page of groups on the person's side.
+            if !Self.isDevice(parts[1]) {
+                if action.id.hasSuffix("addMember") { memberships[parts[1], default: Self.defaultGroupIds].insert(parts[0]) }
+                else { memberships[parts[1], default: Self.defaultGroupIds].remove(parts[0]) }
+            }
             noteFromTheGroupsSide(action, groupId: parts[0], userId: parts[1])
         }
         await log.append(ShiftLogEntry(at: Date(), tenantId: Self.tenant, actionId: action.id, actionTitle: action.title,

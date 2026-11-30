@@ -65,7 +65,17 @@ BeforeAll {
         [CmdletBinding()] param([string[]] $Scopes, [string] $TenantId, [switch] $NoWelcome)
         $global:FakeGraph.Scopes = $Scopes
     }
-    function global:Fake_Get-MgContext { [pscustomobject]@{ Account = 'admin@example.invalid'; TenantId = '11111111-1111-1111-1111-111111111111' } }
+    # Nothing, as Get-MgContext answers when Connect-MgGraph left nobody signed in.
+    function global:Fake_Get-MgContext {
+        if ($global:FakeGraph.NoContext) { return $null }
+        [pscustomobject]@{ Account = 'admin@example.invalid'; TenantId = '11111111-1111-1111-1111-111111111111' }
+    }
+
+    # The id the stand-in for Microsoft Graph gives a delegated permission.
+    function global:Get-FakeScopeId([string] $Name) {
+        $graph = Fake_Get-MgServicePrincipal -Filter "appId eq '00000003-0000-0000-c000-000000000000'"
+        ($graph.Oauth2PermissionScopes | Where-Object Value -EQ $Name).Id
+    }
     function global:Fake_Disconnect-MgGraph { [CmdletBinding()] param() }
 
     # A displayName eq filter matches the whole name, ignoring case, as Microsoft Graph does.
@@ -82,7 +92,8 @@ BeforeAll {
             $names = 'RoleAssignmentSchedule.ReadWrite.Directory', 'PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup',
             'DeviceManagementManagedDevices.PrivilegedOperations.All', 'DeviceManagementManagedDevices.ReadWrite.All',
             'User.RevokeSessions.All', 'User.EnableDisableAccount.All', 'User.Read.All', 'IdentityRiskyUser.ReadWrite.All',
-            'UserAuthenticationMethod.ReadWrite.All', 'UserAuthMethod-TAP.ReadWrite.All', 'GroupMember.ReadWrite.All'
+            'UserAuthenticationMethod.ReadWrite.All', 'UserAuthMethod-TAP.ReadWrite.All', 'GroupMember.ReadWrite.All',
+            'Device.Read.All'
             $i = 0
             return [pscustomobject]@{ Oauth2PermissionScopes = @($names | ForEach-Object { $i++; [pscustomobject]@{ Value = $_; Id = "scope-$i" } }) }
         }
@@ -123,6 +134,7 @@ AfterAll {
         Remove-Item "function:global:Fake_$name" -ErrorAction SilentlyContinue
     }
     Remove-Item function:global:New-FakeRegistration -ErrorAction SilentlyContinue
+    Remove-Item function:global:Get-FakeScopeId -ErrorAction SilentlyContinue
     Remove-Variable FakeGraph -Scope Global -ErrorAction SilentlyContinue
 }
 
@@ -131,8 +143,9 @@ Describe 'New-OnCallApps.ps1' {
         $global:FakeGraph = @{
             Apps    = [System.Collections.Generic.List[object]]::new()
             Changes = [System.Collections.Generic.List[object]]::new()
-            Scopes  = $null
-            NoMam   = $false
+            Scopes    = $null
+            NoMam     = $false
+            NoContext = $false
         }
         # The two registrations the script does not define, as they stand before the move:
         # the old iPhone URI, the Mac app's, and one more the script knows nothing about.
@@ -149,8 +162,41 @@ Describe 'New-OnCallApps.ps1' {
                 if ($name -eq 'TenantKeep Alerts') {
                     $app.Api = [pscustomobject]@{ Oauth2PermissionScopes = @([pscustomobject]@{ Value = 'Alerts.Register'; Id = 'alerts-scope' }) }
                 }
+                # The Microsoft Graph permissions each write app held before 2026-11-29, when
+                # TenantKeep Group Membership gained Device.Read.All.
+                $heldBefore = @{
+                    'TenantKeep Role Activation'  = @('RoleAssignmentSchedule.ReadWrite.Directory', 'PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup')
+                    'TenantKeep Device Actions'   = @('DeviceManagementManagedDevices.PrivilegedOperations.All', 'DeviceManagementManagedDevices.ReadWrite.All')
+                    'TenantKeep User Actions'     = @('User.RevokeSessions.All', 'User.EnableDisableAccount.All', 'User.Read.All', 'IdentityRiskyUser.ReadWrite.All')
+                    'TenantKeep Account Recovery' = @('UserAuthenticationMethod.ReadWrite.All', 'UserAuthMethod-TAP.ReadWrite.All')
+                    'TenantKeep Group Membership' = @('GroupMember.ReadWrite.All')
+                }
+                if ($heldBefore.ContainsKey($name)) {
+                    $access = @($heldBefore[$name] | ForEach-Object { [pscustomobject]@{ Id = (Get-FakeScopeId $_); Type = 'Scope' } })
+                    $app | Add-Member -NotePropertyName RequiredResourceAccess -NotePropertyValue @(
+                        [pscustomobject]@{ ResourceAppId = '00000003-0000-0000-c000-000000000000'; ResourceAccess = $access })
+                }
                 $global:FakeGraph.Apps.Add($app)
             }
+        }
+
+        It 'gives TenantKeep Group Membership Device.Read.All beside the write, and says admin consent is needed again for that app alone' {
+            $plan = Invoke-Apps
+            $global:FakeGraph.Changes | Should -BeNullOrEmpty
+            $plan | Should -Match ([regex]::Escape("PLAN Set 'TenantKeep Group Membership' (aaaaaaaa-0000-0000-0000-000000000005) to exactly GroupMember.ReadWrite.All, Device.Read.All"))
+            $plan | Should -Match ([regex]::Escape("'TenantKeep Group Membership' gains Device.Read.All. Admin consent is needed again"))
+            ([regex]::Matches($plan, 'Admin consent is needed again')).Count | Should -Be 1 -Because 'no other app gains a permission'
+
+            $out = Invoke-Apps -Apply
+            $out | Should -Match ([regex]::Escape("'TenantKeep Group Membership' gains Device.Read.All. Admin consent is needed again"))
+            $update = @($global:FakeGraph.Changes | Where-Object { $_.Kind -eq 'Update' -and $_.Name -eq 'TenantKeep Group Membership' })
+            $update | Should -HaveCount 1
+            $access = @($update[0].Params.RequiredResourceAccess)
+            $access | Should -HaveCount 1
+            $access[0].ResourceAppId | Should -Be '00000003-0000-0000-c000-000000000000'
+            @($access[0].ResourceAccess | ForEach-Object { $_.Id }) | Should -Be @((Get-FakeScopeId 'GroupMember.ReadWrite.All'), (Get-FakeScopeId 'Device.Read.All'))
+            @($access[0].ResourceAccess | ForEach-Object { $_.Type }) | Should -Be @('Scope', 'Scope')
+            $out | Should -Not -Match 'Group\.ReadWrite\.All'
         }
 
         It 'changes nothing without -Apply, signs in to read only, and plans the new URI for all nine' {
@@ -243,6 +289,18 @@ Describe 'New-OnCallApps.ps1' {
                 @($made[0].Params.PublicClient.RedirectUris) | Should -Contain $script:New
                 @($made[0].Params.PublicClient.RedirectUris) | Should -Contain $script:Old
             }
+        }
+    }
+
+    Context 'When Connect-MgGraph leaves nobody signed in' {
+        It 'stops with a plain line and changes nothing, rather than StrictMode''s missing Account property' {
+            $global:FakeGraph.NoContext = $true
+            $thrown = $null
+            try { Invoke-Apps -Apply | Out-Null } catch { $thrown = $_.Exception.Message }
+            $thrown | Should -Not -BeNullOrEmpty
+            $thrown | Should -BeLike '*Not signed in to Microsoft Graph*Run Connect-MgGraph first, or pass -TenantId*'
+            $thrown | Should -Not -BeLike "*property 'Account'*"
+            $global:FakeGraph.Changes | Should -BeNullOrEmpty
         }
     }
 

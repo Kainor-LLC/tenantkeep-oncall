@@ -59,7 +59,11 @@ final class ApprovalProbeTests: XCTestCase {
         XCTAssertFalse(ApprovalProbe.approvedInFull(.appProtection, approved: nil))
         // A registration that holds nothing to approve is never "approved in full".
         XCTAssertFalse(ApprovalProbe.approvedInFull(.alerts, approved: [.alerts: []]))
-        XCTAssertTrue(ApprovalProbe.approvedInFull(.groupMembership, approved: [.groupMembership: ["groupmember.readwrite.all"]]))
+        XCTAssertTrue(ApprovalProbe.approvedInFull(.groupMembership, approved: [.groupMembership: ["groupmember.readwrite.all", "device.read.all"]]))
+        // G3: an approval from before Device.Read.All was added is not this registration
+        // approved in full; the organization approves it again.
+        XCTAssertFalse(ApprovalProbe.approvedInFull(.groupMembership, approved: [.groupMembership: ["groupmember.readwrite.all"]]))
+        XCTAssertNil(ApprovalProbe.choose(for: .groupMembership, approved: [.groupMembership: ["groupmember.readwrite.all"], .actions: []]))
     }
 
     func testOnlyOrganizationWideGrantsCount() {

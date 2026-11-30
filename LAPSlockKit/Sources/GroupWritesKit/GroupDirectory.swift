@@ -126,10 +126,88 @@ public struct DirectoryMember: Sendable, Equatable, Identifiable, Decodable {
     public var title: String { displayName ?? userPrincipalName ?? id }
 
     /// The person, for a change to the group, labelled as a person's page labels them.
-    /// Nil for anything that is not a person: only people are changed from here.
+    /// Nil for anything that is not a person.
     public var asGroupMember: GroupMember? {
         isPerson ? GroupMember(userId: id, label: displayName ?? userPrincipalName ?? id) : nil
     }
+
+    /// The person or the device, for a change from the group's page (G3). Nil for a nested
+    /// group, an app or a contact, which are changed in Entra.
+    public var asChangeableMember: GroupMember? {
+        switch kind {
+        case .person: return asGroupMember
+        case .device: return GroupMember(userId: id, label: title, kind: .device)
+        case .group, .servicePrincipal, .other: return nil
+        }
+    }
+
+    /// What the member is, for its row, when it is not a person.
+    public var kindLabel: String {
+        switch kind {
+        case .person:           return "Person"
+        case .group:            return "Group"
+        case .device:           return "Device"
+        case .servicePrincipal: return "App"
+        case .other:            return "Other"
+        }
+    }
+}
+
+// MARK: - a device to add
+
+/// One of the organization's Entra devices, as a search to add devices to a group finds it:
+/// GET /devices through the read-only registration's Directory.Read.All (G3). `id` is the
+/// device's directory object id, which is what a group's members name, never the Intune
+/// managed device id or the device's own `deviceId`.
+public struct DirectoryDevice: Sendable, Equatable, Identifiable, Decodable {
+    public let id: String
+    public let displayName: String?
+    public let operatingSystem: String?
+    public let operatingSystemVersion: String?
+    /// `AzureAd`, `ServerAd` or `Workplace`, as Graph has it.
+    public let trustType: String?
+    public let accountEnabled: Bool?
+
+    public static let selectFields = ["id", "displayName", "operatingSystem", "operatingSystemVersion", "trustType", "accountEnabled"]
+
+    public init(id: String, displayName: String?, operatingSystem: String? = nil, operatingSystemVersion: String? = nil,
+                trustType: String? = nil, accountEnabled: Bool? = true) {
+        self.id = id
+        self.displayName = displayName
+        self.operatingSystem = operatingSystem
+        self.operatingSystemVersion = operatingSystemVersion
+        self.trustType = trustType
+        self.accountEnabled = accountEnabled
+    }
+
+    public var name: String { displayName ?? id }
+
+    /// How the device is joined, in Entra's words. Nil when Graph did not say.
+    public var trustLabel: String? {
+        switch trustType?.lowercased() {
+        case "azuread":   return "Microsoft Entra joined"
+        case "serverad":  return "Microsoft Entra hybrid joined"
+        case "workplace": return "Microsoft Entra registered"
+        case nil, "":     return nil
+        default:          return trustType
+        }
+    }
+
+    /// False only when Graph says the device is disabled.
+    public var isEnabled: Bool { accountEnabled ?? true }
+
+    /// The device's line under its name: operating system, how it is joined, and whether it
+    /// is disabled.
+    public var detail: String {
+        let system = [operatingSystem, operatingSystemVersion].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " ")
+        return ([system.isEmpty ? nil : system, trustLabel, isEnabled ? "Enabled" : "Disabled"].compactMap { $0 }).joined(separator: ", ")
+    }
+
+    /// The device, for a change to the group.
+    public var asGroupMember: GroupMember { GroupMember(userId: id, label: name, kind: .device) }
+
+    /// The device as a group's member list has it, for the page to show once it is added.
+    public var asDirectoryMember: DirectoryMember { DirectoryMember(id: id, odataType: "#microsoft.graph.device", displayName: name) }
 }
 
 // MARK: - pages
@@ -426,17 +504,23 @@ final class SessionEndRecorder: @unchecked Sendable {
     private var first: SessionEndHeard?
 
     private var consent = false
+    private var failed = false
 
     var heard: SessionEndHeard? { lock.withLock { first } }
+
+    /// True when any read noted here failed, for whatever reason: the group context is
+    /// kept only when every one of its reads answered (G2 R3-1).
+    var anyFailed: Bool { lock.withLock { failed } }
 
     /// True when a read found its permission not granted (consent required), so the page
     /// can offer the module's permission request rather than "couldn't check" for good
     /// (G2 R1-1).
     var consentMissing: Bool { lock.withLock { consent } }
 
-    /// Notes `error` when it is the end of the session, or a permission not granted;
-    /// anything else is ignored.
+    /// Notes that a read failed, and `error` when it is the end of the session or a
+    /// permission not granted.
     func note(_ error: Error) {
+        lock.withLock { failed = true }
         if (error as? GraphError) == .consentRequired { noteConsentMissing() }
         guard let end = SessionEndHeard.carried(by: error) else { return }
         note(end)

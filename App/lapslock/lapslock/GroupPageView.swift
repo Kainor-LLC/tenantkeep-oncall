@@ -21,6 +21,11 @@ import ManagedConfigKit
 // swipe or from their row, with the confirmation, undo, Continue sign-in and "This runs in"
 // a change from a person's page has. The rules are GroupWritePolicy and GroupChangeReview in
 // the kit, and every write goes through ActionRunner.
+//
+// Devices the same way, from G3 (Connor, 2026-11-29, "Add and remove"): Add devices searches
+// the organization's Entra devices, and a device member is removed as a person is. Adding a
+// device asks Microsoft for Device.Read.All beside the membership write; removing one never
+// does. A nested group, an app or a contact is still changed in Entra.
 
 /// A review on screen: the kit's review, with an id for the sheet.
 struct GroupReviewItem: Identifiable {
@@ -76,12 +81,14 @@ final class GroupPageModel {
 
     enum Sheet: Identifiable {
         case add(AddMembersModel)
+        case addDevices(AddDevicesModel)
         case review(GroupReviewItem)
         case typed(GroupReviewItem)
 
         var id: String {
             switch self {
             case .add(let model):   return "add:" + model.id
+            case .addDevices(let model): return "addDevices:" + model.id
             case .review(let item): return "review:" + item.id
             case .typed(let item):  return "typed:" + item.id
             }
@@ -93,6 +100,7 @@ final class GroupPageModel {
     var reviewing: GroupReviewItem? { if case .review(let item) = sheet { return item }; return nil }
     var typing: GroupReviewItem? { if case .typed(let item) = sheet { return item }; return nil }
     var addingModel: AddMembersModel? { if case .add(let model) = sheet { return model }; return nil }
+    var addingDevicesModel: AddDevicesModel? { if case .addDevices(let model) = sheet { return model }; return nil }
     var typedName = ""
     private(set) var undoing: GroupReviewItem?
     private(set) var undoRemaining = 0
@@ -476,8 +484,11 @@ final class GroupPageModel {
 
     /// The policy's decision for adding to this group, once its page is read.
     var addDecision: GroupWriteDecision? { page.map { policy.decide($0.group, $0.facts, adding: true) } }
+    /// The same for a device, which a Microsoft 365 group refuses (G3).
+    var addDeviceDecision: GroupWriteDecision? { page.map { policy.decide($0.group, $0.facts, adding: true, member: .device) } }
     var removeDecision: GroupWriteDecision? { page.map { policy.decide($0.group, $0.facts, adding: false) } }
     var canAdd: Bool { writesAllowed && addDecision?.isAllowed == true && searchPeople != nil }
+    var canAddDevices: Bool { writesAllowed && addDeviceDecision?.isAllowed == true }
     var canRemove: Bool { writesAllowed && removeDecision?.isAllowed == true }
 
     /// The members a removal may be judged against: every member, only when the list was
@@ -492,6 +503,22 @@ final class GroupPageModel {
         guard canAdd, !busy, let searchPeople else { return }
         clearMessages()
         sheet = .add(AddMembersModel(search: searchPeople, members: Set(members.map(\.id)), requestConsent: requestConsent))
+    }
+
+    func beginAddingDevices() {
+        guard canAddDevices, !busy else { return }
+        clearMessages()
+        let provider = provider
+        sheet = .addDevices(AddDevicesModel(search: { try await provider.searchDevices($0) }, members: Set(members.map(\.id)),
+                                            requestConsent: requestConsent))
+    }
+
+    /// The device sheet's Review: one review naming every device chosen, each decided by the
+    /// policy for a device. The ids are the devices' directory object ids.
+    func review(addingDevices devices: [DirectoryDevice]) {
+        guard let page, canAddDevices, !busy else { return }
+        for device in devices { chosenDetails[device.id] = device.asDirectoryMember }
+        open(GroupChangeReview.adding(devices.map(\.asGroupMember), to: page, policy: policy, strict: strict(), knownMembers: Set(members.map(\.id))))
     }
 
     /// The add sheet's Review: one review naming everyone chosen.
@@ -511,9 +538,10 @@ final class GroupPageModel {
         open(GroupChangeReview.removing(member, from: page, policy: policy, strict: strict(), knownMembers: knownMembersForRemoval))
     }
 
-    /// People whose confirmation ran out, for review again.
+    /// People or devices whose confirmation ran out, for review again.
     func reviewTheRestAgain() {
-        guard let page, canAdd, !busy, !toConfirmAgain.isEmpty else { return }
+        let devices = toConfirmAgain.allSatisfy { $0.kind == .device }
+        guard let page, devices ? canAddDevices : canAdd, !busy, !toConfirmAgain.isEmpty else { return }
         let people = toConfirmAgain
         toConfirmAgain = []
         open(GroupChangeReview.adding(people, to: page, policy: policy, strict: strict(), knownMembers: Set(members.map(\.id))))
@@ -574,8 +602,8 @@ final class GroupPageModel {
     func confirmAndCount(_ item: GroupReviewItem) async {
         guard !busy else { return }
         guard allows(item.review) else { refuseTurnedOff(item.review); return }
-        let names = item.review.toSend.map(\.member.label)
-        let who = names.count == 1 ? names[0] : String(names.count) + " people"
+        let sending = item.review.toSend.map(\.member)
+        let who = sending.count == 1 ? sending[0].label : GroupChangeReview.count(sending)
         switch await authenticate(.groupChange(adding: item.review.kind == .add, member: who, group: item.review.group.name)) {
         case .authenticated: break
         case .unavailable(let reason): errorMessage = reason; return
@@ -606,14 +634,21 @@ final class GroupPageModel {
     }
 
     static func title(_ review: GroupChangeReview) -> String {
-        review.kind == .add ? (review.toSend.count == 1 ? "Add member" : "Add members") : "Remove member"
+        guard review.kind == .add else { return "Remove member" }
+        if review.isDevicesOnly { return review.toSend.count == 1 ? "Add device" : "Add devices" }
+        return review.toSend.count == 1 ? "Add member" : "Add members"
     }
+
+    /// A device add met without Device.Read.All granted on TenantKeep Group Membership
+    /// (G3): the organization approves the new permission, not "this action" in general.
+    static let deviceConsentLine = "Your organization hasn't approved the permission TenantKeep needs to add devices to a group (Device.Read.All, on TenantKeep Group Membership or TenantKeep Actions). An Entra administrator can approve it at tenantkeep.app/consent."
 
     /// Whether this change may still be sent: group changes on, and the policy still allowing
     /// it, as they are now rather than when the review opened (G2 R1-3).
     private func allows(_ review: GroupChangeReview) -> Bool {
         guard writesAllowed else { return false }
-        return (review.kind == .add ? addDecision : removeDecision)?.isAllowed == true
+        if review.kind == .remove { return removeDecision?.isAllowed == true }
+        return (review.isDevicesOnly ? addDeviceDecision : addDecision)?.isAllowed == true
     }
 
     static let turnedOffLine = "Group changes are off now, so nothing was sent."
@@ -684,7 +719,10 @@ final class GroupPageModel {
                 return change.member
             }
             if !toConfirmAgain.isEmpty {
-                errorMessage = "More than five minutes passed since you confirmed, so " + (toConfirmAgain.count == 1 ? "this person was" : "these people were")
+                let devices = toConfirmAgain.allSatisfy { $0.kind == .device }
+                let who = devices ? (toConfirmAgain.count == 1 ? "this device was" : "these devices were")
+                    : (toConfirmAgain.count == 1 ? "this person was" : "these people were")
+                errorMessage = "More than five minutes passed since you confirmed, so " + who
                     + " not sent. Review them again to send them."
                 // Everyone waiting for a review again, the one whose change met the sign-in
                 // step among them (G2 R1-5).
@@ -763,6 +801,8 @@ final class GroupPageModel {
                     lines.append("Microsoft wants a fresh sign-in step before changing this group.")
                 }
                 unsent.insert(last.action, at: 0)
+            case .failed(.consentRequired) where last.action.request.scopes.contains(GroupWriteScopes.device):
+                lines.append(label(for: last.action, in: review) + ": " + Self.deviceConsentLine)
             case .failed(let failure):
                 lines.append(label(for: last.action, in: review) + ": " + failure.description)
             case .requested:
@@ -958,6 +998,126 @@ final class AddMembersModel: Identifiable {
     }
 }
 
+// MARK: - choosing devices to add (G3)
+
+/// The organization's Entra devices, searched by name, to add several to a group after one
+/// review. The search is GET /devices through the read-only registration
+/// (`GroupDirectoryProviding.searchDevices`); what is added is each device's directory object
+/// id, never an Intune managed device id.
+@MainActor
+@Observable
+final class AddDevicesModel: Identifiable {
+    let id = UUID().uuidString
+    var query = "" {
+        didSet { if query != oldValue { schedule() } }
+    }
+    private(set) var results: [DirectoryDevice] = []
+    private(set) var searching = false
+    private(set) var searchedText = ""
+    private(set) var problem: String?
+    /// The search found its permission not granted (Directory.Read.All), which the module's
+    /// permission request holds.
+    private(set) var problemWasConsent = false
+    /// Why the last permission request did not finish.
+    private(set) var permissionRefusal: String?
+    /// In the order chosen.
+    private(set) var chosen: [DirectoryDevice] = []
+    /// The group's members loaded so far, said beside a result.
+    let members: Set<String>
+    private let search: @Sendable (String) async throws -> [DirectoryDevice]
+    private let requestConsent: (() async -> String?)?
+    @ObservationIgnored private var debounce: Task<Void, Never>?
+    @ObservationIgnored private var task: Task<Void, Never>?
+
+    init(search: @escaping @Sendable (String) async throws -> [DirectoryDevice], members: Set<String>,
+         requestConsent: (() async -> String?)? = nil) {
+        self.search = search
+        self.members = members
+        self.requestConsent = requestConsent
+    }
+
+    deinit {
+        debounce?.cancel()
+        task?.cancel()
+    }
+
+    static let consentLine = "TenantKeep hasn't been given permission to read this organization's devices yet."
+
+    var offersPermissionRequest: Bool { problemWasConsent && requestConsent != nil }
+
+    /// True only when the search for the text on screen answered with no device.
+    var foundNobody: Bool {
+        !searching && trimmed.count >= 2 && searchedText == trimmed && problem == nil && results.isEmpty
+    }
+
+    var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func isChosen(_ device: DirectoryDevice) -> Bool { chosen.contains { $0.id == device.id } }
+
+    func toggle(_ device: DirectoryDevice) {
+        if let index = chosen.firstIndex(where: { $0.id == device.id }) { chosen.remove(at: index) } else { chosen.append(device) }
+    }
+
+    /// The module's permission request, then the search again. Returns why it did not
+    /// finish, nil when it did.
+    @discardableResult
+    func requestPermission() async -> String? {
+        guard let requestConsent else { return nil }
+        let refusal = await requestConsent()
+        permissionRefusal = refusal
+        guard refusal == nil else { return refusal }
+        await searchNow()
+        return nil
+    }
+
+    private func schedule() {
+        debounce?.cancel()
+        debounce = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let self else { return }
+            await self.searchNow()
+        }
+    }
+
+    /// Searches at once with what is typed, for a test and after a pause in typing.
+    func searchNow() async {
+        task?.cancel()
+        let text = trimmed
+        guard text.count >= 2 else {
+            results = []
+            searching = false
+            searchedText = ""
+            problem = nil
+            problemWasConsent = false
+            return
+        }
+        searching = true
+        let search = search
+        let running = Task { [weak self] in
+            let found: [DirectoryDevice]?
+            var failure: Error?
+            do { found = try await search(text) } catch { found = nil; failure = error }
+            guard !Task.isCancelled, let self else { return }
+            self.searching = false
+            self.searchedText = text
+            if let found {
+                self.results = found
+                self.problem = nil
+                self.problemWasConsent = false
+                self.permissionRefusal = nil
+            } else {
+                self.results = []
+                let graph = failure as? GraphError ?? .transport(status: -1)
+                self.problemWasConsent = graph == .consentRequired
+                self.problem = self.problemWasConsent ? Self.consentLine
+                    : SessionEndHeard.carried(by: graph).map(SessionStanding.endedSentence(heard:)) ?? GroupDirectoryModel.describe(graph)
+            }
+        }
+        task = running
+        await running.value
+    }
+}
+
 // MARK: - the page
 
 /// The Groups module's detail column: the group's page, built again for each group.
@@ -1006,6 +1166,7 @@ struct GroupPageView: View {
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
             case .add(let adding): AddMembersSheet(page: model, adding: adding)
+            case .addDevices(let adding): AddDevicesSheet(page: model, adding: adding)
             case .review(let item): GroupChangeReviewSheet(model: model, item: item)
             case .typed(let item): GroupChangeTypedNameSheet(model: model, item: item)
             }
@@ -1137,6 +1298,21 @@ struct GroupPageView: View {
                     }
                     .disabled(model.busy)
                     .accessibilityHint("Search people, choose one or several, and review before anything is sent.")
+                }
+                // Devices: only where people may be added, so a group the policy refuses says
+                // its reason once.
+                if model.addDecision?.isAllowed == true {
+                    if model.canAddDevices {
+                        Button {
+                            model.beginAddingDevices()
+                        } label: {
+                            Label("Add devices", systemImage: "laptopcomputer")
+                        }
+                        .disabled(model.busy)
+                        .accessibilityHint("Search your organization's devices, choose one or several, and review before anything is sent.")
+                    } else if let reason = model.addDeviceDecision?.blockedReason {
+                        Text(reason).font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
             }
             AwayTenantNote()
@@ -1390,6 +1566,89 @@ private struct AddMembersSheet: View {
     }
 }
 
+private struct AddDevicesSheet: View {
+    let page: GroupPageModel
+    @Bindable var adding: AddDevicesModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    TextField("Search devices by name", text: $adding.query)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } footer: {
+                    Text(adding.chosen.isEmpty ? "Choose one device or several. Nothing is sent until you review them."
+                         : (adding.chosen.count == 1 ? "1 device chosen." : String(adding.chosen.count) + " devices chosen."))
+                }
+                if !adding.chosen.isEmpty {
+                    Section("Chosen") {
+                        ForEach(adding.chosen) { device in
+                            deviceRow(device)
+                        }
+                    }
+                }
+                Section {
+                    if adding.searching || (adding.trimmed.count >= 2 && adding.searchedText != adding.trimmed && adding.problem == nil) {
+                        HStack(spacing: 8) { ProgressView(); Text("Searching").font(.footnote).foregroundStyle(.secondary) }
+                    } else if let problem = adding.problem {
+                        Text(problem).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if adding.offersPermissionRequest, !adding.searching {
+                        ConsentRequestButton(request: { await adding.requestPermission() }) { _ in }
+                            .font(.footnote.weight(.medium))
+                            .accessibilityHint("Opens Microsoft's sign-in to ask for the permissions Groups reads with, then searches again.")
+                    }
+                    if let refusal = adding.permissionRefusal {
+                        Text(refusal).font(.footnote).foregroundStyle(.secondary)
+                    } else if adding.foundNobody {
+                        Text("No device's name holds that.").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    ForEach(adding.results) { device in
+                        deviceRow(device)
+                    }
+                } header: {
+                    Text("Devices")
+                }
+            }
+            .navigationTitle("Add Devices")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Review") { page.review(addingDevices: adding.chosen) }
+                        .disabled(adding.chosen.isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.large])
+    }
+
+    private func deviceRow(_ device: DirectoryDevice) -> some View {
+        Button {
+            adding.toggle(device)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: adding.isChosen(device) ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(adding.isChosen(device) ? Brand.accent : Color.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(device.name)
+                    Text(device.detail).font(.caption).foregroundStyle(.secondary)
+                    if adding.members.contains(device.id) {
+                        Text("Already a member").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(adding.isChosen(device) ? .isSelected : [])
+        .accessibilityHint(adding.isChosen(device) ? "Chosen. Tap to leave it out." : "Tap to choose it.")
+    }
+}
+
 /// Before any change: the group, everyone named with what will happen to them, the warnings
 /// once, and the confirmation the tier asks for.
 private struct GroupChangeReviewSheet: View {
@@ -1413,7 +1672,7 @@ private struct GroupChangeReviewSheet: View {
                     }
                     AwayTenantNote()
                 }
-                Section(review.kind == .add ? "People" : "Member") {
+                Section(review.kind == .remove ? "Member" : (review.isDevicesOnly ? "Devices" : "People")) {
                     ForEach(review.changes) { change in
                         Label(change.reviewLine, systemImage: change.willSend ? "checkmark.circle" : "xmark.circle")
                             .foregroundStyle(change.willSend ? Color.primary : Color.secondary)
@@ -1441,7 +1700,7 @@ private struct GroupChangeReviewSheet: View {
                     Text(footer)
                 }
             }
-            .navigationTitle(review.kind == .add ? "Add Members" : "Remove Member")
+            .navigationTitle(review.kind == .remove ? "Remove Member" : (review.isDevicesOnly ? "Add Devices" : "Add Members"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
@@ -1450,11 +1709,8 @@ private struct GroupChangeReviewSheet: View {
 
     private var confirmTitle: String {
         guard review.kind == .add else { return "Remove from group" }
-        switch review.toSend.count {
-        case 0: return "Nobody to add"
-        case 1: return "Add 1 person"
-        default: return "Add \(review.toSend.count) people"
-        }
+        if review.toSend.isEmpty { return review.isDevicesOnly ? "No device to add" : "Nobody to add" }
+        return "Add " + GroupChangeReview.count(review.toSend.map(\.member))
     }
 
     private var footer: String {
@@ -1462,7 +1718,8 @@ private struct GroupChangeReviewSheet: View {
         let typed = review.tier == .destructive
         if review.kind == .add {
             return (typed ? "Next: the group's name typed back, \(confirm.name), and a moment to undo. " : "Next: \(confirm.name), and a moment to undo. ")
-                + "Each person is sent on their own, as you, and recorded in your tenant's audit log and the shift log."
+                + (review.isDevicesOnly ? "Each device is sent on its own" : "Each person is sent on their own")
+                + ", as you, and recorded in your tenant's audit log and the shift log."
         }
         return typed ? "Next: the group's name typed back, \(confirm.name), and a moment to undo."
             : "Made as you, with your role, and recorded in your tenant's audit log and the shift log."

@@ -101,7 +101,7 @@ public enum AppRegistration: String, CaseIterable, Sendable {
         case .accountRecovery:
             return "Removes a person's sign-in methods and issues a Temporary Access Pass."
         case .groupMembership:
-            return "Adds and removes group members."
+            return "Adds and removes group members, people and devices."
         case .alerts:
             return "Registers a phone to receive Instant alerts. It has no access to Microsoft Graph."
         case .appProtection:
@@ -183,7 +183,14 @@ public enum AppRegistration: String, CaseIterable, Sendable {
                 "UserAuthMethod-TAP.ReadWrite.All"
             ]
         case .groupMembership:
-            return ["GroupMember.ReadWrite.All"]
+            return [
+                "GroupMember.ReadWrite.All",
+                // Graph requires this on the same token as GroupMember.ReadWrite.All to add a
+                // device to a group, and for nothing else here: removing a member never asks
+                // for it. Added on 2026-11-29 (G3, Connor), so an organization that approved
+                // this registration before then approves it again.
+                "Device.Read.All"
+            ]
         case .alerts, .appProtection:
             return []
         }

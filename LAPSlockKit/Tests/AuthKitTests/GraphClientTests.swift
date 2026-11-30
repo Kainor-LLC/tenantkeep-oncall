@@ -449,6 +449,7 @@ final class GraphClientTests: XCTestCase {
             ("/auditLogs/directoryAudits", "auditlogs"),
             ("/auditLogs/signIns", "auditlogs"),
             ("/deviceAppManagement/vppTokens", "deviceappmanagement"),
+            ("/devices", "devices"),
             ("/deviceManagement/applePushNotificationCertificate", "devicemanagement"),
             ("/deviceManagement/managedDevices", "devicemanagement"),
             ("/deviceManagement/managedDevices/d1", "devicemanagement"),

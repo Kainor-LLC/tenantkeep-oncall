@@ -22,7 +22,9 @@
         TenantKeep User Actions       revoke sessions, block or unblock sign-in, confirm
                                       compromised or dismiss risk
         TenantKeep Account Recovery   remove sign-in methods, issue a Temporary Access Pass
-        TenantKeep Group Membership   add or remove a group member
+        TenantKeep Group Membership   add or remove a group member, a person or a device;
+                                      Device.Read.All is held because Microsoft requires it
+                                      to add a device, and for nothing else
 
       One app for every action: the original On-Call registration. This script does not
       define it, and only adds the iPhone app's redirect URI to it.
@@ -73,7 +75,9 @@
 
     Without -Apply it only prints what it would do, after checking that every permission
     name exists. Safe to run again: it finds what exists by name and sets it to exactly
-    this definition.
+    this definition. When an app that exists gains a permission (TenantKeep Group Membership
+    gained Device.Read.All on 2026-11-29), it says so: every organization that approved that
+    app, Kainor's among them, must grant admin consent again before the new permission works.
 
     It does not create service principals or grant consent in any tenant. On the original
     On-Call registration and the shared read app it only adds the iPhone app's redirect URI,
@@ -177,9 +181,14 @@ $definitions = @(
     }
     @{
         Name      = 'TenantKeep Group Membership'
-        Scopes    = @('GroupMember.ReadWrite.All')
+        Scopes    = @(
+            'GroupMember.ReadWrite.All'
+            # Graph requires this on the same token as GroupMember.ReadWrite.All to add a
+            # device to a group. Added 2026-11-29.
+            'Device.Read.All'
+        )
         Redirects = @($iosRedirects)
-        Notes     = 'TenantKeep On-Call: group membership. Delegated only, no secret.'
+        Notes     = 'TenantKeep On-Call: group membership for people and devices. Delegated only, no secret.'
     }
 )
 
@@ -212,6 +221,15 @@ function Add-PublicRedirect($App, [string] $Name, [string[]] $Wanted) {
     if ($Apply) { Update-MgApplication -ApplicationId $App.Id -PublicClient @{ RedirectUris = @($now + $missing) } }
 }
 
+# The Microsoft Graph permission ids an app holds now. Read through PSObject so an app
+# object without the property reads as holding nothing under StrictMode.
+function Get-HeldGraphScopeIds($App) {
+    $property = $App.PSObject.Properties['RequiredResourceAccess']
+    if (-not $property -or -not $property.Value) { return @() }
+    @($property.Value | Where-Object { $_ -and $_.ResourceAppId -eq $graphAppId } |
+        ForEach-Object { @($_.ResourceAccess) } | Where-Object { $_ } | ForEach-Object { $_.Id })
+}
+
 # Marks an app as from the verified publisher, when an ID was given and it is not already.
 # A refusal is a warning: the app works without it, and Microsoft's reasons (no Partner
 # Center role, no multifactor sign-in, a publisher domain that does not match) are the
@@ -240,6 +258,12 @@ $connect = @{ Scopes = $connectScope; NoWelcome = $true }
 if ($TenantId) { $connect.TenantId = $TenantId }
 Connect-MgGraph @connect
 $context = Get-MgContext
+# Connect-MgGraph can return with nobody signed in (a closed browser window, a cancelled
+# prompt). Without this, StrictMode stops on the next line with "The property 'Account'
+# cannot be found", which says nothing of why (seen 2026-11-29).
+if (-not $context) {
+    throw 'Not signed in to Microsoft Graph, so nothing was changed. Run Connect-MgGraph first, or pass -TenantId to sign in to that tenant.'
+}
 Write-Information "Signed in as $($context.Account) in tenant $($context.TenantId)" -InformationAction Continue
 
 $onCall = Get-MgApplication -Filter "appId eq '$onCallAppId'" | Select-Object -First 1
@@ -291,6 +315,14 @@ $results = @(foreach ($definition in $definitions) {
     } else {
         Write-Step "Set '$name' ($($app.AppId)) to exactly $($definition.Scopes -join ', ')"
         Write-Step "  redirects: $($definition.Redirects -join ', ') and $ConsentPage"
+        $held = @(Get-HeldGraphScopeIds $app)
+        $wantedIds = @($scopeIds)
+        $gained = @(for ($k = 0; $k -lt $definition.Scopes.Count; $k++) {
+                if ($held -notcontains $wantedIds[$k]) { $definition.Scopes[$k] }
+            })
+        if ($gained.Count -gt 0) {
+            Write-Information "     '$name' gains $($gained -join ', '). Admin consent is needed again: every organization that approved '$name', Kainor's among them, must grant admin consent again before it works." -InformationAction Continue
+        }
         if ($Apply) { Update-MgApplication -ApplicationId $app.Id @settings }
     }
     Set-Publisher $app $name

@@ -710,9 +710,15 @@ final class GroupChangeReviewTests: XCTestCase {
         XCTAssertEqual(action.title, "Remove member")
         XCTAssertEqual(review.changes.first?.reviewLine, "Jane Okafor will be removed.")
 
-        let device = DirectoryMember(id: "d1", odataType: "#microsoft.graph.device", displayName: "PC-1")
-        XCTAssertEqual(GroupChangeReview.removing(device, from: page(group), policy: all, strict: false).refused.first?.refusal,
-                       GroupChangeReview.onlyPeople)
+        // G3: a nested group, an app or a contact is still changed in Entra; a device is
+        // removed here (GroupDeviceChangeTests).
+        for other in [DirectoryMember(id: "g2", odataType: "#microsoft.graph.group", displayName: "Nested"),
+                      DirectoryMember(id: "s1", odataType: "#microsoft.graph.servicePrincipal", displayName: "App"),
+                      DirectoryMember(id: "c1", odataType: "#microsoft.graph.orgContact", displayName: "Contact")] {
+            let refused = GroupChangeReview.removing(other, from: page(group), policy: all, strict: false, knownMembers: [other.id])
+            XCTAssertEqual(refused.refused.first?.refusal, GroupChangeReview.onlyPeopleAndDevices, other.title)
+            XCTAssertTrue(refused.actions.isEmpty, other.title)
+        }
         XCTAssertEqual(GroupChangeReview.removing(person, from: page(group), policy: all, strict: false, knownMembers: []).refused.first?.refusal,
                        "Not a member of VPN Users.")
         let excluded = GroupFacts(conditionalAccessExcludes: ["Require MFA"])
@@ -927,7 +933,7 @@ final class DemoGroupDirectoryTests: XCTestCase {
         let demo = DemoGroupWritesProvider(latency: .zero)
         let printers = try await demo.page(for: "g-hd-printers", administrativeUnit: "Helpdesk Managed Groups")
         let before = try await demo.membersPage(of: "g-hd-printers", after: nil).items
-        XCTAssertEqual(before.map(\.kind), [.device])
+        XCTAssertEqual(before.map(\.kind), [.device, .device])
         let people = [GroupMember(userId: "u-jane", label: "Jane Okafor"), GroupMember(userId: "u-d3", label: "Ines Osei")]
         let review = GroupChangeReview.adding(people, to: printers, policy: GroupWritePolicy(mode: .tagged, prefix: "HD-"),
                                               strict: false, knownMembers: Set(before.map(\.id)))
@@ -935,7 +941,7 @@ final class DemoGroupDirectoryTests: XCTestCase {
         let run = await demo.runEach(review.actions)
         XCTAssertEqual(run.requested.count, 2)
         let after = try await demo.membersPage(of: "g-hd-printers", after: nil).items
-        XCTAssertEqual(Set(after.map(\.title)), ["PRN-FLOOR3-01", "Jane Okafor", "Ines Osei"])
+        XCTAssertEqual(Set(after.map(\.title)), ["PRN-FLOOR3-01", "WS-LAB-009", "Jane Okafor", "Ines Osei"])
         let janesGroups = try await demo.groups(of: people[0]).map(\.id)
         XCTAssertTrue(janesGroups.contains("g-hd-printers"), "the person's side agrees")
 

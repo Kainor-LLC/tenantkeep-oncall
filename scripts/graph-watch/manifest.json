@@ -1050,6 +1050,22 @@
    "smoke": null
   },
   {
+   "id": "groups.deviceSearch",
+   "kit": "GroupWritesKit",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/devices",
+   "select": [
+    "id",
+    "displayName",
+    "operatingSystem",
+    "operatingSystemVersion",
+    "trustType",
+    "accountEnabled"
+   ],
+   "smoke": "/devices?$search=\"displayName:a\"&$select=id,displayName,operatingSystem,operatingSystemVersion,trustType,accountEnabled&$top=1&$count=true"
+  },
+  {
    "id": "security.hunting",
    "kit": "SecurityKit",
    "method": "POST",

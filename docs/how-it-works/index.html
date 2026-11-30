@@ -203,7 +203,7 @@
         <tr><td><strong>TenantKeep Device Actions</strong><br><code>308de19e-a4d9-41b1-98c4-e9e136f74718</code></td><td>Syncs, restarts, locks, locates, retires and wipes devices, rotates keys and passwords, and reads a Mac&#39;s admin password.</td></tr>
         <tr><td><strong>TenantKeep User Actions</strong><br><code>8b0d25f4-ce24-42e8-b179-ff3f8f824b6c</code></td><td>Revokes sessions, blocks or unblocks sign-in, and confirms or dismisses a user&#39;s risk.</td></tr>
         <tr><td><strong>TenantKeep Account Recovery</strong><br><code>0bd2d07f-98fd-45c3-8b88-62752bc1dd6b</code></td><td>Removes a person&#39;s sign-in methods and issues a Temporary Access Pass.</td></tr>
-        <tr><td><strong>TenantKeep Group Membership</strong><br><code>8642d2ad-9722-42c5-959c-3058a3cc1f60</code></td><td>Adds and removes group members.</td></tr>
+        <tr><td><strong>TenantKeep Group Membership</strong><br><code>8642d2ad-9722-42c5-959c-3058a3cc1f60</code></td><td>Adds and removes group members, people and devices.</td></tr>
         <tr><td><strong>TenantKeep Actions</strong><br><code>50c9aa83-4f5c-4203-a3c0-adab54a2ba3a</code></td><td>Every action in one app: role activation, device actions, user actions, account recovery and group membership. Approve this one, or the separate apps for the actions you want.</td></tr>
         <tr><td><strong>TenantKeep Alerts</strong><br><code>d7c387b7-8e67-4957-bc67-4b71824a60ea</code></td><td>Registers a phone to receive Instant alerts. It has no access to Microsoft Graph.</td></tr>
         <tr><td><strong>TenantKeep App Protection</strong><br><code>eaea8770-7305-4806-ae1c-7a03d2ef28fe</code></td><td>Lets your organization's Intune app protection policy apply to TenantKeep on a phone that is not enrolled. It has no access to Microsoft Graph.</td></tr>
@@ -335,15 +335,20 @@
           through Intune.</td>
         </tr>
         <tr>
-          <td><code>GroupMember.ReadWrite.All</code>, <code>Directory.Read.All</code>,
+          <td><code>GroupMember.ReadWrite.All</code>, <code>Device.Read.All</code>, <code>Directory.Read.All</code>,
           <code>Policy.Read.All</code>, <code>PrivilegedEligibilitySchedule.Read.AzureADGroup</code></td>
           <td>Only if you enable group changes</td>
-          <td>Adding a person to a group or removing them, through TenantKeep Group Membership, never
-          changing the group itself; the narrow membership permission, not
-          <code>Group.ReadWrite.All</code>. A change starts from a person's page in People, or
-          from a group's page in the Groups module, where several people can be added after one
-          review, one Face ID and one undo, each sent and logged on its own. Members only, from
-          either side, with the same permissions. The reads, through the read-only app, check each
+          <td>Adding people and devices to a group or removing them, through TenantKeep Group
+          Membership, never changing the group itself; the narrow membership permission, not
+          <code>Group.ReadWrite.All</code>. TenantKeep Group Membership also holds
+          <code>Device.Read.All</code>, which Microsoft requires on the same sign-in to add a
+          device to a group, and it is used for that alone: removing a device, and adding or
+          removing a person, never asks for it. A change starts from a person's page in People,
+          or from a group's page in the Groups module, where several people, or several of your
+          organization's devices, can be added after one review, one Face ID and one undo, each
+          sent and logged on its own. Devices go into security groups only, never Microsoft 365
+          groups. Nested groups, apps and contacts are changed in Entra. Members only, from
+          either side. The reads, through the read-only app, check each
           group before it is offered: what it licenses or grants, whether a Conditional Access
           policy names it, whether PIM manages it. Role-assignable, dynamic, PIM, synced and mail
           groups are never changed. By default only groups in your helpdesk administrative unit,
@@ -358,7 +363,7 @@
           <td>Listing every group in your directory, a group's owners and members, and what it
           grants: the Conditional Access policies that name it, the licenses it assigns, the apps
           it gives access to, and whether PIM manages it; and finding people to add by name or
-          sign-in address. Asked for together, with Microsoft's prompt, from a button where a read
+          sign-in address, and devices to add by name. Asked for together, with Microsoft's prompt, from a button where a read
           found one missing. Through the read-only app, which cannot change a group. Asking for
           these never asks for the membership permission above: with group changes off, Groups is
           read-only. Kept in memory while the app is open and dropped on sign-out or a switch of

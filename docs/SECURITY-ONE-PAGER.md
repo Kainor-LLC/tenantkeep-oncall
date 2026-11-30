@@ -17,9 +17,11 @@ database of your devices, and no Kainor server between the administrator and the
   sign-in, including Conditional Access, MFA and PIM. The app has no permissions of its own.
 - **A sign-in that cannot write.** The app signs in through an Entra app registration that
   holds read permissions only. Each kind of change (role activation, device actions, user
-  actions, account recovery, group membership) goes through its own registration, which
-  your organization approves separately or never approves, and which the app signs in to
-  only when an administrator turns that feature on. Entra puts every permission granted to
+  actions, account recovery, group membership for people and devices) goes through its own
+  registration, which your organization approves separately or never approves, and which
+  the app signs in to only when an administrator turns that feature on. The group membership
+  registration also holds `Device.Read.All`, which Microsoft requires to add a device to a
+  group, and nothing more: never `Group.ReadWrite.All`. Entra puts every permission granted to
   an app into its tokens, so this is what makes "read-only" a fact about the sign-in and not
   a promise about the code. The registrations and their permissions are listed in
   `docs/app-registrations.json`.

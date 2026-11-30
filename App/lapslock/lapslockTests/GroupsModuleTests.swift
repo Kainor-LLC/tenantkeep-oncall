@@ -148,6 +148,10 @@ private final class StandInGroups: GroupDirectoryProviding, @unchecked Sendable 
         bump("searchMembers")
         return try await demo.searchMembers(of: groupId, text)
     }
+    func searchDevices(_ text: String) async throws -> [DirectoryDevice] {
+        bump("searchDevices")
+        return try await demo.searchDevices(text)
+    }
     /// As `GroupWritesService.runEach` does: each change in a task of its own, so
     /// cancelling the run stops it before the next change and does not cut off the one out.
     /// The kit's own test (`testCancellingTheServicesRunLetsTheChangeInFlightFinishAndSendsNoMore`)
@@ -716,14 +720,16 @@ final class GroupRemoveMemberTests: GroupsModuleTestCase {
         XCTAssertEqual(page.note, "Remove member cancelled. Nothing was sent.")
     }
 
-    /// Removing a member who is not a person stays refused, as G1 built it.
-    func testAMemberWhoIsNotAPersonIsRefused() async throws {
+    /// Removing a nested group stays refused (G3: a device is removed, a group, an app or a
+    /// contact is changed in Entra).
+    func testAMemberWhoIsNeitherAPersonNorADeviceIsRefused() async throws {
         let page = await openPage()
         let printers = try XCTUnwrap(page.members.first { $0.id == "g-hd-printers" }?.member)
         page.tappedRemove(printers)
         let item = try XCTUnwrap(page.reviewing)
         XCTAssertTrue(item.review.toSend.isEmpty)
-        XCTAssertEqual(item.review.refused.first?.refusal, GroupChangeReview.onlyPeople)
+        XCTAssertEqual(item.review.refused.first?.refusal, GroupChangeReview.onlyPeopleAndDevices)
+        XCTAssertEqual(item.review.refused.first?.refusal, "Only people and devices are changed here. Change other members in Entra.")
         page.reviewed(item)
         try? await Task.sleep(for: .milliseconds(50))
         XCTAssertFalse(page.working)
@@ -1038,5 +1044,175 @@ final class GroupSettingsWhileOpenTests: GroupsModuleTestCase {
         XCTAssertTrue(groups.sent.isEmpty, "nothing sent after the organization turned group changes off")
         UserDefaults.standard.removeObject(forKey: ManagedConfiguration.userDefaultsKey)
         await settle { !ManagedConfigStore.shared.config.isManaged }
+    }
+}
+
+// MARK: - devices in a group (G3)
+
+@MainActor
+final class GroupDevicesTests: GroupsModuleTestCase {
+
+    private let front01 = DemoGroupWritesProvider.devices.first { $0.id == "d-desktop-front01" }!
+    private let front02 = DemoGroupWritesProvider.devices.first { $0.id == "d-desktop-front02" }!
+    private let printer = DemoGroupWritesProvider.devices.first { $0.id == "d-prn-301" }!
+
+    /// The group's page lists its device members as devices.
+    func testThePageListsDeviceMembersWithTheirKind() async {
+        let page = await openPage("g-hd-printers")
+        let devices = page.members.filter { $0.member.kind == .device }
+        XCTAssertEqual(Set(devices.map(\.id)), ["d-prn-301", "d-ws-lab-009"])
+        XCTAssertTrue(devices.allSatisfy { $0.member.kindLabel == "Device" })
+        XCTAssertTrue(page.canRemove)
+        XCTAssertTrue(page.canAddDevices)
+    }
+
+    /// A device member is removed as a person is: the review, the confirm tier, sent once,
+    /// gone from the list, and asked for with the membership write alone.
+    func testRemovingADeviceIsReviewedSentOnceWithTheWriteAlone() async throws {
+        let page = await openPage("g-hd-printers")
+        let member = try XCTUnwrap(page.members.first { $0.id == "d-prn-301" }?.member)
+        page.tappedRemove(member)
+        let item = try XCTUnwrap(page.reviewing)
+        XCTAssertEqual(item.review.changes.map(\.reviewLine), ["PRN-FLOOR3-01 will be removed."])
+        XCTAssertEqual(item.review.actions.first?.request.scopes, [GroupWriteScopes.write])
+        page.reviewed(item)
+        await settle { page.lastRun != nil && !page.working }
+        XCTAssertEqual(groups.sent, ["d-prn-301"])
+        XCTAssertEqual(page.lastRun?.sent.map(\.action.request.scopes), [["GroupMember.ReadWrite.All"]])
+        XCTAssertFalse(memberIds(page).contains("d-prn-301"))
+        XCTAssertEqual(page.note, "PRN-FLOOR3-01 removed from HD-Floor 3 Printers.")
+    }
+
+    /// Add devices: search the organization's devices, pick several, one review naming each
+    /// and the one already a member, one Face ID and one undo, each sent with the write and
+    /// Device.Read.All, and the page lists them as devices.
+    func testAddingSeveralDevicesTakesOneReviewAndOneFaceIDAndSendsEachWithTheDeviceRead() async throws {
+        let page = await openPage("g-hd-printers")
+        page.beginAddingDevices()
+        let adding = try XCTUnwrap(page.addingDevicesModel)
+        adding.query = "desktop"
+        await adding.searchNow()
+        XCTAssertEqual(adding.results.map(\.name), ["DESKTOP-FRONT01", "DESKTOP-FRONT02"])
+        XCTAssertEqual(groups.count("searchDevices"), 1)
+        page.review(addingDevices: [front01, front02, printer])
+        let item = try XCTUnwrap(page.reviewing)
+        XCTAssertTrue(item.review.isDevicesOnly)
+        XCTAssertEqual(item.review.changes.map(\.reviewLine), [
+            "DESKTOP-FRONT01 will be added.", "DESKTOP-FRONT02 will be added.",
+            "PRN-FLOOR3-01 will not be added. Already a member of HD-Floor 3 Printers."
+        ])
+        XCTAssertEqual(GroupPageModel.title(item.review), "Add devices")
+        page.reviewed(item)
+        await settle { page.lastRun != nil && !page.working }
+        XCTAssertEqual(faceID.prompts, [.groupChange(adding: true, member: "2 devices", group: "HD-Floor 3 Printers")])
+        XCTAssertEqual(groups.count("runEach"), 1)
+        XCTAssertEqual(groups.sent, ["d-desktop-front01", "d-desktop-front02"])
+        XCTAssertEqual(page.lastRun?.sent.map(\.action.request.scopes),
+                       [["GroupMember.ReadWrite.All", "Device.Read.All"], ["GroupMember.ReadWrite.All", "Device.Read.All"]])
+        XCTAssertEqual(page.note, "DESKTOP-FRONT01 added to HD-Floor 3 Printers. DESKTOP-FRONT02 added to HD-Floor 3 Printers. Access can take a few minutes to follow.")
+        await settle { page.memberFill == .complete }
+        let added = page.members.filter { ["d-desktop-front01", "d-desktop-front02"].contains($0.id) }
+        XCTAssertEqual(added.count, 2)
+        XCTAssertTrue(added.allSatisfy { $0.member.kind == .device }, "listed as devices, not people")
+    }
+
+    /// A Microsoft 365 group takes people, never devices: the page offers no device add and
+    /// says why, and nothing can be reviewed or sent.
+    func testAMicrosoft365GroupOffersNoDeviceAddAndSaysWhy() async {
+        let page = await openPage("g-sales")
+        XCTAssertTrue(page.canAdd, "people may still be added")
+        XCTAssertFalse(page.canAddDevices)
+        XCTAssertEqual(page.addDeviceDecision?.blockedReason, "Devices can only be in security groups.")
+        page.beginAddingDevices()
+        XCTAssertNil(page.sheet)
+        page.review(addingDevices: [front01])
+        XCTAssertNil(page.sheet)
+        XCTAssertTrue(groups.sent.isEmpty)
+    }
+
+    /// A device add met without Device.Read.All approved on Group Membership says the
+    /// organization must approve the new permission, and names the device not sent after it.
+    /// A person's add met the same way keeps the general line.
+    func testADeviceAddWithoutThePermissionSaysTheOrganizationMustApproveIt() async throws {
+        groups.outcomes[front01.id] = .failed(.consentRequired)
+        let page = await openPage("g-hd-printers")
+        page.review(addingDevices: [front01, front02])
+        page.reviewed(try XCTUnwrap(page.reviewing))
+        await settle { page.lastRun != nil && !page.working }
+        XCTAssertEqual(groups.sent, [front01.id])
+        XCTAssertEqual(page.errorMessage, "DESKTOP-FRONT01: " + GroupPageModel.deviceConsentLine)
+        XCTAssertTrue(GroupPageModel.deviceConsentLine.contains("Device.Read.All"))
+        XCTAssertTrue(GroupPageModel.deviceConsentLine.contains("tenantkeep.app/consent"))
+        XCTAssertEqual(page.notSentNames, ["DESKTOP-FRONT02"])
+
+        groups.outcomes[colleagueA.id] = .failed(.consentRequired)
+        let people = await openPage()
+        people.review(adding: [colleagueA])
+        people.reviewed(try XCTUnwrap(people.reviewing))
+        await settle { people.lastRun != nil && !people.working }
+        XCTAssertEqual(people.errorMessage, nameOf(colleagueA) + ": " + ActionFailure.consentRequired.description)
+    }
+
+    /// Past the five minutes after a sign-in step, the devices not sent wait for a new
+    /// review, said as devices, and the review again is a device review.
+    func testDevicesPastTheFiveMinutesWaitForANewReview() async throws {
+        groups.outcomes[front01.id] = .challenged(claims)
+        let page = await openPage("g-hd-printers")
+        page.review(addingDevices: [front01, front02])
+        page.reviewed(try XCTUnwrap(page.reviewing))
+        await settle { page.pendingChallenge != nil }
+        clock.advance(6 * 60)
+        await page.continueSignIn()
+        XCTAssertEqual(page.toConfirmAgain.map(\.userId), [front01.id, front02.id])
+        XCTAssertTrue(page.toConfirmAgain.allSatisfy { $0.kind == .device })
+        XCTAssertTrue(page.errorMessage?.hasPrefix("More than five minutes passed since you confirmed, so these devices were") == true, page.errorMessage ?? "")
+        page.reviewTheRestAgain()
+        let again = try XCTUnwrap(page.reviewing).review
+        XCTAssertTrue(again.isDevicesOnly)
+        XCTAssertTrue(again.actions.allSatisfy { $0.request.scopes == [GroupWriteScopes.write, GroupWriteScopes.device] })
+        XCTAssertEqual(groups.sent, [front01.id], "a review sends nothing by itself")
+    }
+
+    /// The device search without its permission says so and offers the module's request,
+    /// which holds Directory.Read.All; in demo there is no request and no button.
+    func testADeviceSearchWithoutPermissionOffersTheRequest() async {
+        let asks = ConsentAsks()
+        let refusing = AddDevicesModel(search: { _ in throw GraphError.consentRequired }, members: [], requestConsent: { await asks.ask() })
+        refusing.query = "desk"
+        await refusing.searchNow()
+        XCTAssertEqual(refusing.problem, AddDevicesModel.consentLine)
+        XCTAssertTrue(refusing.offersPermissionRequest)
+        XCTAssertFalse(refusing.foundNobody)
+        let demo = AddDevicesModel(search: { _ in throw GraphError.consentRequired }, members: [])
+        demo.query = "desk"
+        await demo.searchNow()
+        XCTAssertFalse(demo.offersPermissionRequest)
+        let nothing = AddDevicesModel(search: { _ in [] }, members: [])
+        nothing.query = "zz"
+        await nothing.searchNow()
+        XCTAssertTrue(nothing.foundNobody)
+    }
+}
+
+@MainActor
+final class GroupWritesSwitchConsentTests: XCTestCase {
+
+    /// G3: turning on group changes asks the read-only registration for its reads and
+    /// TenantKeep Group Membership for the membership write and Device.Read.All together, in
+    /// one interactive request each. Never Group.ReadWrite.All.
+    func testTheSwitchAsksForTheWriteAndTheDeviceReadTogether() async throws {
+        let signIn = AskingSignIn()
+        let root = AppRootModel(sessionEnds: SessionEndRecord(defaults: nil), ledger: SharedSessionLedger(), relay: .shared, signIn: signIn)
+        let refusal = await root.requestGroupWritesConsent()
+        XCTAssertNil(refusal)
+        let asks = await signIn.asks
+        XCTAssertEqual(asks.count, 2, "\(asks)")
+        XCTAssertEqual(try ScopeRouter.registration(for: asks[0].scopes), .read)
+        XCTAssertEqual(Set(asks[0].scopes), ["Directory.Read.All", "Policy.Read.All", "PrivilegedEligibilitySchedule.Read.AzureADGroup", "Device.Read.All"])
+        XCTAssertEqual(asks[1].scopes, ["GroupMember.ReadWrite.All", "Device.Read.All"])
+        XCTAssertEqual(try ScopeRouter.registration(for: asks[1].scopes), .groupMembership)
+        XCTAssertTrue(asks.allSatisfy(\.interactive))
+        // Nothing more than these two exact lists, so nothing that changes the group itself.
+        XCTAssertEqual(Set(asks.flatMap(\.scopes)), Set(GroupWriteScopes.module))
     }
 }

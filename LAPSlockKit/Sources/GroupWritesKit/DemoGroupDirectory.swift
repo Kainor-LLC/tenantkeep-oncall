@@ -6,7 +6,9 @@ import ActionGateKit
 // side already shows, one of each kind (Security, Microsoft 365, Distribution, Mail-enabled
 // security), with members of every sort and owners; and, in the large demo, two thousand
 // more groups of every kind and badge, some with 5,000 members, so the fills and the cap
-// show at the size a large tenant reaches. Changes land in memory, on both sides.
+// show at the size a large tenant reaches. Changes land in memory, on both sides. Devices
+// (G3): two in the Floor 3 printers group, and a few more of every join type to search and
+// add, one of them disabled.
 //
 // In the large demo the two sides are separate sets. The person's side puts everyone in
 // the 300 `large-g-N` groups (DemoGroupWritesLarge.swift), which are not in this directory
@@ -23,10 +25,23 @@ extension DemoGroupWritesProvider: GroupDirectoryProviding {
         DirectoryMember(id: "u-mei", displayName: "Mei Tanaka", userPrincipalName: "mei.tanaka@demo.example", mail: "mei.tanaka@demo.example")
     ]
 
+    /// The organization's Entra devices, for Add devices to search (G3). Names as the demo
+    /// inventory has them; ids are directory object ids of the demo's own making.
+    public static let devices: [DirectoryDevice] = [
+        DirectoryDevice(id: "d-prn-301", displayName: "PRN-FLOOR3-01", operatingSystem: "Windows", operatingSystemVersion: "10.0.19045.5011", trustType: "ServerAd"),
+        DirectoryDevice(id: "d-ws-lab-009", displayName: "WS-LAB-009", operatingSystem: "Windows", operatingSystemVersion: "10.0.19045.5011", trustType: "ServerAd"),
+        DirectoryDevice(id: "d-desktop-front01", displayName: "DESKTOP-FRONT01", operatingSystem: "Windows", operatingSystemVersion: "10.0.26100.2314", trustType: "AzureAd"),
+        DirectoryDevice(id: "d-desktop-front02", displayName: "DESKTOP-FRONT02", operatingSystem: "Windows", operatingSystemVersion: "10.0.26100.2314", trustType: "AzureAd"),
+        DirectoryDevice(id: "d-lt-sales-114", displayName: "LT-SALES-114", operatingSystem: "Windows", operatingSystemVersion: "10.0.26100.2314", trustType: "AzureAd"),
+        DirectoryDevice(id: "d-kiosk-lobby-2", displayName: "KIOSK-LOBBY-2", operatingSystem: "Windows", operatingSystemVersion: "10.0.22631.4317", trustType: "AzureAd", accountEnabled: false),
+        DirectoryDevice(id: "d-mbp-design-03", displayName: "MBP-DESIGN-03", operatingSystem: "macOS", operatingSystemVersion: "15.1.1", trustType: "AzureAd"),
+        DirectoryDevice(id: "d-iphone-field-12", displayName: "iPhone (Field 12)", operatingSystem: "iOS", operatingSystemVersion: "18.1", trustType: "Workplace")
+    ]
+
     /// Members that are not people, so the list shows each sort.
     static let otherMembers: [String: [DirectoryMember]] = [
         "g-hd-vpn": [DirectoryMember(id: "g-hd-printers", odataType: "#microsoft.graph.group", displayName: "HD-Floor 3 Printers")],
-        "g-hd-printers": [DirectoryMember(id: "d-prn-301", odataType: "#microsoft.graph.device", displayName: "PRN-FLOOR3-01")],
+        "g-hd-printers": [devices[0].asDirectoryMember, devices[1].asDirectoryMember],
         "g-salesforce": [DirectoryMember(id: "sp-sfdc", odataType: "#microsoft.graph.servicePrincipal", displayName: "Salesforce Provisioning")]
     ]
 
@@ -96,10 +111,19 @@ extension DemoGroupWritesProvider: GroupDirectoryProviding {
         return Self.owners[groupId] ?? [Self.people[1]]
     }
 
-    /// Called by `run` for every change, from either side, so both sides agree.
+    /// Whether an id is one of the demo's devices, which have no groups of their own on the
+    /// person's side.
+    static func isDevice(_ id: String) -> Bool { devices.contains { $0.id == id } }
+
+    /// Called by `run` for every change, from either side, so both sides agree. A device
+    /// added shows as a device.
     func noteFromTheGroupsSide(_ action: WriteAction, groupId: String, userId: String) {
         if action.id.hasSuffix("addMember") {
             groupRemoved[groupId]?.remove(userId)
+            if let device = Self.devices.first(where: { $0.id == userId }) {
+                groupAdded[groupId, default: [:]][userId] = device.asDirectoryMember
+                return
+            }
             let groupName = directory.first { $0.id == groupId }?.name ?? ""
             let suffix = " in " + groupName
             let label = action.target.label.hasSuffix(suffix) ? String(action.target.label.dropLast(suffix.count)) : action.target.label
@@ -159,6 +183,12 @@ extension DemoGroupWritesProvider: GroupDirectoryProviding {
         try? await Task.sleep(for: pause)
         guard let needle = GroupWritesService.searchable(text).map(GroupListSearch.fold) else { return [] }
         return Array(members(of: groupId).filter { GroupListSearch.fold($0.title).contains(needle) }.prefix(25))
+    }
+
+    public func searchDevices(_ text: String) async throws -> [DirectoryDevice] {
+        try? await Task.sleep(for: pause)
+        guard let needle = GroupWritesService.searchable(text).map(GroupListSearch.fold) else { return [] }
+        return Array(Self.devices.filter { GroupListSearch.fold($0.name).contains(needle) }.prefix(25))
     }
 
     public func runEach(_ actions: [WriteAction]) async -> GroupChangeRun {

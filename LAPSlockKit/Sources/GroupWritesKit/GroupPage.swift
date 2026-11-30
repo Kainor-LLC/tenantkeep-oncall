@@ -8,12 +8,15 @@ import ActionGateKit
 //   GET /groups/{id}/members/$count               Directory.Read.All, ConsistencyLevel eventual
 //   GET /groups/{id}/owners/$count                Directory.Read.All, ConsistencyLevel eventual
 //   and the facts the person's side already reads: Conditional Access, app access, PIM.
+//   GET /devices?$search=...                      Directory.Read.All, ConsistencyLevel eventual
 //
 // Every read goes through the read-only registration. Member changes go through the same
 // GroupWritePolicy, GroupMember.ReadWrite.All on TenantKeep Group Membership, and
 // ActionRunner, as from a person's page. Decided by Connor on 2026-11-29: members only, never
 // the group itself; several people at once when adding, one review naming each, each sent
-// and logged on its own; one at a time when removing.
+// and logged on its own; one at a time when removing. Devices the same way, from G3 (Connor,
+// 2026-11-29, "Add and remove"): a device is added with Device.Read.All on the same token as
+// the write, and removed with the write alone.
 
 /// The Groups module's reads and writes. A separate protocol from `GroupWritesProviding`, so
 /// what conforms to that one for a person's page does not have to grow these.
@@ -30,6 +33,9 @@ public protocol GroupDirectoryProviding: GroupWritesProviding {
     func ownersPage(of groupId: String, after next: URL?) async throws -> GroupMemberPage
     /// Members whose name holds the text, at most 25, while the members are not all loaded.
     func searchMembers(of groupId: String, _ text: String) async throws -> [DirectoryMember]
+    /// The organization's Entra devices whose name holds the text, at most 25, to add to a
+    /// group (G3).
+    func searchDevices(_ text: String) async throws -> [DirectoryDevice]
     /// Several member changes to one group, after one review: each sent and logged on its
     /// own, in order, stopping where what went wrong would go wrong for the rest too.
     func runEach(_ actions: [WriteAction]) async -> GroupChangeRun
@@ -64,12 +70,13 @@ public struct GroupPage: Sendable, Equatable {
 
 // MARK: - the review
 
-/// One person in a review, and what will happen to them.
+/// One person or device in a review, and what will happen to them.
 public struct GroupMemberChange: Sendable, Equatable, Identifiable {
     public let member: GroupMember
     public let kind: GroupWriteKind
-    /// The policy's decision for this person. The policy decides on the group, so every
-    /// person in one review has the same one; it is kept with each so a change carries it.
+    /// The policy's decision for this member. The policy decides on the group and the kind
+    /// of member, so everyone of one kind in a review has the same one; it is kept with
+    /// each so a change carries it.
     public let decision: GroupWriteDecision
     /// Why this person will not be changed. Nil when they will be.
     public let refusal: String?
@@ -108,12 +115,25 @@ public struct GroupChangeReview: Sendable, Equatable {
     public static func alreadyMember(_ group: DirectoryGroup) -> String { "Already a member of " + group.name + "." }
     /// Not a member, for a removal of someone the loaded members do not name.
     public static func notAMember(_ group: DirectoryGroup) -> String { "Not a member of " + group.name + "." }
-    /// Only people are changed from here; a nested group, a device or an app is not.
-    public static let onlyPeople = "Only people are changed here. Change other members in Entra."
+    /// People and devices are changed from here (G3); a nested group, an app or a contact is
+    /// not.
+    public static let onlyPeopleAndDevices = "Only people and devices are changed here. Change other members in Entra."
 
-    /// Adding several people from the group's page. Each person is decided on their own by
-    /// the policy and is named in the review: the policy's refusal, or "already a member"
-    /// for someone the loaded members name. A person chosen twice is named once.
+    /// Everyone in the review is a device.
+    public var isDevicesOnly: Bool { !changes.isEmpty && changes.allSatisfy { $0.member.kind == .device } }
+
+    /// "1 person", "3 devices", or "2 members" for a mix, for the confirmation's words.
+    public static func count(_ members: [GroupMember]) -> String {
+        let n = members.count
+        if !members.isEmpty, members.allSatisfy({ $0.kind == .device }) { return n == 1 ? "1 device" : String(n) + " devices" }
+        if members.allSatisfy({ $0.kind == .person }) { return n == 1 ? "1 person" : String(n) + " people" }
+        return n == 1 ? "1 member" : String(n) + " members"
+    }
+
+    /// Adding several people, or several devices, from the group's page. Each is decided on
+    /// their own by the policy, for their kind, and is named in the review: the policy's
+    /// refusal (a device in a Microsoft 365 group among them), or "already a member" for
+    /// one the loaded members name. One chosen twice is named once.
     ///
     /// - knownMembers: the ids of the members loaded so far. A list still filling may not
     ///   hold someone who is a member; Graph then refuses that one add on its own. A list
@@ -125,7 +145,7 @@ public struct GroupChangeReview: Sendable, Equatable {
         let chosen = people.filter { seen.insert($0.userId).inserted }
         let newcomers = chosen.filter { !knownMembers.contains($0.userId) }.count
         let changes = chosen.map { person -> GroupMemberChange in
-            let decision = policy.decide(page.group, page.facts, adding: true, people: max(1, newcomers))
+            let decision = policy.decide(page.group, page.facts, adding: true, people: max(1, newcomers), member: person.kind)
             if let reason = decision.blockedReason {
                 return GroupMemberChange(member: person, kind: .add, decision: decision, refusal: reason, action: nil)
             }
@@ -138,7 +158,8 @@ public struct GroupChangeReview: Sendable, Equatable {
         return GroupChangeReview(group: page.group, kind: .add, changes: changes)
     }
 
-    /// Removing one member from the group's page.
+    /// Removing one member, a person or a device, from the group's page. A nested group, an
+    /// app or a contact is refused (`onlyPeopleAndDevices`).
     ///
     /// - knownMembers: the ids of every member, or nil. A person not among a given set is
     ///   refused as not a member, so pass a set only when the member list loaded to the end
@@ -146,13 +167,14 @@ public struct GroupChangeReview: Sendable, Equatable {
     ///   found through `searchMembers`.
     public static func removing(_ member: DirectoryMember, from page: GroupPage, policy: GroupWritePolicy, strict: Bool,
                                 knownMembers: Set<String>? = nil) -> GroupChangeReview {
-        let person = member.asGroupMember ?? GroupMember(userId: member.id, label: member.title)
-        let decision = policy.decide(page.group, page.facts, adding: false)
+        let changeable = member.asChangeableMember
+        let person = changeable ?? GroupMember(userId: member.id, label: member.title)
+        let decision = policy.decide(page.group, page.facts, adding: false, member: person.kind)
         let refusal: String?
         if let reason = decision.blockedReason {
             refusal = reason
-        } else if !member.isPerson {
-            refusal = onlyPeople
+        } else if changeable == nil {
+            refusal = onlyPeopleAndDevices
         } else if let knownMembers, !knownMembers.contains(member.id) {
             refusal = notAMember(page.group)
         } else {
@@ -272,6 +294,22 @@ extension GroupWritesService: GroupDirectoryProviding {
 
     public func ownersPage(of groupId: String, after next: URL?) async throws -> GroupMemberPage {
         try await memberPage("/groups/" + groupId + "/owners", template: "/groups/{id}/owners", after: next)
+    }
+
+    /// GET /devices?$search on the name, the advanced query, through the read-only
+    /// registration's Directory.Read.All. The ids it returns are the devices' directory
+    /// object ids, which is what a group's members name. (verify) on a live tenant that
+    /// Graph answers $search on devices' displayName as its reference says.
+    public func searchDevices(_ text: String) async throws -> [DirectoryDevice] {
+        guard let cleaned = Self.searchable(text) else { return [] }
+        let request = GraphRequest(path: "/devices", template: "/devices?search",
+                                   query: [URLQueryItem(name: "$search", value: "\"displayName:" + cleaned + "\""),
+                                           URLQueryItem(name: "$select", value: DirectoryDevice.selectFields.joined(separator: ",")),
+                                           URLQueryItem(name: "$top", value: "25"),
+                                           URLQueryItem(name: "$count", value: "true")],
+                                   headers: ["ConsistencyLevel": "eventual"],
+                                   scopes: GroupWriteScopes.reads)
+        return try await graph.collection(DirectoryDevice.self, from: request, maxPages: 1).items
     }
 
     /// GET /groups/{id}/members?$search on the name, the advanced query. (verify) on a live
