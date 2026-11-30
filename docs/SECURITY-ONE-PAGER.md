@@ -22,7 +22,11 @@ database of your devices, and no Kainor server between the administrator and the
   the app signs in to only when an administrator turns that feature on. The group membership
   registration also holds `Device.Read.All`, which Microsoft requires to add a device to a
   group, and nothing more: never `Group.ReadWrite.All`. Adding or removing a person needs only
-  the membership permission; turning group changes on asks for both, and an organization that
+  the membership permission; turning group changes on asks for both, except that it does not
+  ask for `Device.Read.All` when your organization's approval lacks it and, in their own
+  organization, the active roles Microsoft lists for the person include at least one and none
+  that can approve it (it asks when the roles cannot be read or none are listed, and in a
+  customer's organization), and an organization that
   approved this registration before 2026-11-29 approves it again only to add devices. Entra puts every permission granted to
   an app into its tokens, so this is what makes "read-only" a fact about the sign-in and not
   a promise about the code. The registrations and their permissions are listed in

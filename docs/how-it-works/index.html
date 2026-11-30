@@ -343,7 +343,13 @@
           <code>Device.Read.All</code>, which Microsoft requires on the same sign-in to add a
           device to a group, and it is used for that alone: removing a device, and adding or
           removing a person, needs only the membership permission. Turning group changes on asks
-          for both. An organization that approved TenantKeep Group Membership before 2026-11-29,
+          for both, except that it does not ask for <code>Device.Read.All</code> when your
+          organization's approval does not hold it and, in your own organization, the active
+          roles Microsoft lists for you include at least one role and none that can approve it
+          (Global Administrator, Cloud Application Administrator, Application Administrator or
+          Privileged Role Administrator), so you are not shown Microsoft's approval page for
+          nothing. When your roles cannot be read, none are listed, or you are working in a
+          customer's organization, it asks. An organization that approved TenantKeep Group Membership before 2026-11-29,
           when <code>Device.Read.All</code> was added to it, approves it again only to add devices;
           changes to people keep working without that. A change starts from a person's page in People,
           or from a group's page in the Groups module, where several people, or several of your

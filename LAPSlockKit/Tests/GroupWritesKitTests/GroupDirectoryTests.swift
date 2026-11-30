@@ -853,6 +853,30 @@ final class GroupChangeRunTests: XCTestCase {
         XCTAssertEqual(run.notSent.map(\.target.id), ["g1/u2", "g1/u3"])
     }
 
+    /// R1 review R3-1: leaving the app while the check before a change is out (it waits
+    /// its turn on the main actor) sends nothing, even when the check then says yes.
+    func testACancellationDuringTheCheckSendsNothingMore() async {
+        let calls = Locked<[String]>([])
+        let checks = Locked<Int>(0)
+        let all = actions()
+        let task = Task { () -> GroupChangeRun in
+            await GroupChangeRun.sending(all, while: {
+                checks.mutate { $0 += 1 }
+                // The second check: the app leaves while it is out, and it still answers yes.
+                if checks.value == 2 { withUnsafeCurrentTask { $0?.cancel() } }
+                return true
+            }) { action, _ in
+                calls.mutate { $0.append(action.target.id) }
+                return .requested(requestId: "rid")
+            }
+        }
+        let run = await task.value
+        XCTAssertEqual(checks.value, 2)
+        XCTAssertEqual(calls.value, ["g1/u1"], "nothing was sent after the cancellation")
+        XCTAssertEqual(run.sent.map(\.outcome), [.requested(requestId: "rid")])
+        XCTAssertEqual(run.notSent.map(\.target.id), ["g1/u2", "g1/u3"])
+    }
+
     /// G2 R1-4: the app leaving the screen cancels a run while the first change is out.
     /// That change is not cut off: Microsoft's answer is what the run reports and the log
     /// keeps. The next change is not sent.

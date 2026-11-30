@@ -253,6 +253,7 @@ public struct GroupChangeRun: Sendable, Equatable {
     /// check: for the first only, as for the sign-in method wipe, since every change in one
     /// review is to one group and needs the same roles. Stops at the first outcome that
     /// `stops`, and before the next change once the task is cancelled or `allowed` says no.
+    /// Cancellation is checked on both sides of `allowed`.
     public static func sending(_ actions: [WriteAction],
                                while allowed: () async -> Bool = { true },
                                through send: (WriteAction, _ checkingRoles: Bool) async -> ActionOutcome) async -> GroupChangeRun {
@@ -260,6 +261,9 @@ public struct GroupChangeRun: Sendable, Equatable {
         for (index, action) in actions.enumerated() {
             if Task.isCancelled { return GroupChangeRun(sent: sent, notSent: Array(actions[index...])) }
             guard await allowed() else { return GroupChangeRun(sent: sent, notSent: Array(actions[index...])) }
+            // Again after the check, which can wait its turn on the main actor: leaving the
+            // app while it waits sends nothing more (R1 review R3-1).
+            if Task.isCancelled { return GroupChangeRun(sent: sent, notSent: Array(actions[index...])) }
             let outcome = await send(action, index == 0)
             sent.append(Sent(action: action, outcome: outcome))
             if stops(outcome) { return GroupChangeRun(sent: sent, notSent: Array(actions[(index + 1)...])) }

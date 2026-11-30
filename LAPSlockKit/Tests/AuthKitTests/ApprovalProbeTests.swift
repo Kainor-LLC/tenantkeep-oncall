@@ -40,6 +40,34 @@ final class ApprovalProbeTests: XCTestCase {
         XCTAssertNil(ApprovalProbe.choose(for: .accountRecovery, approved: [.accountRecovery: [], .actions: lowered(.groupMembership)]))
     }
 
+    /// R1b: Device.Read.All is skipped only when it can only be refused: read as not
+    /// approved on the registration asked, by a person with no role that can approve it.
+    func testTheDeviceReadIsSkippedOnlyWhenItCanOnlyBeRefused() {
+        let device = ApprovalProbe.onlyToAddDevices
+        let preG3: [AppRegistration: Set<String>] = [.groupMembership: ["groupmember.readwrite.all"], .actions: []]
+        let helpdesk: Set<String> = ["729827e3-9c14-49f7-bb1b-9608f156bbb8"]  // Helpdesk Administrator
+        XCTAssertFalse(ApprovalProbe.worthAsking(for: device, through: .groupMembership, approved: preG3, activeRoles: helpdesk))
+        // No active role read at all: unknown, so asked. A role carried by a group may not
+        // be listed for its member (R1-1).
+        XCTAssertTrue(ApprovalProbe.worthAsking(for: device, through: .groupMembership, approved: preG3, activeRoles: []))
+        // An administrator who can approve it is asked, so one tap approves it.
+        for role in ApprovalProbe.rolesThatCanApprove {
+            XCTAssertTrue(ApprovalProbe.worthAsking(for: device, through: .groupMembership, approved: preG3, activeRoles: helpdesk.union([role.uppercased()])), role)
+        }
+        XCTAssertEqual(ApprovalProbe.rolesThatCanApprove.count, 4)
+        // Approvals or roles that cannot be read: asked.
+        XCTAssertTrue(ApprovalProbe.worthAsking(for: device, through: .groupMembership, approved: nil, activeRoles: helpdesk))
+        XCTAssertTrue(ApprovalProbe.worthAsking(for: device, through: .groupMembership, approved: preG3, activeRoles: nil))
+        // Approved on the registration asked: asked, and Microsoft answers without a prompt.
+        let full: [AppRegistration: Set<String>] = [.groupMembership: lowered(.groupMembership), .actions: []]
+        XCTAssertTrue(ApprovalProbe.worthAsking(for: device, through: .groupMembership, approved: full, activeRoles: helpdesk))
+        // The registration asked is the one that counts: approved on Actions alone helps
+        // only a request that goes through Actions.
+        let onActions: [AppRegistration: Set<String>] = [.groupMembership: ["groupmember.readwrite.all"], .actions: lowered(.actions)]
+        XCTAssertTrue(ApprovalProbe.worthAsking(for: device, through: .actions, approved: onActions, activeRoles: helpdesk))
+        XCTAssertFalse(ApprovalProbe.worthAsking(for: device, through: .groupMembership, approved: onActions, activeRoles: helpdesk))
+    }
+
     func testOnlyAKindOfWriteHasARoute() {
         let everything: [AppRegistration: Set<String>] = [.read: lowered(.read), .actions: lowered(.actions), .alerts: []]
         XCTAssertNil(ApprovalProbe.choose(for: .read, approved: everything))

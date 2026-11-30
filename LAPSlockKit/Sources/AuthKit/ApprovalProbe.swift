@@ -94,6 +94,41 @@ public struct ApprovalProbe: Sendable {
     /// Group Membership's permission that only adding a device needs.
     public static let onlyToAddDevices = "Device.Read.All"
 
+    /// The built-in roles that can approve a permission for everyone in an organization,
+    /// by role template id, the same in every tenant: Global Administrator, Cloud
+    /// Application Administrator, Application Administrator and Privileged Role
+    /// Administrator.
+    public static let rolesThatCanApprove: Set<String> = [
+        "62e90394-69f5-4237-9190-012177145e10",  // Global Administrator
+        "158c047a-c907-4556-b7ef-446551a6b5f7",  // Cloud Application Administrator
+        "9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3",  // Application Administrator
+        "e8611ab8-c189-46e8-94e1-60213ab1f814"   // Privileged Role Administrator
+    ]
+
+    /// Whether to ask Microsoft for `scope` through `client`, when the switch can turn on
+    /// without it (Group Membership's Device.Read.All, R1b).
+    ///
+    /// False only when the answer can only be a refusal: the organization's approvals were
+    /// read and `client`'s does not hold `scope`, and the person's active roles were read,
+    /// hold at least one role, and none of them can approve it. A person who cannot approve
+    /// it would otherwise meet Microsoft's "need admin approval" page every time they turn
+    /// the switch on. True when either cannot be read, and for an administrator, who can
+    /// approve it in one tap.
+    ///
+    /// A reading with no active role at all counts as unknown, so it asks: Microsoft's
+    /// documentation does not show that a role carried by a role-assignable group is listed
+    /// for its member, and an administrator must never go unasked (R1b, R1-1).
+    public static func worthAsking(
+        for scope: String,
+        through client: AppRegistration,
+        approved: [AppRegistration: Set<String>]?,
+        activeRoles: Set<String>?
+    ) -> Bool {
+        guard let approved, let activeRoles, !activeRoles.isEmpty else { return true }
+        if approved[client]?.contains(scope.lowercased()) == true { return true }
+        return activeRoles.contains { rolesThatCanApprove.contains($0.lowercased()) }
+    }
+
     /// Whether the organization approved, for everyone, every permission `registration`
     /// holds, on Microsoft Graph or on another Microsoft service. False when it holds
     /// none, when it was not approved, and when the approvals could not be read.

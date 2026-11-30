@@ -1130,6 +1130,11 @@ final class AppRootModel {
     /// How many of the session check's answers have come back to this window and been
     /// dealt with, acted on or not: a test waits for it before it looks at what was done.
     @ObservationIgnored private(set) var sessionChecksAnswered = 0
+    /// The organization's approvals and the person's active roles, as the group-changes
+    /// switch reads them (R1b): a test stands in for each, and nil from one is "cannot be
+    /// read". Nil here, the app reads them.
+    @ObservationIgnored var approvalsStandIn: (@MainActor () async -> [AppRegistration: Set<String>]?)?
+    @ObservationIgnored var activeRolesStandIn: (@MainActor () async -> Set<String>?)?
     #endif
 
     init(sessionEnds: SessionEndRecord = .standard, ledger: SharedSessionLedger = .process, relay: RelayCoordinator? = nil) {
@@ -1748,7 +1753,8 @@ final class AppRootModel {
     ///
     /// `notNeededToTurnOn` names permissions a write's registration is asked for after the
     /// rest, in a request of their own with the rest, whose refusal leaves the switch on:
-    /// Group Membership's Device.Read.All, which only adding a device needs (S3).
+    /// Group Membership's Device.Read.All, which only adding a device needs (S3). That
+    /// request is left out when it can only be refused (`worthAsking`, R1b).
     private func requestConsent(scopes: [String], deniedMessage: String, notNeededToTurnOn: Set<String> = []) async -> String? {
         guard let auth else { return "Sign in first." }
         var asking = AppRegistration.read
@@ -1759,6 +1765,10 @@ final class AppRootModel {
                 let needed = asking == .read ? request.scopes : request.scopes.filter { !notNeededToTurnOn.contains($0) }
                 _ = try await auth.token(scopes: needed, allowInteractive: true)
                 guard needed.count < request.scopes.count else { continue }
+                // Not asked when it can only be refused, so a person who cannot approve it
+                // does not meet Microsoft's "need admin approval" page every time (R1b).
+                guard await worthAsking(for: request.scopes.filter(notNeededToTurnOn.contains),
+                                        home: asking, auth: auth) else { continue }
                 do {
                     _ = try await auth.token(scopes: request.scopes, allowInteractive: true)
                 } catch let error as AuthError {
@@ -1785,6 +1795,46 @@ final class AppRootModel {
         } catch {
             return "Couldn't request permission. Check your connection and try again."
         }
+    }
+
+    /// Whether to ask for `scopes`, which the switch turns on without (`notNeededToTurnOn`),
+    /// through `home`'s route. Not when the organization's approvals say the route's
+    /// approval lacks them and the person's active roles, read silently through the write
+    /// gate's own role check, hold none that can approve them (`ApprovalProbe.worthAsking`).
+    /// Asked when either cannot be read. Where they are approved, Microsoft answers the
+    /// request without a prompt.
+    ///
+    /// Working in a customer organization, the roles count as unreadable, so it asks: a
+    /// partner's roles there come through the partner's groups (GDAP), which the reading
+    /// may not list for the person (R1-1).
+    private func worthAsking(for scopes: [String], home: AppRegistration, auth: any AppSignIn) async -> Bool {
+        let client = await auth.registrationRoute.client(for: home)
+        guard let approved = await approvalsReading(home),
+              scopes.contains(where: { approved[client]?.contains($0.lowercased()) != true }) else { return true }
+        let own = await auth.currentAccount?.tenantId.lowercased()
+        let operating = await auth.operatingTenantId?.lowercased()
+        guard let own, own == operating else { return true }
+        let roles = await activeRolesReading()
+        return scopes.contains { ApprovalProbe.worthAsking(for: $0, through: client, approved: approved, activeRoles: roles) }
+    }
+
+    /// The organization's approvals of `home` and of TenantKeep Actions, nil when they
+    /// cannot be read.
+    private func approvalsReading(_ home: AppRegistration) async -> [AppRegistration: Set<String>]? {
+        #if DEBUG
+        if let approvalsStandIn { return await approvalsStandIn() }
+        #endif
+        guard let session = liveSession else { return nil }
+        return await ApprovalProbe(graph: session.graph).approvedScopes(for: [home, .actions])
+    }
+
+    /// The person's active roles by template id, nil when they cannot be read.
+    private func activeRolesReading() async -> Set<String>? {
+        #if DEBUG
+        if let activeRolesStandIn { return await activeRolesStandIn() }
+        #endif
+        guard let session = liveSession else { return nil }
+        return try? await GraphRoleGate(graph: session.graph, privileged: session.privileged).activeRoleTemplateIds()
     }
 
     static let differentAccountMessage = "Microsoft signed in a different account, so TenantKeep did not use it and removed it from this device. If that account approved the permission for your organization, turn this on again to continue as yourself."
@@ -2073,7 +2123,10 @@ final class AppRootModel {
     /// organization that approved TenantKeep Group Membership before Device.Read.All was
     /// added to it (G3, 2026-11-29) refuses only the second, and group changes to people
     /// still turn on; a device add then says the organization must approve that permission
-    /// (S3, Connor, "People work without it").
+    /// (S3, Connor, "People work without it"). The second request is not made when the
+    /// organization's approvals show it lacks Device.Read.All and the person's active roles,
+    /// read in their own organization, hold at least one and none that can approve it (R1b,
+    /// Connor, 2026-11-30; R1-1).
     func requestGroupWritesConsent() async -> String? {
         await requestConsent(scopes: GroupWriteScopes.module,
                              deniedMessage: "Your organization hasn't approved permission for TenantKeep to change group membership. An Entra administrator needs to grant it.",

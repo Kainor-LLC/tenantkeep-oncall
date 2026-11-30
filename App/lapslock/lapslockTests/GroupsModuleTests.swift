@@ -898,10 +898,16 @@ private actor AskingSignIn: AppSignIn {
     private(set) var asks: [Ask] = []
     /// The answer to a request for these scopes, when it is refused.
     private let refusing: @Sendable ([String]) -> AuthError?
-    init(refusing: @escaping @Sendable ([String]) -> AuthError? = { _ in nil }) { self.refusing = refusing }
+    /// The organization worked in, when it is not the person's own (a customer's).
+    private let operating: String?
+    init(refusing: @escaping @Sendable ([String]) -> AuthError? = { _ in nil }, operating: String? = nil) {
+        self.refusing = refusing
+        self.operating = operating
+    }
     private let person = AdminAccount(id: "a.t", tenantId: "11111111-1111-4111-8111-111111111111", username: "admin@contoso.com")
 
     var currentAccount: AdminAccount? { person }
+    var operatingTenantId: String? { operating ?? person.tenantId }
     var currentSession: (account: AdminAccount, session: Int)? { (person, 0) }
     var registrationRoute: RegistrationRoute { RegistrationRoute() }
     var customersWaitingToMove: Set<String> { [] }
@@ -1372,6 +1378,72 @@ final class GroupWritesSwitchConsentTests: XCTestCase {
             let asks = await signIn.asks
             XCTAssertEqual(asks.last?.scopes, ["GroupMember.ReadWrite.All", "Device.Read.All"], "Device.Read.All is still asked for")
         }
+    }
+
+    // R1b: the request with Device.Read.All is left out only when it can only be refused.
+
+    private static let preG3: [AppRegistration: Set<String>] = [.groupMembership: ["groupmember.readwrite.all"], .actions: []]
+    private static let approvedInFull: [AppRegistration: Set<String>] = [
+        .groupMembership: ["groupmember.readwrite.all", "device.read.all"], .actions: []]
+    private static let helpdeskAdministrator: Set<String> = ["729827e3-9c14-49f7-bb1b-9608f156bbb8"]
+    private static let cloudApplicationAdministrator = "158c047a-c907-4556-b7ef-446551a6b5f7"
+
+    private func switchOn(approved: [AppRegistration: Set<String>]?, roles: Set<String>?, operating: String? = nil) async -> (answer: String?, asks: [[String]]) {
+        let signIn = AskingSignIn(operating: operating)
+        let root = AppRootModel(sessionEnds: SessionEndRecord(defaults: nil), ledger: SharedSessionLedger(), relay: .shared, signIn: signIn)
+        root.approvalsStandIn = { approved }
+        root.activeRolesStandIn = { roles }
+        let answer = await root.requestGroupWritesConsent()
+        return (answer, await signIn.asks.map(\.scopes))
+    }
+
+    /// Not approved on Group Membership and no role that can approve it: the switch turns
+    /// on after the write alone, and Device.Read.All is never asked for.
+    func testTheDeviceReadIsNotAskedOfSomeoneWhoCanOnlyBeRefused() async {
+        let (answer, asks) = await switchOn(approved: Self.preG3, roles: Self.helpdeskAdministrator)
+        XCTAssertNil(answer, "group changes turn on")
+        XCTAssertEqual(asks.count, 2, "\(asks)")
+        XCTAssertEqual(asks.last, ["GroupMember.ReadWrite.All"])
+        XCTAssertFalse(asks.contains { $0.contains(GroupWriteScopes.write) && $0.contains(GroupWriteScopes.device) })
+    }
+
+    /// R1-1: an administrator whose role the reading may not show is still asked. No active
+    /// role read at all (a role carried by a group may not be listed), and any reading while
+    /// working in a customer organization (a partner's roles come through its groups).
+    func testTheDeviceReadIsAskedWhenTheRolesMayNotShowAnAdministrator() async {
+        let customer = "22222222-2222-4222-8222-222222222222"
+        for (roles, operating) in [([], nil), (Self.helpdeskAdministrator, customer)] as [(Set<String>, String?)] {
+            let (answer, asks) = await switchOn(approved: Self.preG3, roles: roles, operating: operating)
+            XCTAssertNil(answer)
+            XCTAssertEqual(asks.count, 3, "roles: \(roles), operating: \(operating ?? "own"), \(asks)")
+            XCTAssertEqual(asks.last, ["GroupMember.ReadWrite.All", "Device.Read.All"])
+        }
+    }
+
+    /// An administrator who can approve it is asked, so one tap approves it.
+    func testTheDeviceReadIsAskedOfAnAdministrator() async {
+        let (answer, asks) = await switchOn(approved: Self.preG3, roles: Self.helpdeskAdministrator.union([Self.cloudApplicationAdministrator]))
+        XCTAssertNil(answer)
+        XCTAssertEqual(asks.count, 3, "\(asks)")
+        XCTAssertEqual(asks.last, ["GroupMember.ReadWrite.All", "Device.Read.All"])
+    }
+
+    /// Approvals that cannot be read, or roles that cannot be read: asked, as before R1b.
+    func testTheDeviceReadIsAskedWhenTheApprovalsOrRolesCannotBeRead() async {
+        for (approved, roles) in [(nil, Self.helpdeskAdministrator), (Self.preG3, nil)] as [([AppRegistration: Set<String>]?, Set<String>?)] {
+            let (answer, asks) = await switchOn(approved: approved, roles: roles)
+            XCTAssertNil(answer)
+            XCTAssertEqual(asks.last, ["GroupMember.ReadWrite.All", "Device.Read.All"], "approvals read: \(approved != nil)")
+        }
+    }
+
+    /// Approved on Group Membership: asked, whatever the roles. Microsoft answers it from the
+    /// approval without a prompt, since the write's sign-in on this device came just before.
+    func testTheDeviceReadIsAskedWhenItIsApproved() async {
+        let (answer, asks) = await switchOn(approved: Self.approvedInFull, roles: Self.helpdeskAdministrator)
+        XCTAssertNil(answer)
+        XCTAssertEqual(asks.count, 3, "\(asks)")
+        XCTAssertEqual(asks.last, ["GroupMember.ReadWrite.All", "Device.Read.All"])
     }
 
     /// The membership write refused is still a refusal, said as the app not approved, and
