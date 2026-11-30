@@ -914,6 +914,126 @@
    "smoke": null
   },
   {
+   "id": "groups.directory",
+   "kit": "GroupWritesKit",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/groups",
+   "select": [
+    "id",
+    "displayName",
+    "description",
+    "groupTypes",
+    "securityEnabled",
+    "mailEnabled",
+    "membershipRule",
+    "membershipRuleProcessingState",
+    "onPremisesSyncEnabled",
+    "isAssignableToRole",
+    "resourceProvisioningOptions",
+    "mail",
+    "createdDateTime"
+   ],
+   "smoke": "/groups?$select=id,displayName,description,groupTypes,securityEnabled,mailEnabled,membershipRule,membershipRuleProcessingState,onPremisesSyncEnabled,isAssignableToRole,resourceProvisioningOptions,mail,createdDateTime&$top=1"
+  },
+  {
+   "id": "groups.directorySearch",
+   "kit": "GroupWritesKit",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/groups",
+   "select": [
+    "id",
+    "displayName",
+    "description",
+    "groupTypes",
+    "securityEnabled",
+    "mailEnabled",
+    "membershipRule",
+    "membershipRuleProcessingState",
+    "onPremisesSyncEnabled",
+    "isAssignableToRole",
+    "resourceProvisioningOptions",
+    "mail",
+    "createdDateTime"
+   ],
+   "smoke": "/groups?$search=\"displayName:a\" OR \"description:a\"&$select=id,displayName,description,groupTypes,securityEnabled,mailEnabled,membershipRule,membershipRuleProcessingState,onPremisesSyncEnabled,isAssignableToRole,resourceProvisioningOptions,mail,createdDateTime&$top=1&$count=true"
+  },
+  {
+   "id": "groups.get",
+   "kit": "GroupWritesKit",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/groups/{id}",
+   "select": [
+    "id",
+    "displayName",
+    "description",
+    "groupTypes",
+    "securityEnabled",
+    "mailEnabled",
+    "membershipRule",
+    "membershipRuleProcessingState",
+    "onPremisesSyncEnabled",
+    "isAssignableToRole",
+    "resourceProvisioningOptions",
+    "mail",
+    "createdDateTime",
+    "assignedLicenses"
+   ],
+   "smoke": "/groups/{anyGroupId}?$select=id,displayName,description,groupTypes,securityEnabled,mailEnabled,membershipRule,membershipRuleProcessingState,onPremisesSyncEnabled,isAssignableToRole,resourceProvisioningOptions,mail,createdDateTime,assignedLicenses"
+  },
+  {
+   "id": "groups.members",
+   "kit": "GroupWritesKit",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/groups/{id}/members",
+   "select": [
+    "id",
+    "displayName",
+    "userPrincipalName",
+    "mail"
+   ],
+   "smoke": "/groups/{anyGroupId}/members?$select=id,displayName&$top=1"
+  },
+  {
+   "id": "groups.memberSearch",
+   "kit": "GroupWritesKit",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/groups/{id}/members",
+   "select": [
+    "id",
+    "displayName",
+    "userPrincipalName",
+    "mail"
+   ],
+   "smoke": "/groups/{anyGroupId}/members?$search=\"displayName:a\"&$select=id,displayName&$top=1&$count=true"
+  },
+  {
+   "id": "groups.owners",
+   "kit": "GroupWritesKit",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/groups/{id}/owners",
+   "select": [
+    "id",
+    "displayName",
+    "userPrincipalName",
+    "mail"
+   ],
+   "smoke": "/groups/{anyGroupId}/owners?$select=id,displayName&$top=1"
+  },
+  {
+   "id": "groups.ownerCount",
+   "kit": "GroupWritesKit",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/groups/{id}/owners/$count",
+   "smoke": null
+  },
+  {
    "id": "groups.addMember",
    "kit": "GroupWritesKit",
    "method": "POST",

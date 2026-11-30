@@ -54,6 +54,16 @@ public struct DirectoryGroup: Sendable, Equatable, Identifiable, Decodable {
     public let onPremisesSyncEnabled: Bool?
     public let resourceProvisioningOptions: [String]?
     public let assignedLicenses: [License]?
+    /// The Groups module's list and page (GROUPS-MODULE-PLAN.md): nil where a read did not
+    /// select them, as a person's memberships and the person-side search do not.
+    public let mail: String?
+    /// A dynamic group's rule, as Entra shows it.
+    public let membershipRule: String?
+    /// "On" or "Paused", for a dynamic group.
+    public let membershipRuleProcessingState: String?
+    /// As Graph sent it. `created` reads it, so a date Graph writes differently fails one
+    /// row's date rather than the whole page.
+    public let createdDateTime: String?
 
     public static let selectFields = [
         "id", "displayName", "description", "groupTypes", "isAssignableToRole", "securityEnabled",
@@ -63,7 +73,8 @@ public struct DirectoryGroup: Sendable, Equatable, Identifiable, Decodable {
     public init(id: String, displayName: String?, description: String? = nil, groupTypes: [String]? = nil,
                 isAssignableToRole: Bool? = nil, securityEnabled: Bool? = true, mailEnabled: Bool? = false,
                 onPremisesSyncEnabled: Bool? = nil, resourceProvisioningOptions: [String]? = nil,
-                assignedLicenses: [License]? = nil) {
+                assignedLicenses: [License]? = nil, mail: String? = nil, membershipRule: String? = nil,
+                membershipRuleProcessingState: String? = nil, createdDateTime: String? = nil) {
         self.id = id
         self.displayName = displayName
         self.description = description
@@ -74,6 +85,10 @@ public struct DirectoryGroup: Sendable, Equatable, Identifiable, Decodable {
         self.onPremisesSyncEnabled = onPremisesSyncEnabled
         self.resourceProvisioningOptions = resourceProvisioningOptions
         self.assignedLicenses = assignedLicenses
+        self.mail = mail
+        self.membershipRule = membershipRule
+        self.membershipRuleProcessingState = membershipRuleProcessingState
+        self.createdDateTime = createdDateTime
     }
 
     public var name: String { displayName ?? id }
@@ -207,7 +222,10 @@ public struct GroupWritePolicy: Sendable, Equatable {
 
     /// The same rules for adding and removing: taking someone out of an exclusion group is
     /// as consequential as putting them in.
-    public func decide(_ group: DirectoryGroup, _ facts: GroupFacts, adding: Bool) -> GroupWriteDecision {
+    ///
+    /// - people: how many are being added in one review, from the group's side. Only the
+    ///   licence line reads differently for several: each one added uses a licence.
+    public func decide(_ group: DirectoryGroup, _ facts: GroupFacts, adding: Bool, people: Int = 1) -> GroupWriteDecision {
         let badges = badges(group, facts)
         let roles = facts.ownedByYou ? [] : GroupWriteRoles.all
         func blocked(_ reason: String) -> GroupWriteDecision {
@@ -243,7 +261,11 @@ public struct GroupWritePolicy: Sendable, Equatable {
             warnings.append("Couldn't check whether PIM manages this group.")
             typed = true
         }
-        if group.assignsLicenses { warnings.append(adding ? "This group assigns licenses. Adding them uses a license." : "This group assigns licenses. Removing them takes the license away.") }
+        if group.assignsLicenses {
+            warnings.append(!adding ? "This group assigns licenses. Removing them takes the license away."
+                            : people > 1 ? "This group assigns licenses. Adding them uses a license for each person."
+                            : "This group assigns licenses. Adding them uses a license.")
+        }
         if facts.grantsAppAccess == true { warnings.append("This group grants access to an application.") }
         if facts.grantsAppAccess == nil { warnings.append("Couldn't check whether this group grants app access.") }
         if group.isTeam { warnings.append(adding ? "Teams-connected: they join the team and its files." : "Teams-connected: they leave the team and lose its files.") }
@@ -262,14 +284,25 @@ public struct GroupMember: Sendable, Equatable {
     }
 }
 
+/// Which page a change is made from: a person's, choosing a group, or a group's, choosing
+/// people. The request, the gate and the log's action id are the same; only the title the
+/// sheet and the log show is said from that side.
+public enum GroupWriteSide: Sendable, Equatable {
+    case person, group
+}
+
 public enum GroupWriteKind: String, Sendable, Equatable {
     case add, remove
 
     public var title: String { self == .add ? "Add to group" : "Remove from group" }
+    /// The title from the group's page, where the group is already named.
+    public var groupSideTitle: String { self == .add ? "Add member" : "Remove member" }
+    public func title(from side: GroupWriteSide) -> String { side == .group ? groupSideTitle : title }
     public var actionId: String { "group." + rawValue + "Member" }
 
     /// POST /groups/{id}/members/$ref, or DELETE /groups/{id}/members/{userId}/$ref.
-    public func action(group: DirectoryGroup, member: GroupMember, decision: GroupWriteDecision, strict: Bool) -> WriteAction {
+    public func action(group: DirectoryGroup, member: GroupMember, decision: GroupWriteDecision, strict: Bool,
+                       side: GroupWriteSide = .person) -> WriteAction {
         let request: GraphRequest
         switch self {
         case .add:
@@ -281,7 +314,7 @@ public enum GroupWriteKind: String, Sendable, Equatable {
                                    template: "/groups/{id}/members/{userId}/$ref", scopes: [GroupWriteScopes.write])
         }
         let words = self == .add ? member.label + " added to " + group.name + "." : member.label + " removed from " + group.name + "."
-        return WriteAction(id: actionId, title: title, tier: decision.tier.effective(strict: strict),
+        return WriteAction(id: actionId, title: title(from: side), tier: decision.tier.effective(strict: strict),
                            target: ActionTarget(label: member.label + " in " + group.name, id: group.id + "/" + member.userId),
                            request: request, requiredRoleTemplateIds: decision.requiredRoleTemplateIds, successCopy: words)
     }
@@ -344,12 +377,14 @@ public extension GroupWritesProviding {
 }
 
 public actor GroupWritesService: GroupWritesProviding {
-    private let graph: GraphClient
-    private let runner: ActionRunner
+    // Internal rather than private for the Groups module's reads and writes beside this
+    // (GroupPage.swift), which use the same client, runner and context.
+    let graph: GraphClient
+    let runner: ActionRunner
     private let log: any ShiftLogging
     private let tenantId: @Sendable () async -> String
     private let now: @Sendable () -> Date
-    private var cachedContext: (unit: String, context: GroupWriteContext, readAt: Date)?
+    var cachedContext: (unit: String, context: GroupWriteContext, readAt: Date)?
     /// How long the context is used before it is read again. A write clears it at once.
     static let contextLasts: TimeInterval = 10 * 60
 
@@ -362,7 +397,7 @@ public actor GroupWritesService: GroupWritesProviding {
         self.now = now
     }
 
-    private var select: URLQueryItem { URLQueryItem(name: "$select", value: DirectoryGroup.selectFields.joined(separator: ",")) }
+    var select: URLQueryItem { URLQueryItem(name: "$select", value: DirectoryGroup.selectFields.joined(separator: ",")) }
 
     /// GET /users/{id}/memberOf/microsoft.graph.group: direct memberships only, which are
     /// the only ones a membership change can touch. 999 a page, Graph's most, so a person
@@ -389,7 +424,7 @@ public actor GroupWritesService: GroupWritesProviding {
         return try await graph.collection(DirectoryGroup.self, from: request, maxPages: 1).items
     }
 
-    private struct IdOnly: Decodable, Sendable { let id: String }
+    struct IdOnly: Decodable, Sendable { let id: String }
     private struct UnitRecord: Decodable, Sendable { let id: String }
     private struct PolicyRecord: Decodable, Sendable {
         struct Conditions: Decodable, Sendable {
@@ -404,12 +439,20 @@ public actor GroupWritesService: GroupWritesProviding {
     /// The three reads run together, and their answer is used for `contextLasts`, or until
     /// a write here changes what they say.
     public func context(administrativeUnit: String) async -> GroupWriteContext {
+        await context(administrativeUnit: administrativeUnit, hearing: nil)
+    }
+
+    /// The same, telling `heard` when any of the three met Microsoft's end of the session
+    /// (M4's rule: reads run together hand the end on). A context read across an end is not
+    /// kept: what it could not read would stand for ten minutes as "could not be read".
+    func context(administrativeUnit: String, hearing heard: SessionEndRecorder?) async -> GroupWriteContext {
         if let cached = cachedContext, cached.unit == administrativeUnit, now().timeIntervalSince(cached.readAt) < Self.contextLasts {
             return cached.context
         }
-        async let unit = unitGroupIds(administrativeUnit)
-        async let owned = ownedGroupIds()
-        async let policies = policyRecords()
+        let own = SessionEndRecorder()
+        async let unit = unitGroupIds(administrativeUnit, hearing: own)
+        async let owned = ownedGroupIds(hearing: own)
+        async let policies = policyRecords(hearing: own)
         var context = GroupWriteContext()
         if let ids = await unit {
             context.administrativeUnitFound = true
@@ -425,41 +468,45 @@ public actor GroupWritesService: GroupWritesProviding {
         } else {
             context.conditionalAccessKnown = false
         }
-        cachedContext = (administrativeUnit, context, now())
+        if let end = own.heard {
+            heard?.note(end)
+        } else {
+            cachedContext = (administrativeUnit, context, now())
+        }
         return context
     }
 
     /// The unit's groups, or nil when there is no unit by that name. A unit whose members
     /// could not be read is found, with no groups, as before.
-    private func unitGroupIds(_ administrativeUnit: String) async -> Set<String>? {
+    private func unitGroupIds(_ administrativeUnit: String, hearing heard: SessionEndRecorder?) async -> Set<String>? {
         let escaped = administrativeUnit.replacingOccurrences(of: "'", with: "''")
         let unitRequest = GraphRequest(path: "/directory/administrativeUnits", template: "/directory/administrativeUnits?name",
                                        query: [URLQueryItem(name: "$filter", value: "displayName eq '" + escaped + "'"),
                                                URLQueryItem(name: "$select", value: "id")],
                                        scopes: GroupWriteScopes.reads)
-        guard let unit = try? await graph.collection(UnitRecord.self, from: unitRequest, maxPages: 1).items.first else { return nil }
+        guard let unit = await heard.reading({ try await graph.collection(UnitRecord.self, from: unitRequest, maxPages: 1).items })?.first else { return nil }
         let members = GraphRequest(path: "/directory/administrativeUnits/" + unit.id + "/members/microsoft.graph.group",
                                    template: "/directory/administrativeUnits/{id}/members/microsoft.graph.group",
                                    query: [URLQueryItem(name: "$select", value: "id"), URLQueryItem(name: "$top", value: "999")],
                                    scopes: GroupWriteScopes.reads)
-        let ids = (try? await graph.collection(IdOnly.self, from: members, maxPages: 5).items) ?? []
+        let ids = await heard.reading({ try await graph.collection(IdOnly.self, from: members, maxPages: 5).items }) ?? []
         return Set(ids.map(\.id))
     }
 
-    private func ownedGroupIds() async -> Set<String> {
+    private func ownedGroupIds(hearing heard: SessionEndRecorder?) async -> Set<String> {
         let owned = GraphRequest(path: "/me/ownedObjects/microsoft.graph.group", template: "/me/ownedObjects/microsoft.graph.group",
                                  query: [URLQueryItem(name: "$select", value: "id"), URLQueryItem(name: "$top", value: "999")],
                                  scopes: GroupWriteScopes.reads)
-        let ids = (try? await graph.collection(IdOnly.self, from: owned, maxPages: 5).items) ?? []
+        let ids = await heard.reading({ try await graph.collection(IdOnly.self, from: owned, maxPages: 5).items }) ?? []
         return Set(ids.map(\.id))
     }
 
     /// Nil when the policies could not be read.
-    private func policyRecords() async -> [PolicyRecord]? {
+    private func policyRecords(hearing heard: SessionEndRecorder?) async -> [PolicyRecord]? {
         let policies = GraphRequest(path: "/identity/conditionalAccess/policies", template: "/identity/conditionalAccess/policies?groups",
                                     query: [URLQueryItem(name: "$select", value: "displayName,state,conditions")],
                                     scopes: [GroupWriteScopes.policies])
-        return try? await graph.collection(PolicyRecord.self, from: policies, maxPages: 5).items
+        return await heard.reading { try await graph.collection(PolicyRecord.self, from: policies, maxPages: 5).items }
     }
 
     public func facts(for group: DirectoryGroup, in context: GroupWriteContext) async -> GroupFacts {
@@ -472,7 +519,7 @@ public actor GroupWritesService: GroupWritesProviding {
     /// A group onboarded to PIM has eligibility schedules. A 404 means PIM has nothing for
     /// the group, which is "not managed by PIM". Any other failure, such as no permission or
     /// no P2, stays unknown rather than being read as "no".
-    private func pimState(_ group: DirectoryGroup) async -> GroupFacts.PIM {
+    func pimState(_ group: DirectoryGroup, hearing heard: SessionEndRecorder? = nil) async -> GroupFacts.PIM {
         let request = GraphRequest(path: "/identityGovernance/privilegedAccess/group/eligibilitySchedules",
                                    template: "/identityGovernance/privilegedAccess/group/eligibilitySchedules?groupId",
                                    query: [URLQueryItem(name: "$filter", value: "groupId eq '" + group.id + "'"),
@@ -484,22 +531,29 @@ public actor GroupWritesService: GroupWritesProviding {
         } catch GraphError.notFound {
             return .none
         } catch {
+            heard?.note(error)
             return .unknown
         }
     }
 
-    private func appAccess(_ group: DirectoryGroup) async -> Bool? {
+    func appAccess(_ group: DirectoryGroup, hearing heard: SessionEndRecorder? = nil) async -> Bool? {
         let request = GraphRequest(path: "/groups/" + group.id + "/appRoleAssignments", template: "/groups/{id}/appRoleAssignments",
                                    query: [URLQueryItem(name: "$top", value: "1"), URLQueryItem(name: "$select", value: "id")],
                                    scopes: GroupWriteScopes.reads)
-        guard let items = try? await graph.collection(IdOnly.self, from: request, maxPages: 1).items else { return nil }
+        guard let items = await heard.reading({ try await graph.collection(IdOnly.self, from: request, maxPages: 1).items }) else { return nil }
         return !items.isEmpty
     }
 
-    private func memberCount(_ group: DirectoryGroup) async -> Int? {
+    func memberCount(_ group: DirectoryGroup, hearing heard: SessionEndRecorder? = nil) async -> Int? {
         let request = GraphRequest(path: "/groups/" + group.id + "/members/$count", template: "/groups/{id}/members/$count",
                                    headers: ["ConsistencyLevel": "eventual"], scopes: GroupWriteScopes.reads)
-        guard let response = try? await graph.send(request),
+        return await count(request, hearing: heard)
+    }
+
+    /// A `$count` read: Graph answers with the number as plain text. Nil when it could not
+    /// be read.
+    func count(_ request: GraphRequest, hearing heard: SessionEndRecorder?) async -> Int? {
+        guard let response = await heard.reading({ try await graph.send(request) }),
               let text = String(data: response.data, encoding: .utf8) else { return nil }
         return Int(text.trimmingCharacters(in: .whitespacesAndNewlines).filter(\.isNumber))
     }
@@ -527,39 +581,61 @@ public actor GroupWritesService: GroupWritesProviding {
 /// Demo: one group for every badge, so a reviewer sees each rule. Changes land in memory.
 public actor DemoGroupWritesProvider: GroupWritesProviding {
     public static let tenant = "demo"
-    private let latency: Duration
+    // Internal rather than private for the Groups module's side of the demo
+    // (DemoGroupDirectory.swift).
+    let latency: Duration
     private let log = InMemoryShiftLog()
-    private var memberships: [String: Set<String>] = [:]
+    var memberships: [String: Set<String>] = [:]
+    /// From the group's side: who was added to a group beyond its demo members, and who
+    /// was taken out, by group id.
+    var groupAdded: [String: [String: DirectoryMember]] = [:]
+    var groupRemoved: [String: Set<String>] = [:]
+    /// The Groups module's whole directory: the badge groups and, in the large demo, two
+    /// thousand more of every kind.
+    let directory: [DirectoryGroup]
+
+    /// A person's groups when the demo has not seen them yet.
+    static let defaultGroupIds: Set<String> = ["g-hd-vpn", "g-sales", "g-e5", "g-mfa", "g-all-staff", "g-salesforce"]
 
     public static let groups: [DirectoryGroup] = [
-        DirectoryGroup(id: "g-hd-vpn", displayName: "HD-VPN Users", description: "Remote access"),
-        DirectoryGroup(id: "g-hd-printers", displayName: "HD-Floor 3 Printers", description: "Printer queues"),
+        DirectoryGroup(id: "g-hd-vpn", displayName: "HD-VPN Users", description: "Remote access", createdDateTime: "2024-03-04T15:20:00Z"),
+        DirectoryGroup(id: "g-hd-printers", displayName: "HD-Floor 3 Printers", description: "Printer queues", createdDateTime: "2024-06-11T09:00:00Z"),
         DirectoryGroup(id: "g-sales", displayName: "Sales Team", description: "Sales", groupTypes: ["Unified"], mailEnabled: true,
-                       resourceProvisioningOptions: ["Team"]),
-        DirectoryGroup(id: "g-e5", displayName: "License - Microsoft 365 E5", assignedLicenses: [.init(skuId: "demo-sku")]),
-        DirectoryGroup(id: "g-bg", displayName: "CA Exclusion - Break Glass"),
-        DirectoryGroup(id: "g-mfa", displayName: "CA - Require MFA Pilot"),
-        DirectoryGroup(id: "g-helpdesk-admins", displayName: "Helpdesk Admins", isAssignableToRole: true),
-        DirectoryGroup(id: "g-all-staff", displayName: "All Staff (dynamic)", groupTypes: ["DynamicMembership"]),
-        DirectoryGroup(id: "g-ad-finance", displayName: "Finance (AD)", onPremisesSyncEnabled: true),
-        DirectoryGroup(id: "g-dl", displayName: "Announcements", securityEnabled: false, mailEnabled: true),
-        DirectoryGroup(id: "g-pim-ops", displayName: "Ops On-Call (PIM)"),
-        DirectoryGroup(id: "g-salesforce", displayName: "Salesforce Users")
+                       resourceProvisioningOptions: ["Team"], mail: "sales@demo.example", createdDateTime: "2023-01-17T12:00:00Z"),
+        DirectoryGroup(id: "g-e5", displayName: "License - Microsoft 365 E5", assignedLicenses: [.init(skuId: "demo-sku")],
+                       createdDateTime: "2023-02-01T08:30:00Z"),
+        DirectoryGroup(id: "g-bg", displayName: "CA Exclusion - Break Glass", description: "Emergency access accounts",
+                       createdDateTime: "2022-11-20T18:45:00Z"),
+        DirectoryGroup(id: "g-mfa", displayName: "CA - Require MFA Pilot", createdDateTime: "2025-05-02T10:10:00Z"),
+        DirectoryGroup(id: "g-helpdesk-admins", displayName: "Helpdesk Admins", isAssignableToRole: true, createdDateTime: "2023-08-08T14:00:00Z"),
+        DirectoryGroup(id: "g-all-staff", displayName: "All Staff (dynamic)", groupTypes: ["DynamicMembership"],
+                       membershipRule: "(user.accountEnabled -eq true) and (user.userType -eq \"Member\")",
+                       membershipRuleProcessingState: "On", createdDateTime: "2022-09-30T07:00:00Z"),
+        DirectoryGroup(id: "g-ad-finance", displayName: "Finance (AD)", onPremisesSyncEnabled: true, createdDateTime: "2021-04-12T16:00:00Z"),
+        DirectoryGroup(id: "g-dl", displayName: "Announcements", securityEnabled: false, mailEnabled: true,
+                       mail: "announcements@demo.example", createdDateTime: "2022-10-03T11:00:00Z"),
+        DirectoryGroup(id: "g-pim-ops", displayName: "Ops On-Call (PIM)", createdDateTime: "2025-01-15T13:30:00Z"),
+        DirectoryGroup(id: "g-salesforce", displayName: "Salesforce Users", createdDateTime: "2024-09-09T09:09:00Z"),
+        DirectoryGroup(id: "g-finance-approvers", displayName: "Finance Approvers", description: "Approves invoices by mail",
+                       securityEnabled: true, mailEnabled: true, mail: "finance-approvers@demo.example",
+                       createdDateTime: "2024-02-20T10:00:00Z")
     ]
 
     /// The large demo tenant: everyone is in 300 groups, and each group's facts take as
-    /// long as the three reads behind them would.
+    /// long as the three reads behind them would. These 300 are not in `directory`, so the
+    /// group's side has no page for them.
     private let large: [DirectoryGroup]?
 
     public init(latency: Duration = .seconds(1), large: Bool = false) {
         self.latency = latency
         self.large = large ? Self.largeGroups() : nil
+        self.directory = large ? Self.groups + Self.largeDirectory() : Self.groups
     }
 
     public func groups(of member: GroupMember) async throws -> [DirectoryGroup] {
         try? await Task.sleep(for: .milliseconds(300))
         if let large { return large.sorted { $0.name < $1.name } }
-        let ids = memberships[member.userId] ?? ["g-hd-vpn", "g-sales", "g-e5", "g-mfa", "g-all-staff", "g-salesforce"]
+        let ids = memberships[member.userId] ?? Self.defaultGroupIds
         if memberships[member.userId] == nil { memberships[member.userId] = ids }
         return Self.groups.filter { ids.contains($0.id) }.sorted { $0.name < $1.name }
     }
@@ -589,8 +665,10 @@ public actor DemoGroupWritesProvider: GroupWritesProviding {
         try? await Task.sleep(for: latency)
         let parts = action.target.id.split(separator: "/").map(String.init)
         if parts.count == 2 {
-            if action.id.hasSuffix("addMember") { memberships[parts[1], default: []].insert(parts[0]) }
-            else { memberships[parts[1], default: []].remove(parts[0]) }
+            // A person the demo has not seen starts from the groups it would have shown them.
+            if action.id.hasSuffix("addMember") { memberships[parts[1], default: Self.defaultGroupIds].insert(parts[0]) }
+            else { memberships[parts[1], default: Self.defaultGroupIds].remove(parts[0]) }
+            noteFromTheGroupsSide(action, groupId: parts[0], userId: parts[1])
         }
         await log.append(ShiftLogEntry(at: Date(), tenantId: Self.tenant, actionId: action.id, actionTitle: action.title,
                                        targetLabel: action.target.label, targetId: action.target.id,
