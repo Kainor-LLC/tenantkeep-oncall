@@ -545,7 +545,10 @@ final class DeviceListModel {
     /// with what is loaded kept, and returns when it stops again. When Graph refused the
     /// next-page link itself, the tenant is read again from the first page instead.
     func resumeFill() async {
-        guard hasMore, !isFilling, !isLoadingMore else { return }
+        // Not while a load is out: after its first page and before its fill starts, the
+        // inventory's walk is that load's, and a fill started here would page it beside the
+        // load's own fill (fourth review, S5).
+        guard hasMore, !isFilling, !isLoadingMore, !isLoading else { return }
         if nextLinkRefused {
             await load()
             return
@@ -568,6 +571,10 @@ final class DeviceListModel {
             guard let self else { return }
             let outcome = await InventoryFill.run(inventory) { @MainActor [weak self] added, total in
                 guard let self else { return }
+                // A page that landed after this fill was stopped, by a newer load, joins
+                // nothing and says nothing of a fill that is not running, as in People and
+                // Groups (fourth review's first round, R1-1).
+                guard !Task.isCancelled else { return }
                 if refreshing {
                     self.refreshBuffer = DeviceSearch.merged(self.refreshBuffer, adding: self.applyNames(added))
                     self.fill = .refreshing(loaded: total)
@@ -578,7 +585,12 @@ final class DeviceListModel {
             }
             guard !Task.isCancelled else { return }
             PerfProbe.mark("deviceFill", since: fillStarted, "devices=" + String(refreshing ? refreshBuffer.count : devices.count) + " outcome=" + String(describing: outcome))
-            hasMore = (try? await inventory.hasMore()) ?? hasMore
+            let more = (try? await inventory.hasMore()) ?? hasMore
+            // A refresh or a sign-out that came while this was asked has stopped this fill:
+            // what it found, a failure among it, is not said over the refresh (fourth
+            // review, S6).
+            guard !Task.isCancelled else { return }
+            hasMore = more
             if refreshing {
                 switch outcome {
                 case .complete, .capped:
@@ -589,9 +601,10 @@ final class DeviceListModel {
                     return
                 case .failed, .signInRefused:
                     // The list on screen is kept rather than replaced by part of a tenant.
-                    if let error = outcome.failure {
-                        await Self.record(.deviceListNextPage, Self.outcome(for: error), since: Date())
-                    }
+                    // Recorded below, once the failure is written: an await here let a
+                    // refresh that started in it be written over (fourth review's first
+                    // round, R1-1).
+                    break
                 }
                 refreshBuffer = []
             }
@@ -626,9 +639,7 @@ final class DeviceListModel {
                 showFailure(error, line: signInAgain.readFailed(error) { [weak self] in
                     if refreshing { await self?.load() } else { await self?.resumeFill() }
                 })
-                if !refreshing {
-                    await Self.record(.deviceListNextPage, Self.outcome(for: error), since: Date())
-                }
+                await Self.record(.deviceListNextPage, Self.outcome(for: error), since: Date())
             }
         }
     }
@@ -641,7 +652,10 @@ final class DeviceListModel {
     }
 
     func loadMore() async {
-        guard hasMore, !isLoadingMore, !isFilling else { return }
+        // Not while a load is out: between a refresh's first page and its fill, the next
+        // link is the refresh's, and a page read here would be the second pager the fill
+        // forbids, merged into the list the refresh then replaces (fourth review, S5).
+        guard hasMore, !isLoadingMore, !isFilling, !isLoading else { return }
         isLoadingMore = true
         defer { isLoadingMore = false }
         // Asking again: a later page's failure goes while this one is out. A failed refresh

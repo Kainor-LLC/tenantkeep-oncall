@@ -258,6 +258,9 @@ final class PeopleDirectoryModel {
     }
 
     private func receive(_ fresh: [DirectoryEntry], refreshing: Bool) {
+        // A page that landed after its fill was stopped, by a refresh or by leaving, joins
+        // nothing, as in Groups (fourth review, N7).
+        guard !Task.isCancelled else { return }
         if refreshing {
             refreshBuffer = DirectorySearch.merged(refreshBuffer, adding: fresh)
             fill = .refreshing(loaded: refreshBuffer.count)
