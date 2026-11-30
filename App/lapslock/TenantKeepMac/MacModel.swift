@@ -648,7 +648,11 @@ final class MacModel {
             readAnswered(.pulse)
         } catch {
             guard generation == started else { return }
-            pulseError = readFailed(.pulse, error) ?? "Couldn't read service health. Open Tenant Pulse in the iPhone or iPad app once to grant it."
+            // Microsoft ended the session: said as the device list here says it, not as a
+            // permission to grant (M4).
+            pulseError = readFailed(.pulse, error)
+                ?? SessionEndHeard.carried(by: error).map { SessionStanding.endedSentence(heard: $0) }
+                ?? "Couldn't read service health. Open Tenant Pulse in the iPhone or iPad app once to grant it."
         }
         let horizon = Date().addingTimeInterval(30 * 86_400)
         let expiring = (try? await pulse.expiringItems())?.filter { $0.expiresAt <= horizon }.count

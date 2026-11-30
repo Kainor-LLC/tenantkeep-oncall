@@ -103,16 +103,21 @@ final class UserActionsModel {
             devicesError = nil
             signInAgain.readAnswered()
         } catch {
-            devicesError = signInAgain.readFailed(error) { [weak self] in
+            let line = signInAgain.readFailed(error) { [weak self] in
                 self?.devicesLoaded = false
                 await self?.loadDevices()
-            } ?? Self.describeDevices(error)
+            }
+            // After Microsoft's end, a read that finds nobody signed in says the end, not a
+            // permission (M4's first review, R1-2).
+            devicesError = signInAgain.endedLine ?? line ?? Self.describeDevices(error)
         }
     }
 
     /// Why this person's devices could not be listed. Intune refusing the account names the
     /// roles that can read them, as the device list does (fix 3's first review, R1-10).
     static func describeDevices(_ error: Error) -> String {
+        // Microsoft ended the session: the sentence every screen says for it (M4).
+        if let heard = SessionEndHeard.carried(by: error) { return SessionStanding.endedSentence(heard: heard) }
         switch error as? GraphError {
         case .notAuthorized?, .unauthorized?:
             return "Couldn't list this person's devices. " + DeviceListModel.notAuthorizedLine
@@ -761,6 +766,7 @@ struct PersonActionsView: View {
             } else if let error = model.devicesError {
                 Text(error).font(.footnote).foregroundStyle(.secondary)
                 SignInAgainButton(signIn: model.signInAgain)
+                SignInAfterEndButton(signIn: model.signInAgain)
             } else {
                 Text("No devices list this person as their primary user.")
                     .font(.footnote).foregroundStyle(.secondary)

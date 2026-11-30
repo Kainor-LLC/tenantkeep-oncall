@@ -140,8 +140,11 @@ public enum ApprovalDecision: String, Sendable, Equatable {
     }
 }
 
-public enum ApprovalsError: Error, Sendable, Equatable, SignInRenewalCarrying {
+public enum ApprovalsError: Error, Sendable, Equatable, SignInRenewalCarrying, SessionEndCarrying {
     case consentRequired
+    /// Microsoft ended the session (`GraphError.sessionEnded`): the screen says so, with
+    /// where it was heard, and offers the sign-in (M4). Not a permission.
+    case sessionEnded(SessionEndHeard)
     /// The list refused with a claims challenge: the screen offers Sign in again.
     case signInRenewal(SignInRenewal)
     case notAuthorized
@@ -155,11 +158,17 @@ public enum ApprovalsError: Error, Sendable, Equatable, SignInRenewalCarrying {
         case .unavailable:     return "Microsoft Entra isn't answering right now. Try again shortly."
         case .nothingToDecide: return "This request no longer needs your decision. Someone may have answered it already."
         case .signInRenewal:   return SignInRenewal.needsRenewingLine
+        case .sessionEnded(let heard): return SessionStanding.endedSentence(heard: heard)
         }
     }
 
     public var signInRenewal: SignInRenewal? {
         if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
+    }
+
+    public var sessionEndHeard: SessionEndHeard? {
+        if case .sessionEnded(let heard) = self { return heard }
         return nil
     }
 }
@@ -272,14 +281,15 @@ public actor ApprovalsService: ApprovalsProviding {
     }
 
     /// Both lists. One failing does not hide the other: a tenant may use PIM for roles and
-    /// not for groups. Only when both fail does this throw.
+    /// not for groups. Only when both fail does this throw, and then Microsoft's end of the
+    /// session wins whichever list heard it (M4, second review R2-2).
     public func pending() async throws -> [PendingApproval] {
         async let roles = list(.role)
         async let groups = list(.group)
         let (r, g) = await (roles, groups)
         switch (r, g) {
-        case (.failure(let error), .failure):
-            throw error
+        case (.failure(let roleError), .failure(let groupError)):
+            throw Self.failure(roleError, groupError)
         default:
             let all = ((try? r.get()) ?? []) + ((try? g.get()) ?? [])
             return all.sorted { ($0.requested ?? .distantPast) > ($1.requested ?? .distantPast) }
@@ -320,6 +330,7 @@ public actor ApprovalsService: ApprovalsProviding {
         } catch let error as GraphError {
             switch error {
             case .consentRequired: return .failure(.consentRequired)
+            case .sessionEnded(let heard): return .failure(.sessionEnded(heard))
             case .signInRenewal(let renewal): return .failure(.signInRenewal(renewal))
             case .notAuthorized, .unauthorized: return .failure(.notAuthorized)
             default:               return .failure(.unavailable)
@@ -337,11 +348,19 @@ public actor ApprovalsService: ApprovalsProviding {
         async let groups = ids(.group)
         let (r, g) = await (roles, groups)
         switch (r, g) {
-        case (.failure(let error), .failure):
-            throw error
+        case (.failure(let roleError), .failure(let groupError)):
+            throw Self.failure(roleError, groupError)
         default:
             return ((try? r.get()) ?? []).union((try? g.get()) ?? [])
         }
+    }
+
+    /// What both lists failing throws: the role list's error, as before, unless only the
+    /// group list's request heard Microsoft's end. The two run at once and only the first
+    /// token request refused hears the end; the other finds nobody signed in, which reads as
+    /// consent required and made the screen ask for the PIM permissions.
+    static func failure(_ roleError: ApprovalsError, _ groupError: ApprovalsError) -> ApprovalsError {
+        roleError.sessionEndHeard == nil && groupError.sessionEndHeard != nil ? groupError : roleError
     }
 
     private struct IdRecord: Decodable, Sendable {
@@ -361,6 +380,7 @@ public actor ApprovalsService: ApprovalsProviding {
         } catch let error as GraphError {
             switch error {
             case .consentRequired: return .failure(.consentRequired)
+            case .sessionEnded(let heard): return .failure(.sessionEnded(heard))
             case .signInRenewal(let renewal): return .failure(.signInRenewal(renewal))
             case .notAuthorized, .unauthorized: return .failure(.notAuthorized)
             default:               return .failure(.unavailable)

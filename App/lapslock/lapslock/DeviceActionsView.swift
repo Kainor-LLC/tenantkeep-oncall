@@ -87,10 +87,13 @@ final class DeviceActionsModel {
             target.ownerType = fetched.managedDeviceOwnerType
             signInAgain.readAnswered()
         } catch {
-            recordError = signInAgain.readFailed(error) { [weak self] in
+            let line = signInAgain.readFailed(error) { [weak self] in
                 await self?.load()
                 await self?.afterSignIn?()
-            } ?? Self.describe(error)
+            }
+            // After Microsoft's end, a read that finds nobody signed in says the end, not a
+            // permission (M4's first review, R1-2).
+            recordError = signInAgain.endedLine ?? line ?? Self.describe(error)
         }
     }
 
@@ -300,6 +303,7 @@ final class DeviceActionsModel {
         guard let e = error as? DeviceActionsError else { return "Couldn't read the management record." }
         switch e {
         case .consentRequired: return "This organization hasn't granted permission to read device management records."
+        case .sessionEnded(let heard): return SessionStanding.endedSentence(heard: heard)
         case .signInRenewal:   return SignInRenewal.needsRenewingLine
         // A 401 or 403 without a claims challenge, which Intune answered an account with no
         // Intune role on step 0's first run (fix 3, CAE-PLAN.md, section 6, finding 6).
@@ -378,6 +382,7 @@ struct DeviceActionsSections: View {
             } else if let error = model.recordError {
                 Text(error).font(.footnote).foregroundStyle(.secondary)
                 SignInAgainButton(signIn: model.signInAgain)
+                SignInAfterEndButton(signIn: model.signInAgain)
             } else {
                 Text("Not managed by Intune.").font(.footnote).foregroundStyle(.secondary)
             }

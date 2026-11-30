@@ -124,10 +124,34 @@ final class TenantPulseModel {
             return loadFailures[kind].map { (read: String(describing: kind), failure: $0) }
         }
         _ = signInAgain.readsEnded(outcomes) { [weak self] in await self?.load() }
+        // Only the first read Microsoft refuses hears why; the cards read beside it or after
+        // it find nobody signed in, which reaches here as consent required. Once the end is
+        // heard they say it too, and ask for no permission (M4's first review, R1-2).
+        if let ended = signInAgain.endedLine {
+            health = Self.saysTheEnd(health, loadFailures[.health], ended)
+            messages = Self.saysTheEnd(messages, loadFailures[.messages], ended)
+            expiring = Self.saysTheEnd(expiring, loadFailures[.expiring], ended)
+            score = Self.saysTheEnd(score, loadFailures[.score], ended)
+        }
         await DiagnosticsRecorder.shared.record(
             .graphRead, hasLoadedAnything ? .success : .unknown,
             endpointTemplate: "/v1.0/admin/serviceAnnouncement",
             durationMs: Int(Date().timeIntervalSince(started) * 1000))
+    }
+
+    /// A failed card whose read met the end, or found nobody signed in after it, says
+    /// `ended`; any other card is as it was.
+    private static func saysTheEnd<T>(_ card: Card<T>, _ failure: Error?, _ ended: String) -> Card<T> {
+        guard case .failed = card, let failure,
+              SessionEndHeard.carried(by: failure) != nil || SignInAgain.followsAnEnd(failure) else { return card }
+        return .failed(message: ended, needsConsent: false)
+    }
+
+    /// What the screen says above the cards beside its Sign in, while the end is heard and a
+    /// card still shows what it read before: that card says only that it could not refresh
+    /// (M4's first review, R1-1). Nil when every card that failed says it itself.
+    var endedLineAboveCards: String? {
+        hasLoadedAnything ? signInAgain.endedLine : nil
     }
 
     /// A refresh that failed keeps what was on screen, marked as not refreshed.
@@ -183,6 +207,8 @@ final class TenantPulseModel {
         switch e {
         case .consentRequired:
             return "Needs a permission this organization hasn't granted yet."
+        case .sessionEnded(let heard):
+            return SessionStanding.endedSentence(heard: heard)
         case .signInRenewal:
             return "Microsoft asked for your sign-in to be renewed before it answers this."
         case .notAuthorized:
@@ -231,9 +257,18 @@ struct TenantPulseView: View {
     var requestConsent: (() async -> String?)? = nil
 
     @State private var consentMessage: String?
+    /// The window's sign-in, offered once above the cards when a card's read met
+    /// Microsoft's end of the session (M4). Nil in demo.
+    @Environment(\.signInAfterSessionEnded) private var signInAfterEnd
 
     var body: some View {
         List(selection: $selection) {
+            if model.signInAgain.endHeard != nil, model.endedLineAboveCards != nil || signInAfterEnd != nil {
+                Section {
+                    if let line = model.endedLineAboveCards { Text(line).font(.footnote) }
+                    SignInAfterEndButton(signIn: model.signInAgain)
+                }
+            }
             if let line = model.signInLine { signInSection(line) }
             if model.needsConsent, requestConsent != nil { consentSection }
             healthSection

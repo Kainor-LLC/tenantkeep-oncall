@@ -130,6 +130,8 @@ struct PersonView: View {
     @State private var personSnapshot: PersonSnapshot?
     @State private var refreshTick = 0
     @State private var consentMessage: String?
+    /// The window's sign-in after a read met Microsoft's end of the session (M4). Nil in demo.
+    @Environment(\.signInAfterSessionEnded) private var signInAfterEnd
 
     var body: some View {
         List {
@@ -237,7 +239,11 @@ struct PersonView: View {
                 } icon: {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                 }
-                if model.lastFailureWasConsent, let requestConsent {
+                if model.signInAgain.endHeard != nil, signInAfterEnd != nil {
+                    // Microsoft ended the session: Try again would ask for a token nobody
+                    // can be given (M4).
+                    SignInAfterEndButton(signIn: model.signInAgain)
+                } else if model.lastFailureWasConsent, let requestConsent {
                     ConsentRequestButton(request: requestConsent) { refusal in
                         consentMessage = refusal
                         if refusal == nil { model.reloadSignIns() }

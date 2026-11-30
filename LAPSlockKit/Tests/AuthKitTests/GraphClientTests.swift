@@ -660,11 +660,32 @@ final class GraphClientTests: XCTestCase {
 
     // MARK: auth
 
-    /// A refused refresh has a case of its own in AuthKit since fix 3, and the modules on this
-    /// client read it as before: consent required, sent nowhere.
-    func test_aRefusedRefreshReadsAsBefore() async {
+    /// A refused refresh is carried through with where it was heard, sent nowhere (M4). Until
+    /// M4 it read as consent required, so a module's screen said a permission was missing.
+    func test_aRefusedRefreshIsCarriedThroughWithWhereItWasHeard() async {
         auth.failures = ["Policy.Read.All": .sessionEnded(.home)]
-        await assertThrows(.consentRequired) { try await client.send(policies()) }
+        await assertThrows(.sessionEnded(.home)) { try await client.send(policies()) }
+        auth.failures = ["Policy.Read.All": .sessionEnded(.customer("Contoso Ltd."))]
+        await assertThrows(.sessionEnded(.customer("Contoso Ltd."))) { try await client.send(policies()) }
+        auth.failures = ["Policy.Read.All": .sessionEnded(.customer(nil))]
+        await assertThrows(.sessionEnded(.customer(nil))) {
+            try await client.collection(Policy.self, from: policies())
+        }
+        XCTAssertTrue(StubProtocol.requests.isEmpty)
+        XCTAssertEqual(GraphError.sessionEnded(.home).sessionEndHeard, .home)
+        XCTAssertNil(GraphError.consentRequired.sessionEndHeard)
+        XCTAssertEqual(SessionEndHeard.carried(by: GraphError.sessionEnded(.customer("Contoso"))), .customer("Contoso"))
+        XCTAssertEqual(SessionEndHeard.carried(by: AuthError.sessionEnded(.home)), .home)
+        XCTAssertNil(SessionEndHeard.carried(by: GraphError.consentRequired))
+    }
+
+    /// The other refusals the sign-in gives silently read as before: consent required.
+    func test_theOtherSilentRefusalsStillReadAsConsentRequired() async {
+        for refusal in [AuthError.consentRequired, .interactionRequired, .noAccount] {
+            auth.failures = ["Policy.Read.All": refusal]
+            await assertThrows(.consentRequired) { try await client.send(policies()) }
+        }
+        XCTAssertTrue(StubProtocol.requests.isEmpty)
     }
 
     func test_aConsentFailureFromAuthNeverReachesTheNetwork() async {

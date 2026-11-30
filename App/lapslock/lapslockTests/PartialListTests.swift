@@ -50,6 +50,20 @@ private final class KeptAuth: AuthManaging, @unchecked Sendable {
         set { lock.withLock { refusals = newValue } }
     }
 
+    private var ends: [String: SessionEndHeard] = [:]
+    private var gone: Set<String> = []
+    /// Scopes whose silent request hears Microsoft's end of the session, with where.
+    var endHeardAt: [String: SessionEndHeard] {
+        get { lock.withLock { ends } }
+        set { lock.withLock { ends = newValue } }
+    }
+    /// Scopes whose silent request finds nobody signed in, as every request after the end
+    /// does but one a token still held answers.
+    var nobodySignedInAt: Set<String> {
+        get { lock.withLock { gone } }
+        set { lock.withLock { gone = newValue } }
+    }
+
     var currentAccount: AdminAccount? {
         get async { AdminAccount(id: "acct", tenantId: "tenant-1", username: "tech@example.com", objectId: "oid-1") }
     }
@@ -60,10 +74,12 @@ private final class KeptAuth: AuthManaging, @unchecked Sendable {
         let (refusedNow, promptNeeded, wait, refusal): (Bool, Bool, Duration?, AuthError?) = lock.withLock {
             asked.append(scopes)
             prompts.append(allowInteractive)
+            let ended = allowInteractive ? nil : scopes.lazy.compactMap { self.ends[$0] }.first
+            let nobody = !allowInteractive && scopes.contains { gone.contains($0) }
             return (!allowInteractive && scopes.contains { refused.contains($0) },
                     !allowInteractive && needsPrompt,
                     scopes.lazy.compactMap { self.waits[$0] }.first,
-                    refusals[asked.count])
+                    refusals[asked.count] ?? ended.map { AuthError.sessionEnded($0) } ?? (nobody ? .noAccount : nil))
         }
         if let wait { try? await Task.sleep(for: wait) }
         if let refusal { throw refusal }
@@ -338,6 +354,62 @@ final class PeoplePartialListTests: XCTestCase {
         XCTAssertFalse(model.offersSecondAddressApproval, "no line saying the organization has not approved it")
         XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "second addresses are searched again")
         XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 1)
+    }
+
+    /// M4's third review, R3-1: the two lookups run at once and only the second-address
+    /// lookup's token request hears Microsoft's end. The name lookup beside it finds nobody
+    /// signed in, which reads as consent required, or answers from a token still held. In
+    /// either case and in either order, the note says the end with Sign in, not that a
+    /// permission is missing, and no quiet offer says `User.Read.All` is not approved.
+    private func checkAnEndOnlyTheSecondLookupHeardIsSaid(heard: SessionEndHeard, secondAnswersFirst: Bool,
+                                                          nameLookupAnswers: Bool) async {
+        let context = "\(heard), second first: \(secondAnswersFirst), name answers: \(nameLookupAnswers)"
+        PartialGraph.reset(directory(secondPage: { _ in (403, "{}") }))
+        let model = model()
+        model.loadIfNeeded()
+        await settle { model.fill == .incomplete(loaded: 1) }
+
+        auth.endHeardAt = [SignInTriageScopes.secondAddresses: heard]
+        auth.nobodySignedInAt = nameLookupAnswers ? [] : [SignInTriageScopes.users]
+        auth.delays = secondAnswersFirst ? [SignInTriageScopes.users: .milliseconds(150)]
+                                         : [SignInTriageScopes.secondAddresses: .milliseconds(150)]
+        let secondAsked = auth.scopes.filter { $0 == [SignInTriageScopes.secondAddresses] }.count
+        model.query = "jsmith"
+        await settle { model.lookupSignIn.endHeard != nil && !model.isLookingUp }
+        // Both have landed: the later one is what could have replaced the end.
+        try? await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(model.isLookingUp, context)
+        XCTAssertEqual(auth.scopes.filter { $0 == [SignInTriageScopes.secondAddresses] }.count, secondAsked + 1, context)
+        XCTAssertEqual(model.lookupProblem, SessionStanding.endedSentence(heard: heard)
+                       + " People not loaded yet may be missing from these results.", context)
+        XCTAssertEqual(model.lookupSignIn.endHeard, heard, context)
+        XCTAssertFalse(model.lookupFailureWasConsent, "not a missing permission, " + context)
+        XCTAssertEqual(model.lookupOffer(canRequestPermission: true, canSignInAfterEnd: true), .signInAfterEnd, context)
+        XCTAssertFalse(model.secondAddressesNotApproved, context)
+        XCTAssertFalse(model.offersSecondAddressApproval, context)
+        auth.endHeardAt = [:]
+        auth.nobodySignedInAt = []
+        auth.delays = [:]
+    }
+
+    func testAnEndOnlyTheSecondLookupHeardIsSaidWhenItLandsFirst() async {
+        for heard in [SessionEndHeard.home, .customer("Contoso")] {
+            await checkAnEndOnlyTheSecondLookupHeardIsSaid(heard: heard, secondAnswersFirst: true, nameLookupAnswers: false)
+        }
+    }
+
+    func testAnEndOnlyTheSecondLookupHeardIsSaidWhenItLandsLast() async {
+        for heard in [SessionEndHeard.home, .customer("Contoso")] {
+            await checkAnEndOnlyTheSecondLookupHeardIsSaid(heard: heard, secondAnswersFirst: false, nameLookupAnswers: false)
+        }
+    }
+
+    func testAnEndOnlyTheSecondLookupHeardIsSaidWhenTheNameLookupAnswers() async {
+        for heard in [SessionEndHeard.home, .customer("Contoso")] {
+            for secondAnswersFirst in [true, false] {
+                await checkAnEndOnlyTheSecondLookupHeardIsSaid(heard: heard, secondAnswersFirst: secondAnswersFirst, nameLookupAnswers: true)
+            }
+        }
     }
 
     func testASessionNeedingAPromptIsNotReadAsNotApprovedWhenTheSecondLookupAnswersFirst() async {

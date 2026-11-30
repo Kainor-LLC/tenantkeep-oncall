@@ -122,6 +122,11 @@ final class PeopleDirectoryModel {
     /// The search the second-address lookup last answered, so it is asked once for each,
     /// as `lookedUpQuery` is for the name lookup, and asked again when it was cut off.
     @ObservationIgnored private var secondAddressQuery: String?
+    /// Where Microsoft's end of the session was heard, when the second-address lookup for
+    /// the search that stands heard it. Said by the lookup's note whichever lookup lands
+    /// last, since the name lookup beside it finds nobody signed in, or answers from a token
+    /// still held (M4's third review, R3-1). Nil once the search changes or is asked again.
+    @ObservationIgnored private var secondAddressEnd: SessionEndHeard?
     /// The search Graph was last asked about, so a page arriving does not ask it again.
     @ObservationIgnored private var lookedUpQuery: String?
     /// Everyone a lookup in Graph found, by id: a search, either of its two lookups, or a
@@ -288,22 +293,26 @@ final class PeopleDirectoryModel {
             // reads its other sections again.
             if entries.isEmpty {
                 fill = .idle
-                errorMessage = signInAgain.readFailed(error) { [weak self] in
+                let line = signInAgain.readFailed(error) { [weak self] in
                     self?.retry()
                     self?.searchAgainIfWaitingOnASignIn()
-                } ?? Self.describe(error)
-                lastFailureWasConsent = error == .consentRequired
+                }
+                // After Microsoft's end, a read that finds nobody signed in says the end, not
+                // a permission (M4's first review, R1-2).
+                errorMessage = signInAgain.endedLine ?? line ?? Self.describe(error)
+                lastFailureWasConsent = error == .consentRequired && signInAgain.endHeard == nil
             } else {
                 // What loaded stays, a refresh keeps the list it had, and search asks Graph.
                 // Said above the list, with Try again or Sign in again (fix 3, CAE-PLAN.md,
                 // section 6, finding 5): it was not said at all, so after a revoke with the
                 // directory open nobody met Sign in again.
                 fill = .incomplete(loaded: entries.count)
-                errorMessage = signInAgain.readFailed(error) { [weak self] in
+                let line = signInAgain.readFailed(error) { [weak self] in
                     self?.searchAgainIfWaitingOnASignIn()
                     await self?.tryAgain()
-                } ?? Self.describe(error)
-                lastFailureWasConsent = error == .consentRequired
+                }
+                errorMessage = signInAgain.endedLine ?? line ?? Self.describe(error)
+                lastFailureWasConsent = error == .consentRequired && signInAgain.endHeard == nil
             }
             await Self.record(SignInTriageModel.outcome(for: error), since: started)
         }
@@ -396,6 +405,7 @@ final class PeopleDirectoryModel {
         isLookingUp = false
         lookupProblem = nil
         lookupFailureWasConsent = false
+        secondAddressEnd = nil
         let query = appliedQuery
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             // The search is cleared: who its lookups found is forgotten, and a search typed
@@ -428,7 +438,8 @@ final class PeopleDirectoryModel {
     /// filter, which finds a surname, and the start of a second mail address (V2.1-PLAN.md,
     /// item 2), under `User.Read.All`. The second is best effort: refused, it finds nobody
     /// and the note says only what the first says; not approved, the quiet offer shows and
-    /// the second is not asked again until the offer is taken.
+    /// the second is not asked again until the offer is taken; Microsoft's end of the
+    /// session, heard by either, is what the note says.
     private func lookUp(_ query: String) {
         guard isPartial, query.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2 else { return }
         if secondAddressQuery != query { lookUpBySecondAddress(query) }
@@ -451,17 +462,24 @@ final class PeopleDirectoryModel {
                 // both (fix 3's last review).
                 self.lookedUpQuery = nil
                 self.forgetSecondAddressVerdict()
-                self.lookupFailureWasConsent = (failure as? SignInTriageError) == .consentRequired
-                self.lookupProblem = self.lookupSignIn.readFailed(failure ?? SignInTriageError.cancelled) { [weak self] in
+                let line = self.lookupSignIn.readFailed(failure ?? SignInTriageError.cancelled) { [weak self] in
                     self?.searchAgain()
                     await self?.readDirectoryAgainIfWaitingOnASignIn()
-                } ?? Self.describeLookup(failure)
+                }
+                // After Microsoft's end, a search that finds nobody signed in says the end,
+                // not a permission (M4's first review, R1-2).
+                self.lookupFailureWasConsent = (failure as? SignInTriageError) == .consentRequired
+                    && self.lookupSignIn.endHeard == nil
+                self.lookupProblem = self.lookupSignIn.endedLine.map { $0 + Self.lookupMayMissPeople }
+                    ?? line ?? Self.describeLookup(failure)
+                self.sayTheEndTheSecondLookupHeard()
                 return
             }
             self.lookupFailureWasConsent = false
             self.lookupSignIn.readAnswered()
             self.foundByLookup.formUnion(found.map(\.id))
             self.add(found.map(DirectoryEntry.init))
+            self.sayTheEndTheSecondLookupHeard()
         }
     }
 
@@ -469,6 +487,7 @@ final class PeopleDirectoryModel {
     /// holds up the name lookup's. Skipped while it is known not to be approved.
     private func lookUpBySecondAddress(_ query: String) {
         secondAddressTask?.cancel()
+        secondAddressEnd = nil
         guard !secondAddressesNotApproved else { return }
         let provider = provider
         secondAddressTask = Task { [weak self] in
@@ -488,8 +507,28 @@ final class PeopleDirectoryModel {
                 } else {
                     self.secondAddressesNotApproved = true
                 }
+            case .sessionEnded(let heard):
+                // Not "not approved": Microsoft ended the session. The note says so with
+                // Sign in, now and when the name lookup lands, whatever it meets. Asked
+                // again with the search.
+                self.secondAddressQuery = nil
+                self.secondAddressEnd = heard
+                self.sayTheEndTheSecondLookupHeard()
             }
         }
+    }
+
+    /// The second-address lookup heard Microsoft's end for the search that stands: the
+    /// lookup's note says `SessionStanding.endedSentence(heard:)`, with Sign in, as when the
+    /// name lookup hears it. Nothing while it has not, and nothing when the lookup's sign-in
+    /// already holds an end the name lookup heard itself.
+    private func sayTheEndTheSecondLookupHeard() {
+        guard let heard = secondAddressEnd else { return }
+        if lookupSignIn.endHeard == nil {
+            _ = lookupSignIn.readFailed(SignInTriageError.sessionEnded(heard))
+        }
+        lookupFailureWasConsent = false
+        lookupProblem = lookupSignIn.endedLine.map { $0 + Self.lookupMayMissPeople }
     }
 
     /// The name lookup failed, so a refused second-address token in the same session proves
@@ -541,16 +580,19 @@ final class PeopleDirectoryModel {
     }
 
     /// What the lookup's note offers beside its line: chosen as the rows choose theirs.
-    func lookupOffer(canRequestPermission: Bool) -> ReadProblemOffer {
+    func lookupOffer(canRequestPermission: Bool, canSignInAfterEnd: Bool = false) -> ReadProblemOffer {
         ReadProblemOffer.after(lookupSignIn, consentRequired: lookupFailureWasConsent,
-                               canRequestPermission: canRequestPermission)
+                               canRequestPermission: canRequestPermission, canSignInAfterEnd: canSignInAfterEnd)
     }
 
     /// Why a lookup did not answer, and what that means for the results on screen.
     static func describeLookup(_ error: Error?) -> String {
         let why = (error as? SignInTriageError).map(describe) ?? "Microsoft Graph didn't answer the search."
-        return why + " People not loaded yet may be missing from these results."
+        return why + lookupMayMissPeople
     }
+
+    /// What a lookup that did not answer means for the results on screen.
+    static let lookupMayMissPeople = " People not loaded yet may be missing from these results."
 
     // MARK: - diagnostics and copy
 
@@ -641,8 +683,11 @@ final class SignInTriageModel {
                 await Self.record(.success, since: started)
             } catch {
                 guard !Task.isCancelled else { return }
-                signInsError = signInAgain.readFailed(error) { [weak self] in self?.reloadSignIns() } ?? Self.describe(error)
-                lastFailureWasConsent = (error as? SignInTriageError) == .consentRequired
+                let line = signInAgain.readFailed(error) { [weak self] in self?.reloadSignIns() }
+                // After Microsoft's end, a read that finds nobody signed in says the end, not
+                // a permission (M4's first review, R1-2).
+                signInsError = signInAgain.endedLine ?? line ?? Self.describe(error)
+                lastFailureWasConsent = (error as? SignInTriageError) == .consentRequired && signInAgain.endHeard == nil
                 await Self.record(Self.outcome(for: error), since: started)
             }
         }
@@ -659,6 +704,8 @@ final class SignInTriageModel {
         guard let e = error as? SignInTriageError else { return .unknown }
         switch e {
         case .consentRequired:    return .consentRequired
+        // As the app records a refused refresh (`AppRootModel.outcome(for:)`).
+        case .sessionEnded:       return .notAuthorized
         case .signInRenewal:      return .claimsChallenge
         case .notAuthorized:      return .notAuthorized
         case .throttled:          return .throttled
@@ -676,6 +723,8 @@ final class SignInTriageModel {
         switch e {
         case .consentRequired:
             return "This organization hasn't granted TenantKeep permission to read the sign-in log yet."
+        case .sessionEnded(let heard):
+            return SessionStanding.endedSentence(heard: heard)
         case .signInRenewal:
             return SignInRenewal.needsRenewingLine
         case .notAuthorized:
@@ -708,6 +757,8 @@ struct PeopleView: View {
     var requestSecondAddressConsent: (() async -> String?)? = nil
 
     @State private var consentMessage: String?
+    /// The window's sign-in after a read met Microsoft's end of the session (M4). Nil in demo.
+    @Environment(\.signInAfterSessionEnded) private var signInAfterEnd
 
     var body: some View {
         let _ = PerfProbe.body("PeopleView")
@@ -774,7 +825,11 @@ struct PeopleView: View {
         } description: {
             Text(error)
         } actions: {
-            if directory.lastFailureWasConsent, let requestConsent {
+            if directory.signInAgain.endHeard != nil, signInAfterEnd != nil {
+                // Microsoft ended the session: Try again would ask for a token nobody can
+                // be given (M4).
+                SignInAfterEndButton(signIn: directory.signInAgain)
+            } else if directory.lastFailureWasConsent, let requestConsent {
                 ConsentRequestButton(request: requestConsent) { refusal in
                     consentMessage = refusal
                     if refusal == nil { directory.retry() }
@@ -884,6 +939,8 @@ private struct PeopleSearchNote: View {
 
     /// Why the permission request did not finish.
     @State private var consentRefusal: String?
+    /// The window's sign-in after a read met Microsoft's end of the session (M4). Nil in demo.
+    @Environment(\.signInAfterSessionEnded) private var signInAfterEnd
 
     var body: some View {
         Group {
@@ -898,7 +955,11 @@ private struct PeopleSearchNote: View {
                     // be refused again; the permission request for a permission not
                     // granted, which Search again repeats and fails the same way (fix 3's
                     // last review); Search again for the rest.
-                    switch directory.lookupOffer(canRequestPermission: requestConsent != nil) {
+                    switch directory.lookupOffer(canRequestPermission: requestConsent != nil,
+                                                 canSignInAfterEnd: signInAfterEnd != nil) {
+                    case .signInAfterEnd:
+                        SignInAfterEndButton(signIn: directory.lookupSignIn)
+                            .font(.footnote.weight(.medium))
                     case .signInAgain:
                         SignInAgainButton(signIn: directory.lookupSignIn)
                             .font(.footnote.weight(.medium))

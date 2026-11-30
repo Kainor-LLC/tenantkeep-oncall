@@ -117,8 +117,11 @@ final class ConditionalAccessListModel {
             await resolveNames()
         } catch {
             let typed = error as? ConditionalAccessError
-            lastFailureWasConsent = typed == .consentRequired
-            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? Self.describe(error)
+            let line = signInAgain.readFailed(error) { [weak self] in await self?.load() }
+            // After Microsoft's end, a read that finds nobody signed in says the end, not a
+            // permission (M4's first review, R1-2).
+            lastFailureWasConsent = typed == .consentRequired && signInAgain.endHeard == nil
+            errorMessage = signInAgain.endedLine ?? line ?? Self.describe(error)
             await Self.record(Self.outcome(for: error), since: started)
         }
     }
@@ -146,6 +149,8 @@ final class ConditionalAccessListModel {
         guard let e = error as? ConditionalAccessError else { return .unknown }
         switch e {
         case .consentRequired:    return .consentRequired
+        // As the app records a refused refresh (`AppRootModel.outcome(for:)`).
+        case .sessionEnded:       return .notAuthorized
         case .signInRenewal:      return .claimsChallenge
         case .notAuthorized:      return .notAuthorized
         case .throttled:          return .throttled
@@ -163,6 +168,8 @@ final class ConditionalAccessListModel {
         switch e {
         case .consentRequired:
             return "This organization hasn't granted TenantKeep permission to read Conditional Access policies yet."
+        case .sessionEnded(let heard):
+            return SessionStanding.endedSentence(heard: heard)
         case .signInRenewal:
             return SignInRenewal.needsRenewingLine
         case .notAuthorized:
@@ -212,8 +219,13 @@ final class ConditionalAccessDetailModel {
             changes = try await provider.changes(forPolicyId: policy.id)
             signInAgain.readAnswered()
         } catch {
-            changesNeedConsent = (error as? ConditionalAccessError) == .consentRequired
-            if let line = signInAgain.readFailed(error, readAgain: { [weak self] in await self?.loadChanges() }) {
+            let challenged = signInAgain.readFailed(error, readAgain: { [weak self] in await self?.loadChanges() })
+            // After Microsoft's end, a read that finds nobody signed in says the end, not a
+            // permission (M4's first review, R1-2).
+            changesNeedConsent = (error as? ConditionalAccessError) == .consentRequired && signInAgain.endHeard == nil
+            if let ended = signInAgain.endedLine {
+                changesError = ended
+            } else if let line = challenged {
                 changesError = line
             } else if changesNeedConsent {
                 changesError = "Reading the audit log needs a permission this organization hasn't granted yet."
@@ -243,6 +255,8 @@ struct ConditionalAccessListView: View {
     var requestConsent: (() async -> String?)? = nil
 
     @State private var consentMessage: String?
+    /// The window's sign-in after a read met Microsoft's end of the session (M4). Nil in demo.
+    @Environment(\.signInAfterSessionEnded) private var signInAfterEnd
 
     var body: some View {
         Group {
@@ -351,7 +365,11 @@ struct ConditionalAccessListView: View {
             }
             // A claims challenge needs the sign-in renewed; Try again would send the token
             // Microsoft refused.
-            if model.signInAgain.offer.metChallenge {
+            if model.signInAgain.endHeard != nil, signInAfterEnd != nil {
+                // Microsoft ended the session: Try again would ask for a token nobody can
+                // be given (M4).
+                SignInAfterEndButton(signIn: model.signInAgain)
+            } else if model.signInAgain.offer.metChallenge {
                 SignInAgainButton(signIn: model.signInAgain)
             } else {
                 Button("Try again") { Task { await model.load() } }
@@ -430,6 +448,8 @@ struct ConditionalAccessDetailView: View {
     var requestChangesConsent: (() async -> String?)? = nil
 
     @State private var consentMessage: String?
+    /// The window's sign-in after a read met Microsoft's end of the session (M4). Nil in demo.
+    @Environment(\.signInAfterSessionEnded) private var signInAfterEnd
 
     private var policy: ConditionalAccessPolicy { model.policy }
 
@@ -655,7 +675,9 @@ struct ConditionalAccessDetailView: View {
                         Text(consentMessage).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                if model.signInAgain.offer.metChallenge {
+                if model.signInAgain.endHeard != nil, signInAfterEnd != nil {
+                    SignInAfterEndButton(signIn: model.signInAgain)
+                } else if model.signInAgain.offer.metChallenge {
                     SignInAgainButton(signIn: model.signInAgain)
                 } else {
                     Button("Try again") { Task { await model.loadChanges() } }

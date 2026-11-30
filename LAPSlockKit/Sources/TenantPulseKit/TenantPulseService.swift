@@ -72,19 +72,33 @@ public actor TenantPulseService: TenantPulseProviding {
     // MARK: - health
 
     public func health() async throws -> ServiceHealthReport {
+        let heard = HeardEnd()
         do {
-            async let overviews = graph.collection(
+            return try await healthReport(noting: heard)
+        } catch let error as GraphError {
+            // The two reads go at once and only the first token request refused hears
+            // Microsoft's end; the other finds nobody signed in. Whichever heard it, the card
+            // says the sign-in ended (M4, second review R2-1).
+            if error.sessionEndHeard == nil, let end = heard.end { throw TenantPulseError.sessionEnded(end) }
+            throw TenantPulseError(error)
+        }
+    }
+
+    /// The card's two reads, as they were: the issues read's failure leaves the overviews
+    /// read to be cancelled and awaited as the function returns, by which time `heard` holds
+    /// any end it met.
+    private func healthReport(noting heard: HeardEnd) async throws -> ServiceHealthReport {
+        let graph = self.graph
+        async let overviews = heard.noting {
+            try await graph.collection(
                 ServiceHealthOverview.self,
                 from: GraphRequest(path: Self.healthOverviewsPath, scopes: [TenantPulseScopes.health]),
                 maxPages: 2)
-            let issues = try await activeIssues()
-            let report = ServiceHealthReport(
-                overviews: try await overviews.items.sorted { $0.service < $1.service },
-                activeIssues: issues)
-            return report
-        } catch let error as GraphError {
-            throw TenantPulseError(error)
         }
+        let issues = try await activeIssues()
+        return ServiceHealthReport(
+            overviews: try await overviews.items.sorted { $0.service < $1.service },
+            activeIssues: issues)
     }
 
     /// Unresolved issues, newest change first. Tries the filter with the model's fields,
@@ -128,12 +142,27 @@ public actor TenantPulseService: TenantPulseProviding {
     // MARK: - expiring
 
     public func expiringItems() async throws -> [ExpiringItem] {
+        let heard = HeardEnd()
+        do {
+            return try await expiringItems(noting: heard)
+        } catch let error as TenantPulseError where error.sessionEndHeard == nil {
+            // An extra's quiet failure can be the one token request that heard Microsoft's
+            // end; the registrations then find nobody signed in. The card says the sign-in
+            // ended, not that a permission is missing (M4, second review R2-1).
+            if let end = heard.end { throw TenantPulseError.sessionEnded(end) }
+            throw error
+        }
+    }
+
+    private func expiringItems(noting heard: HeardEnd) async throws -> [ExpiringItem] {
         // The app registrations are the card. The rest are extras that fail quietly: a
         // tenant without Intune has no push certificate, and that is not an error. All
-        // four start together; the extras used to wait for every page of the walk.
-        async let saml = samlCertificates()
-        async let push = applePushCertificate()
-        async let vpp = vppTokens()
+        // four start together; the extras used to wait for every page of the walk. When
+        // the registrations fail, the extras are cancelled and awaited as this returns, so
+        // `heard` holds any end one of them met.
+        async let saml = samlCertificates(noting: heard)
+        async let push = applePushCertificate(noting: heard)
+        async let vpp = vppTokens(noting: heard)
         let registrations = try await applicationCredentials()
         let extras = await [saml, push, vpp].flatMap { $0 }
         return (registrations + extras).sorted { $0.expiresAt < $1.expiresAt }
@@ -197,7 +226,7 @@ public actor TenantPulseService: TenantPulseProviding {
 
     /// SAML signing certificates on enterprise apps. The filter is an advanced query, so it
     /// carries the consistency header; if Graph refuses it, the card goes without.
-    private func samlCertificates() async -> [ExpiringItem] {
+    private func samlCertificates(noting heard: HeardEnd) async -> [ExpiringItem] {
         let request = GraphRequest(
             path: Self.servicePrincipalsPath,
             template: Self.servicePrincipalsPath + "?saml",
@@ -208,7 +237,8 @@ public actor TenantPulseService: TenantPulseProviding {
             ],
             headers: ["ConsistencyLevel": "eventual"],
             scopes: [TenantPulseScopes.applications])
-        guard let page = try? await graph.collection(ServicePrincipalRecord.self, from: request, maxPages: 5) else { return [] }
+        let graph = self.graph
+        guard let page = try? await heard.noting({ try await graph.collection(ServicePrincipalRecord.self, from: request, maxPages: 5) }) else { return [] }
         return page.items.flatMap { principal -> [ExpiringItem] in
             let owner = principal.displayName ?? principal.id
             // One certificate appears twice on a SAML app, as Sign and Verify. One row.
@@ -236,9 +266,10 @@ public actor TenantPulseService: TenantPulseProviding {
         let expirationDateTime: Date?
     }
 
-    private func applePushCertificate() async -> [ExpiringItem] {
+    private func applePushCertificate(noting heard: HeardEnd) async -> [ExpiringItem] {
         let request = GraphRequest(path: Self.applePushCertificatePath, scopes: [TenantPulseScopes.deviceConfig])
-        guard let certificate = try? await graph.decode(ApplePushCertificate.self, from: request),
+        let graph = self.graph
+        guard let certificate = try? await heard.noting({ try await graph.decode(ApplePushCertificate.self, from: request) }),
               let end = certificate.expirationDateTime
         else { return [] }
         return [ExpiringItem(
@@ -257,9 +288,10 @@ public actor TenantPulseService: TenantPulseProviding {
         let expirationDateTime: Date?
     }
 
-    private func vppTokens() async -> [ExpiringItem] {
+    private func vppTokens(noting heard: HeardEnd) async -> [ExpiringItem] {
         let request = GraphRequest(path: Self.vppTokensPath, scopes: [TenantPulseScopes.deviceConfig])
-        guard let page = try? await graph.collection(VppToken.self, from: request, maxPages: 2) else { return [] }
+        let graph = self.graph
+        guard let page = try? await heard.noting({ try await graph.collection(VppToken.self, from: request, maxPages: 2) }) else { return [] }
         return page.items.compactMap { token in
             guard let end = token.expirationDateTime else { return nil }
             return ExpiringItem(
@@ -278,14 +310,20 @@ public actor TenantPulseService: TenantPulseProviding {
     /// read again whole, because the identity score is built from their controls. A
     /// tenant that refuses either read gets the thirty-one whole snapshots, as before.
     public func secureScore() async throws -> SecureScoreSummary? {
+        let heard = HeardEnd()
         do {
-            return try await leanSecureScore(snapshots: 31, comparing: SecureScoreSummary.windows)
+            return try await leanSecureScore(snapshots: 31, comparing: SecureScoreSummary.windows, noting: heard)
         } catch let error as GraphError {
+            // The compared snapshots are read at once and the first failure is thrown; only
+            // the first token request refused hears Microsoft's end, the others find nobody
+            // signed in. Whichever heard it, the card says the sign-in ended (M4's third
+            // review, R3-4). The group has awaited every snapshot read by the time it throws.
+            if error.sessionEndHeard == nil, let end = heard.end { throw TenantPulseError.sessionEnded(end) }
             throw TenantPulseError(error)
         }
     }
 
-    private func leanSecureScore(snapshots: Int, comparing windows: [Int]) async throws -> SecureScoreSummary? {
+    private func leanSecureScore(snapshots: Int, comparing windows: [Int], noting heard: HeardEnd) async throws -> SecureScoreSummary? {
         guard acceptedForm["scores", default: 0] == 0 else { return try await secureScore(snapshots: snapshots) }
         let lean = GraphRequest(
             path: Self.secureScoresPath,
@@ -304,7 +342,7 @@ public actor TenantPulseService: TenantPulseProviding {
         let whole: [String: SecureScoreSnapshot]
         do {
             whole = try await withThrowingTaskGroup(of: SecureScoreSnapshot.self, returning: [String: SecureScoreSnapshot].self) { group in
-                for id in compared { group.addTask { try await self.snapshot(id) } }
+                for id in compared { group.addTask { try await heard.noting { try await self.snapshot(id) } } }
                 var found: [String: SecureScoreSnapshot] = [:]
                 for try await snapshot in group { found[snapshot.id] = snapshot }
                 return found
@@ -410,4 +448,28 @@ extension TenantPulseService {
         formatter.formatOptions = [.withInternetDateTime]
         return formatter
     }()
+}
+
+/// Microsoft's end of the session, as one read of a card heard it while another read's
+/// failure is the one thrown. Reads run at once and only the first token request refused
+/// hears the end; the rest find nobody signed in (M4, second review R2-1). Nothing is read
+/// differently: a read's error is noted and passed on as it was.
+final class HeardEnd: @unchecked Sendable {
+    private let lock = NSLock()
+    private var first: SessionEndHeard?
+
+    /// The first end a read noted, if any.
+    var end: SessionEndHeard? { lock.withLock { first } }
+
+    /// Runs `read`, noting an end it throws, and throws what it threw.
+    func noting<T: Sendable>(_ read: @Sendable () async throws -> T) async throws -> T {
+        do {
+            return try await read()
+        } catch {
+            if let heard = SessionEndHeard.carried(by: error) {
+                lock.withLock { if first == nil { first = heard } }
+            }
+            throw error
+        }
+    }
 }

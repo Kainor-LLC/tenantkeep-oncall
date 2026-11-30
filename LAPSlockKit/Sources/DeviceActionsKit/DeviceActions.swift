@@ -347,8 +347,11 @@ public struct DeviceRecord: Decodable, Sendable, Equatable {
     }
 }
 
-public enum DeviceActionsError: Error, Sendable, Equatable, SignInRenewalCarrying {
+public enum DeviceActionsError: Error, Sendable, Equatable, SignInRenewalCarrying, SessionEndCarrying {
     case consentRequired
+    /// Microsoft ended the session (`GraphError.sessionEnded`): the screen says so, with
+    /// where it was heard, and offers the sign-in (M4). Not a permission.
+    case sessionEnded(SessionEndHeard)
     /// A read refused with a claims challenge: the screen offers Sign in again.
     case signInRenewal(SignInRenewal)
     case notAuthorized
@@ -359,6 +362,7 @@ public enum DeviceActionsError: Error, Sendable, Equatable, SignInRenewalCarryin
     public init(_ error: GraphError) {
         switch error {
         case .consentRequired:                 self = .consentRequired
+        case .sessionEnded(let heard):         self = .sessionEnded(heard)
         case .signInRenewal(let renewal):      self = .signInRenewal(renewal)
         case .notAuthorized:                   self = .notAuthorized
         // A read's 401 without a claims challenge: the account cannot read this.
@@ -375,6 +379,11 @@ public enum DeviceActionsError: Error, Sendable, Equatable, SignInRenewalCarryin
 
     public var signInRenewal: SignInRenewal? {
         if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
+    }
+
+    public var sessionEndHeard: SessionEndHeard? {
+        if case .sessionEnded(let heard) = self { return heard }
         return nil
     }
 }

@@ -103,7 +103,10 @@ final class PersonGroupsModel {
             loadError = nil
             signInAgain.readAnswered()
         } catch {
-            loadError = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? "Couldn't list this person's groups."
+            let line = signInAgain.readFailed(error) { [weak self] in await self?.load() }
+            // Microsoft ended the session, or a read after it found nobody signed in: the
+            // sentence every screen says for it (M4; its first review, R1-2).
+            loadError = signInAgain.endedLine ?? line ?? "Couldn't list this person's groups."
         }
         lastEntry = await provider.lastLogEntry(userId: member.userId)
     }
@@ -379,6 +382,7 @@ struct PersonGroupsView: View {
                 } else if let error = model.loadError {
                     Text(error).font(.footnote).foregroundStyle(.secondary)
                     SignInAgainButton(signIn: model.signInAgain)
+                    SignInAfterEndButton(signIn: model.signInAgain)
                 } else if model.groups.isEmpty {
                     Text("Not directly in any group.").font(.footnote).foregroundStyle(.secondary)
                 } else {

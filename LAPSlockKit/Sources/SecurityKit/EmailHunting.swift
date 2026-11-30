@@ -92,9 +92,12 @@ public enum HuntParameter: Sendable, Equatable {
     }
 }
 
-public enum HuntError: Error, Sendable, Equatable, SignInRenewalCarrying {
+public enum HuntError: Error, Sendable, Equatable, SignInRenewalCarrying, SessionEndCarrying {
     case invalidValue(String)
     case consentRequired
+    /// Microsoft ended the session (`GraphError.sessionEnded`): the screen says so, with
+    /// where it was heard, and offers the sign-in (M4). Not a permission.
+    case sessionEnded(SessionEndHeard)
     /// The query refused with a claims challenge: the screen offers Sign in again.
     case signInRenewal(SignInRenewal)
     case notAuthorized
@@ -107,6 +110,7 @@ public enum HuntError: Error, Sendable, Equatable, SignInRenewalCarrying {
         switch self {
         case .invalidValue(let why): return why
         case .consentRequired: return "This organization hasn't granted TenantKeep permission to run hunting queries yet."
+        case .sessionEnded(let heard): return SessionStanding.endedSentence(heard: heard)
         case .signInRenewal: return SignInRenewal.needsRenewingLine
         case .notAuthorized: return "Your account can't run advanced hunting. Security Reader or a Defender role with hunting access is needed, and the tenant needs Defender for Office 365."
         case .badQuery(let code): return "Microsoft rejected the query" + (code.map { " (" + $0 + ")" } ?? "") + ". The hunting tables may have changed."
@@ -118,6 +122,11 @@ public enum HuntError: Error, Sendable, Equatable, SignInRenewalCarrying {
 
     public var signInRenewal: SignInRenewal? {
         if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
+    }
+
+    public var sessionEndHeard: SessionEndHeard? {
+        if case .sessionEnded(let heard) = self { return heard }
         return nil
     }
 }
@@ -321,6 +330,7 @@ public actor EmailHuntingService: EmailHuntingProviding {
         } catch let error as GraphError {
             switch error {
             case .consentRequired:            throw HuntError.consentRequired
+            case .sessionEnded(let heard):    throw HuntError.sessionEnded(heard)
             case .signInRenewal(let renewal): throw HuntError.signInRenewal(renewal)
             case .notAuthorized, .unauthorized: throw HuntError.notAuthorized
             case .badRequest(let code):       throw HuntError.badQuery(code: code)

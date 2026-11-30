@@ -71,7 +71,8 @@ public actor SignInTriageService: SignInTriageProviding {
 
     /// People whose second mail address starts with the text. `proxyAddresses` is not in
     /// the basic profile, so this one request asks for `User.Read.All`, silently. Where it is
-    /// not granted it says so (`notApproved`), for the screen's quiet offer; where Graph
+    /// not granted it says so (`notApproved`), for the screen's quiet offer; where it hears
+    /// Microsoft's end of the session it hands that on (`sessionEnded`); where Graph
     /// refuses the filter or does not answer it finds nobody and says nothing, and the name
     /// and address lookup beside it stands. Graph takes a `startswith` inside `any`
     /// only as an advanced query, with `ConsistencyLevel: eventual` and `$count`, checked
@@ -93,6 +94,12 @@ public actor SignInTriageService: SignInTriageProviding {
             scopes: [SignInTriageScopes.secondAddresses])
         do {
             return .found(try await graph.collection(DirectoryUser.self, from: request, maxPages: 1).items)
+        } catch GraphError.sessionEnded(let heard) {
+            // Microsoft's end of the session, heard by this request: handed on, so the People
+            // model says the sign-in ended whichever of its two lookups heard it. The name
+            // lookup beside this finds nobody signed in after it, which reads as consent
+            // required (M4's third review, R3-1).
+            return .sessionEnded(heard)
         } catch GraphError.consentRequired {
             // No token for the scope. GraphClient says `consentRequired` for a silent request
             // MSAL refused for consent, but also for one that needs a prompt for any other

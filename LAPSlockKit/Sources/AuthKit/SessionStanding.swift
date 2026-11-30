@@ -312,8 +312,11 @@ public enum SessionStanding: Sendable, Equatable {
         }
     }
 
+    /// A name that already ends in a full stop, such as "Contoso Ltd.", ends the sentence
+    /// with its own (L5 R1-4): it read "Contoso Ltd.." before.
     private static func endedWhileWorking(in organization: String) -> String {
-        "Microsoft ended your sign-in while TenantKeep was working in " + organization + ". That organization's sign-in policy can do this, and so can an administrator in your own organization. Sign in again: Microsoft asks for your credentials this time."
+        let stop = organization.hasSuffix(".") ? "" : "."
+        return "Microsoft ended your sign-in while TenantKeep was working in " + organization + stop + " That organization's sign-in policy can do this, and so can an administrator in your own organization. Sign in again: Microsoft asks for your credentials this time."
     }
 }
 

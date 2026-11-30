@@ -1,5 +1,12 @@
 import SwiftUI
 import AuthKit
+import InventoryKit
+import TenantPulseKit
+import SignInTriageKit
+import ConditionalAccessKit
+import SecurityKit
+import ApprovalsKit
+import DeviceActionsKit
 
 // Sign in again, for a read Microsoft refused with a claims challenge (fix 2, CAE-PLAN.md,
 // section 6). What it means and why it cannot loop is `SignInRenewal` and
@@ -17,6 +24,11 @@ final class SignInAgain {
     private(set) var offer = SignInRenewalOffer()
     /// Why the last Sign in again did not finish, for the screen to show.
     private(set) var note: String?
+    /// Where Microsoft's end of the session was heard, when the last load's read met it, and
+    /// nil when no read did. The screen says `SessionStanding.endedSentence(heard:)` and
+    /// offers the window's sign-in (`SignInAfterEndButton`) in place of Try again, which
+    /// would ask for a token nobody can be given (M4).
+    private(set) var endHeard: SessionEndHeard?
     /// The read to make once more after signing in. Captured weakly by every caller: this
     /// object belongs to the model the read belongs to.
     @ObservationIgnored private var readAgain: (@MainActor () async -> Void)?
@@ -31,6 +43,14 @@ final class SignInAgain {
     /// One load ended, for a screen that reads several things at once: each read by its
     /// name, with its failure, or nil when it was answered.
     func readsEnded(_ outcomes: [(read: String, failure: Error?)], readAgain: (@MainActor () async -> Void)? = nil) -> String? {
+        let heardNow = outcomes.lazy.compactMap { $0.failure.flatMap(SessionEndHeard.carried(by:)) }.first
+        // Only the first request Microsoft refuses hears why; the reads after it find nobody
+        // signed in, which reaches a module as consent required. Once the end is heard, such
+        // a failure keeps saying it until a read is answered, as the device list does
+        // (`DeviceListModel.followsAnEnd`; M4's first review, R1-2).
+        let anAnswer = outcomes.contains { $0.failure == nil }
+        let keepsTheEnd = !anAnswer && outcomes.contains { $0.failure.map(Self.followsAnEnd) ?? false }
+        endHeard = heardNow ?? (keepsTheEnd ? endHeard : nil)
         let line = offer.readsEnded(outcomes)
         if offer.isOffered {
             self.readAgain = readAgain
@@ -44,6 +64,29 @@ final class SignInAgain {
     /// The read named `read` was answered.
     func readAnswered(read: String = "") {
         _ = readsEnded([(read: read, failure: nil)])
+    }
+
+    /// What the screen says while the end is heard: `SessionStanding.endedSentence(heard:)`,
+    /// in place of the line a consent-shaped failure after it would give. Nil otherwise.
+    var endedLine: String? { endHeard.map { SessionStanding.endedSentence(heard: $0) } }
+
+    /// What a read meets once the session has ended: nobody signed in, or a token the
+    /// sign-in says needs a permission, which `GraphClient` and each module hand on as
+    /// consent required. The module's own refusal carries the end itself.
+    static func followsAnEnd(_ error: Error) -> Bool {
+        switch error {
+        case let e as AuthError:              return e == .noAccount || e == .consentRequired
+        case let e as GraphError:             return e == .consentRequired
+        case let e as InventoryError:         return e == .consentRequired
+        case let e as TenantPulseError:       return e == .consentRequired
+        case let e as SignInTriageError:      return e == .consentRequired
+        case let e as ConditionalAccessError: return e == .consentRequired
+        case let e as SecurityError:          return e == .consentRequired
+        case let e as HuntError:              return e == .consentRequired
+        case let e as ApprovalsError:         return e == .consentRequired
+        case let e as DeviceActionsError:     return e == .consentRequired
+        default:                              return false
+        }
     }
 
     /// The button: one interactive request carrying the claims of the challenge offered,
@@ -78,12 +121,18 @@ enum ReadProblemOffer: Equatable {
     case requestPermission
     /// Anything else, which asking again can fix.
     case tryAgain
+    /// Microsoft ended the session: the window's sign-in, which says why first. Try again
+    /// would ask for a token nobody can be given (M4).
+    case signInAfterEnd
 
     /// The offer after the read `signIn` keeps failed. `consentRequired` is the model's
     /// `lastFailureWasConsent`; `canRequestPermission` is whether the screen was given a
-    /// permission request (demo mode has none).
+    /// permission request (demo mode has none); `canSignInAfterEnd` is whether it was given
+    /// the window's sign-in (`signInAfterSessionEnded` in the environment; demo has none).
     @MainActor
-    static func after(_ signIn: SignInAgain, consentRequired: Bool, canRequestPermission: Bool) -> ReadProblemOffer {
+    static func after(_ signIn: SignInAgain, consentRequired: Bool, canRequestPermission: Bool,
+                      canSignInAfterEnd: Bool = false) -> ReadProblemOffer {
+        if canSignInAfterEnd, signIn.endHeard != nil { return .signInAfterEnd }
         if signIn.offer.metChallenge { return .signInAgain }
         if consentRequired && canRequestPermission { return .requestPermission }
         return .tryAgain
@@ -110,9 +159,19 @@ struct RowsProblemRow: View {
 
     /// Why the permission request did not finish.
     @State private var consentRefusal: String?
+    /// The window's sign-in, for a screen that does not pass its own `signInAfterEnd`.
+    @Environment(\.signInAfterSessionEnded) private var windowSignInAfterEnd
 
     private var offer: ReadProblemOffer {
         ReadProblemOffer.after(signIn, consentRequired: consentRequired, canRequestPermission: requestConsent != nil)
+    }
+
+    /// The sign-in offered in place of Try again: the screen's own after an ended session,
+    /// or, for a module whose read met the end through `GraphClient`, the window's (M4).
+    private var endControl: (@MainActor () async -> Void)? {
+        if let signInAfterEnd { return signInAfterEnd }
+        guard signIn.endHeard != nil else { return nil }
+        return windowSignInAfterEnd
     }
 
     var body: some View {
@@ -125,8 +184,8 @@ struct RowsProblemRow: View {
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
-            if let signInAfterEnd {
-                Button("Sign in") { Task { await signInAfterEnd() } }
+            if let endControl {
+                Button("Sign in") { Task { await endControl() } }
                     .font(.footnote.weight(.medium))
                     .accessibilityHint("Goes to the sign-in screen, which says why, then opens Microsoft's sign-in.")
             } else {
@@ -158,10 +217,33 @@ struct RowsProblemRow: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-        case .tryAgain:
+        case .tryAgain, .signInAfterEnd:
             Button("Try again") { Task { await tryAgain() } }
                 .font(.footnote.weight(.medium))
                 .accessibilityHint("Asks Microsoft again. What is on screen stays until it answers.")
+        }
+    }
+}
+
+extension EnvironmentValues {
+    /// The window's sign-in after Microsoft ended the session: `AppRootModel`'s
+    /// `signInAfterSessionEnded()`, the control the device list and Privileged Access offer
+    /// beside the ended sentence (fix 5b; fix 8). Set on the live module shell; nil in demo
+    /// and outside it, where a screen offers what it did before (M4).
+    @Entry var signInAfterSessionEnded: (@MainActor () async -> Void)? = nil
+}
+
+/// "Sign in", where a module screen whose read met Microsoft's end of the session would
+/// otherwise offer Try again or nothing (M4). Nothing while `signIn` has not met the end, and
+/// nothing where the window gave no sign-in (demo).
+struct SignInAfterEndButton: View {
+    let signIn: SignInAgain
+    @Environment(\.signInAfterSessionEnded) private var signInAfterEnd
+
+    var body: some View {
+        if signIn.endHeard != nil, let signInAfterEnd {
+            Button("Sign in") { Task { await signInAfterEnd() } }
+                .accessibilityHint("Goes to the sign-in screen, which says why, then opens Microsoft's sign-in.")
         }
     }
 }

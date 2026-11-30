@@ -64,8 +64,11 @@ final class EmailHuntModel {
             signInAgain.readAnswered()
         } catch let error as HuntError {
             result = nil
-            if error == .consentRequired, requestConsent != nil { needsConsent = true }
-            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.run() } ?? error.message
+            let line = signInAgain.readFailed(error) { [weak self] in await self?.run() }
+            // After Microsoft's end, a query that finds nobody signed in says the end, not a
+            // permission (M4's first review, R1-2).
+            if error == .consentRequired, requestConsent != nil, signInAgain.endHeard == nil { needsConsent = true }
+            errorMessage = signInAgain.endedLine ?? line ?? error.message
         } catch {
             result = nil
             errorMessage = HuntError.unavailable.message
@@ -190,6 +193,7 @@ struct EmailHuntDetailView: View {
                             Button("Request permission") { Task { await model.grantAndRun() } }
                         }
                         SignInAgainButton(signIn: model.signInAgain)
+                        SignInAfterEndButton(signIn: model.signInAgain)
                     }
                 }
 

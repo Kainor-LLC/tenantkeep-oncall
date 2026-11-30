@@ -114,10 +114,16 @@ public struct GraphRequest: Sendable, Equatable {
     }
 }
 
-public enum GraphError: Error, Sendable, Equatable, SignInRenewalCarrying {
+public enum GraphError: Error, Sendable, Equatable, SignInRenewalCarrying, SessionEndCarrying {
     /// No token could be acquired silently, or a write met a 401 through `send`. The module
     /// re-requests with `allowInteractive` on, once, and then stops.
     case consentRequired
+    /// The token request met Microsoft's end of the session (`AuthError.sessionEnded`), with
+    /// where it was heard. Until M4 (2026-11-29) this was `consentRequired`, so a module's
+    /// screen said a permission was missing when Microsoft had ended the sign-in. A screen
+    /// says `SessionStanding.endedSentence(heard:)` and offers the window's sign-in. The write
+    /// gate reads it as consent required, as before (`GraphError.isConsentAsBefore`).
+    case sessionEnded(SessionEndHeard)
     /// A read Graph answered 401 Unauthorized with no claims challenge. Not a missing
     /// permission, which fails before anything is sent, and not the session, which the
     /// session check reads: Intune answered this for an account without an Intune role on
@@ -147,6 +153,11 @@ public enum GraphError: Error, Sendable, Equatable, SignInRenewalCarrying {
 
     public var signInRenewal: SignInRenewal? {
         if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
+    }
+
+    public var sessionEndHeard: SessionEndHeard? {
+        if case .sessionEnded(let heard) = self { return heard }
         return nil
     }
 }
@@ -404,8 +415,8 @@ public final class GraphClient: Sendable {
     /// So the walk asks the ledger before each page after the first whether the session it
     /// began in still stands. Once that session has ended (a sign-out, Microsoft's end, an
     /// erase, in any window), no further page goes out with its token, and the walk throws
-    /// `consentRequired`, which is what a token request throws once the session has ended
-    /// (`AuthError.sessionEnded` and `noAccount`, read as before). A session begun since,
+    /// `consentRequired`, which is what a token request throws once nobody is signed in
+    /// (`AuthError.noAccount`, read as before). A session begun since,
     /// even the same person's, is not the walk's. Third review W1, 2026-11-28.
     public func collection<T: Decodable & Sendable>(
         _ type: T.Type,
@@ -608,10 +619,12 @@ public final class GraphClient: Sendable {
             return try await auth.token(scopes: request.scopes, allowInteractive: request.allowInteractive)
         } catch let error as AuthError {
             switch error {
-            // A refused refresh reads as it did before it had a case of its own. What these
-            // screens do when the session ended is fix 5's (CAE-PLAN.md, section 6).
-            case .consentRequired, .interactionRequired, .noAccount, .sessionEnded:
+            case .consentRequired, .interactionRequired, .noAccount:
                 throw GraphError.consentRequired
+            // Microsoft's end of the session, carried through with where it was heard, so a
+            // screen says the sign-in ended rather than that a permission is missing (M4).
+            case .sessionEnded(let heard):
+                throw GraphError.sessionEnded(heard)
             case .userCancelled, .differentAccount:
                 // A different person signed in at the prompt. Their session was discarded
                 // and nothing was sent, which is what a cancelled request means here.

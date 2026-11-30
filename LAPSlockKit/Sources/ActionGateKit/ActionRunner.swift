@@ -234,6 +234,9 @@ public actor ActionRunner {
     static func failure(for error: GraphError) -> ActionFailure {
         switch error {
         case .consentRequired:                return .consentRequired
+        // Microsoft's end of the session, which was consent required until it had a case of
+        // its own (M4): a write fails as it did then, and is not sent again.
+        case .sessionEnded:                   return .consentRequired
         // A write's 401 is read by `classify`, from `sendUnvalidated`, and never arrives as
         // this. Were one to, it would fail as it did before the case existed, and is not sent
         // again.
@@ -281,10 +284,11 @@ private final class ExpiredFlag: @unchecked Sendable {
 extension GraphError {
     /// What the write gate read as consent required before a claims challenge on a read had
     /// an error of its own (2026-11-25): consent required itself, a 401 carrying a
-    /// challenge, and a read's 401 without one (`unauthorized`, fix 3). A 403 carrying one
-    /// was `notAuthorized` then and is not this now. The gate reads each the same way as
+    /// challenge, and a read's 401 without one (`unauthorized`, fix 3), and Microsoft's end
+    /// of the session, which was consent required until M4 (`sessionEnded`). A 403 carrying
+    /// one was `notAuthorized` then and is not this now. The gate reads each the same way as
     /// before, so no write behaves differently.
     var isConsentAsBefore: Bool {
-        self == .consentRequired || self == .unauthorized || signInRenewal?.status == 401
+        self == .consentRequired || self == .unauthorized || signInRenewal?.status == 401 || sessionEndHeard != nil
     }
 }

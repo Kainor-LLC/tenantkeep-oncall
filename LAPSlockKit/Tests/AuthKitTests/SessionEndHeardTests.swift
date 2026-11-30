@@ -74,6 +74,16 @@ final class SessionEndHeardTests: XCTestCase {
         }
     }
 
+    /// L5 R1-4: a label that ends in a full stop ends the sentence with its own.
+    func testALabelEndingInAFullStopDoesNotReadTwoOfThem() {
+        let named = SessionStanding.endedSentence(heard: .customer("Contoso Ltd."))
+        XCTAssertEqual(named, "Microsoft ended your sign-in while TenantKeep was working in Contoso Ltd. That organization's sign-in policy can do this, and so can an administrator in your own organization. Sign in again: Microsoft asks for your credentials this time.")
+        XCTAssertFalse(named.contains(".."), named)
+        XCTAssertEqual(SessionStanding.endedSentence(heard: .customer("Contoso Ltd")),
+                       "Microsoft ended your sign-in while TenantKeep was working in Contoso Ltd. That organization's sign-in policy can do this, and so can an administrator in your own organization. Sign in again: Microsoft asks for your credentials this time.")
+        XCTAssertEqual(SessionStanding.endedInCustomerSentence, q24, "the sign-in screen's sentence is unchanged")
+    }
+
     // MARK: - the name, from the person's list
 
     func testTheLabelComesFromThePersonsList() {

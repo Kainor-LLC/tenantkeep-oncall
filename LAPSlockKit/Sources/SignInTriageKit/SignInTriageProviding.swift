@@ -11,7 +11,8 @@ public protocol SignInTriageProviding: Sendable {
     /// People with a second mail address that starts with the text, at most 25, for People's
     /// lookup while the directory is not all loaded (V2.1-PLAN.md, item 2). Best effort:
     /// nobody when it is refused or fails, because the name and address lookup beside it
-    /// says what went wrong. Not approved is said apart, for the screen's quiet offer.
+    /// says what went wrong. Not approved is said apart, for the screen's quiet offer, and so
+    /// is Microsoft's end of the session, which the screen says whichever lookup heard it.
     func searchUsers(bySecondAddress prefix: String) async -> SecondAddressLookup
 }
 
@@ -27,6 +28,10 @@ public enum SecondAddressLookup: Sendable, Equatable {
     /// on 2026-11-28 ("Quiet offer"): the screen says so quietly, with a button that asks
     /// for it with a prompt.
     case notApproved
+    /// Microsoft ended the session, heard by this lookup's own token request, with where it
+    /// was heard: the screen says the sign-in ended, not that a permission is missing (M4's
+    /// third review, R3-1).
+    case sessionEnded(SessionEndHeard)
 }
 
 /// What the screen asks for. Built once, so the filter string is testable on its own.
@@ -89,8 +94,11 @@ public struct SignInQuery: Sendable, Equatable {
     }
 }
 
-public enum SignInTriageError: Error, Sendable, Equatable, SignInRenewalCarrying {
+public enum SignInTriageError: Error, Sendable, Equatable, SignInRenewalCarrying, SessionEndCarrying {
     case consentRequired
+    /// Microsoft ended the session (`GraphError.sessionEnded`): the screen says so, with
+    /// where it was heard, and offers the sign-in (M4). Not a permission.
+    case sessionEnded(SessionEndHeard)
     /// A read refused with a claims challenge: the screen offers Sign in again.
     case signInRenewal(SignInRenewal)
     case notAuthorized
@@ -105,6 +113,7 @@ public enum SignInTriageError: Error, Sendable, Equatable, SignInRenewalCarrying
     public init(_ error: GraphError) {
         switch error {
         case .consentRequired:                self = .consentRequired
+        case .sessionEnded(let heard):        self = .sessionEnded(heard)
         case .signInRenewal(let renewal):     self = .signInRenewal(renewal)
         case .notAuthorized:                  self = .notAuthorized
         // A read's 401 without a claims challenge: the account cannot read this.
@@ -121,6 +130,11 @@ public enum SignInTriageError: Error, Sendable, Equatable, SignInRenewalCarrying
 
     public var signInRenewal: SignInRenewal? {
         if case .signInRenewal(let renewal) = self { return renewal }
+        return nil
+    }
+
+    public var sessionEndHeard: SessionEndHeard? {
+        if case .sessionEnded(let heard) = self { return heard }
         return nil
     }
 }

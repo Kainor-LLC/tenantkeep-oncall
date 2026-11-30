@@ -120,6 +120,9 @@ struct CrossTenantSources: Sendable {
         // A claims challenge needs a sign-in in front of the person, which nothing here can
         // show: the organization is marked, and the run goes on.
         if SignInRenewal.carried(by: error) != nil { return CrossTenantFailure.needsSignIn }
+        // Microsoft ended the session, in whichever module's error it arrived (M4): a sign-in
+        // is needed, as when the end arrived as consent required.
+        if SessionEndHeard.carried(by: error) != nil { return CrossTenantFailure.needsSignIn }
         if let error = error as? AuthError {
             switch error {
             case .consentRequired, .interactionRequired, .noAccount, .sessionEnded: return CrossTenantFailure.needsSignIn

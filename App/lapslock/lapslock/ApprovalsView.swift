@@ -60,7 +60,10 @@ final class ApprovalsModel {
             errorMessage = nil
             signInAgain.readAnswered()
         } catch let error as ApprovalsError {
-            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? error.message
+            let line = signInAgain.readFailed(error) { [weak self] in await self?.load() }
+            // After Microsoft's end, a read that finds nobody signed in says the end, not a
+            // permission (M4's first review, R1-2).
+            errorMessage = signInAgain.endedLine ?? line ?? error.message
         } catch {
             errorMessage = ApprovalsError.unavailable.message
         }
@@ -218,6 +221,7 @@ struct ApprovalsListView: View {
                 } else if let error = model.errorMessage {
                     Label(error, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                     SignInAgainButton(signIn: model.signInAgain)
+                    SignInAfterEndButton(signIn: model.signInAgain)
                 } else if model.pending.isEmpty {
                     Text("Nothing is waiting for your approval.").foregroundStyle(.secondary)
                 } else {

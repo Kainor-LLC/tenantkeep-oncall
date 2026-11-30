@@ -149,8 +149,11 @@ final class SecurityListModel {
         } catch {
             guard mine == generation else { return }
             alertsMissing = incidents.contains { !$0.alertsIncluded }
-            lastFailureWasConsent = (error as? SecurityError) == .consentRequired
-            errorMessage = signInAgain.readFailed(error) { [weak self] in await self?.load() } ?? Self.describe(error)
+            let line = signInAgain.readFailed(error) { [weak self] in await self?.load() }
+            // After Microsoft's end, a read that finds nobody signed in says the end, not a
+            // permission (M4's first review, R1-2).
+            lastFailureWasConsent = (error as? SecurityError) == .consentRequired && signInAgain.endHeard == nil
+            errorMessage = signInAgain.endedLine ?? line ?? Self.describe(error)
             await Self.record(Self.outcome(for: error), since: started)
         }
     }
@@ -187,6 +190,8 @@ final class SecurityListModel {
         guard let e = error as? SecurityError else { return .unknown }
         switch e {
         case .consentRequired:    return .consentRequired
+        // As the app records a refused refresh (`AppRootModel.outcome(for:)`).
+        case .sessionEnded:       return .notAuthorized
         case .signInRenewal:      return .claimsChallenge
         case .notAuthorized:      return .notAuthorized
         case .throttled:          return .throttled
@@ -204,6 +209,8 @@ final class SecurityListModel {
         switch e {
         case .consentRequired:
             return "This organization hasn't granted TenantKeep permission to read security incidents yet."
+        case .sessionEnded(let heard):
+            return SessionStanding.endedSentence(heard: heard)
         case .signInRenewal:
             return SignInRenewal.needsRenewingLine
         case .notAuthorized:
@@ -235,6 +242,8 @@ struct SecurityListView: View {
     var requestConsent: (() async -> String?)? = nil
 
     @State private var consentMessage: String?
+    /// The window's sign-in after a read met Microsoft's end of the session (M4). Nil in demo.
+    @Environment(\.signInAfterSessionEnded) private var signInAfterEnd
 
     var body: some View {
         let _ = PerfProbe.body("SecurityListView")
@@ -375,7 +384,11 @@ struct SecurityListView: View {
             }
             // A claims challenge needs the sign-in renewed; Try again would send the token
             // Microsoft refused.
-            if model.signInAgain.offer.metChallenge {
+            if model.signInAgain.endHeard != nil, signInAfterEnd != nil {
+                // Microsoft ended the session: Try again would ask for a token nobody can
+                // be given (M4).
+                SignInAfterEndButton(signIn: model.signInAgain)
+            } else if model.signInAgain.offer.metChallenge {
                 SignInAgainButton(signIn: model.signInAgain)
             } else {
                 Button("Try again") { Task { await model.load() } }

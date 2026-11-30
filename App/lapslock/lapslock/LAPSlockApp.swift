@@ -2479,6 +2479,9 @@ struct AppRootView: View {
                     updateWaiting: root.updateWaiting
                 )
                 .environment(\.awayTenant, root.isOperatingAwayFromHome ? root.operatingTenantLabel : nil)
+                // After a module's read met Microsoft's end of the session: what the session
+                // check gives, as the device list and Privileged Access offer (M4).
+                .environment(\.signInAfterSessionEnded, { await root.signInAfterSessionEnded() })
 
                 // Keyed by the tenant being operated in. A switch rebuilds every module's
                 // model, so nothing one customer loaded can stay on screen in another (§7).

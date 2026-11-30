@@ -76,7 +76,7 @@ public extension AuthManaging {
     }
 }
 
-public enum AuthError: Error, Sendable, Equatable {
+public enum AuthError: Error, Sendable, Equatable, SessionEndCarrying {
     case noAccount                   // nobody signed in
     case interactionRequired         // silent failed; caller must allow interactive
     case consentRequired             // scope not yet consented (incremental consent, §4)
@@ -127,6 +127,21 @@ public enum SessionEndHeard: Sendable, Equatable {
         let named = tenant.flatMap { name($0.lowercased()) }?.trimmingCharacters(in: .whitespacesAndNewlines)
         return .customer(named?.isEmpty == false ? named : nil)
     }
+
+    /// Where the end was heard, when `error` is Microsoft's end of the session in any of
+    /// the forms a read can throw it: the sign-in's own `AuthError`, `GraphError`, or a
+    /// module's error made from one (M4). Nil for every other failure.
+    public static func carried(by error: Error) -> SessionEndHeard? {
+        (error as? SessionEndCarrying)?.sessionEndHeard
+    }
+}
+
+/// An error that can be Microsoft's end of the session (`AuthError.sessionEnded`), carried
+/// through `GraphClient` to a module's own error. Each such type conforms, so a screen asks
+/// one question whichever module its read came from, as with `SignInRenewalCarrying`.
+public protocol SessionEndCarrying: Error {
+    /// Where the end was heard, when this error is that end. Nil otherwise.
+    var sessionEndHeard: SessionEndHeard? { get }
 }
 
 /// The contract CredentialKit/InventoryKit use to obtain access tokens.
