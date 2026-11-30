@@ -25,9 +25,10 @@ public enum SubscriptionProduct: String, CaseIterable, Sendable {
 
     /// What owning this grants.
     ///
-    /// MSP is **not** "Pro with extras", see `SubscriptionEntitlement.merge`. It is a
-    /// different capability, which is why it sits in its own subscription group at Apple
-    /// rather than as a higher rung of the individual one.
+    /// MSP grants everything Pro does plus tenant switching, so it is the highest level of
+    /// the one subscription group all three products share at Apple: see
+    /// `subscriptionGroup`. The tiers as a whole are still not a ladder, see
+    /// `SubscriptionEntitlement.merge`.
     public var tier: EntitlementTier {
         switch self {
         case .proMonthly, .proYearly: return .pro

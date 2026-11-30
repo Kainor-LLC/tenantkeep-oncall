@@ -73,7 +73,7 @@ enum AppModule: String, CaseIterable, Identifiable {
         case .credentials:       return "key.horizontal"
         case .privilegedAccess:  return "person.badge.key"
         case .people:            return "person.2"
-        case .groups:            return "person.3"
+        case .groups:            return "person.2.square.stack"
         case .tenantPulse:       return "waveform.path.ecg"
         case .conditionalAccess: return "checkmark.shield"
         case .security:          return "exclamationmark.shield"
@@ -1065,7 +1065,7 @@ struct ModuleShell: View {
                     .id(id)
             } else {
                 ContentUnavailableView {
-                    Label("Groups", systemImage: "person.3")
+                    Label("Groups", systemImage: "person.2.square.stack")
                 } description: {
                     Text(isPro || isDemo
                          ? "Pick a group for what it grants, its owners and its members."

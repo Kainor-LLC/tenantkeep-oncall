@@ -15,6 +15,11 @@
 # Each shot relaunches the app with -LAPSlockDemo and -LAPSlockShot <screen>, which exist
 # only in Debug builds and only open what a person would have tapped. Nothing here signs
 # in to Microsoft, and nothing but demo data is ever on screen.
+#
+# The settings named on the launch line apply to that launch only and are not saved: the
+# default list width, and user actions and group changes on, so a person has their Actions,
+# Leaver Checklist and Groups rows and a group its member changes. The review of an add is
+# only opened. Nothing is sent, in demo data or otherwise.
 
 set -uo pipefail
 
@@ -33,14 +38,16 @@ xcrun simctl spawn "$UDID" notifyutil -p com.apple.BiometricKit.enrollmentChange
 # The default list width for this launch only, whatever an earlier test left saved on the
 # simulator: on an open Duo that puts the list on the left half, at the hinge.
 LAYOUT=(-settings.listWidthPreset balanced)
+# User actions and group changes on, for this launch only: a fresh simulator has them off.
+SWITCHES=(-settings.userActionsEnabled YES -settings.groupWritesEnabled YES)
 
 # name, screen, seconds to wait before the picture
 shot() {
   local name="$1" screen="$2" wait="${3:-6}"
   if [[ -n "$screen" ]]; then
-    xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE" -LAPSlockDemo -LAPSlockShot "$screen" "${LAYOUT[@]}" >/dev/null
+    xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE" -LAPSlockDemo -LAPSlockShot "$screen" "${LAYOUT[@]}" "${SWITCHES[@]}" >/dev/null
   else
-    xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE" -LAPSlockDemo "${LAYOUT[@]}" >/dev/null
+    xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE" -LAPSlockDemo "${LAYOUT[@]}" "${SWITCHES[@]}" >/dev/null
   fi
   sleep "$wait"
   if [[ "$screen" == "reveal" ]]; then
@@ -68,3 +75,6 @@ shot 13-incident incident 8
 shot 14-threat-digest digest 9
 shot 15-threat-digest-card digest-item 10
 shot 16-email-investigation email
+shot 17-groups groups
+shot 18-group group 8
+shot 19-group-add group-add 11
