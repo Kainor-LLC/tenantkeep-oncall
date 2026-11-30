@@ -404,7 +404,7 @@ final class GroupPageModel {
             switch outcome {
             case .failed(let error, _):
                 self.ownerFill = .incomplete(loaded: found.count)
-                self.ownerError = SessionEndHeard.carried(by: error).map(SessionStanding.endedSentence(heard:))
+                self.ownerError = self.signInAgain.endHeard(after: error).map(SessionStanding.endedSentence(heard:))
                     ?? GroupDirectoryModel.describe(error)
             case .capped:
                 self.ownerFill = .incomplete(loaded: found.count)
@@ -456,7 +456,7 @@ final class GroupPageModel {
             guard let found else {
                 self.lookedUpMemberQuery = nil
                 let graph = failure as? GraphError ?? .transport(status: -1)
-                self.memberLookupProblem = (SessionEndHeard.carried(by: graph).map(SessionStanding.endedSentence(heard:))
+                self.memberLookupProblem = (self.membersSignIn.endHeard(after: graph).map(SessionStanding.endedSentence(heard:))
                     ?? GroupDirectoryModel.describe(graph)) + " Members not loaded yet may be missing from these results."
                 return
             }
@@ -897,6 +897,10 @@ final class AddMembersModel: Identifiable {
     private(set) var problemWasConsent = false
     /// Why the last permission request did not finish.
     private(set) var permissionRefusal: String?
+    /// Whether the search's failure follows Microsoft's end of the session, heard by the
+    /// search itself or by the window (W1): the sheet then says the end with Sign in, not
+    /// that a permission is missing. Only its end is used: the sheet offers no Sign in again.
+    let signInAgain = SignInAgain()
     /// In the order chosen.
     private(set) var chosen: [DirectoryUser] = []
     /// The group's members loaded so far, said beside a result.
@@ -985,9 +989,16 @@ final class AddMembersModel: Identifiable {
                 self.problem = nil
                 self.problemWasConsent = false
                 self.permissionRefusal = nil
+                self.signInAgain.readAnswered()
             } else {
                 self.results = []
                 let triage = failure as? SignInTriageError
+                _ = self.signInAgain.readFailed(failure ?? SignInTriageError.cancelled)
+                if let ended = self.signInAgain.endedLine {
+                    self.problemWasConsent = false
+                    self.problem = ended
+                    return
+                }
                 self.problemWasConsent = triage == .consentRequired
                 self.problem = self.problemWasConsent ? Self.consentLine
                     : triage.map(PeopleDirectoryModel.describe) ?? "Couldn't search the directory. Try again."
@@ -1020,6 +1031,9 @@ final class AddDevicesModel: Identifiable {
     private(set) var problemWasConsent = false
     /// Why the last permission request did not finish.
     private(set) var permissionRefusal: String?
+    /// Whether the search's failure follows Microsoft's end of the session, as the people
+    /// search's does (W1).
+    let signInAgain = SignInAgain()
     /// In the order chosen.
     private(set) var chosen: [DirectoryDevice] = []
     /// The group's members loaded so far, said beside a result.
@@ -1105,12 +1119,18 @@ final class AddDevicesModel: Identifiable {
                 self.problem = nil
                 self.problemWasConsent = false
                 self.permissionRefusal = nil
+                self.signInAgain.readAnswered()
             } else {
                 self.results = []
                 let graph = failure as? GraphError ?? .transport(status: -1)
+                _ = self.signInAgain.readFailed(graph)
+                if let ended = self.signInAgain.endedLine {
+                    self.problemWasConsent = false
+                    self.problem = ended
+                    return
+                }
                 self.problemWasConsent = graph == .consentRequired
-                self.problem = self.problemWasConsent ? Self.consentLine
-                    : SessionEndHeard.carried(by: graph).map(SessionStanding.endedSentence(heard:)) ?? GroupDirectoryModel.describe(graph)
+                self.problem = self.problemWasConsent ? Self.consentLine : GroupDirectoryModel.describe(graph)
             }
         }
         task = running
@@ -1509,6 +1529,8 @@ private struct AddMembersSheet: View {
                         HStack(spacing: 8) { ProgressView(); Text("Searching").font(.footnote).foregroundStyle(.secondary) }
                     } else if let problem = adding.problem {
                         Text(problem).font(.footnote).foregroundStyle(.secondary)
+                        SignInAfterEndButton(signIn: adding.signInAgain)
+                            .font(.footnote.weight(.medium))
                     }
                     if adding.offersPermissionRequest, !adding.searching {
                         ConsentRequestButton(request: { await adding.requestPermission() }) { _ in }
@@ -1594,6 +1616,8 @@ private struct AddDevicesSheet: View {
                         HStack(spacing: 8) { ProgressView(); Text("Searching").font(.footnote).foregroundStyle(.secondary) }
                     } else if let problem = adding.problem {
                         Text(problem).font(.footnote).foregroundStyle(.secondary)
+                        SignInAfterEndButton(signIn: adding.signInAgain)
+                            .font(.footnote.weight(.medium))
                     }
                     if adding.offersPermissionRequest, !adding.searching {
                         ConsentRequestButton(request: { await adding.requestPermission() }) { _ in }

@@ -698,9 +698,11 @@ final class DeviceListModel {
 
     /// What a failed read shows: `line`, Sign in again's for a claims challenge, or the
     /// list's own words. The session's end, and a read straight after it that finds nobody
-    /// signed in or asks for a permission, say the ended sentence with Sign in.
+    /// signed in or asks for a permission, say the ended sentence with Sign in: after the
+    /// list's own read heard the end, or the window heard it elsewhere (W1).
     private func showFailure(_ error: Error, line: String?) {
-        let heard = Self.endHeard(error) ?? (Self.followsAnEnd(error) ? endedWithNoAnswerSince : nil)
+        let heard = Self.endHeard(error)
+            ?? (Self.followsAnEnd(error) ? (endedWithNoAnswerSince ?? signInAgain.windowEnd()) : nil)
         errorMessage = heard.map { SessionStanding.endedSentence(heard: $0) } ?? line ?? Self.describe(error)
         sessionEnded = heard != nil
         endedWithNoAnswerSince = heard

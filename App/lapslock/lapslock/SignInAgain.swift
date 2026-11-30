@@ -32,6 +32,21 @@ final class SignInAgain {
     /// The read to make once more after signing in. Captured weakly by every caller: this
     /// object belongs to the model the read belongs to.
     @ObservationIgnored private var readAgain: (@MainActor () async -> Void)?
+    /// The end the window has heard, when its own reads heard nothing: Microsoft's end of
+    /// the session the window shows, heard by any request in the process, until a new
+    /// session begins (`SessionEndRecord.endHeard(since:)`, W1). Asked when a read fails as
+    /// one after an end does (`followsAnEnd`), so a screen opened after the end, or a search
+    /// beside a read that heard it, says the end with Sign in rather than that a permission
+    /// is missing. A test gives its own.
+    @ObservationIgnored var windowEnd: @MainActor () -> SessionEndHeard? = SignInAgain.endHeardInProcess
+
+    /// The app's: the process's record and its one ledger, which every window, the
+    /// background check and the watch's background launch end their sessions in. Every
+    /// window showing a session shows the one going on, or the one Microsoft has just ended
+    /// and the window has not yet gone back from, so the process's answer is the window's.
+    static let endHeardInProcess: @MainActor () -> SessionEndHeard? = {
+        SessionEndRecord.standard.endHeard(since: .process)
+    }
 
     /// The read named `read` failed with `error`. The line to show when it was a claims
     /// challenge, and nil when it was not, when the screen says what it always said.
@@ -47,10 +62,11 @@ final class SignInAgain {
         // Only the first request Microsoft refuses hears why; the reads after it find nobody
         // signed in, which reaches a module as consent required. Once the end is heard, such
         // a failure keeps saying it until a read is answered, as the device list does
-        // (`DeviceListModel.followsAnEnd`; M4's first review, R1-2).
+        // (`DeviceListModel.followsAnEnd`; M4's first review, R1-2). One that heard nothing
+        // of it here says the end the window has heard, if it has (W1).
         let anAnswer = outcomes.contains { $0.failure == nil }
-        let keepsTheEnd = !anAnswer && outcomes.contains { $0.failure.map(Self.followsAnEnd) ?? false }
-        endHeard = heardNow ?? (keepsTheEnd ? endHeard : nil)
+        let followsAnEnd = !anAnswer && outcomes.contains { $0.failure.map(Self.followsAnEnd) ?? false }
+        endHeard = heardNow ?? (followsAnEnd ? (endHeard ?? windowEnd()) : nil)
         let line = offer.readsEnded(outcomes)
         if offer.isOffered {
             self.readAgain = readAgain
@@ -69,6 +85,13 @@ final class SignInAgain {
     /// What the screen says while the end is heard: `SessionStanding.endedSentence(heard:)`,
     /// in place of the line a consent-shaped failure after it would give. Nil otherwise.
     var endedLine: String? { endHeard.map { SessionStanding.endedSentence(heard: $0) } }
+
+    /// Where the end was heard, for a failure a screen words without `readsEnded`: the end
+    /// `error` carries, or, for a failure that follows an end, the window's (W1). Nil for a
+    /// real consent refusal with no end heard, and for every other failure.
+    func endHeard(after error: Error) -> SessionEndHeard? {
+        SessionEndHeard.carried(by: error) ?? (Self.followsAnEnd(error) ? windowEnd() : nil)
+    }
 
     /// What a read meets once the session has ended: nobody signed in, or a token the
     /// sign-in says needs a permission, which `GraphClient` and each module hand on as

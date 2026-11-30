@@ -509,6 +509,62 @@ final class SessionEndedAnywhereTests: XCTestCase {
         XCTAssertNil(other.answer(endingSession: 0), "kept by another process, or with no session named")
     }
 
+    // MARK: - the end every screen is handed (W1)
+
+    /// The end a screen is handed when its own reads heard nothing: Microsoft's end of the
+    /// last session to end, at home or in a customer as the sign-in screen words it, until
+    /// someone signs in or restores again.
+    func testTheEndAScreenIsHandedIsMicrosoftsEndOfTheLastSessionUntilANewOne() {
+        for (answer, heard) in [(refused(subError: "bad_token"), SessionEndHeard.home),
+                                (refused(codes: [50057]), .home)] {
+            let rig = rig()
+            _ = rig.ledger.began(for: "p", holder: UUID())
+            XCTAssertNil(rig.kept.endHeard(since: rig.ledger), "nothing ended yet")
+            _ = rig.kept.hear(answer, keys: msal, askedIn: home, home: home,
+                              ask: rig.ledger.ask(through: .read, interactive: false), ledger: rig.ledger)
+            rig.ledger.endSession()   // where the refusal was heard
+            XCTAssertEqual(rig.kept.endHeard(since: rig.ledger), heard)
+            _ = rig.ledger.began(for: "p", holder: UUID())
+            XCTAssertNil(rig.kept.endHeard(since: rig.ledger), "a new session clears it")
+        }
+    }
+
+    /// Heard in a customer: the sign-in screen's sentence, which names no customer (Q24).
+    func testAnEndHeardInACustomerIsHandedOnAsTheSignInScreenSaysIt() {
+        let rig = rig()
+        _ = rig.ledger.began(for: "p", holder: UUID())
+        _ = rig.kept.hear(refused(subError: "bad_token"), keys: msal, askedIn: contoso, home: home,
+                          ask: rig.ledger.ask(through: .read, interactive: false), ledger: rig.ledger)
+        rig.ledger.endSession()
+        XCTAssertEqual(rig.kept.endHeard(since: rig.ledger), .customer(nil))
+        XCTAssertEqual(rig.kept.endHeard(since: rig.ledger).map(SessionStanding.endedSentence(heard:)),
+                       SessionStanding.endedInCustomerSentence)
+    }
+
+    /// A sign-out, an end nobody heard Microsoft give, and an answer that ends nothing hand
+    /// nothing on, so a real consent refusal keeps its own words.
+    func testNothingIsHandedOnForASignOutOrAnAnswerThatEndsNothing() {
+        let signedOut = rig()
+        _ = signedOut.ledger.began(for: "p", holder: UUID())
+        signedOut.ledger.endSession()
+        XCTAssertNil(signedOut.kept.endHeard(since: signedOut.ledger), "a sign-out")
+
+        let quiet = rig()
+        _ = quiet.ledger.began(for: "p", holder: UUID())
+        _ = quiet.kept.hear(offline, keys: msal, askedIn: home, home: home,
+                            ask: quiet.ledger.ask(through: .read, interactive: false), ledger: quiet.ledger)
+        XCTAssertNil(quiet.kept.endHeard(since: quiet.ledger), "no connection ends nothing")
+
+        let later = rig()
+        _ = later.ledger.began(for: "p", holder: UUID())
+        _ = later.kept.hear(refused(subError: "bad_token"), keys: msal, askedIn: home, home: home,
+                            ask: later.ledger.ask(through: .read, interactive: false), ledger: later.ledger)
+        later.ledger.endSession()
+        _ = later.ledger.began(for: "q", holder: UUID())
+        later.ledger.endSession()   // the next session's sign-out
+        XCTAssertNil(later.kept.endHeard(since: later.ledger), "the last session ended by a sign-out")
+    }
+
     /// This fix's third review, R3-2: a window that did not take the answer can still say
     /// why nobody is signed in, while it is acted on and after, until someone signs in
     /// again. In memory only: a relaunch reads what is kept instead.

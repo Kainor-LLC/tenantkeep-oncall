@@ -352,24 +352,30 @@ enum WatchHandlers {
     /// service statuses without the issues and their posts, the latest Secure Score rather
     /// than a month, incident statuses without their alerts and evidence, and expiring
     /// items from memory for six hours.
+    ///
+    /// `windowEnd` is the end the window has heard (`SignInAgain.endHeardInProcess`); a test
+    /// gives its own.
     @MainActor
     static func live(graph: GraphClient, privileged: PrivilegedAccessService, tenant: String, approvals: any ApprovalsProviding,
-                     tenantPulse: TenantPulseService, security: SecurityService, activationEnabled: Bool) -> WatchConnector.Handlers {
+                     tenantPulse: TenantPulseService, security: SecurityService, activationEnabled: Bool,
+                     windowEnd: @escaping @MainActor () -> SessionEndHeard? = SignInAgain.endHeardInProcess) -> WatchConnector.Handlers {
         let gate = GraphRoleGate(graph: graph, privileged: privileged)
         let memory = Memory()
         return WatchConnector.Handlers(
             glance: {
                 // Privileged Access off: nothing of it is read, so nothing of it is shown.
                 let privilegedOff = privilegedAccessOff
-                async let overviews = try? tenantPulse.healthOverviews()
-                async let expiring = memory.expiringItems { try await tenantPulse.expiringItems() }
-                async let score = try? tenantPulse.secureScore(snapshots: 1)
-                async let incidents = try? security.incidentStatuses(highOnly: false)
-                async let pending: [PendingApproval]? = privilegedOff ? [] : (try? approvals.pending())
-                async let roles: [ActiveRole]? = privilegedOff ? nil : (try? gate.activeRoles())
-                async let eligible = activationEnabled && !privilegedOff ? (try? privileged.eligibleAccess()) : nil
+                // What each read failed with, for the glance's line (W1).
+                let failed = GlanceFailures()
+                async let overviews = failed.read { try await tenantPulse.healthOverviews() }
+                async let expiring = memory.expiringItems { try await failed.passing { try await tenantPulse.expiringItems() } }
+                async let score = failed.read { try await tenantPulse.secureScore(snapshots: 1) }
+                async let incidents = failed.read { try await security.incidentStatuses(highOnly: false) }
+                async let pending: [PendingApproval]? = privilegedOff ? [] : (failed.read { try await approvals.pending() })
+                async let roles: [ActiveRole]? = privilegedOff ? nil : (failed.read { try await gate.activeRoles() })
+                async let eligible = activationEnabled && !privilegedOff ? (failed.read { try await privileged.eligibleAccess() }) : nil
                 let horizon = Date().addingTimeInterval(30 * 86_400)
-                let latest = await score?.latest
+                let latest = await score??.latest
                 let percent = latest.flatMap { s -> Int? in
                     guard let current = s.currentScore, let max = s.maxScore, max > 0 else { return nil }
                     return Int((current / max * 100).rounded())
@@ -391,7 +397,7 @@ enum WatchHandlers {
                         return .init(id: access.id, name: access.displayName ?? "Eligible access", isGroup: isGroup)
                     },
                     approvals: (pendingList ?? []).map(summary),
-                    problem: pendingList == nil ? "Couldn't read PIM approvals." : nil)
+                    problem: glanceProblem(failures: failed.all, approvalsRead: pendingList != nil, windowEnd: windowEnd))
             },
             decide: { id, approve, reason in
                 let reply = await decide(approvals, id: id, approve: approve, reason: reason, known: memory.pending)
@@ -446,14 +452,67 @@ enum WatchHandlers {
 
     /// What the wrist is told when Microsoft ended the session, by where it was heard: the
     /// words it always had at home, and in a customer the sign-in screen's point, shorter
-    /// for a watch: that organization's sign-in policy can end it (L5).
-    static func endedLine(_ heard: SessionEndHeard) -> String {
+    /// for a watch: that organization's sign-in policy can end it (L5). `consequence` is what
+    /// the end stopped, nil for the glance, which stopped nothing the person asked for (W1).
+    static func endedLine(_ heard: SessionEndHeard, so consequence: String? = "nothing was activated") -> String {
+        let so = consequence.map { ", so " + $0 } ?? ""
         switch heard {
         case .home:
-            return "Microsoft ended your sign-in, so nothing was activated. Open TenantKeep on your iPhone to sign in again."
+            return "Microsoft ended your sign-in" + so + ". Open TenantKeep on your iPhone to sign in again."
         case .customer(let name):
             return "Microsoft ended your sign-in while TenantKeep was working in " + (name ?? "a customer organization")
-                + ", so nothing was activated. That organization's sign-in policy can do this. Open TenantKeep on your iPhone to sign in again."
+                + so + ". That organization's sign-in policy can do this. Open TenantKeep on your iPhone to sign in again."
+        }
+    }
+
+    /// The glance's line. Microsoft's end of the session, heard by one of its reads, or by
+    /// the window when a read failed as one after an end does: the ended line, in place of
+    /// "Couldn't read PIM approvals." or a count gone missing with nothing said (W1).
+    /// Otherwise what it always said: the approvals line when they could not be read.
+    @MainActor
+    static func glanceProblem(failures: [Error], approvalsRead: Bool, windowEnd: @MainActor () -> SessionEndHeard?) -> String? {
+        let heard = failures.lazy.compactMap(endHeard(by:)).first
+            ?? (failures.contains(where: followsAnEnd) ? windowEnd() : nil)
+        if let heard { return endedLine(heard, so: nil) }
+        return approvalsRead ? nil : "Couldn't read PIM approvals."
+    }
+
+    /// Where the end was heard, when a glance read's failure is Microsoft's end. Privileged
+    /// Access's error carries it in a case of its own.
+    private static func endHeard(by error: Error) -> SessionEndHeard? {
+        if case .sessionEnded(_, let heard)? = error as? PrivilegedAccessError { return heard }
+        return SessionEndHeard.carried(by: error)
+    }
+
+    /// A glance read that found nobody signed in after an end: consent required, as the
+    /// modules hand it on (`SignInAgain.followsAnEnd`), or Privileged Access's refusal for no
+    /// account (`PrivilegedAccessService.attemptList`).
+    @MainActor
+    private static func followsAnEnd(_ error: Error) -> Bool {
+        if let pim = error as? PrivilegedAccessError { return pim == .consentRequired || pim == .notAuthorized }
+        return SignInAgain.followsAnEnd(error)
+    }
+
+    /// What the glance's reads failed with, kept while they run together (W1).
+    final class GlanceFailures: @unchecked Sendable {
+        private let lock = NSLock()
+        private var kept: [Error] = []
+
+        var all: [Error] { lock.withLock { kept } }
+
+        /// `body`'s answer, or nil when it failed, which is kept.
+        func read<T>(_ body: () async throws -> T) async -> T? {
+            try? await passing(body)
+        }
+
+        /// `body`'s answer, its failure kept and thrown on.
+        func passing<T>(_ body: () async throws -> T) async throws -> T {
+            do {
+                return try await body()
+            } catch {
+                lock.withLock { kept.append(error) }
+                throw error
+            }
         }
     }
 

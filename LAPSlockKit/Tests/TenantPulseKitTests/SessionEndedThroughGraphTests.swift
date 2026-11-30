@@ -217,3 +217,51 @@ final class TenantPulseScoreSnapshotHeardTheEndTests: XCTestCase {
         }
     }
 }
+
+/// W1: the Mac's service health line after another read heard Microsoft's end. The pulse
+/// read finds nobody signed in, which reaches it as consent required; the line says the
+/// ended sentence the Mac has heard, not "Open Tenant Pulse ... to grant it". A real consent
+/// refusal with no end heard keeps those words. Run with the service's own errors.
+final class MenuBarPulseLineTests: XCTestCase {
+    private func healthFailure(_ refusal: AuthError) async -> Error? {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [NothingSent.self]
+        let svc = TenantPulseService(graph: GraphClient(auth: EndingAuth(refusal), session: URLSession(configuration: cfg), retryPolicy: .none))
+        do {
+            _ = try await svc.health()
+            XCTFail("expected the read to fail")
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    func testAReadAfterAnotherReadsEndSaysTheEndedSentence() async throws {
+        let afterTheEndFound = await healthFailure(.noAccount)
+        let afterTheEnd = try XCTUnwrap(afterTheEndFound)
+        XCTAssertEqual(MenuBarPulseLine.describe(afterTheEnd, endHeard: .home), SessionStanding.endedSentence)
+        XCTAssertEqual(MenuBarPulseLine.describe(afterTheEnd, endHeard: .customer(nil)),
+                       SessionStanding.endedInCustomerSentence)
+        let consentShapedFound = await healthFailure(.consentRequired)
+        let consentShaped = try XCTUnwrap(consentShapedFound)
+        XCTAssertEqual(MenuBarPulseLine.describe(consentShaped, endHeard: .home), SessionStanding.endedSentence)
+    }
+
+    func testARealConsentRefusalWithNoEndKeepsItsOwnWords() async throws {
+        let refusedFound = await healthFailure(.consentRequired)
+        let refused = try XCTUnwrap(refusedFound)
+        XCTAssertEqual(MenuBarPulseLine.describe(refused, endHeard: nil), MenuBarPulseLine.needsPermissionLine)
+    }
+
+    func testTheReadThatHeardTheEndSaysWhereItWasHeard() async throws {
+        let heardFound = await healthFailure(.sessionEnded(.customer("Contoso")))
+        let heard = try XCTUnwrap(heardFound)
+        XCTAssertEqual(MenuBarPulseLine.describe(heard, endHeard: nil),
+                       SessionStanding.endedSentence(heard: .customer("Contoso")))
+    }
+
+    func testAFailureThatIsNotTheEndKeepsItsWordsAfterAnEnd() {
+        XCTAssertEqual(MenuBarPulseLine.describe(TenantPulseError.throttled(retryAfter: nil), endHeard: .home),
+                       MenuBarPulseLine.needsPermissionLine)
+    }
+}

@@ -555,6 +555,12 @@ final class ActivateFormState {
         case .failure(let error):
             if let endedBefore {
                 failure = PrivilegedFailure(endedBefore)
+            } else if error == .consentRequired || error == .notAuthorized, let heard = signInAgain.windowEnd() {
+                // Nobody signed in after the window heard Microsoft's end elsewhere, which
+                // the eligibility read reports as a permission not granted, or for no account
+                // as a refusal (`PrivilegedAccessService.attemptList`): the end, with Sign in,
+                // not "Permission not granted yet" (W1).
+                failure = PrivilegedFailure(.sessionEnded(scopes: PrivilegedAccessGraph.readScopes, heard: heard))
             } else if let line = signInAgain.readFailed(error, readAgain: { [weak self] in
                 await self?.load(reads, defaultJustification: defaultJustification)
             }) {

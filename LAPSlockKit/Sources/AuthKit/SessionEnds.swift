@@ -326,6 +326,21 @@ public final class SessionEndRecord: @unchecked Sendable {
         lock.withLock { heardFor == session ? stored : nil }
     }
 
+    /// Where Microsoft's end was heard, when the last session to end in `ledger` was ended
+    /// by Microsoft and nobody has signed in or restored since: what a screen still showing
+    /// that session says for a read that finds nobody signed in, though its own reads heard
+    /// nothing (W1). A screen opened after the end, and a search beside a read that heard it,
+    /// are such reads. Worded as the sign-in screen words it (Q24): an end heard in a
+    /// customer names none (`SessionStanding.endedInCustomerSentence`), and every other is
+    /// the home sentence. Nil when no end was heard in this process, when the last session
+    /// ended by a sign-out or an erase, and once a new session has begun.
+    public func endHeard(since ledger: SharedSessionLedger) -> SessionEndHeard? {
+        let ended = ledger.ended
+        guard ended > 0, ledger.person == nil,
+              let standing = answer(endingSession: ended - 1), standing.endsTheSession else { return nil }
+        return standing == .endedInCustomer ? .customer(nil) : .home
+    }
+
     /// Whether a setting is this record's: the one thing an erase leaves.
     public static func outlastsAnErase(_ key: String) -> Bool {
         key == answerKey || key == actedOnKey

@@ -430,9 +430,10 @@ final class AppWiringTests: XCTestCase {
             activate: { id, reason, hours in
                             guard !privilegedAccessOff else {
             """), "activation refused first")
-        XCTAssertTrue(watch.contains("async let pending: [PendingApproval]? = privilegedOff ? [] : (try? approvals.pending())"))
-        XCTAssertTrue(watch.contains("async let roles: [ActiveRole]? = privilegedOff ? nil : (try? gate.activeRoles())"))
-        XCTAssertTrue(watch.contains("async let eligible = activationEnabled && !privilegedOff ? (try? privileged.eligibleAccess()) : nil"))
+        // Each read's failure is kept for the glance's line since W1 (`GlanceFailures`).
+        XCTAssertTrue(watch.contains("async let pending: [PendingApproval]? = privilegedOff ? [] : (failed.read { try await approvals.pending() })"))
+        XCTAssertTrue(watch.contains("async let roles: [ActiveRole]? = privilegedOff ? nil : (failed.read { try await gate.activeRoles() })"))
+        XCTAssertTrue(watch.contains("async let eligible = activationEnabled && !privilegedOff ? (failed.read { try await privileged.eligibleAccess() }) : nil"))
 
         let app = try appSource("LAPSlockApp.swift")
         XCTAssertEqual(app.components(separatedBy: "privilegedSheet: AppModule.privilegedAccess.isEnabled ? {").count - 1, 3,
