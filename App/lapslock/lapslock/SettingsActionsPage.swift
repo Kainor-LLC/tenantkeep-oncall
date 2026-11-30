@@ -249,7 +249,7 @@ struct SettingsActionsPage: View {
         let policy = settings.groupWritePolicy
         let helpdesk = "groups in the " + policy.administrativeUnit + " administrative unit" + (policy.prefix.map { ", groups whose names start " + $0 } ?? "") + ", and groups you own"
         return "Off by default. Turning this on asks Microsoft Entra ID for permission to change group membership, never the groups themselves. "
-            + "Helpdesk means " + helpdesk + ". It appears as Groups on a person's page in People, and every change shows what the group grants before it is sent."
+            + "Helpdesk means " + helpdesk + ". A change starts from Groups on a person's page in People, or from a group's own page in the Groups module, where several people can be added at once: members only, never the group itself, with the same permissions. Every change shows what the group grants before it is sent."
     }
 
     private func enableGroupWrites() async {

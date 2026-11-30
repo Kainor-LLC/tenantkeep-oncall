@@ -425,12 +425,25 @@ final class SessionEndRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var first: SessionEndHeard?
 
+    private var consent = false
+
     var heard: SessionEndHeard? { lock.withLock { first } }
 
-    /// Notes `error` when it is the end of the session; anything else is ignored.
+    /// True when a read found its permission not granted (consent required), so the page
+    /// can offer the module's permission request rather than "couldn't check" for good
+    /// (G2 R1-1).
+    var consentMissing: Bool { lock.withLock { consent } }
+
+    /// Notes `error` when it is the end of the session, or a permission not granted;
+    /// anything else is ignored.
     func note(_ error: Error) {
+        if (error as? GraphError) == .consentRequired { noteConsentMissing() }
         guard let end = SessionEndHeard.carried(by: error) else { return }
         note(end)
+    }
+
+    func noteConsentMissing() {
+        lock.withLock { consent = true }
     }
 
     func note(_ end: SessionEndHeard) {

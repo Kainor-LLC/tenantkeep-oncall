@@ -357,10 +357,13 @@ final class PersonGroupsModel {
 
 struct PersonGroupsView: View {
     @StateModel private var model: PersonGroupsModel
+    /// Opens a group's page (the Groups module, G2). Nil where that module is off.
+    let openGroup: ((DirectoryGroup) -> Void)?
     @Environment(\.scenePhase) private var scenePhase
 
-    init(make: @escaping () -> PersonGroupsModel) {
+    init(make: @escaping () -> PersonGroupsModel, openGroup: ((DirectoryGroup) -> Void)? = nil) {
         _model = StateModel(wrappedValue: make())
+        self.openGroup = openGroup
     }
 
     var body: some View {
@@ -388,7 +391,8 @@ struct PersonGroupsView: View {
                 } else {
                     ForEach(model.groups) { group in
                         GroupRow(group: group, badges: model.badges(group), decision: model.decision(group, adding: false),
-                                 kind: .remove, working: model.working == group.id, busy: model.working != nil || model.undoing != nil) {
+                                 kind: .remove, working: model.working == group.id, busy: model.working != nil || model.undoing != nil,
+                                 open: openGroup.map { open in { open(group) } }) {
                             model.tapped(.remove, group)
                         }
                         .onAppear { model.wantFacts(group) }
@@ -413,7 +417,8 @@ struct PersonGroupsView: View {
                 }
                 ForEach(model.results) { group in
                     GroupRow(group: group, badges: model.badges(group), decision: model.decision(group, adding: true),
-                             kind: .add, working: model.working == group.id, busy: model.working != nil || model.undoing != nil) {
+                             kind: .add, working: model.working == group.id, busy: model.working != nil || model.undoing != nil,
+                             open: openGroup.map { open in { open(group) } }) {
                         model.tapped(.add, group)
                     }
                     .onAppear { model.wantFacts(group) }
@@ -457,20 +462,20 @@ private struct GroupRow: View {
     let kind: GroupWriteKind
     let working: Bool
     let busy: Bool
+    /// Opens the group's page. Nil where the Groups module is off.
+    var open: (() -> Void)? = nil
     let action: () -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(group.name)
-                if !badges.isEmpty {
-                    Text(badges.map(\.label).joined(separator: " · "))
-                        .font(.caption)
-                        .foregroundStyle(badges.contains(where: \.isBlocking) ? Color.orange : Color.secondary)
-                }
-                if let reason = decision?.blockedReason {
-                    Text(reason).font(.caption).foregroundStyle(.secondary)
-                }
+            if let open {
+                // The name opens the group; the button beside it stays its own tap.
+                Button(action: open) { details }
+                    .buttonStyle(.borderless)
+                    .tint(.primary)
+                    .accessibilityHint("Opens the group's page.")
+            } else {
+                details
             }
             Spacer()
             if working {
@@ -486,6 +491,21 @@ private struct GroupRow: View {
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(group.name)
+            if !badges.isEmpty {
+                Text(badges.map(\.label).joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(badges.contains(where: \.isBlocking) ? Color.orange : Color.secondary)
+            }
+            if let reason = decision?.blockedReason {
+                Text(reason).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .multilineTextAlignment(.leading)
     }
 }
 

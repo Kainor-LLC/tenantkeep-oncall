@@ -37,6 +37,7 @@ enum AppModule: String, CaseIterable, Identifiable {
     case credentials
     case privilegedAccess
     case people
+    case groups
     case tenantPulse
     case conditionalAccess
     case security
@@ -48,6 +49,7 @@ enum AppModule: String, CaseIterable, Identifiable {
         case .credentials:       return "LAPSlock"
         case .privilegedAccess:  return "Privileged Access"
         case .people:            return "People"
+        case .groups:            return "Groups"
         case .tenantPulse:       return "Tenant Pulse"
         case .conditionalAccess: return "Conditional Access"
         case .security:          return "Security"
@@ -59,6 +61,7 @@ enum AppModule: String, CaseIterable, Identifiable {
         case .credentials:       return "Every device, with LAPS passwords, BitLocker keys and actions"
         case .privilegedAccess:  return "Activate an eligible role or group"
         case .people:            return "Sign-ins, account state, actions and leavers"
+        case .groups:            return "Every group, its owners and members"
         case .tenantPulse:       return "Health, Message Center, expiries, Secure Score"
         case .conditionalAccess: return "Policies, read-only, and what changed"
         case .security:          return "Incidents, alerts and who was involved"
@@ -70,6 +73,7 @@ enum AppModule: String, CaseIterable, Identifiable {
         case .credentials:       return "key.horizontal"
         case .privilegedAccess:  return "person.badge.key"
         case .people:            return "person.2"
+        case .groups:            return "person.3"
         case .tenantPulse:       return "waveform.path.ecg"
         case .conditionalAccess: return "checkmark.shield"
         case .security:          return "exclamationmark.shield"
@@ -83,6 +87,7 @@ enum AppModule: String, CaseIterable, Identifiable {
         case .credentials:       return true
         case .privilegedAccess:  return true
         case .people:            return true
+        case .groups:            return true
         case .tenantPulse:       return true
         case .conditionalAccess: return true
         case .security:          return true
@@ -93,6 +98,7 @@ enum AppModule: String, CaseIterable, Identifiable {
     var requiresPro: Bool {
         switch self {
         case .people: return true
+        case .groups: return true
         case .security:     return true
         default:            return false
         }
@@ -149,6 +155,17 @@ struct PeopleColumns {
     var privilegedSheet: (() -> PrivilegedAccessView)? = nil
 }
 
+/// What the Groups module needs from the root, built once per session (GROUPS-MODULE-PLAN.md).
+struct GroupsColumns {
+    /// The list the module column shows.
+    let makeDirectory: @MainActor () -> GroupDirectoryModel
+    /// A group's page, by id, with the list's row when there is one. Also opened from a
+    /// person's groups.
+    let makePage: @MainActor (_ groupId: String, _ listed: DirectoryGroup?) -> GroupPageModel
+    /// Interactive consent for the module's reads, never the write. Nil in demo.
+    var requestConsent: (() async -> String?)? = nil
+}
+
 /// What the Tenant pulse module needs from the root, built once per session.
 struct TenantPulseColumns {
     let makeModel: @MainActor () -> TenantPulseModel
@@ -195,6 +212,7 @@ struct ModuleShell: View {
     let isPro: Bool
     private let credentials: CredentialsColumns
     private let signInTriage: PeopleColumns
+    private let groups: GroupsColumns
     private let conditionalAccess: ConditionalAccessColumns
     private let tenantPulse: TenantPulseColumns
     private let security: SecurityColumns
@@ -234,6 +252,9 @@ struct ModuleShell: View {
     @StateModel private var pulseModel: TenantPulseModel
     @StateModel private var triageModel: SignInTriageModel
     @StateModel private var directoryModel: PeopleDirectoryModel
+    /// The Groups module's list, kept for the session. The shell is built again on sign-out
+    /// and on a change of organization, and the list's reads stop with it (`deinit`).
+    @StateModel private var groupDirectory: GroupDirectoryModel
     @StateModel private var securityModel: SecurityListModel
     @StateModel private var digestModel: ThreatDigestModel
     /// True while this install waits for its organization to approve the read-only app.
@@ -250,6 +271,8 @@ struct ModuleShell: View {
     @State private var selectedPulseItem: String?
     /// The person whose page is open, by id.
     @State private var selectedPersonId: String?
+    /// The group whose page is open, by id.
+    @State private var selectedGroupId: String?
     @State private var selectedIncidentId: String?
     @State private var selectedDigestId: String?
     @State private var selectedHuntId: String?
@@ -296,6 +319,7 @@ struct ModuleShell: View {
         credentials: CredentialsColumns,
         conditionalAccess: ConditionalAccessColumns,
         signInTriage: PeopleColumns,
+        groups: GroupsColumns,
         tenantPulse: TenantPulseColumns,
         security: SecurityColumns,
         settingsBuilder: @escaping () -> SettingsView,
@@ -316,6 +340,7 @@ struct ModuleShell: View {
         self.isPro = isPro
         self.credentials = credentials
         self.signInTriage = signInTriage
+        self.groups = groups
         self.conditionalAccess = conditionalAccess
         self.tenantPulse = tenantPulse
         self.security = security
@@ -326,6 +351,7 @@ struct ModuleShell: View {
         _pulseModel = StateModel(wrappedValue: tenantPulse.makeModel())
         _triageModel = StateModel(wrappedValue: signInTriage.makeModel())
         _directoryModel = StateModel(wrappedValue: signInTriage.makeDirectory())
+        _groupDirectory = StateModel(wrappedValue: groups.makeDirectory())
         _securityModel = StateModel(wrappedValue: security.makeModel())
         _digestModel = StateModel(wrappedValue: security.makeDigestModel())
         _approvalsModel = StateModel(wrappedValue: makeApprovals())
@@ -409,6 +435,7 @@ struct ModuleShell: View {
             // Not when People is what opens: an alert or an incident opening a person sets
             // the module and the person together.
             if module != .people { selectedPersonId = nil }
+            if module != .groups { selectedGroupId = nil }
             selectedIncidentId = nil
             selectedApprovalId = nil
             selectedDigestId = nil
@@ -423,6 +450,10 @@ struct ModuleShell: View {
             }
             // And, on the way back on iPhone, the moment a reveal may have been spent.
             listModel.refreshRemaining()
+        }
+        .onChange(of: selectedGroupId, initial: true) { _, id in
+            // A capped refresh keeps the group whose page is open in the list.
+            groupDirectory.openGroupId = id
         }
         .onChange(of: selectedPersonId, initial: true) { _, id in
             // A capped refresh keeps the person whose page is open in the list, however it
@@ -595,6 +626,13 @@ struct ModuleShell: View {
                 selectedModule = .people
                 _ = await ScreenshotRoute.first { directoryModel.visible.first?.id }
                 openPerson("jane.okafor@demo.example")
+            case "groups":
+                selectedModule = .groups
+            case "group", "group-add":
+                // The demo's helpdesk group, which the demo policy lets a reviewer change.
+                // For the second, `GroupPageView` then opens the add review.
+                selectedModule = .groups
+                selectedGroupId = await ScreenshotRoute.first { groupDirectory.entry("g-hd-vpn")?.id }
             case "pulse":
                 selectedModule = .tenantPulse
             case "digest-item":
@@ -625,7 +663,7 @@ struct ModuleShell: View {
             }
             // A compact stack shows one column: the one the shot is of.
             if sizeClass == .compact {
-                let detail = ["device", "reveal", "mac", "person", "confirm", "confirm-typed", "policy", "incident", "digest-item"].contains(shot)
+                let detail = ["device", "reveal", "mac", "person", "confirm", "confirm-typed", "policy", "incident", "digest-item", "group", "group-add"].contains(shot)
                 if detail { compactColumn = .detail }
             }
         }
@@ -659,6 +697,25 @@ struct ModuleShell: View {
                 directoryModel.query = address
             }
         }
+    }
+
+    /// A member or an owner on a group's page opens their person page in People, as a
+    /// person named in an incident does: read-only to read-only, so no gate. Nil where
+    /// People is off.
+    private var openPersonFromGroup: ((DirectoryMember) -> Void)? {
+        guard AppModule.people.isEnabled else { return nil }
+        return { member in
+            guard let address = member.userPrincipalName ?? member.mail else { return }
+            selectedModule = .people
+            openPerson(address)
+        }
+    }
+
+    /// A group's page, from the Groups list or from a person's groups. Nil where the Groups
+    /// module is off, so a person's page then opens no group.
+    private var makeGroupPage: ((String) -> GroupPageModel)? {
+        guard AppModule.groups.isEnabled, isPro || isDemo else { return nil }
+        return { id in groups.makePage(id, groupDirectory.entry(id)?.group) }
     }
 
     /// The directory's selection. A tap opens the person here, before the detail column is
@@ -844,6 +901,22 @@ struct ModuleShell: View {
                 )
                 .navigationTitle(AppModule.people.title)
             }
+        case .groups?:
+            if isPro || isDemo {
+                GroupsView(
+                    directory: groupDirectory,
+                    isDemo: isDemo,
+                    selection: $selectedGroupId,
+                    requestConsent: groups.requestConsent
+                )
+            } else {
+                ProGateView(
+                    title: "Groups is part of Pro",
+                    detail: "Every group in the organization with its owners and members, what each one grants, and member changes from the group's own page. Pro also removes the reveal limit.",
+                    openSettings: { showingSettings = true }
+                )
+                .navigationTitle(AppModule.groups.title)
+            }
         case .tenantPulse?:
             TenantPulseView(
                 model: pulseModel,
@@ -974,7 +1047,8 @@ struct ModuleShell: View {
             }
         case .people?:
             if let id = selectedPersonId, let user = triageModel.selectedUser, user.id == id {
-                PersonColumn(user: user, model: triageModel, people: signInTriage)
+                PersonColumn(user: user, model: triageModel, people: signInTriage,
+                             makeGroupPage: makeGroupPage, openPerson: openPersonFromGroup)
                     .id(user.id)
             } else {
                 ContentUnavailableView {
@@ -982,6 +1056,19 @@ struct ModuleShell: View {
                 } description: {
                     Text(isPro || isDemo
                          ? "Pick a person for their account, their actions, leaver checklist and groups, and their recent sign-ins."
+                         : "Available with Pro.")
+                }
+            }
+        case .groups?:
+            if let id = selectedGroupId, let makeGroupPage {
+                GroupColumn(groupId: id, make: makeGroupPage, openPerson: openPersonFromGroup)
+                    .id(id)
+            } else {
+                ContentUnavailableView {
+                    Label("Groups", systemImage: "person.3")
+                } description: {
+                    Text(isPro || isDemo
+                         ? "Pick a group for what it grants, its owners and its members."
                          : "Available with Pro.")
                 }
             }

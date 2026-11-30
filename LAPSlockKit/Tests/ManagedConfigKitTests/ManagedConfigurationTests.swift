@@ -51,6 +51,16 @@ final class ManagedConfigurationTests: XCTestCase {
         XCTAssertEqual(ManagedConfiguration.parse(["appLock.required": NSNumber(value: 1)]).appLockRequired, true)
     }
 
+    /// The Groups module (G2) is a module an organization can switch off, apart from group
+    /// changes: `groups` hides the module, `groupWrites` the changes.
+    func test_groupsIsAModuleOfItsOwnApartFromGroupChanges() {
+        let config = ManagedConfiguration.parse(["modules.disabled": ["groups"]])
+        XCTAssertTrue(config.problems.isEmpty, "\(config.problems)")
+        XCTAssertTrue(config.isDisabled("groups"))
+        XCTAssertFalse(config.isDisabled("groupWrites"))
+        XCTAssertFalse(ManagedConfiguration.parse(["modules.disabled": ["groupWrites"]]).isDisabled("groups"))
+    }
+
     func test_badValuesAreIgnoredAndReportedNeverGuessed() {
         let config = ManagedConfiguration.parse([
             "confirmation.level": "paranoid",

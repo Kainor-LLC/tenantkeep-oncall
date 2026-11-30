@@ -2038,6 +2038,19 @@ final class AppRootModel {
         ))
     }
 
+    /// The Groups module's reads, asked for from the module: the directory, the
+    /// Conditional Access policies that name a group, PIM for groups, and the people search
+    /// Add members uses (`User.ReadBasic.All`, which the read-only registration already
+    /// holds for People), all through the read-only registration. Never
+    /// `GroupWriteScopes.write`, whether group changes are on or off: that is asked for only
+    /// by Settings' switch (G2, from G1's reviews; R1-2).
+    static let groupsModuleScopes = GroupWriteScopes.reads + [GroupWriteScopes.policies, GroupWriteScopes.pim, SignInTriageScopes.users]
+
+    func requestGroupsConsent() async -> String? {
+        await requestConsent(scopes: Self.groupsModuleScopes,
+                             deniedMessage: "Your organization hasn't approved permission for TenantKeep to read its groups, the Conditional Access policies that name them, PIM for groups, and the people to add. An Entra administrator needs to grant it.")
+    }
+
     /// The user action scopes together, the first time user actions are turned on.
     func requestGroupWritesConsent() async -> String? {
         await requestConsent(scopes: GroupWriteScopes.module,
@@ -2270,6 +2283,22 @@ struct AppRootView: View {
                         }
                         : nil
                 ),
+                groups: GroupsColumns(
+                    makeDirectory: { GroupDirectoryModel(provider: demoGroupWrites) },
+                    makePage: { id, listed in
+                        // The demo groups use the HD- prefix, as on a person's page. Both are
+                        // read again each time the page decides, not once (R1-3).
+                        let demoPolicy: @MainActor () -> GroupWritePolicy = {
+                            let policy = AppSettings.shared.groupWritePolicy
+                            return GroupWritePolicy(mode: policy.mode, prefix: policy.prefix ?? "HD-", administrativeUnit: policy.administrativeUnit)
+                        }
+                        let people = DemoSignInTriageProvider(quiet: quiet, large: PerfProbe.largeDemo)
+                        return GroupPageModel(groupId: id, listed: listed, provider: demoGroupWrites,
+                                              policy: demoPolicy(),
+                                              writesAllowed: AppSettings.shared.groupWritesEffective,
+                                              searchPeople: { try await people.searchUsers(prefix: $0) })
+                    }
+                ),
                 tenantPulse: TenantPulseColumns(
                     makeModel: { TenantPulseModel(provider: DemoTenantPulseProvider(quiet: quiet, large: PerfProbe.largeDemo)) }
                 ),
@@ -2412,6 +2441,21 @@ struct AppRootView: View {
                         privilegedSheet: AppModule.privilegedAccess.isEnabled ? {
                             privilegedAccessView(deviceName: nil, embedded: false)
                         } : nil
+                    ),
+                    groups: GroupsColumns(
+                        makeDirectory: { GroupDirectoryModel(provider: session.groupWrites) },
+                        makePage: { id, listed in
+                            let people = session.signInTriage
+                            // Policy and switch are read each time the page decides (R1-3). The
+                            // module's permission request goes with the page, so a page opened
+                            // from a person's groups offers it too (R1-1, R1-2).
+                            return GroupPageModel(groupId: id, listed: listed, provider: session.groupWrites,
+                                                  policy: AppSettings.shared.groupWritePolicy,
+                                                  writesAllowed: AppSettings.shared.groupWritesEffective,
+                                                  searchPeople: { try await people.searchUsers(prefix: $0) },
+                                                  requestConsent: { await root.requestGroupsConsent() })
+                        },
+                        requestConsent: { await root.requestGroupsConsent() }
                     ),
                     tenantPulse: TenantPulseColumns(
                         makeModel: { TenantPulseModel(provider: session.tenantPulse) },

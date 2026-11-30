@@ -43,9 +43,14 @@ private final class GroupsStub: URLProtocol {
     struct Sent { let url: String; let method: String; let headers: [String: String] }
     nonisolated(unsafe) static var routes: [Route] = []
     nonisolated(unsafe) static var sentRequests: [Sent] = []
+    /// How long a POST waits for its answer, so a test can act while a write is out.
+    nonisolated(unsafe) static var postDelay: TimeInterval = 0
+    /// How long a GET whose address holds this text waits for its answer, so a test can
+    /// cancel a read while it is out.
+    nonisolated(unsafe) static var heldGet: (fragment: String, delay: TimeInterval)?
     static let lock = NSLock()
 
-    static func reset(_ routes: [Route] = []) { lock.withLock { self.routes = routes; sentRequests = [] } }
+    static func reset(_ routes: [Route] = []) { lock.withLock { self.routes = routes; sentRequests = []; postDelay = 0; heldGet = nil } }
     static var sent: [Sent] { lock.withLock { sentRequests } }
     static func sent(_ fragment: String) -> [Sent] { sent.filter { $0.url.contains(fragment) } }
 
@@ -62,9 +67,21 @@ private final class GroupsStub: URLProtocol {
         let body = route?.body ?? #"{"value":[]}"#
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
                                        headerFields: ["Content-Type": "application/json", "request-id": "rid"])!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(body.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        let answer = { [client] in
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+        let delay = Self.lock.withLock {
+            if request.httpMethod == "POST" { return Self.postDelay }
+            if let held = Self.heldGet, url.contains(held.fragment) { return held.delay }
+            return 0
+        }
+        if delay > 0 {
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: answer)
+        } else {
+            answer()
+        }
     }
     override func stopLoading() {}
     static func session() -> URLSession {
@@ -277,6 +294,28 @@ final class GroupDirectoryServiceTests: XCTestCase {
     }
 }
 
+final class GroupSearchTextTests: XCTestCase {
+
+    /// A backslash in what is typed would escape the next character of the `$search` term,
+    /// so it is taken out with the quotes, on the group's side and the person's (G1 R3-2).
+    func testBackslashesAndQuotesAreTakenOutOfEverySearch() async throws {
+        let service = Harness().service
+        GroupsStub.reset()
+        _ = try await service.searchDirectory(#"sa\les\"#)
+        _ = try await service.search(#"sa\l"es"#)
+        _ = try await service.searchMembers(of: "g1", #"ja\ne"#)
+        let urls = GroupsStub.sent.map(\.url)
+        XCTAssertEqual(urls.count, 3, "\(urls)")
+        XCTAssertTrue(urls[0].contains(#"$search="displayName:sales" OR "description:sales""#), urls[0])
+        XCTAssertTrue(urls[1].contains(#"$search="displayName:sales""#), urls[1])
+        XCTAssertTrue(urls[2].contains(#"$search="displayName:jane""#), urls[2])
+        XCTAssertFalse(urls.contains { $0.contains("\\") }, "\(urls)")
+        let none = try await service.search(#"\\a"#)
+        XCTAssertEqual(none, [])
+        XCTAssertEqual(GroupsStub.sent.count, 3, "one character left asks Graph nothing")
+    }
+}
+
 final class GroupListFillTests: XCTestCase {
 
     private final class Pages: @unchecked Sendable {
@@ -307,6 +346,27 @@ final class GroupListFillTests: XCTestCase {
         let lock = NSLock()
         var items: [Int] = []
         func add(_ more: [Int]) { lock.withLock { items += more } }
+    }
+
+    /// A fill whose task is cancelled while a page is out says so, and asks for no page
+    /// after it: the Groups module cancels its fills on sign-out and on a change of
+    /// organization (G1 R3-1).
+    func testACancelledFillReportsCancelledAndAsksForNothingMore() async {
+        let asked = Locked<Int>(0)
+        let started = AsyncStream<Void>.makeStream()
+        let fill = Task {
+            await GroupListFill.run(sleep: { _ in }, page: { (next: URL?) -> GroupListPage<Int> in
+                asked.mutate { $0 += 1 }
+                started.continuation.yield()
+                try await Task.sleep(for: .seconds(30))
+                return GroupListPage(items: [1], next: URL(string: "https://graph.microsoft.com/p/1"))
+            }, onPage: { _, _ in })
+        }
+        for await _ in started.stream { break }
+        fill.cancel()
+        let outcome = await fill.value
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertEqual(asked.value, 1)
     }
 
     func testAFillStopsAtTheCapAndCarriesOnFromWhereItStopped() async {
@@ -444,6 +504,52 @@ final class GroupPageReadTests: XCTestCase {
         XCTAssertTrue(search.url.contains(#"$search="displayName:ja""#), search.url)
         XCTAssertEqual(search.headers["ConsistencyLevel"], "eventual")
         XCTAssertEqual(GroupListSearch.filter(GroupListSearch.members(members.items), query: "jane@").map(\.id), ["u1"])
+    }
+
+    /// G2 R1-1: an organization that granted the directory read but not PIM for groups, or
+    /// not the policies read. The page still reads, says which facts it could not check, and
+    /// says a permission was missing, so the app can offer the request. A context read
+    /// without the policies is not kept: once the permission is granted, the next page
+    /// finds them.
+    func testAPermissionNotGrantedForPIMOrThePoliciesIsSaidAndTheContextIsNotKept() async throws {
+        let pimMissing = Harness(auth: ScopedAuth(consentFor: [GroupWriteScopes.pim]))
+        let withoutPIM = try await pimMissing.service.page(for: "g1", administrativeUnit: "Helpdesk")
+        XCTAssertEqual(withoutPIM.facts.pim, .unknown)
+        XCTAssertTrue(withoutPIM.readsNeedingConsent)
+        XCTAssertEqual(withoutPIM.facts.conditionalAccessExcludes, ["Require MFA"], "the rest of the page is read")
+
+        let policiesMissing = Harness(auth: ScopedAuth(consentFor: [GroupWriteScopes.policies]))
+        let withoutPolicies = try await policiesMissing.service.page(for: "g1", administrativeUnit: "Helpdesk")
+        XCTAssertTrue(withoutPolicies.readsNeedingConsent)
+        XCTAssertEqual(withoutPolicies.facts.pim, .none)
+        let cached = await policiesMissing.service.cachedContext
+        XCTAssertNil(cached, "a context read without the policies is not used for ten minutes")
+
+        let granted = try await Harness().service.page(for: "g1", administrativeUnit: "Helpdesk")
+        XCTAssertFalse(granted.readsNeedingConsent)
+    }
+
+    /// G2 R2-2: a page left while it loads cancels its reads. The context those reads did
+    /// not finish is not kept, so the next page, nothing cancelled, reads the policies
+    /// again and finds the group excluded, not "policies that could not be read".
+    func testACancelledPageReadDoesNotKeepItsContext() async throws {
+        GroupsStub.lock.withLock { GroupsStub.heldGet = ("conditionalAccess", 0.5) }
+        let harness = Harness()
+        let service = harness.service
+        let task = Task { try await service.page(for: "g1", administrativeUnit: "Helpdesk") }
+        let deadline = Date().addingTimeInterval(4)
+        while GroupsStub.sent("conditionalAccess").isEmpty, Date() < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(GroupsStub.sent("conditionalAccess").count, 1, "the policies read is out")
+        task.cancel()
+        _ = try? await task.value
+        let cached = await service.cachedContext
+        XCTAssertNil(cached, "a context read in a cancelled task is not used for ten minutes")
+
+        GroupsStub.lock.withLock { GroupsStub.heldGet = nil }
+        let page = try await service.page(for: "g1", administrativeUnit: "Helpdesk")
+        XCTAssertEqual(GroupsStub.sent("conditionalAccess").count, 2, "the policies were read again")
+        XCTAssertEqual(page.facts.conditionalAccessExcludes, ["Require MFA"])
+        XCTAssertEqual(page.facts.conditionalAccessIncludes, [])
     }
 
     /// The PIM read meets Microsoft's end; the group's own read went through first. The
@@ -739,6 +845,28 @@ final class GroupChangeRunTests: XCTestCase {
         XCTAssertEqual(calls.value, ["g1/u1"], "the closure was called once")
         XCTAssertEqual(run.sent.map(\.outcome), [.requested(requestId: "rid")])
         XCTAssertEqual(run.notSent.map(\.target.id), ["g1/u2", "g1/u3"])
+    }
+
+    /// G2 R1-4: the app leaving the screen cancels a run while the first change is out.
+    /// That change is not cut off: Microsoft's answer is what the run reports and the log
+    /// keeps. The next change is not sent.
+    func testCancellingTheServicesRunLetsTheChangeInFlightFinishAndSendsNoMore() async {
+        GroupsStub.reset([.init(fragment: "members/$ref", status: 204, body: "")])
+        GroupsStub.lock.withLock { GroupsStub.postDelay = 0.4 }
+        let harness = Harness()
+        let all = actions()
+        let service = harness.service
+        let task = Task { await service.runEach(all) }
+        let deadline = Date().addingTimeInterval(4)
+        while GroupsStub.sent("members/$ref").isEmpty, Date() < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(GroupsStub.sent("members/$ref").count, 1, "the first change is out")
+        task.cancel()
+        let run = await task.value
+        XCTAssertEqual(run.sent.map(\.outcome), [.requested(requestId: "rid")], "the change in flight was answered, not cut off")
+        XCTAssertEqual(run.notSent.map(\.target.id), ["g1/u2", "g1/u3"])
+        XCTAssertEqual(GroupsStub.sent("members/$ref").count, 1, "nothing more was sent")
+        let entries = await harness.log.entries(tenantId: "t")
+        XCTAssertEqual(entries.count, 1)
     }
 
     func testWhatStopsARun() {

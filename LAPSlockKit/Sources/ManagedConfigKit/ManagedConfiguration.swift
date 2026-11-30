@@ -31,7 +31,7 @@ public struct ManagedConfiguration: Sendable, Equatable {
 
     /// Module and feature ids an organization may switch off.
     public static let switchableIds: [String] = [
-        "credentials", "privilegedAccess", "people", "tenantPulse", "conditionalAccess",
+        "credentials", "privilegedAccess", "people", "groups", "tenantPulse", "conditionalAccess",
         "security", "deviceActions", "destructiveActions", "userActions", "groupWrites", "notifications"
     ]
 

@@ -43,11 +43,17 @@ public struct GroupPage: Sendable, Equatable {
     public let group: DirectoryGroup
     public let facts: GroupFacts
     public let ownerCount: Int?
+    /// True when one of the page's reads found its permission not granted: the
+    /// Conditional Access policies or PIM for groups, which the group list does not need.
+    /// What it could not read shows as "couldn't check", and the page offers the module's
+    /// permission request (G2 R1-1).
+    public let readsNeedingConsent: Bool
 
-    public init(group: DirectoryGroup, facts: GroupFacts, ownerCount: Int?) {
+    public init(group: DirectoryGroup, facts: GroupFacts, ownerCount: Int?, readsNeedingConsent: Bool = false) {
         self.group = group
         self.facts = facts
         self.ownerCount = ownerCount
+        self.readsNeedingConsent = readsNeedingConsent
     }
 
     public var memberCount: Int? { facts.memberCount }
@@ -167,6 +173,11 @@ public struct GroupChangeRun: Sendable, Equatable {
     public struct Sent: Sendable, Equatable {
         public let action: WriteAction
         public let outcome: ActionOutcome
+
+        public init(action: WriteAction, outcome: ActionOutcome) {
+            self.action = action
+            self.outcome = outcome
+        }
     }
 
     /// Each change sent, in order, with how it ended. Every one has its own shift log line.
@@ -174,6 +185,13 @@ public struct GroupChangeRun: Sendable, Equatable {
     /// The changes not sent, because what stopped the run would have stopped them too, or
     /// the run was cancelled. They can be sent again once that is dealt with.
     public let notSent: [WriteAction]
+
+    /// A run put together by the screen: a change resumed after a sign-in step, and the run
+    /// of the rest after it (G2).
+    public init(sent: [Sent], notSent: [WriteAction]) {
+        self.sent = sent
+        self.notSent = notSent
+    }
 
     /// The outcome that stopped the run, when one did: the last one sent, when it `stops`.
     public var stoppedBy: ActionOutcome? {
@@ -292,12 +310,19 @@ extension GroupWritesService: GroupDirectoryProviding {
         if case .failure(let error) = read { heard.note(error) }
         if let end = heard.heard { throw GraphError.sessionEnded(end) }
         let found = try read.get()
-        return GroupPage(group: found, facts: ctx.facts(for: found, pim: p, grantsAppAccess: a, memberCount: m), ownerCount: o)
+        return GroupPage(group: found, facts: ctx.facts(for: found, pim: p, grantsAppAccess: a, memberCount: m), ownerCount: o,
+                         readsNeedingConsent: heard.consentMissing)
     }
 
+    /// Cancelling the task this runs in stops the run before its next change, and never
+    /// cuts off the change in flight: that one runs in a task of its own, which the
+    /// cancellation does not reach, so Microsoft's answer to it is what is shown and logged
+    /// (G2 R1-4). Cut off, it would read as "the request may still have arrived" when the
+    /// app itself stopped it.
     public func runEach(_ actions: [WriteAction]) async -> GroupChangeRun {
+        let runner = runner
         let run = await GroupChangeRun.sending(actions) { action, checkingRoles in
-            await runner.run(action, checkingRoles: checkingRoles)
+            await Task { await runner.run(action, checkingRoles: checkingRoles) }.value
         }
         if !run.requested.isEmpty { cachedContext = nil }
         return run
@@ -328,10 +353,12 @@ extension GroupWritesService: GroupDirectoryProviding {
         return try await graph.collection(type, from: request, maxPages: 1)
     }
 
-    /// The text for a `$search` term: quotes taken out, since they would end the term, and
-    /// nil for fewer than two characters.
+    /// The text for a `$search` term: quotes and backslashes taken out, since a quote would
+    /// end the term and a backslash escape the next character (G1 R3-2), and nil for fewer
+    /// than two characters. The person's side searches with it too.
     static func searchable(_ text: String) -> String? {
-        let cleaned = text.replacingOccurrences(of: "\"", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = text.replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "\\", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.count >= 2 ? cleaned : nil
     }
 }

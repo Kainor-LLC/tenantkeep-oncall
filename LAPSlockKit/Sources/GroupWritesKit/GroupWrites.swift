@@ -411,10 +411,10 @@ public actor GroupWritesService: GroupWritesProviding {
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    /// GET /groups?$search, the advanced query, so a word inside the name matches.
+    /// GET /groups?$search, the advanced query, so a word inside the name matches. The text
+    /// is cleaned as the group's side cleans it (`searchable`).
     public func search(_ text: String) async throws -> [DirectoryGroup] {
-        let cleaned = text.replacingOccurrences(of: "\"", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleaned.count >= 2 else { return [] }
+        guard let cleaned = Self.searchable(text) else { return [] }
         let request = GraphRequest(path: "/groups", template: "/groups?search",
                                    query: [URLQueryItem(name: "$search", value: "\"displayName:" + cleaned + "\""),
                                            select, URLQueryItem(name: "$top", value: "25"),
@@ -468,9 +468,14 @@ public actor GroupWritesService: GroupWritesProviding {
         } else {
             context.conditionalAccessKnown = false
         }
+        if own.consentMissing { heard?.noteConsentMissing() }
         if let end = own.heard {
             heard?.note(end)
-        } else {
+        } else if !own.consentMissing, !Task.isCancelled {
+            // Not kept when a permission was missing either: once it is granted, the next
+            // read should find the policies, not ten minutes of "could not be read". Nor
+            // when the read was cancelled (a page left while loading, or read again): what
+            // the cancelled reads did not finish would stand as "could not be read" (G2 R2-2).
             cachedContext = (administrativeUnit, context, now())
         }
         return context

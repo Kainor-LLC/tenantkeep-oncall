@@ -340,7 +340,10 @@
           <td>Only if you enable group changes</td>
           <td>Adding a person to a group or removing them, through TenantKeep Group Membership, never
           changing the group itself; the narrow membership permission, not
-          <code>Group.ReadWrite.All</code>. The reads, through the read-only app, check each
+          <code>Group.ReadWrite.All</code>. A change starts from a person's page in People, or
+          from a group's page in the Groups module, where several people can be added after one
+          review, one Face ID and one undo, each sent and logged on its own. Members only, from
+          either side, with the same permissions. The reads, through the read-only app, check each
           group before it is offered: what it licenses or grants, whether a Conditional Access
           policy names it, whether PIM manages it. Role-assignable, dynamic, PIM, synced and mail
           groups are never changed. By default only groups in your helpdesk administrative unit,
@@ -348,8 +351,22 @@
           or set the scope through Intune.</td>
         </tr>
         <tr>
+          <td><code>Directory.Read.All</code>, <code>Policy.Read.All</code>,
+          <code>PrivilegedEligibilitySchedule.Read.AzureADGroup</code>,
+          <code>User.ReadBasic.All</code></td>
+          <td>When Groups, a group's page or Add members finds one not yet approved</td>
+          <td>Listing every group in your directory, a group's owners and members, and what it
+          grants: the Conditional Access policies that name it, the licenses it assigns, the apps
+          it gives access to, and whether PIM manages it; and finding people to add by name or
+          sign-in address. Asked for together, with Microsoft's prompt, from a button where a read
+          found one missing. Through the read-only app, which cannot change a group. Asking for
+          these never asks for the membership permission above: with group changes off, Groups is
+          read-only. Kept in memory while the app is open and dropped on sign-out or a switch of
+          organization.</td>
+        </tr>
+        <tr>
           <td><code>User.ReadBasic.All</code></td>
-          <td>When you open People</td>
+          <td>When you open People, or search people to add in Groups</td>
           <td>Listing the people in your directory, and finding a person by name or sign-in
           address. Names and addresses only, kept in memory while the app is open and dropped
           on sign-out or a switch of organization.</td>

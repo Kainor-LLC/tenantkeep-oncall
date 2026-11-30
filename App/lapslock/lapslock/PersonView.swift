@@ -16,6 +16,8 @@ enum PersonPage: Hashable {
     case actions
     case leaver
     case groups
+    /// A group from the person's groups, by id: its page in the Groups module, here.
+    case group(String)
     case signIn(String)
 }
 
@@ -25,6 +27,11 @@ struct PersonColumn: View {
     let user: DirectoryUser
     let model: SignInTriageModel
     let people: PeopleColumns
+    /// A group's page, for a group in the person's groups. Nil where the Groups module is
+    /// off or not in this plan, and then no group opens from here.
+    var makeGroupPage: ((String) -> GroupPageModel)? = nil
+    /// A member on that group's page opens their own person page.
+    var openPerson: ((DirectoryMember) -> Void)? = nil
 
     @State private var path: [PersonPage] = []
     /// Bumped on the way back from what changes the account, so the lines read it again.
@@ -76,7 +83,12 @@ struct PersonColumn: View {
         case .groups:
             if let makeGroups = people.makeGroups {
                 let member = GroupMember(userId: user.id, label: user.displayName ?? user.userPrincipalName ?? user.id)
-                PersonGroupsView(make: { makeGroups(member) })
+                PersonGroupsView(make: { makeGroups(member) },
+                                 openGroup: makeGroupPage == nil ? nil : { group in path.append(.group(group.id)) })
+            }
+        case .group(let id):
+            if let makeGroupPage {
+                GroupPageView(make: { makeGroupPage(id) }, openPerson: openPerson)
             }
         case .signIn(let id):
             if let event = model.signIn(id) {
