@@ -73,11 +73,26 @@ public struct ApprovalProbe: Sendable {
         approved: [AppRegistration: Set<String>]?
     ) -> AppRegistration? {
         guard AppRegistration.separateWrites.contains(home), let approved else { return nil }
-        let needed = Set(home.scopes.map { $0.lowercased() })
+        let needed = approvalNeeds(home)
         if let own = approved[home], needed.isSubset(of: own) { return home }
         if let all = approved[.actions], needed.isSubset(of: all) { return .actions }
         return nil
     }
+
+    /// What an approval must hold for a kind of write to count as approved, lowercased:
+    /// every permission its registration holds, except TenantKeep Group Membership's
+    /// Device.Read.All. That one is needed only to add a device to a group and was added
+    /// on 2026-11-29 (G3), so an approval from before then still covers changes to people
+    /// (S3, Connor, "People work without it"). A device add without it says the
+    /// organization must approve it.
+    static func approvalNeeds(_ home: AppRegistration) -> Set<String> {
+        let all = Set(home.scopes.map { $0.lowercased() })
+        guard home == .groupMembership else { return all }
+        return all.subtracting([onlyToAddDevices.lowercased()])
+    }
+
+    /// Group Membership's permission that only adding a device needs.
+    public static let onlyToAddDevices = "Device.Read.All"
 
     /// Whether the organization approved, for everyone, every permission `registration`
     /// holds, on Microsoft Graph or on another Microsoft service. False when it holds

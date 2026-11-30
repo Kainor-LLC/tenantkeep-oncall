@@ -61,9 +61,43 @@ final class ApprovalProbeTests: XCTestCase {
         XCTAssertFalse(ApprovalProbe.approvedInFull(.alerts, approved: [.alerts: []]))
         XCTAssertTrue(ApprovalProbe.approvedInFull(.groupMembership, approved: [.groupMembership: ["groupmember.readwrite.all", "device.read.all"]]))
         // G3: an approval from before Device.Read.All was added is not this registration
-        // approved in full; the organization approves it again.
+        // approved in full. Which route it gives is S3's, below.
         XCTAssertFalse(ApprovalProbe.approvedInFull(.groupMembership, approved: [.groupMembership: ["groupmember.readwrite.all"]]))
-        XCTAssertNil(ApprovalProbe.choose(for: .groupMembership, approved: [.groupMembership: ["groupmember.readwrite.all"], .actions: []]))
+    }
+
+    /// S3 (Connor, "People work without it"): TenantKeep Group Membership approved before
+    /// Device.Read.All was added to it (G3, 2026-11-29) still counts as approved, so changes
+    /// to people keep going through it. Only adding a device needs the new permission.
+    private let beforeG3: Set<String> = ["groupmember.readwrite.all"]
+
+    func testGroupMembershipApprovedBeforeTheDeviceReadIsChosenWithActionsNotApproved() {
+        XCTAssertEqual(ApprovalProbe.choose(for: .groupMembership, approved: [.groupMembership: beforeG3, .actions: []]), .groupMembership)
+        XCTAssertEqual(ApprovalProbe.choose(for: .groupMembership, approved: [.groupMembership: beforeG3]), .groupMembership)
+    }
+
+    func testGroupMembershipApprovedBeforeTheDeviceReadIsChosenOverActionsApproved() {
+        XCTAssertEqual(ApprovalProbe.choose(for: .groupMembership, approved: [.groupMembership: beforeG3, .actions: lowered(.actions)]), .groupMembership,
+                       "the narrower token, as for any separate registration approved")
+        // Actions approved before G3 counts for group changes the same way.
+        let actionsBeforeG3 = lowered(.actions).subtracting(["device.read.all"])
+        XCTAssertEqual(ApprovalProbe.choose(for: .groupMembership, approved: [.groupMembership: [], .actions: actionsBeforeG3]), .actions)
+    }
+
+    /// The membership write itself is still needed: Device.Read.All alone is not approval.
+    func testTheDeviceReadAloneIsNotGroupMembershipApproved() {
+        XCTAssertNil(ApprovalProbe.choose(for: .groupMembership, approved: [.groupMembership: ["device.read.all"], .actions: []]))
+        XCTAssertNil(ApprovalProbe.choose(for: .groupMembership, approved: [.groupMembership: ["device.read.all"], .actions: ["device.read.all"]]))
+        XCTAssertEqual(ApprovalProbe.choose(for: .groupMembership, approved: [.groupMembership: ["device.read.all"], .actions: lowered(.actions)]), .actions)
+    }
+
+    /// Only Group Membership's device read is set aside; every other kind of write still
+    /// needs all its registration holds.
+    func testOnlyGroupMembershipsDeviceReadIsSetAside() {
+        XCTAssertEqual(ApprovalProbe.approvalNeeds(.groupMembership), ["groupmember.readwrite.all"])
+        for registration in AppRegistration.separateWrites where registration != .groupMembership {
+            XCTAssertEqual(ApprovalProbe.approvalNeeds(registration), lowered(registration), registration.displayName)
+        }
+        XCTAssertTrue(AppRegistration.groupMembership.scopes.contains(ApprovalProbe.onlyToAddDevices))
     }
 
     func testOnlyOrganizationWideGrantsCount() {

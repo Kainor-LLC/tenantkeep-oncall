@@ -56,6 +56,8 @@ private final class StandInGroups: GroupDirectoryProviding, @unchecked Sendable 
     var resumeAnswer: ActionOutcome?
     /// Moved on while a resume is out, as a slow sign-in moves it.
     var resumeTakes: TimeInterval = 0
+    /// How long a resume is out in real time, so a test can act during the sign-in step.
+    var resumeDelay: Duration = .zero
     var roleCheck: ActionOutcome?
     var holdDirectory = false
     var holdMembers = false
@@ -69,6 +71,7 @@ private final class StandInGroups: GroupDirectoryProviding, @unchecked Sendable 
     var memberPageSize = 999
     private var counts: [String: Int] = [:]
     private var sentIds: [String] = []
+    private var startedIds: [String] = []
     private var resumedIds: [String] = []
 
     init(clock: TestClock) { self.clock = clock }
@@ -76,6 +79,8 @@ private final class StandInGroups: GroupDirectoryProviding, @unchecked Sendable 
     func count(_ key: String) -> Int { lock.withLock { counts[key] ?? 0 } }
     private func bump(_ key: String) { lock.withLock { counts[key, default: 0] += 1 } }
     var sent: [String] { lock.withLock { sentIds } }
+    /// Changes whose send has begun, so a test can act while one is out.
+    var started: [String] { lock.withLock { startedIds } }
     var resumed: [String] { lock.withLock { resumedIds } }
 
     private static func member(_ action: WriteAction) -> String { String(action.target.id.split(separator: "/").last ?? "") }
@@ -97,6 +102,7 @@ private final class StandInGroups: GroupDirectoryProviding, @unchecked Sendable 
     func run(_ action: WriteAction) async -> ActionOutcome { await send(action) }
     func resume(_ action: WriteAction, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
         lock.withLock { resumedIds.append(Self.member(action)) }
+        if resumeDelay > .zero { try? await Task.sleep(for: resumeDelay) }
         let answer: ActionOutcome
         if let resumeAnswer {
             answer = resumeAnswer
@@ -156,13 +162,14 @@ private final class StandInGroups: GroupDirectoryProviding, @unchecked Sendable 
     /// cancelling the run stops it before the next change and does not cut off the one out.
     /// The kit's own test (`testCancellingTheServicesRunLetsTheChangeInFlightFinishAndSendsNoMore`)
     /// proves the service does this over a URL stub.
-    func runEach(_ actions: [WriteAction]) async -> GroupChangeRun {
+    func runEach(_ actions: [WriteAction], while allowed: @escaping @concurrent @Sendable () async -> Bool) async -> GroupChangeRun {
         bump("runEach")
-        return await GroupChangeRun.sending(actions) { action, _ in await Task { await self.send(action) }.value }
+        return await GroupChangeRun.sending(actions, while: allowed) { action, _ in await Task { await self.send(action) }.value }
     }
 
     /// A send cancelled while it waits is cut off, as `GraphClient` cuts off a write.
     private func send(_ action: WriteAction) async -> ActionOutcome {
+        lock.withLock { startedIds.append(Self.member(action)) }
         if sendDelay > .zero {
             do { try await Task.sleep(for: sendDelay) } catch { return .failed(.transport(status: 0)) }
         }
@@ -187,11 +194,14 @@ class GroupsModuleTestCase: XCTestCase {
     fileprivate var clock = TestClock()
     fileprivate var groups: StandInGroups!
     fileprivate var faceID = FaceID()
+    /// Group changes on, as the page reads it each time; a test turns them off part way (S2).
+    fileprivate var writesOn = true
 
     override func setUp() async throws {
         clock = TestClock()
         groups = StandInGroups(clock: clock)
         faceID = FaceID()
+        writesOn = true
     }
 
     override func tearDown() async throws {
@@ -205,7 +215,7 @@ class GroupsModuleTestCase: XCTestCase {
                               countdownStep: Duration = .milliseconds(1)) async -> GroupPageModel {
         let faceID = faceID
         let page = GroupPageModel(groupId: id, provider: groups, policy: GroupWritePolicy(mode: mode, prefix: "HD-"),
-                                  writesAllowed: writes,
+                                  writesAllowed: writes && self.writesOn,
                                   searchPeople: { try await DemoSignInTriageProvider(latency: .milliseconds(1)).searchUsers(prefix: $0) },
                                   strict: { strict },
                                   authenticate: { faceID.ask($0) },
@@ -575,7 +585,8 @@ final class GroupAddMembersTests: GroupsModuleTestCase {
         let item = try XCTUnwrap(page.reviewing)
         groups.sendDelay = .milliseconds(300)
         page.reviewed(item)
-        await settle { page.working }
+        // The first change is out.
+        await settle { self.groups.started.count == 1 }
         page.abandonChallenge()
         await settle { page.lastRun != nil && !page.working }
         XCTAssertEqual(groups.sent, [colleagueA.id], "the change in flight finishes; the next is not sent")
@@ -653,6 +664,116 @@ final class GroupAddMembersTests: GroupsModuleTestCase {
         XCTAssertEqual(page.notSentNames, [nameOf(colleagueA), nameOf(colleagueB)],
                        "the person whose change met the sign-in step is named too (R1-5)")
         XCTAssertTrue(page.errorMessage?.hasPrefix("More than five minutes passed since you confirmed, so these people were") == true, page.errorMessage ?? "")
+    }
+
+    /// S1 (Connor, "Send the rest"): the sign-in step can itself send TenantKeep to the
+    /// background, so going there while the resume is out is not leaving the app. The rest
+    /// are sent once it answers, and a sign-in step met later in the rest still offers
+    /// Continue sign-in.
+    func testGoingToTheBackgroundDuringTheSignInStepStillSendsTheRest() async throws {
+        let colleagueC = DemoSignInTriageProvider.directory[6]
+        groups.outcomes[colleagueA.id] = .challenged(claims)
+        groups.outcomes[colleagueC.id] = .challenged(claims)
+        let page = await openPage()
+        page.review(adding: [colleagueA, colleagueB, colleagueC])
+        page.reviewed(try XCTUnwrap(page.reviewing))
+        await settle { page.pendingChallenge != nil }
+        XCTAssertEqual(groups.sent, [colleagueA.id])
+
+        groups.resumeDelay = .milliseconds(300)
+        let resuming = Task { await page.continueSignIn() }
+        await settle { !self.groups.resumed.isEmpty }
+        XCTAssertTrue(page.working, "the resume is out")
+        page.abandonChallenge()
+        await resuming.value
+        XCTAssertEqual(groups.resumed, [colleagueA.id])
+        XCTAssertEqual(groups.sent, [colleagueA.id, colleagueB.id, colleagueC.id], "the rest sent once the resume answered")
+        XCTAssertNotNil(page.pendingChallenge, "the later sign-in step offers Continue sign-in")
+        XCTAssertEqual(page.notSentNames, [nameOf(colleagueC)])
+        XCTAssertTrue(page.errorMessage?.contains("Microsoft wants a fresh sign-in step") == true, page.errorMessage ?? "")
+        XCTAssertFalse(page.errorMessage?.contains(PersonGroupsModel.notSentLine) == true, page.errorMessage ?? "")
+    }
+
+    /// S1: leaving the app once the rest are being sent stops the run before its next change.
+    func testLeavingTheAppWhileTheRestAreSentStopsTheRun() async throws {
+        let colleagueC = DemoSignInTriageProvider.directory[6]
+        groups.outcomes[colleagueA.id] = .challenged(claims)
+        let page = await openPage()
+        page.review(adding: [colleagueA, colleagueB, colleagueC])
+        page.reviewed(try XCTUnwrap(page.reviewing))
+        await settle { page.pendingChallenge != nil }
+
+        groups.sendDelay = .milliseconds(400)
+        let resuming = Task { await page.continueSignIn() }
+        // The rest's first change is out.
+        await settle { self.groups.started == [colleagueA.id, colleagueB.id] }
+        page.abandonChallenge()
+        await resuming.value
+        XCTAssertEqual(groups.resumed, [colleagueA.id])
+        XCTAssertEqual(groups.sent, [colleagueA.id, colleagueB.id], "the change in flight finishes; the next is not sent")
+        XCTAssertEqual(page.notSentNames, [nameOf(colleagueC)])
+        XCTAssertTrue(page.errorMessage?.contains("Stopped when TenantKeep left the screen.") == true, page.errorMessage ?? "")
+    }
+
+    /// S2: group changes turned off while the sign-in step is out. Microsoft's answer to the
+    /// resumed change is kept; nobody after it is sent.
+    func testGroupChangesTurnedOffDuringTheSignInStepSendNoMore() async throws {
+        let colleagueC = DemoSignInTriageProvider.directory[6]
+        groups.outcomes[colleagueA.id] = .challenged(claims)
+        let page = await openPage()
+        page.review(adding: [colleagueA, colleagueB, colleagueC])
+        page.reviewed(try XCTUnwrap(page.reviewing))
+        await settle { page.pendingChallenge != nil }
+
+        groups.resumeDelay = .milliseconds(300)
+        let resuming = Task { await page.continueSignIn() }
+        await settle { !self.groups.resumed.isEmpty }
+        writesOn = false
+        await resuming.value
+        XCTAssertEqual(groups.resumed, [colleagueA.id])
+        XCTAssertEqual(groups.sent, [colleagueA.id], "nobody after the resume")
+        XCTAssertEqual(page.notSentNames, [nameOf(colleagueB), nameOf(colleagueC)])
+        XCTAssertEqual(page.errorMessage, GroupPageModel.turnedOffPartWayLine)
+        XCTAssertTrue(page.note?.contains(nameOf(colleagueA) + " added") == true, page.note ?? "")
+    }
+
+    /// S2: turned off during a sign-in step that also ran past the five minutes. Group
+    /// changes being off is what is said, and nobody is offered for review again.
+    func testGroupChangesTurnedOffDuringALongSignInStepOfferNoReviewAgain() async throws {
+        groups.outcomes[colleagueA.id] = .challenged(claims)
+        let page = await openPage()
+        page.review(adding: [colleagueA, colleagueB])
+        page.reviewed(try XCTUnwrap(page.reviewing))
+        await settle { page.pendingChallenge != nil }
+
+        clock.advance(4 * 60)
+        groups.resumeTakes = 2 * 60
+        groups.resumeDelay = .milliseconds(300)
+        let resuming = Task { await page.continueSignIn() }
+        await settle { !self.groups.resumed.isEmpty }
+        writesOn = false
+        await resuming.value
+        XCTAssertEqual(groups.sent, [colleagueA.id])
+        XCTAssertTrue(page.toConfirmAgain.isEmpty, "nothing to review while group changes are off")
+        XCTAssertEqual(page.notSentNames, [nameOf(colleagueB)])
+        XCTAssertEqual(page.errorMessage, GroupPageModel.turnedOffPartWayLine)
+    }
+
+    /// S2: group changes turned off between members of a run. The change out is answered;
+    /// the next is not sent.
+    func testGroupChangesTurnedOffPartWayThroughARunSendNoMore() async throws {
+        let colleagueC = DemoSignInTriageProvider.directory[6]
+        let page = await openPage()
+        page.review(adding: [colleagueA, colleagueB, colleagueC])
+        groups.sendDelay = .milliseconds(300)
+        page.reviewed(try XCTUnwrap(page.reviewing))
+        await settle { self.groups.started.count == 1 }
+        writesOn = false
+        await settle { page.lastRun != nil && !page.working }
+        XCTAssertEqual(groups.sent, [colleagueA.id], "the change out finishes; nobody after it is sent")
+        XCTAssertEqual(page.lastRun?.notSent.count, 2)
+        XCTAssertEqual(page.notSentNames, [nameOf(colleagueB), nameOf(colleagueC)])
+        XCTAssertEqual(page.errorMessage, GroupPageModel.turnedOffPartWayLine)
     }
 
     /// G2 (e): after a change the page and its members are read again; and when every change
@@ -775,6 +896,9 @@ final class GroupRemoveMemberTests: GroupsModuleTestCase {
 private actor AskingSignIn: AppSignIn {
     struct Ask: Equatable { let scopes: [String]; let interactive: Bool }
     private(set) var asks: [Ask] = []
+    /// The answer to a request for these scopes, when it is refused.
+    private let refusing: @Sendable ([String]) -> AuthError?
+    init(refusing: @escaping @Sendable ([String]) -> AuthError? = { _ in nil }) { self.refusing = refusing }
     private let person = AdminAccount(id: "a.t", tenantId: "11111111-1111-4111-8111-111111111111", username: "admin@contoso.com")
 
     var currentAccount: AdminAccount? { person }
@@ -799,6 +923,7 @@ private actor AskingSignIn: AppSignIn {
     func setCombinedWrites(_ registrations: Set<AppRegistration>, inTenant tenantId: String) async {}
     func token(scopes: [String], allowInteractive: Bool) async throws -> String {
         asks.append(Ask(scopes: scopes, interactive: allowInteractive))
+        if let refusal = refusing(scopes) { throw refusal }
         return "token"
     }
     func signIn() async throws -> AdminAccount { throw AuthError.userCancelled }
@@ -1143,6 +1268,19 @@ final class GroupDevicesTests: GroupsModuleTestCase {
         XCTAssertEqual(page.errorMessage, "DESKTOP-FRONT01: " + GroupPageModel.deviceConsentLine)
         XCTAssertTrue(GroupPageModel.deviceConsentLine.contains("Device.Read.All"))
         XCTAssertTrue(GroupPageModel.deviceConsentLine.contains("tenantkeep.app/consent"))
+        // R1-1: Group Membership approved before Device.Read.All was added, TenantKeep
+        // Actions approved in full, route Automatic. The probe chooses Group Membership, so
+        // the line must not say Actions lacks the permission, and names only approving it
+        // again at the consent page: the route choice in Settings does not work as written
+        // without a sign-in on Actions (R2-1).
+        let preG3: [AppRegistration: Set<String>] = [.groupMembership: [GroupWriteScopes.write.lowercased()],
+                                                     .actions: Set(AppRegistration.actions.scopes.map { $0.lowercased() })]
+        XCTAssertEqual(ApprovalProbe.choose(for: .groupMembership, approved: preG3), .groupMembership)
+        XCTAssertFalse(GroupPageModel.deviceConsentLine.contains("on TenantKeep Group Membership or TenantKeep Actions"))
+        XCTAssertFalse(GroupPageModel.deviceConsentLine.contains("TenantKeep Actions"))
+        XCTAssertFalse(GroupPageModel.deviceConsentLine.contains("Settings"))
+        XCTAssertFalse(GroupPageModel.deviceConsentLine.contains(WriteRouteChoice.combined.label))
+        XCTAssertTrue(GroupPageModel.deviceConsentLine.contains("An Entra administrator can approve it at tenantkeep.app/consent."))
         XCTAssertEqual(page.notSentNames, ["DESKTOP-FRONT02"])
 
         groups.outcomes[colleagueA.id] = .failed(.consentRequired)
@@ -1198,21 +1336,74 @@ final class GroupDevicesTests: GroupsModuleTestCase {
 final class GroupWritesSwitchConsentTests: XCTestCase {
 
     /// G3: turning on group changes asks the read-only registration for its reads and
-    /// TenantKeep Group Membership for the membership write and Device.Read.All together, in
-    /// one interactive request each. Never Group.ReadWrite.All.
+    /// TenantKeep Group Membership for the membership write and Device.Read.All together.
+    /// S3: the write is asked for on its own first, so an approval from before G3 still
+    /// turns changes to people on. Never Group.ReadWrite.All.
     func testTheSwitchAsksForTheWriteAndTheDeviceReadTogether() async throws {
         let signIn = AskingSignIn()
         let root = AppRootModel(sessionEnds: SessionEndRecord(defaults: nil), ledger: SharedSessionLedger(), relay: .shared, signIn: signIn)
         let refusal = await root.requestGroupWritesConsent()
         XCTAssertNil(refusal)
         let asks = await signIn.asks
-        XCTAssertEqual(asks.count, 2, "\(asks)")
+        XCTAssertEqual(asks.count, 3, "\(asks)")
         XCTAssertEqual(try ScopeRouter.registration(for: asks[0].scopes), .read)
         XCTAssertEqual(Set(asks[0].scopes), ["Directory.Read.All", "Policy.Read.All", "PrivilegedEligibilitySchedule.Read.AzureADGroup", "Device.Read.All"])
-        XCTAssertEqual(asks[1].scopes, ["GroupMember.ReadWrite.All", "Device.Read.All"])
+        XCTAssertEqual(asks[1].scopes, ["GroupMember.ReadWrite.All"])
         XCTAssertEqual(try ScopeRouter.registration(for: asks[1].scopes), .groupMembership)
+        XCTAssertEqual(asks[2].scopes, ["GroupMember.ReadWrite.All", "Device.Read.All"])
+        XCTAssertEqual(try ScopeRouter.registration(for: asks[2].scopes), .groupMembership)
         XCTAssertTrue(asks.allSatisfy(\.interactive))
-        // Nothing more than these two exact lists, so nothing that changes the group itself.
+        // Nothing more than these exact lists, so nothing that changes the group itself.
         XCTAssertEqual(Set(asks.flatMap(\.scopes)), Set(GroupWriteScopes.module))
+        XCTAssertEqual(GroupWriteScopes.device, ApprovalProbe.onlyToAddDevices, "the probe sets aside the permission the switch may be refused")
+    }
+
+    /// S3: an organization that approved Group Membership before Device.Read.All was added
+    /// refuses only the request with it. Group changes still turn on, and nothing says the
+    /// app is not approved; a device add says what to approve (`deviceConsentLine`).
+    func testARefusalOfTheDeviceReadAloneStillTurnsGroupChangesOn() async throws {
+        for refusal in [AuthError.consentRequired, .userCancelled] {
+            let signIn = AskingSignIn(refusing: { scopes in
+                scopes.contains(GroupWriteScopes.write) && scopes.contains(GroupWriteScopes.device) ? refusal : nil
+            })
+            let root = AppRootModel(sessionEnds: SessionEndRecord(defaults: nil), ledger: SharedSessionLedger(), relay: .shared, signIn: signIn)
+            let answer = await root.requestGroupWritesConsent()
+            XCTAssertNil(answer, "\(refusal): \(answer ?? "")")
+            let asks = await signIn.asks
+            XCTAssertEqual(asks.last?.scopes, ["GroupMember.ReadWrite.All", "Device.Read.All"], "Device.Read.All is still asked for")
+        }
+    }
+
+    /// The membership write refused is still a refusal, said as the app not approved, and
+    /// nothing more is asked for.
+    func testARefusalOfTheWriteKeepsGroupChangesOff() async throws {
+        let signIn = AskingSignIn(refusing: { $0.contains(GroupWriteScopes.write) ? .consentRequired : nil })
+        let root = AppRootModel(sessionEnds: SessionEndRecord(defaults: nil), ledger: SharedSessionLedger(), relay: .shared, signIn: signIn)
+        let answer = await root.requestGroupWritesConsent()
+        XCTAssertEqual(answer, AppRootModel.approvalNeeded(.groupMembership))
+        let asks = await signIn.asks
+        XCTAssertEqual(asks.last?.scopes, ["GroupMember.ReadWrite.All"])
+        XCTAssertEqual(asks.count, 2)
+    }
+
+    /// Microsoft signing in somebody else at the device read is never "on".
+    func testADifferentAccountAtTheDeviceReadKeepsGroupChangesOff() async throws {
+        let signIn = AskingSignIn(refusing: { $0.contains(GroupWriteScopes.device) && $0.contains(GroupWriteScopes.write) ? .differentAccount : nil })
+        let root = AppRootModel(sessionEnds: SessionEndRecord(defaults: nil), ledger: SharedSessionLedger(), relay: .shared, signIn: signIn)
+        let answer = await root.requestGroupWritesConsent()
+        XCTAssertEqual(answer, AppRootModel.differentAccountMessage)
+    }
+
+    /// A session Microsoft ended, or nobody signed in, at the device read is never "on"
+    /// either: the switch says something and stays off (R1-2).
+    func testASessionEndedAtTheDeviceReadKeepsGroupChangesOff() async throws {
+        for refusal in [AuthError.sessionEnded(.home), .noAccount] {
+            let signIn = AskingSignIn(refusing: { $0.contains(GroupWriteScopes.device) && $0.contains(GroupWriteScopes.write) ? refusal : nil })
+            let root = AppRootModel(sessionEnds: SessionEndRecord(defaults: nil), ledger: SharedSessionLedger(), relay: .shared, signIn: signIn)
+            let answer = await root.requestGroupWritesConsent()
+            XCTAssertNotNil(answer, "\(refusal) turned group changes on")
+            let asks = await signIn.asks
+            XCTAssertEqual(asks.last?.scopes, ["GroupMember.ReadWrite.All", "Device.Read.All"])
+        }
     }
 }

@@ -423,6 +423,7 @@ public struct ManagedConfiguration: Sendable, Equatable {
         case "credentials":       return "LAPSlock"
         case "privilegedAccess":  return "Privileged Access"
         case "people":            return "People"
+        case "groups":            return "Groups"
         case "tenantPulse":       return "Tenant Pulse"
         case "conditionalAccess": return "Conditional Access"
         case "security":          return "Security"

@@ -639,9 +639,11 @@ final class GroupPageModel {
         return review.toSend.count == 1 ? "Add member" : "Add members"
     }
 
-    /// A device add met without Device.Read.All granted on TenantKeep Group Membership
-    /// (G3): the organization approves the new permission, not "this action" in general.
-    static let deviceConsentLine = "Your organization hasn't approved the permission TenantKeep needs to add devices to a group (Device.Read.All, on TenantKeep Group Membership or TenantKeep Actions). An Entra administrator can approve it at tenantkeep.app/consent."
+    /// A device add met without Device.Read.All granted on the app this organization's group
+    /// changes go through (G3): the organization approves the new permission, not "this
+    /// action" in general. It names only the remedy that works as written, whichever app
+    /// that is (R2-1): an administrator approving the permission again at the consent page.
+    static let deviceConsentLine = "Your organization hasn't approved Device.Read.All, the permission TenantKeep needs to add devices to a group. An Entra administrator can approve it at tenantkeep.app/consent."
 
     /// Whether this change may still be sent: group changes on, and the policy still allowing
     /// it, as they are now rather than when the review opened (G2 R1-3).
@@ -652,6 +654,8 @@ final class GroupPageModel {
     }
 
     static let turnedOffLine = "Group changes are off now, so nothing was sent."
+    /// Turned off after some of a run were sent: those are said in the note (S2).
+    static let turnedOffPartWayLine = "Group changes are off now, so the rest were not sent."
 
     private func refuseTurnedOff(_ review: GroupChangeReview) {
         sheet = nil
@@ -665,13 +669,16 @@ final class GroupPageModel {
         working = true
         abandonedWhileWorking = false
         defer { working = false }
-        let run = await runCancellably(item.review.actions)
+        let run = await runCancellably(item.review.actions, of: item.review)
         handle(run, item.review, confirmedAt: confirmedAt)
     }
 
-    private func runCancellably(_ actions: [WriteAction]) async -> GroupChangeRun {
+    /// Group changes are asked about again before each member is sent, so turning them off
+    /// in Settings or by the organization part way through a run sends no more (S2).
+    private func runCancellably(_ actions: [WriteAction], of review: GroupChangeReview) async -> GroupChangeRun {
         let provider = provider
-        let task = Task { await provider.runEach(actions) }
+        let allowed: @concurrent @Sendable () async -> Bool = { @MainActor [weak self] in self?.allows(review) == true }
+        let task = Task { await provider.runEach(actions, while: allowed) }
         runTask = task
         let run = await task.value
         runTask = nil
@@ -679,8 +686,13 @@ final class GroupPageModel {
     }
 
     /// The person's tap after a sign-in step, never automatic. The change that met it is
-    /// sent once more; the rest only while `ResumeWindow` is open from the confirmation, and
-    /// otherwise they are offered for review again (G2 c).
+    /// sent once more; the rest only while `ResumeWindow` is open from the confirmation and
+    /// group changes are still on, and otherwise they are offered for review again (G2 c).
+    ///
+    /// The sign-in step itself can send the app to the background (the Authenticator
+    /// broker does), so going there while the resume is out is not leaving the app: the
+    /// rest are still sent when it answers (S1, Connor, "Send the rest"). Leaving once the
+    /// rest are being sent stops the run before its next change, as for any run.
     func continueSignIn() async {
         guard !working, undoing == nil, let waiting = pendingChallenge else { return }
         pendingChallenge = nil
@@ -696,6 +708,9 @@ final class GroupPageModel {
         notSentNames = []
         defer { working = false }
         let outcome = await provider.resume(waiting.action, satisfying: waiting.challenge, confirmedAt: waiting.confirmedAt)
+        // A trip to the background during the sign-in step is not leaving the app, so a
+        // challenge met by the resume or by the rest still offers Continue sign-in (S1).
+        abandonedWhileWorking = false
         let first = GroupChangeRun.Sent(action: waiting.action, outcome: outcome)
         var expired = false
         let run: GroupChangeRun
@@ -704,8 +719,11 @@ final class GroupPageModel {
             expired = true
         } else if GroupChangeRun.stops(outcome) || waiting.rest.isEmpty {
             run = GroupChangeRun(sent: [first], notSent: waiting.rest)
+        } else if !allows(waiting.review) {
+            // Turned off while the sign-in step was out: `handle` says so (S2).
+            run = GroupChangeRun(sent: [first], notSent: waiting.rest)
         } else if ResumeWindow.isOpen(confirmedAt: waiting.confirmedAt, now: now()) {
-            let rest = await runCancellably(waiting.rest)
+            let rest = await runCancellably(waiting.rest, of: waiting.review)
             run = GroupChangeRun(sent: [first] + rest.sent, notSent: rest.notSent)
         } else {
             run = GroupChangeRun(sent: [first], notSent: waiting.rest)
@@ -735,7 +753,9 @@ final class GroupPageModel {
     /// through PendingActions) and stops a run before its next change: what was not sent is
     /// said when the run comes back. The change in flight is not cut off: the service sends
     /// each change in a task the cancellation does not reach (`GroupWritesService.runEach`),
-    /// so Microsoft's answer to it is what is shown and logged (G2 R1-4).
+    /// so Microsoft's answer to it is what is shown and logged (G2 R1-4). While Continue
+    /// sign-in's own step is out, there is no run yet to stop (`continueSignIn`, S1), so a
+    /// challenge met after that, by the resume or by the rest, still waits on return (R1-6).
     func abandonChallenge() {
         if working {
             abandonedWhileWorking = true
@@ -809,7 +829,8 @@ final class GroupPageModel {
                 break
             }
         } else if !run.notSent.isEmpty {
-            lines.append("Stopped when TenantKeep left the screen.")
+            lines.append(allows(review) ? "Stopped when TenantKeep left the screen."
+                         : (run.sent.isEmpty ? Self.turnedOffLine : Self.turnedOffPartWayLine))
         }
         errorMessage = lines.isEmpty ? nil : lines.joined(separator: " ")
         notSentNames = unsent.map { label(for: $0, in: review) }

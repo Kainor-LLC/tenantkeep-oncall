@@ -38,7 +38,16 @@ public protocol GroupDirectoryProviding: GroupWritesProviding {
     func searchDevices(_ text: String) async throws -> [DirectoryDevice]
     /// Several member changes to one group, after one review: each sent and logged on its
     /// own, in order, stopping where what went wrong would go wrong for the rest too.
-    func runEach(_ actions: [WriteAction]) async -> GroupChangeRun
+    /// `allowed` is asked before each change, and the run stops before the first it says no
+    /// to: group changes turned off part way through a run send no more (S2).
+    func runEach(_ actions: [WriteAction], while allowed: @escaping @concurrent @Sendable () async -> Bool) async -> GroupChangeRun
+}
+
+extension GroupDirectoryProviding {
+    /// A run that nothing turns off part way through.
+    public func runEach(_ actions: [WriteAction]) async -> GroupChangeRun {
+        await runEach(actions, while: { true })
+    }
 }
 
 // MARK: - the page
@@ -243,12 +252,14 @@ public struct GroupChangeRun: Sendable, Equatable {
     /// Sends `actions` one at a time through `send`, which is told whether to run the role
     /// check: for the first only, as for the sign-in method wipe, since every change in one
     /// review is to one group and needs the same roles. Stops at the first outcome that
-    /// `stops`, and before the next change once the task is cancelled.
+    /// `stops`, and before the next change once the task is cancelled or `allowed` says no.
     public static func sending(_ actions: [WriteAction],
+                               while allowed: () async -> Bool = { true },
                                through send: (WriteAction, _ checkingRoles: Bool) async -> ActionOutcome) async -> GroupChangeRun {
         var sent: [Sent] = []
         for (index, action) in actions.enumerated() {
             if Task.isCancelled { return GroupChangeRun(sent: sent, notSent: Array(actions[index...])) }
+            guard await allowed() else { return GroupChangeRun(sent: sent, notSent: Array(actions[index...])) }
             let outcome = await send(action, index == 0)
             sent.append(Sent(action: action, outcome: outcome))
             if stops(outcome) { return GroupChangeRun(sent: sent, notSent: Array(actions[(index + 1)...])) }
@@ -357,9 +368,9 @@ extension GroupWritesService: GroupDirectoryProviding {
     /// cancellation does not reach, so Microsoft's answer to it is what is shown and logged
     /// (G2 R1-4). Cut off, it would read as "the request may still have arrived" when the
     /// app itself stopped it.
-    public func runEach(_ actions: [WriteAction]) async -> GroupChangeRun {
+    public func runEach(_ actions: [WriteAction], while allowed: @escaping @concurrent @Sendable () async -> Bool) async -> GroupChangeRun {
         let runner = runner
-        let run = await GroupChangeRun.sending(actions) { action, checkingRoles in
+        let run = await GroupChangeRun.sending(actions, while: allowed) { action, checkingRoles in
             await Task { await runner.run(action, checkingRoles: checkingRoles) }.value
         }
         if !run.requested.isEmpty { cachedContext = nil }

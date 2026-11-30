@@ -116,6 +116,14 @@ final class ManagedConfigurationTests: XCTestCase {
         XCTAssertEqual(config.summaryLines, ["Turned off: Retire and wipe"])
     }
 
+    /// S7: every id an organization can turn off reads as words in the summary, Groups among them.
+    func test_everySwitchableIdHasAName() {
+        for id in ManagedConfiguration.switchableIds {
+            XCTAssertNotEqual(ManagedConfiguration.label(id), id, id)
+        }
+        XCTAssertEqual(ManagedConfiguration.parse(["modules.disabled": ["groups"]]).summaryLines, ["Turned off: Groups"])
+    }
+
     func test_intuneOwnKeysAreNotReportedAsTypos() {
         let config = ManagedConfiguration.parse(["IntuneMAMUPN": "x@y.com"])
         XCTAssertTrue(config.problems.isEmpty)

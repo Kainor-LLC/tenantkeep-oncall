@@ -168,7 +168,9 @@ private final class FailingGroupDirectory: GroupDirectoryProviding, @unchecked S
         return []
     }
     func searchDevices(_ text: String) async throws -> [DirectoryDevice] { try failure.check(); return [] }
-    func runEach(_ actions: [WriteAction]) async -> GroupChangeRun { await GroupChangeRun.sending(actions) { _, _ in .failed(.consentRequired) } }
+    func runEach(_ actions: [WriteAction], while allowed: @escaping @concurrent @Sendable () async -> Bool) async -> GroupChangeRun {
+        await GroupChangeRun.sending(actions, while: allowed) { _, _ in .failed(.consentRequired) }
+    }
 }
 
 /// Every token request finds nobody signed in, as after the end, or, when `heard` is set,

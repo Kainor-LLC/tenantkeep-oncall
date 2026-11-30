@@ -226,14 +226,13 @@
     <a href="/app-registrations.json">app-registrations.json</a>.</p>
 
     <div class="note">
-      <strong>Updating from LAPSlock.</strong> The earlier app signed in through one registration,
-      <code>50c9aa83-4f5c-4203-a3c0-adab54a2ba3a</code>, which is now TenantKeep Actions. After the
-      update everything you could do before keeps working through it, and Settings shows Update Waiting
-      until an administrator approves the read-only app once. A provider's customers move one at a
-      time: once your own organization has moved, each customer keeps working through the earlier app
-      until its own administrator approves the read-only one, and the organization list marks the ones
-      still waiting. A customer that has moved does not go back. If a Conditional Access policy names
-      the earlier app by ID, add the apps above to it.
+      <strong>Coming from LAPSlock.</strong> TenantKeep On-Call is a new app, not an update to
+      LAPSlock: install it from the App Store. Nothing carries over from LAPSlock, so everyone signs in
+      again and Settings starts from its defaults. Before anyone can sign in, an administrator approves
+      the read-only app once for the organization, and each kind of change is approved as above.
+      LAPSlock signed in through one registration, <code>50c9aa83-4f5c-4203-a3c0-adab54a2ba3a</code>,
+      which is now TenantKeep Actions. If a Conditional Access policy names it by ID, add the apps above
+      to it.
     </div>
 
     <h3 id="permission-list">Every permission, and when it is requested</h3>
@@ -343,7 +342,10 @@
           <code>Group.ReadWrite.All</code>. TenantKeep Group Membership also holds
           <code>Device.Read.All</code>, which Microsoft requires on the same sign-in to add a
           device to a group, and it is used for that alone: removing a device, and adding or
-          removing a person, never asks for it. A change starts from a person's page in People,
+          removing a person, needs only the membership permission. Turning group changes on asks
+          for both. An organization that approved TenantKeep Group Membership before 2026-11-29,
+          when <code>Device.Read.All</code> was added to it, approves it again only to add devices;
+          changes to people keep working without that. A change starts from a person's page in People,
           or from a group's page in the Groups module, where several people, or several of your
           organization's devices, can be added after one review, one Face ID and one undo, each
           sent and logged on its own. Devices go into security groups only, never Microsoft 365
@@ -506,7 +508,7 @@
     iCloud backup, and never sent anywhere except between your device and Microsoft.</p>
     <p>What TenantKeep On-Call does keep locally: your preferences, the device list for the current session,
     the identifiers of devices you pinned, a count of how many free reveals you have used, and the
-    shift log, a list of the device actions you requested from this app (time, device, action,
+    shift log, a list of the changes you requested from this app (time, what was changed, action,
     outcome, Microsoft's request id) that you can export from Settings and clear at any time. That
     count lives on your device and on no server, a server-side counter would mean recording how often
     each organization retrieves passwords, which is exactly the thing this app is built not to do.</p>

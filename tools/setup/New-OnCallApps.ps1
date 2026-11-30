@@ -78,6 +78,7 @@
     this definition. When an app that exists gains a permission (TenantKeep Group Membership
     gained Device.Read.All on 2026-11-29), it says so: every organization that approved that
     app, Kainor's among them, must grant admin consent again before the new permission works.
+    For Group Membership that is only to add devices; changes to people work without it.
 
     It does not create service principals or grant consent in any tenant. On the original
     On-Call registration and the shared read app it only adds the iPhone app's redirect URI,

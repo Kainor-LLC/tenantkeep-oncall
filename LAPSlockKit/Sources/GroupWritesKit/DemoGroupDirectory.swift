@@ -191,7 +191,7 @@ extension DemoGroupWritesProvider: GroupDirectoryProviding {
         return Array(Self.devices.filter { GroupListSearch.fold($0.name).contains(needle) }.prefix(25))
     }
 
-    public func runEach(_ actions: [WriteAction]) async -> GroupChangeRun {
-        await GroupChangeRun.sending(actions) { action, _ in await run(action) }
+    public func runEach(_ actions: [WriteAction], while allowed: @escaping @concurrent @Sendable () async -> Bool) async -> GroupChangeRun {
+        await GroupChangeRun.sending(actions, while: allowed) { action, _ in await run(action) }
     }
 }

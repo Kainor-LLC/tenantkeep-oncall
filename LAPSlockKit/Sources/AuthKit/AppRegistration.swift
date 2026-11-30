@@ -188,7 +188,8 @@ public enum AppRegistration: String, CaseIterable, Sendable {
                 // Graph requires this on the same token as GroupMember.ReadWrite.All to add a
                 // device to a group, and for nothing else here: removing a member never asks
                 // for it. Added on 2026-11-29 (G3, Connor), so an organization that approved
-                // this registration before then approves it again.
+                // this registration before then approves it again only to add devices: its
+                // approval still counts for people (S3, `ApprovalProbe.onlyToAddDevices`).
                 "Device.Read.All"
             ]
         case .alerts, .appProtection:

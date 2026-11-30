@@ -1745,14 +1745,30 @@ final class AppRootModel {
     /// What a switch needs is split into one request per app registration, reads first.
     /// A write's registration is settled before Microsoft is asked for anything: its own,
     /// or the one app for every action, whichever this organization approved.
-    private func requestConsent(scopes: [String], deniedMessage: String) async -> String? {
+    ///
+    /// `notNeededToTurnOn` names permissions a write's registration is asked for after the
+    /// rest, in a request of their own with the rest, whose refusal leaves the switch on:
+    /// Group Membership's Device.Read.All, which only adding a device needs (S3).
+    private func requestConsent(scopes: [String], deniedMessage: String, notNeededToTurnOn: Set<String> = []) async -> String? {
         guard let auth else { return "Sign in first." }
         var asking = AppRegistration.read
         do {
             for request in try ScopeRouter.requests(for: scopes) {
                 asking = request.registration
                 await settleWriteRoute(for: asking)
-                _ = try await auth.token(scopes: request.scopes, allowInteractive: true)
+                let needed = asking == .read ? request.scopes : request.scopes.filter { !notNeededToTurnOn.contains($0) }
+                _ = try await auth.token(scopes: needed, allowInteractive: true)
+                guard needed.count < request.scopes.count else { continue }
+                do {
+                    _ = try await auth.token(scopes: request.scopes, allowInteractive: true)
+                } catch let error as AuthError {
+                    // Microsoft signing in somebody else is never "on", and neither is a
+                    // session that ended or nobody signed in at this request (R1-2).
+                    switch error {
+                    case .differentAccount, .sessionEnded, .noAccount: throw error
+                    default: break
+                    }
+                } catch {}
             }
             return nil
         } catch let error as AuthError {
@@ -2052,9 +2068,16 @@ final class AppRootModel {
     }
 
     /// The user action scopes together, the first time user actions are turned on.
+    ///
+    /// The membership write is asked for on its own first, then with Device.Read.All. An
+    /// organization that approved TenantKeep Group Membership before Device.Read.All was
+    /// added to it (G3, 2026-11-29) refuses only the second, and group changes to people
+    /// still turn on; a device add then says the organization must approve that permission
+    /// (S3, Connor, "People work without it").
     func requestGroupWritesConsent() async -> String? {
         await requestConsent(scopes: GroupWriteScopes.module,
-                             deniedMessage: "Your organization hasn't approved permission for TenantKeep to change group membership. An Entra administrator needs to grant it.")
+                             deniedMessage: "Your organization hasn't approved permission for TenantKeep to change group membership. An Entra administrator needs to grant it.",
+                             notNeededToTurnOn: [GroupWriteScopes.device])
     }
 
     func requestUserActionsConsent() async -> String? {

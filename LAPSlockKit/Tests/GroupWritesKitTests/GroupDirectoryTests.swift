@@ -875,6 +875,25 @@ final class GroupChangeRunTests: XCTestCase {
         XCTAssertEqual(entries.count, 1)
     }
 
+    /// S2: the service asks before each change whether group changes are still on, and
+    /// sends nothing once they are off. The change already answered stays answered.
+    func testTheServiceSendsNoChangeOnceGroupChangesAreOff() async {
+        GroupsStub.reset([.init(fragment: "members/$ref", status: 204, body: "")])
+        let harness = Harness()
+        let asked = Locked<Int>(0)
+        let run = await harness.service.runEach(actions(), while: {
+            asked.mutate { $0 += 1 }
+            return asked.value == 1
+        })
+        XCTAssertEqual(asked.value, 2, "asked before the first and the second, then stopped")
+        XCTAssertEqual(run.sent.map(\.outcome), [.requested(requestId: "rid")])
+        XCTAssertEqual(run.notSent.map(\.target.id), ["g1/u2", "g1/u3"])
+        XCTAssertNil(run.stoppedBy)
+        XCTAssertEqual(GroupsStub.sent("members/$ref").count, 1, "nothing more was sent")
+        let entries = await harness.log.entries(tenantId: "t")
+        XCTAssertEqual(entries.count, 1)
+    }
+
     func testWhatStopsARun() {
         XCTAssertFalse(GroupChangeRun.stops(.requested(requestId: nil)))
         XCTAssertFalse(GroupChangeRun.stops(.failed(.badRequest(code: nil))))
