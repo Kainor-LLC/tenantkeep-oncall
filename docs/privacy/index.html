@@ -313,7 +313,7 @@
     you tap Activate, then roughly once a month, and never in response to anything you look up or
     reveal. The full request and response format, what our server keeps, and how to check all of it
     with a proxy are published in the
-    <a href="https://github.com/Kainor-LLC/LAPSlock/blob/main/docs/ENTITLEMENT-API.md">entitlement API contract</a>.</p>
+    <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/ENTITLEMENT-API.md">entitlement API contract</a>.</p>
     <p><strong>Instant alerts (Pro, off by default).</strong> If an administrator turns them on, the phone
     contacts <code>kainor-watch-prod-func.azurewebsites.net</code> to register, to check in about once a
     day, and to stop. Those requests carry the phone's Apple push token, its public encryption key, the
@@ -322,8 +322,8 @@
     Microsoft Graph as "TenantKeep Watch", with your organization's approval, and sends each alert,
     encrypted for your phone, through <code>kainor-relay-prod-func.azurewebsites.net</code> to Apple.
     The relay cannot read an alert and keeps nothing; the formats are published in the
-    <a href="https://github.com/Kainor-LLC/LAPSlock/blob/main/docs/INSTANT-ALERTS.md">Instant alerts contract</a>
-    and the <a href="https://github.com/Kainor-LLC/LAPSlock/blob/main/docs/RELAY-API.md">relay contract</a>,
+    <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/INSTANT-ALERTS.md">Instant alerts contract</a>
+    and the <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/RELAY-API.md">relay contract</a>,
     and the source of both services is in the same repository.</p>
     <p><strong>Microsoft's Intune App SDK.</strong> TenantKeep On-Call includes Microsoft's Intune App SDK,
     so that an organization can protect the app with an Intune app protection policy. It is Microsoft's
@@ -367,7 +367,7 @@
     It cannot change anything in your organization. It cannot read local administrator
     passwords, BitLocker recovery keys, mail, files or messages: those permissions are never requested.
     The full permission list is in the
-    <a href="https://github.com/Kainor-LLC/LAPSlock/blob/main/docs/INSTANT-ALERTS.md">Instant alerts contract</a>.</p>
+    <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/INSTANT-ALERTS.md">Instant alerts contract</a>.</p>
     <p><strong>What our service keeps.</strong> For your organization: your tenant ID and name, whether the
     approval is in place, the Microsoft object IDs of the break-glass accounts you named, and, for each
     kind of alert, the time and identifiers of the last events already seen, so nothing is announced

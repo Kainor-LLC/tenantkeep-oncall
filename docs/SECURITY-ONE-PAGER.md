@@ -122,6 +122,6 @@ attested by a third party.
    `www.bleepingcomputer.com`, each a GET with no token and no cookie.
 
 Ten minutes. Step-by-step in `docs/NETWORK-TRANSPARENCY.md`. Vulnerability reports:
-`SECURITY.md`. Source, published for security review: github.com/Kainor-LLC/LAPSlock.
+`SECURITY.md`. Source, published for security review: github.com/Kainor-LLC/TenantKeep-OnCall.
 
 *LAPSlock is not affiliated with, endorsed by, or sponsored by Microsoft Corporation.*

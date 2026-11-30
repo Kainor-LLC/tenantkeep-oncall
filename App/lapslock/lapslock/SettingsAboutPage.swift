@@ -38,7 +38,7 @@ struct SettingsAboutPage: View {
             }
             Link("Privacy policy", destination: URL(string: "https://kainor.com/privacy")!)
             Link("Terms", destination: URL(string: "https://kainor.com/terms")!)
-            Link("Source code", destination: URL(string: "https://github.com/Kainor-LLC/LAPSlock")!)
+            Link("Source code", destination: URL(string: "https://github.com/Kainor-LLC/TenantKeep-OnCall")!)
             Text("TenantKeep On-Call is not affiliated with, endorsed by, or sponsored by Microsoft Corporation.")
                 .font(.caption)
                 .foregroundStyle(.secondary)

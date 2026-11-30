@@ -476,7 +476,7 @@
     <p>It has no write permission and no permission to read passwords, recovery keys, mail or files. It
     keeps identifiers only, never what it reads, and every alert is encrypted for your phone. The details,
     including what is kept and for how long, are in the
-    <a href="https://github.com/Kainor-LLC/LAPSlock/blob/main/docs/INSTANT-ALERTS.md">Instant alerts contract</a>
+    <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/INSTANT-ALERTS.md">Instant alerts contract</a>
     and the <a href="/privacy/#instant-alerts">privacy policy</a>.</p>
 
     <div class="note">
@@ -490,7 +490,7 @@
     every action, keep the app to your own tenant, require the app lock, and name the break-glass
     accounts to watch. A policy can only take things away or ask for more care; it cannot turn on a
     write nobody turned on in the app. The keys, their defaults and a policy to paste are in the
-    <a href="https://github.com/Kainor-LLC/LAPSlock/blob/main/docs/MANAGED-CONFIG.md">managed
+    <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/MANAGED-CONFIG.md">managed
     configuration reference</a>.</p>
 
     <h2 class="sec">Intune app protection, on a phone you do not manage</h2>
@@ -505,7 +505,7 @@
     and the clipboard, files, network and Keychain, which is how the policy is enforced. A policy
     cannot reach the Apple Watch, so the phone sends the watch nothing while one is in force unless
     you allow it. Conditional Access cannot yet require a policy for this app. All of it is set out in the
-    <a href="https://github.com/Kainor-LLC/LAPSlock/blob/main/docs/APP-PROTECTION.md">app protection
+    <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/APP-PROTECTION.md">app protection
     notes</a>.</p>
 
     <h2 class="sec">What stays on your device</h2>
@@ -530,10 +530,10 @@
       Kainor endpoint only after you activate an organization license, and Kainor's alert service only
       after an administrator turns on Instant alerts. Microsoft's Intune App SDK, inside the app, makes
       requests of its own to Microsoft. Point a proxy at your phone and watch; the
-      <a href="https://github.com/Kainor-LLC/LAPSlock/blob/main/docs/NETWORK-TRANSPARENCY.md">network
+      <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/NETWORK-TRANSPARENCY.md">network
       transparency document</a> walks through it in about ten minutes.</li>
       <li><strong>The source is available to read.</strong> The
-      <a href="https://github.com/Kainor-LLC/LAPSlock">repository is public</a>, including the code
+      <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall">repository is public</a>, including the code
       that handles credentials. You are welcome to review it, and security teams are explicitly
       permitted to copy it for that purpose. One component is Microsoft's and has no published source:
       the Intune App SDK, which enforces app protection.</li>
