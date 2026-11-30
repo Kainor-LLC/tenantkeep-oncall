@@ -462,12 +462,13 @@ final class DeviceListModel {
             hasMore = more
             signInAgain.readAnswered()
             endedWithNoAnswerSince = nil
-            await Self.record(.deviceListFirstPage, .success, since: started)
+            // The refresh's own fill, which it waits for below.
+            var refreshFill: Task<Void, Never>?
             if refreshing {
                 refreshBuffer = applyNames(first).sorted(by: DeviceSearch.inNameOrder)
                 if hasMore {
                     startFill(refreshing: true)
-                    await fillTask?.value
+                    refreshFill = fillTask
                 } else {
                     replaceDevices(refreshBuffer, sorted: true)
                     refreshBuffer = []
@@ -477,6 +478,11 @@ final class DeviceListModel {
                 replaceDevices(first)
                 if hasMore { startFill(refreshing: false) } else { fill = .complete }
             }
+            // Recorded once the page and its fill are written: a load that started in this
+            // await found them, rather than this load writing its page and starting a fill on
+            // the later load's walk after it (R2's review, R2-1).
+            await Self.record(.deviceListFirstPage, .success, since: started)
+            await refreshFill?.value
         } catch {
             // A later load started while this one was out, and the list is its to say.
             guard generation == loadGeneration else {
@@ -486,7 +492,14 @@ final class DeviceListModel {
             failedRead = .firstPage
             // A refresh's first page failing is the refresh failing, with the list from
             // before it on screen. The fill it stopped above is not running any more.
-            if refreshing { fill = refreshingWholeList ? .refreshFailed : .incomplete(loaded: devices.count) }
+            if refreshing {
+                fill = refreshingWholeList ? .refreshFailed : .incomplete(loaded: devices.count)
+            } else if isFilling {
+                // A first load over a fill still reading, after a first page that had no
+                // devices and a next link: that fill is stopped too, and the list does not
+                // say it is still loading (R2's implementer note).
+                fill = .incomplete(loaded: devices.count)
+            }
             showFailure(error, line: signInAgain.readFailed(error) { [weak self] in await self?.load() })
             await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
         }

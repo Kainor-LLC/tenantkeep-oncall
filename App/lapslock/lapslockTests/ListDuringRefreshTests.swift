@@ -249,6 +249,69 @@ final class DeviceListDuringRefreshTests: XCTestCase {
         XCTAssertEqual(model.fill, .incomplete(loaded: 1))
         XCTAssertFalse(model.isFilling)
     }
+
+    /// R2's review, R2-1: a load checked that it was still the latest after its first page,
+    /// then recorded the page before writing it. A second load that started in that await
+    /// took the list for empty, a first load, and stopped nothing, and the first then wrote
+    /// its page and started a fill on the second's walk. Here the second load's first page
+    /// fails, so any device past the first, or a fill still running, is the first load's
+    /// fill paging after the second began. The await is one hop to the recorder, so this
+    /// lets the held first load go and starts the second after each of 0 to 12 yields. The
+    /// first load's fill is held on its first page until the second has answered, so it
+    /// cannot finish before the second begins.
+    func testAFirstLoadWritesNothingOnALoadThatStartedAsItsPageLanded() async {
+        for yields in 0...12 {
+            let inventory = HeldInventory(pages: [[device("a")], [device("b")], [device("c")]])
+            let model = DeviceListModel(inventory: inventory)
+            await inventory.holdTheNextHasMore()
+            let first = Task { await model.load() }
+            await waitForTheHold(inventory)
+
+            await inventory.failTheFirstPage(with: InventoryError.notAuthorized)
+            await inventory.holdTheNextPage()
+            await inventory.release()
+            for _ in 0..<yields { await Task.yield() }
+            await model.load()
+            await first.value
+
+            // A fill the first load started reaches its held page in a few hops.
+            let deadline = ContinuousClock.now + .milliseconds(200)
+            while await !inventory.isHolding, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            await inventory.release()
+            // A fill left running would page the rest in at once.
+            await settle(for: .milliseconds(300)) { model.devices.count > 1 }
+            XCTAssertLessThanOrEqual(model.devices.count, 1, "after \(yields) yields: no fill paged after the second load began")
+            XCTAssertFalse(model.isFilling, "after \(yields) yields")
+            XCTAssertNotNil(model.errorMessage, "after \(yields) yields: the second load's failure is what the list says")
+        }
+    }
+
+    /// R2's implementer note: a first page with no devices and a next link leaves the list
+    /// empty with its fill running, and Check again is then a first load, not a refresh. It
+    /// stopped the fill and, when its own first page failed, left the fill saying it was
+    /// still loading, which kept Load more and Load the rest refusing.
+    func testAFirstLoadThatFailsOverARunningFillLeavesNothingLoading() async {
+        let inventory = HeldInventory(pages: [[], [device("b")], [device("c")]])
+        await inventory.holdTheNextPage()
+        let model = DeviceListModel(inventory: inventory)
+        await model.load()
+        await waitForTheHold(inventory)
+        XCTAssertTrue(model.devices.isEmpty)
+        XCTAssertEqual(model.fill, .filling(loaded: 0))
+
+        await inventory.failTheFirstPage(with: InventoryError.notAuthorized)
+        await model.load()
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertFalse(model.isFilling, "the stopped fill is not said to be loading")
+        XCTAssertEqual(model.fill, .incomplete(loaded: 0))
+
+        await inventory.release()
+        await settle(for: .milliseconds(500)) { !model.devices.isEmpty || model.isFilling }
+        XCTAssertTrue(model.devices.isEmpty, "the stopped fill's page joined nothing")
+        XCTAssertFalse(model.isFilling)
+    }
 }
 
 /// The directory, whose first read can be held until `release()`, without heeding
