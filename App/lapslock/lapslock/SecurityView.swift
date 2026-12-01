@@ -526,10 +526,10 @@ struct VerdictPill: View {
 struct SecurityDetailView: View {
     let incident: SecurityIncident
     let isDemo: Bool
-    /// Opens People with this address in the search box.
-    let openUser: (String) -> Void
-    /// Opens the device list with this host name in the search box.
-    let openDevice: (String) -> Void
+    /// Opens People with this address in the search box. Nil where People is off.
+    let openUser: ((String) -> Void)?
+    /// Opens the device list with this host name in the search box. Nil where it is off.
+    let openDevice: ((String) -> Void)?
     var refresh: (() async -> Void)? = nil
 
     static let quarantineURL = URL(string: "https://security.microsoft.com/quarantine")!
@@ -702,7 +702,7 @@ struct SecurityDetailView: View {
                 }
             }
             Spacer(minLength: 0)
-            if let upn = evidence.userPrincipalName {
+            if let upn = evidence.userPrincipalName, let openUser {
                 Button {
                     openUser(upn)
                 } label: {
@@ -710,7 +710,7 @@ struct SecurityDetailView: View {
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Sign-ins for \(upn)")
-            } else if let host = evidence.deviceHostName {
+            } else if let host = evidence.deviceHostName, let openDevice {
                 Button {
                     openDevice(host)
                 } label: {

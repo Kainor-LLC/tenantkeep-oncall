@@ -751,7 +751,7 @@ final class CancelledActivateLoadTests: XCTestCase {
 // MARK: - a person's sign-ins
 
 private struct HeldSignIns: SignInTriageProviding {
-    let held = Held<[SignInEvent]>()
+    var held = Held<[SignInEvent]>()
     func searchUsers(prefix: String) async throws -> [DirectoryUser] { [] }
     func signIns(_ query: SignInQuery) async throws -> [SignInEvent] { try await held.ask() }
     func directoryPage(after next: URL?) async throws -> DirectoryPage { DirectoryPage(users: [], next: nil) }
@@ -777,5 +777,80 @@ final class OvertakenSignInsTests: XCTestCase {
         XCTAssertFalse(model.signIns.isEmpty)
         XCTAssertFalse(model.isLoadingSignIns)
         XCTAssertNil(model.signInsError)
+    }
+
+    private let noAddress = DirectoryUser(id: "u-none", displayName: "No Address", userPrincipalName: nil)
+
+    private func assertNothingShown(_ model: SignInTriageModel, _ when: String, line: UInt = #line) {
+        XCTAssertTrue(model.signIns.isEmpty, when, line: line)
+        XCTAssertFalse(model.isLoadingSignIns, when, line: line)
+        XCTAssertNil(model.signInsError, when, line: line)
+        XCTAssertFalse(model.lastFailureWasConsent, when, line: line)
+    }
+
+    /// The read for the person before went on, and their sign-ins showed on the page of
+    /// someone who has no address to read any by.
+    func testAPersonWithNoAddressShowsNothingOfThePersonBefore() async {
+        for address in [nil, ""] as [String?] {
+            // A provider that answers even when stopped, as a reply already on its way does.
+            let provider = HeldSignIns(held: Held(whenCancelled: .success(DemoSignInTriageProvider.signIns(now: Date()))))
+            let model = SignInTriageModel(provider: provider)
+            model.select(DemoSignInTriageProvider.users[0])
+            await settle { provider.held.asks == 1 }
+            model.select(DirectoryUser(id: "u-none", displayName: nil, userPrincipalName: address))
+            assertNothingShown(model, "as soon as they are chosen")
+            XCTAssertTrue(model.hasNoSignInAddress)
+            provider.held.answer(0, DemoSignInTriageProvider.signIns(now: Date()))
+            try? await Task.sleep(for: .milliseconds(50))
+            assertNothingShown(model, "after the read before had its turn")
+            model.failuresOnly = true
+            model.reloadSignIns()
+            try? await Task.sleep(for: .milliseconds(50))
+            assertNothingShown(model, "after a filter and a reload")
+            XCTAssertEqual(provider.held.asks, 1)
+        }
+    }
+
+    /// Chosen before the first read had begun, which then said it was loading for good.
+    func testAReadStoppedBeforeItBeganLeavesNoIndicator() async {
+        let provider = HeldSignIns()
+        let model = SignInTriageModel(provider: provider)
+        model.select(DemoSignInTriageProvider.users[0])
+        model.select(noAddress)
+        try? await Task.sleep(for: .milliseconds(50))
+        assertNothingShown(model, "two people in one turn")
+        XCTAssertEqual(provider.held.asks, 0)
+    }
+
+    func testChoosingNoneStopsTheReadAndForgetsThem() async {
+        let provider = HeldSignIns(held: Held(whenCancelled: .success(DemoSignInTriageProvider.signIns(now: Date()))))
+        let model = SignInTriageModel(provider: provider)
+        model.select(DemoSignInTriageProvider.users[0])
+        await settle { provider.held.asks == 1 }
+        model.select(nil)
+        try? await Task.sleep(for: .milliseconds(50))
+        assertNothingShown(model, "none chosen")
+        XCTAssertNil(model.selectedUser)
+        XCTAssertFalse(model.hasNoSignInAddress)
+    }
+
+    private struct RefusedSignIns: SignInTriageProviding {
+        func searchUsers(prefix: String) async throws -> [DirectoryUser] { [] }
+        func signIns(_ query: SignInQuery) async throws -> [SignInEvent] { throw SignInTriageError.consentRequired }
+        func directoryPage(after next: URL?) async throws -> DirectoryPage { DirectoryPage(users: [], next: nil) }
+    }
+
+    /// A failure and its consent flag go with the person they were about, at once.
+    func testAFailureIsNotTheNextPersons() async {
+        for next in [noAddress, DemoSignInTriageProvider.users[1], nil] as [DirectoryUser?] {
+            let model = SignInTriageModel(provider: RefusedSignIns())
+            model.select(DemoSignInTriageProvider.users[0])
+            await settle { model.lastFailureWasConsent }
+            XCTAssertNotNil(model.signInsError)
+            model.select(next)
+            XCTAssertNil(model.signInsError)
+            XCTAssertFalse(model.lastFailureWasConsent)
+            XCTAssertEqual(model.isLoadingSignIns, next?.userPrincipalName != nil, "read or not, said at once")
+        }
     }
 }

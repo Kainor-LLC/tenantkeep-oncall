@@ -35,8 +35,9 @@ In scope:
 Out of scope:
 
 - Microsoft Graph, Microsoft Entra ID, and Intune themselves. Report those to Microsoft.
-- The absence of macOS password reveal. That's a Microsoft API limitation, documented in
-  `CredentialKit/MacOSLapsProvider.swift`.
+- macOS password reveal returning no password. It is experimental: it uses a Microsoft Graph
+  beta function, is off until turned on in Settings, and has not been confirmed on an enrolled
+  Mac. Its history is in `CredentialKit/MacOSLapsProvider.swift`.
 - Findings that require an already-compromised device (jailbreak, malicious profile, or a
   device the attacker physically controls and has unlocked).
 - Screenshots. iOS does not allow apps to block them. TenantKeep On-Call detects them, hides

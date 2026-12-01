@@ -209,7 +209,7 @@ struct PersonView: View {
                     Label("Groups", systemImage: "person.2.square.stack")
                 }
             }
-            if snapshot == nil {
+            if snapshot == nil || target == nil {
                 EmptyView()
             } else if let snap = personSnapshot {
                 let lines: [(String, String, Bool)] = [
@@ -245,7 +245,10 @@ struct PersonView: View {
     @ViewBuilder
     private var signInsSection: some View {
         Section {
-            if model.isLoadingSignIns && model.signIns.isEmpty {
+            if model.hasNoSignInAddress {
+                Text("This account has no sign-in address, so its sign-ins can't be looked up.")
+                    .foregroundStyle(.secondary)
+            } else if model.isLoadingSignIns && model.signIns.isEmpty {
                 HStack(spacing: 8) { ProgressView(); Text("Reading the sign-in log…").font(.footnote).foregroundStyle(.secondary) }
             } else if let error = model.signInsError {
                 Label {

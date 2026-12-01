@@ -128,7 +128,9 @@ struct ReadUpgradeBanner: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(.thinMaterial)
+            // Opaque, so rows do not show through. A plain color already reaches past the
+            // safe area at either side.
+            .background(Color(.secondarySystemBackground))
             .accessibilityAddTraits(.isStaticText)
     }
 }

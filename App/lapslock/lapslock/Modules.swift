@@ -110,17 +110,18 @@ enum AppModule: String, CaseIterable, Identifiable {
 
     static var enabled: [AppModule] { allCases.filter(\.isEnabled) }
 
-    /// The module to open at launch. Plain UserDefaults: which screen somebody looked at
+    /// The module to open at launch: the last one used, or the first one the organization
+    /// has on when that one is off or there is none. Nil when every module is off. Plain UserDefaults: which screen somebody looked at
     /// last is not sensitive, and this is read from a view initializer, which is not on
     /// the main actor and so cannot go through `AppSettings`.
-    static var lastUsed: AppModule {
+    static var lastUsed: AppModule? {
         get {
             guard let raw = UserDefaults.standard.string(forKey: lastUsedKey),
                   let module = AppModule(rawValue: raw), module.isEnabled
-            else { return .credentials }
+            else { return enabled.first }
             return module
         }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: lastUsedKey) }
+        set { UserDefaults.standard.set(newValue?.rawValue, forKey: lastUsedKey) }
     }
 
     private static let lastUsedKey = "settings.lastModule"
@@ -132,7 +133,7 @@ enum AppModule: String, CaseIterable, Identifiable {
     /// the background, and that must open nothing.
     static func toOpen(selected: AppModule?, wide: Bool, active: Bool) -> AppModule? {
         guard wide, active, selected == nil else { return nil }
-        return lastUsed.isEnabled ? lastUsed : enabled.first
+        return lastUsed
     }
 }
 
@@ -490,6 +491,8 @@ struct ModuleShell: View {
             // A capped refresh keeps the person whose page is open in the list, however it
             // was opened, and forgets them once it closes.
             directoryModel.openPersonId = id
+            // Their sign-ins stop being read, and are forgotten, with their page.
+            if id == nil { triageModel.select(nil) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .revealMeterDidChange)) { _ in
             listModel.refreshRemaining()
@@ -611,12 +614,15 @@ struct ModuleShell: View {
     private func applyPending(_ search: SavedSearch?) {
         guard let search else { return }
         pendingSearch = nil
+        let module: AppModule
         switch search.scope {
-        case .devices: selectedModule = .credentials
-        case .people: selectedModule = .people
-        case .incidents, .email: selectedModule = .security
-        case .conditionalAccess: selectedModule = .conditionalAccess
+        case .devices: module = .credentials
+        case .people: module = .people
+        case .incidents, .email: module = .security
+        case .conditionalAccess: module = .conditionalAccess
         }
+        guard module.isEnabled else { return }
+        selectedModule = module
         applySearch(search)
     }
 
@@ -755,8 +761,8 @@ struct ModuleShell: View {
         Binding(
             get: { selectedPersonId },
             set: { id in
-                if let id, id != triageModel.selectedUser?.id, let entry = directoryModel.entry(id) {
-                    triageModel.select(entry.user)
+                if let id, id != triageModel.selectedUser?.id {
+                    triageModel.select(directoryModel.entry(id)?.user)
                 }
                 selectedPersonId = id
             })
@@ -806,11 +812,9 @@ struct ModuleShell: View {
     /// The module list as a menu, for the open posture where there is no sidebar.
     private var modulesMenu: some View {
         Menu {
-            Picker("Module", selection: Binding(
-                get: { selectedModule ?? .credentials },
-                set: { selectedModule = $0 })) {
+            Picker("Module", selection: $selectedModule) {
                 ForEach(AppModule.enabled) { module in
-                    Label(module.title, systemImage: module.symbol).tag(module)
+                    Label(module.title, systemImage: module.symbol).tag(AppModule?.some(module))
                 }
             }
             Divider()
@@ -869,6 +873,11 @@ struct ModuleShell: View {
                 .accessibilityLabel(module.title)
                 .accessibilityHint(module.subtitle)
             }
+        }
+        .overlay {
+            // A compact stack starts on this list, which is empty then. Beside other columns
+            // they say it.
+            if sizeClass == .compact, AppModule.enabled.isEmpty { NoModulesView() }
         }
         .navigationTitle("TenantKeep")
         .toolbarBackground(.visible, for: .navigationBar)
@@ -972,7 +981,11 @@ struct ModuleShell: View {
             privilegedContent
                 .safeAreaInset(edge: .top) { privilegedTabPicker }
         case nil:
-            ContentUnavailableView("Choose a module", systemImage: "square.grid.2x2")
+            if AppModule.enabled.isEmpty {
+                NoModulesView()
+            } else {
+                ContentUnavailableView("Choose a module", systemImage: "square.grid.2x2")
+            }
         }
     }
 
@@ -1178,15 +1191,15 @@ struct ModuleShell: View {
                 SecurityDetailView(
                     incident: incident,
                     isDemo: isDemo,
-                    openUser: { upn in
+                    openUser: AppModule.people.isEnabled ? { upn in
                         // Read-only to read-only, so no gate: the person's page opens.
                         selectedModule = .people
                         openPerson(upn)
-                    },
-                    openDevice: { host in
+                    } : nil,
+                    openDevice: AppModule.credentials.isEnabled ? { host in
                         listModel.query = host
                         selectedModule = .credentials
-                    },
+                    } : nil,
                     refresh: { await securityModel.refresh(id: id) }
                 )
                 .id(id)
@@ -1217,7 +1230,8 @@ struct ModuleShell: View {
                 Text("Activate an eligible Entra role or PIM group from the list. Your organization's policy applies exactly as it would in the portal: justification, ticket, approval and identity verification.")
             }
         case nil:
-            Color.clear
+            // Said here too: this column can be the only one on screen.
+            if AppModule.enabled.isEmpty { NoModulesView() } else { Color.clear }
         }
     }
 
@@ -1231,11 +1245,13 @@ struct ModuleShell: View {
     /// commands, because these act on state that lives in this view.
     private var keyboardShortcuts: some View {
         Group {
-            Button("Search devices") {
-                selectedModule = .credentials
-                searchPresented = true
+            if AppModule.credentials.isEnabled {
+                Button("Search devices") {
+                    selectedModule = .credentials
+                    searchPresented = true
+                }
+                .keyboardShortcut("k", modifiers: .command)
             }
-            .keyboardShortcut("k", modifiers: .command)
 
             if credentials.tenantSwitcher != nil {
                 Button("Switch organization") { showingTenantSwitcher = true }
@@ -1250,6 +1266,17 @@ struct ModuleShell: View {
         .opacity(0)
         .accessibilityHidden(true)
         .allowsHitTesting(false)
+    }
+}
+
+/// In place of a module when the organization turned every one of them off.
+private struct NoModulesView: View {
+    var body: some View {
+        ContentUnavailableView {
+            Label("No Modules", systemImage: "square.grid.2x2")
+        } description: {
+            Text("Your organization has turned off every module in TenantKeep. Settings is still available.")
+        }
     }
 }
 

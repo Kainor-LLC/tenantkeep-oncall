@@ -253,16 +253,20 @@ struct TenantBanner: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+        // Opaque, and out to the screen's edges, as the demo banner is and for its reasons.
         .background {
             ZStack {
-                Rectangle().fill(.background)
+                Rectangle().fill(Color(.systemBackground))
                 if isAwayFromHome {
                     Rectangle().fill(Brand.accent.opacity(0.16))
                 }
             }
+            .ignoresSafeArea(edges: .horizontal)
         }
         .foregroundStyle(isAwayFromHome ? Brand.accent : .secondary)
-        .overlay(alignment: .bottom) { Divider() }
+        .overlay(alignment: .bottom) {
+            Divider().ignoresSafeArea(edges: .horizontal)
+        }
         .accessibilityLabel(isAwayFromHome
             ? "Working in another organization, \(label)"
             : "Organization, \(label)")

@@ -7,6 +7,7 @@ import SignInTriageKit
 import GroupWritesKit
 import ConditionalAccessKit
 import ThreatDigestKit
+import UserActionsKit
 @testable import lapslock
 
 // The demo walkthrough's layout findings (W1, W2, W4 to W8, D2 to D5). Each test lays out or
@@ -315,6 +316,65 @@ final class WalkthroughLayoutTests: XCTestCase {
             DemoBanner().background(Color.black).backgroundStyle(Color.clear), width: 400, height: 300))
         let opaque = (0..<drawing.height).filter { isBanner(drawing.rgb(2, $0)) }
         XCTAssertGreaterThan(opaque.count, 15)
+    }
+
+    /// The live organization's banner, at home and away, and the one that says an update waits.
+    private var liveBanners: [(name: String, view: AnyView)] {
+        [("home", AnyView(TenantBanner(label: "contoso.com", isAwayFromHome: false))),
+         ("away", AnyView(TenantBanner(label: "contoso.com", isAwayFromHome: true))),
+         ("update", AnyView(Button {} label: { ReadUpgradeBanner() }.buttonStyle(.plain)))]
+    }
+
+    /// Rows of a solid red list that the banner covers, at `x`.
+    private func covered(_ drawing: Drawing, _ x: Int) -> Int {
+        (0..<drawing.height).filter { let p = drawing.rgb(x, $0); return p.g > 200 && p.b > 200 }.count
+    }
+
+    func testTheLiveBannersReachBothEdgesOfTheScreen() throws {
+        for banner in liveBanners {
+            let drawing = try draw(host(
+                Color.red.ignoresSafeArea().safeAreaInset(edge: .top) { banner.view }, width: 400, height: 300,
+                insets: UIEdgeInsets(top: 0, left: 60, bottom: 0, right: 60)))
+            let inside = covered(drawing, 62)
+            XCTAssertGreaterThan(inside, 15, banner.name)
+            XCTAssertEqual(covered(drawing, 2), inside, accuracy: 1, banner.name)
+            XCTAssertEqual(covered(drawing, drawing.width - 3), inside, accuracy: 1, banner.name)
+        }
+    }
+
+    func testNothingShowsThroughTheLiveBanners() throws {
+        for banner in liveBanners {
+            let drawing = try draw(host(
+                banner.view.background(Color.red).backgroundStyle(Color.clear), width: 400, height: 300))
+            // A red under the banner that came through would leave less green and blue than red.
+            let opaque = (0..<drawing.height).filter { let p = drawing.rgb(2, $0); return p.g > 225 && p.b > 225 }
+            XCTAssertGreaterThan(opaque.count, 15, banner.name)
+            let through = (0..<drawing.height).filter { let p = drawing.rgb(2, $0); return p.r > 200 && p.g < 200 }
+            XCTAssertEqual(through.count, 0, banner.name)
+        }
+    }
+
+    // MARK: - a person with no sign-in address
+
+    /// Nothing is asked, so nothing is awaited: no spinner in the account or the sign-ins.
+    func testAPersonWithNoAddressShowsNoSpinner() throws {
+        func spinners(in view: UIView) -> Int {
+            (view is UIActivityIndicatorView ? 1 : 0) + view.subviews.map(spinners).reduce(0, +)
+        }
+        func page(_ user: DirectoryUser) throws -> Int {
+            let provider = DemoSignInTriageProvider(latency: .seconds(30))
+            let model = SignInTriageModel(provider: provider)
+            model.select(user)
+            let controller = try host(
+                PersonColumn(user: user, model: model,
+                             people: PeopleColumns(makeModel: { model }, makeDirectory: { PeopleDirectoryModel(provider: provider) },
+                                                   snapshot: { _ in try? await Task.sleep(for: .seconds(30)); return PersonSnapshot() }),
+                             isDemo: false), width: 400, height: 700)
+            pump()
+            return spinners(in: controller.view)
+        }
+        XCTAssertEqual(try page(DemoSignInTriageProvider.users[0]), 2, "the account and the sign-ins")
+        XCTAssertEqual(try page(DirectoryUser(id: "u-none", displayName: "No Address", userPrincipalName: nil)), 0)
     }
 
     // MARK: - D3

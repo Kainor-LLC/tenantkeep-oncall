@@ -653,11 +653,20 @@ final class SignInTriageModel {
         signIns.first { $0.id == id }
     }
 
-    func select(_ user: DirectoryUser) {
+    /// Another person, or none. The read for the person before is stopped, and nothing of
+    /// theirs is kept.
+    func select(_ user: DirectoryUser?) {
         selectedUser = user
         signIns = []
-        signInsError = nil
         reloadSignIns()
+    }
+
+    /// The selected person has no sign-in address, so there is nothing to ask the sign-in log.
+    var hasNoSignInAddress: Bool { selectedUser != nil && signInAddress == nil }
+
+    private var signInAddress: String? {
+        guard let upn = selectedUser?.userPrincipalName, !upn.isEmpty else { return nil }
+        return upn
     }
 
     /// Pull to refresh: the same reload, waited for, so the indicator stays until the rows
@@ -668,14 +677,17 @@ final class SignInTriageModel {
     }
 
     func reloadSignIns() {
-        guard let user = selectedUser, let upn = user.userPrincipalName else { return }
+        // Before anything else, and here rather than in the task: a read that is stopped, even
+        // one that had not begun, changes nothing after this.
         signInsTask?.cancel()
+        signInsTask = nil
+        signInsError = nil
+        lastFailureWasConsent = false
+        isLoadingSignIns = signInAddress != nil
+        guard let upn = signInAddress else { return }
         let query = SignInQuery(userPrincipalName: upn, failuresOnly: failuresOnly, last24Hours: last24Hours)
         signInsTask = Task { [weak self] in
-            guard let self else { return }
-            isLoadingSignIns = true
-            signInsError = nil
-            lastFailureWasConsent = false
+            guard let self, !Task.isCancelled else { return }
             let started = Date()
             // A reload that came since has stopped this one, and the indicator is its own.
             defer { if !Task.isCancelled { isLoadingSignIns = false } }
