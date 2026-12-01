@@ -477,9 +477,13 @@ final class ActivateFormState {
     private(set) var recheckEndedScopes: [String]?
     /// Where the status read heard the end, for the sentence a reload keeps (L5).
     @ObservationIgnored private var recheckEndedHeard: SessionEndHeard = .home
-    /// Set when the eligible access was first read, so a return to the column shows what
-    /// was there rather than reading it again. Pull to refresh reads it again.
+    /// Set when the eligible access was first read, or its read failed, so a return to the
+    /// column shows what was there rather than reading it again. Pull to refresh reads it
+    /// again. A read that was cancelled does not count.
     var hasLoaded = false
+    @ObservationIgnored private var loads = LoadOrder()
+    /// What the form said before the loads that are out, for a cancelled one to go back to.
+    @ObservationIgnored private var beforeLoad: (phase: Phase, failure: PrivilegedFailure?, recheckEnded: [String]?) = (.loading, nil, nil)
 
     /// Everything the tenant's own policy requires, so Activate is not a button that fails.
     /// Never beside the ended sentence: once a read or Activate itself has heard that
@@ -534,15 +538,28 @@ final class ActivateFormState {
     /// rather than offering Request permission beside an Activate that can only fail. A
     /// status read's ended state is cleared with the failure, so the form never shows a
     /// disabled Activate with no Sign in beside it (Q6's review, R1-1 and R1-2).
+    ///
+    /// A load that was cancelled, or that a newer one overtook, shows nothing: the form goes
+    /// back to what it said, unless another load is out or Activate has spoken since.
     func load(_ reads: ActivateFormReads, defaultJustification: String) async {
+        if !loads.isLoading { beforeLoad = (phase, failure, recheckEndedScopes) }
         let endedBefore: PrivilegedAccessError? =
-            failure.flatMap { kept in kept.endedScopes.map { .sessionEnded(scopes: $0, heard: kept.endedHeard) } }
-            ?? recheckEndedScopes.map { .sessionEnded(scopes: $0, heard: recheckEndedHeard) }
-        hasLoaded = true
+            beforeLoad.failure.flatMap { kept in kept.endedScopes.map { .sessionEnded(scopes: $0, heard: kept.endedHeard) } }
+            ?? beforeLoad.recheckEnded.map { .sessionEnded(scopes: $0, heard: recheckEndedHeard) }
+        let mine = loads.begin()
         phase = .loading
         failure = nil
         recheckEndedScopes = nil
-        switch await reads.eligible() {
+        let read = await reads.eligible()
+        guard loads.ended(mine) else {
+            if !loads.isLoading, phase == .loading {
+                phase = beforeLoad.phase
+                failure = beforeLoad.failure
+                recheckEndedScopes = beforeLoad.recheckEnded
+            }
+            return
+        }
+        switch read {
         case .success(let access):
             signInAgain.readAnswered()
             eligible = access
@@ -570,6 +587,8 @@ final class ActivateFormState {
             }
             phase = .ready
         }
+        // Not when the rules' read, above, was cut off: they are then unknown, not read.
+        if !Task.isCancelled { hasLoaded = true }
     }
 
     /// Reads the policy for the chosen access and clamps the duration into it.

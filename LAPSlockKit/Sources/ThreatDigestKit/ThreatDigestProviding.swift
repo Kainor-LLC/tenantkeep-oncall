@@ -140,7 +140,9 @@ public actor ThreatDigestService: ThreatDigestProviding {
             return collected
         }
         let snapshot = Self.snapshot(results, order: sources, at: at)
-        lastSnapshot = snapshot
+        // A read cut off by its caller says nothing about the feeds it did not reach, so it
+        // is not handed to whoever asks next.
+        if !Task.isCancelled { lastSnapshot = snapshot }
         return snapshot
     }
 

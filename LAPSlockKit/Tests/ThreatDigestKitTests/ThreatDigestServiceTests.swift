@@ -74,6 +74,27 @@ final class ThreatDigestServiceTests: XCTestCase {
         }
     }
 
+    /// A read cut off by its caller (a view that went, finding D1) is every feed down as far
+    /// as it knows. It was kept, and handed to whoever asked in the next minute.
+    func test_aCancelledReadIsNotHandedToWhoeverAsksNext() async throws {
+        StubProtocol.replies = [
+            "known_exploited_vulnerabilities.json": .init(status: 200, body: kev),
+            "api.msrc.microsoft.com": .init(status: 200, body: msrc),
+            "alerts.xml": .init(status: 200, body: rss),
+            "cybersecurity-advisories.xml": .init(status: 200, body: rss)
+        ]
+        let service = service!
+        let cutOff = Task {
+            try? await Task.sleep(for: .seconds(30))
+            return try await service.digest()
+        }
+        cutOff.cancel()
+        let partial = try await cutOff.value
+        XCTAssertFalse(partial.unavailable.isEmpty, "the cancelled read met the cancellation")
+        let next = try await service.digest()
+        XCTAssertTrue(next.unavailable.isEmpty, "\(next.statuses)")
+    }
+
     func test_oneSourceDownLeavesTheOthersStanding() async throws {
         StubProtocol.replies = [
             "known_exploited_vulnerabilities.json": .init(status: 200, body: kev),

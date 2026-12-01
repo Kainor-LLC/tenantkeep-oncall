@@ -45,10 +45,19 @@ final class ConditionalAccessListModel {
         }
     }
     private(set) var visible: [ConditionalAccessPolicy] = []
-    private(set) var isLoading = false
-    private(set) var errorMessage: String?
+    private var loads = LoadOrder()
+    var isLoading: Bool { loads.isLoading }
+    /// How the last load that ended by itself failed. A load that is out hides it, and one
+    /// that is cancelled brings it back.
+    private var failure: (message: String, consent: Bool)?
+    var errorMessage: String? { isLoading ? nil : failure?.message }
     /// True when the failure was a missing consent, so the screen can offer the prompt.
-    private(set) var lastFailureWasConsent = false
+    var lastFailureWasConsent: Bool { !isLoading && failure?.consent == true }
+    /// A load was answered, so an empty list is an empty tenant. Before that it is a list
+    /// not read yet: a cancelled first load is no answer.
+    private var hasAnswered = false
+    /// Nothing to show yet: a load is out, or the next visit starts one.
+    var showsLoading: Bool { policies.isEmpty && errorMessage == nil && (isLoading || !hasAnswered) }
     /// Sign in again, for a list Microsoft refused with a claims challenge.
     let signInAgain = SignInAgain()
     private(set) var names: [DirectoryReference: String] = [:]
@@ -105,23 +114,25 @@ final class ConditionalAccessListModel {
     }
 
     func load() async {
-        isLoading = true
-        errorMessage = nil
-        lastFailureWasConsent = false
+        let mine = loads.begin()
         let started = Date()
-        defer { isLoading = false }
         do {
-            policies = try await provider.policies()
+            let read = try await provider.policies()
+            guard loads.ended(mine) else { return }
+            policies = read
+            failure = nil
+            hasAnswered = true
             signInAgain.readAnswered()
             await Self.record(.success, since: started)
             await resolveNames()
         } catch {
+            guard loads.ended(mine) else { return }
             let typed = error as? ConditionalAccessError
             let line = signInAgain.readFailed(error) { [weak self] in await self?.load() }
             // After Microsoft's end, a read that finds nobody signed in says the end, not a
             // permission (M4's first review, R1-2).
-            lastFailureWasConsent = typed == .consentRequired && signInAgain.endHeard == nil
-            errorMessage = signInAgain.endedLine ?? line ?? Self.describe(error)
+            failure = (message: signInAgain.endedLine ?? line ?? Self.describe(error),
+                       consent: typed == .consentRequired && signInAgain.endHeard == nil)
             await Self.record(Self.outcome(for: error), since: started)
         }
     }
@@ -260,7 +271,7 @@ struct ConditionalAccessListView: View {
 
     var body: some View {
         Group {
-            if model.isLoading && model.policies.isEmpty {
+            if model.showsLoading {
                 loadingState
             } else if let error = model.errorMessage, model.policies.isEmpty {
                 errorState(error)

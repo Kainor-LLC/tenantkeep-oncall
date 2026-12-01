@@ -49,11 +49,15 @@ final class SecurityListModel {
     /// says so, with a way to read on, rather than presenting part of the list as all of it.
     private(set) var more: URL?
     private(set) var isLoadingMore = false
-    private(set) var isLoading = false
+    private var loads = LoadOrder()
+    var isLoading: Bool { loads.isLoading }
     /// The lean list is on screen and the full read with the alerts failed.
     private(set) var alertsMissing = false
-    private(set) var errorMessage: String?
-    private(set) var lastFailureWasConsent = false
+    /// How the last load that ended by itself failed. A load that is out hides it, and one
+    /// that is cancelled brings it back.
+    private var failure: (message: String, consent: Bool)?
+    var errorMessage: String? { isLoading ? nil : failure?.message }
+    var lastFailureWasConsent: Bool { !isLoading && failure?.consent == true }
 
     /// A read failed while incidents are on screen: what the list says above them, with Try
     /// again or Sign in again. Nil when nothing failed, and while the list is empty, where
@@ -62,6 +66,14 @@ final class SecurityListModel {
     /// Set once the module has loaded at least once this session; the sidebar badge
     /// reads it, so the badge costs no call of its own.
     private(set) var hasLoaded = false
+    /// The filter the last load that ended by itself asked with. Nil before one has.
+    @ObservationIgnored private var settledFilter: SecurityFilter?
+    /// Whether a visit starts a load: nothing is on screen, or what is there is not how a
+    /// load ended. That is the lean list of a load cancelled before its full read, or a list
+    /// read under another filter.
+    var needsLoad: Bool { incidents.isEmpty || settledFilter != filter }
+    /// Nothing to show yet: a load is out, or the next visit starts one.
+    var showsLoading: Bool { incidents.isEmpty && errorMessage == nil && (isLoading || !hasLoaded) }
 
     static let openOnlyKey = "settings.securityOpenOnly"
     static let severityKey = "settings.securitySeverity"
@@ -70,9 +82,6 @@ final class SecurityListModel {
     /// The query `visible` was searched with: `query` once typing pauses.
     @ObservationIgnored private var appliedQuery = ""
     @ObservationIgnored private var searchTask: Task<Void, Never>?
-    /// Moves on every load, so a slower load that started under the previous filter
-    /// cannot land on top of the current one.
-    @ObservationIgnored private var generation = 0
 
     init(provider: any SecurityProviding) {
         self.provider = provider
@@ -124,36 +133,38 @@ final class SecurityListModel {
     }
 
     func load() async {
-        generation += 1
-        let mine = generation
-        isLoading = true
-        errorMessage = nil
-        lastFailureWasConsent = false
+        // A slower load that started under the previous filter cannot land on top of the
+        // current one, and a cancelled one shows nothing.
+        let mine = loads.begin()
         let started = Date()
-        defer { if mine == generation { isLoading = false } }
+        var asked = filter
         do {
             // With nothing on screen, the lean list paints first and the full list, with
             // every alert's evidence, replaces it. Its cursor is not kept: more rows read
             // from it would never get their alerts.
-            if incidents.isEmpty, let lean = try? await provider.incidentSummaries(matching: filter), mine == generation {
+            if incidents.isEmpty, let lean = try? await provider.incidentSummaries(matching: filter), loads.isCurrent(mine) {
                 incidents = lean.incidents
             }
-            let list = try await provider.incidents(matching: filter)
-            guard mine == generation else { return }
+            asked = filter
+            let list = try await provider.incidents(matching: asked)
+            guard loads.ended(mine) else { return }
             incidents = list.incidents
+            failure = nil
+            settledFilter = asked
             more = list.more
             alertsMissing = false
             hasLoaded = true
             signInAgain.readAnswered()
             await Self.record(.success, since: started)
         } catch {
-            guard mine == generation else { return }
+            guard loads.ended(mine) else { return }
+            settledFilter = asked
             alertsMissing = incidents.contains { !$0.alertsIncluded }
             let line = signInAgain.readFailed(error) { [weak self] in await self?.load() }
             // After Microsoft's end, a read that finds nobody signed in says the end, not a
             // permission (M4's first review, R1-2).
-            lastFailureWasConsent = (error as? SecurityError) == .consentRequired && signInAgain.endHeard == nil
-            errorMessage = signInAgain.endedLine ?? line ?? Self.describe(error)
+            failure = (message: signInAgain.endedLine ?? line ?? Self.describe(error),
+                       consent: (error as? SecurityError) == .consentRequired && signInAgain.endHeard == nil)
             await Self.record(Self.outcome(for: error), since: started)
         }
     }
@@ -161,11 +172,11 @@ final class SecurityListModel {
     /// Reads on from where the list stopped. A failure leaves the row in place to try again.
     func loadMore() async {
         guard let cursor = more, !isLoadingMore else { return }
-        let mine = generation
+        let begun = loads.begun
         isLoadingMore = true
         defer { isLoadingMore = false }
         guard let list = try? await provider.moreIncidents(after: cursor, matching: filter),
-              mine == generation else { return }
+              begun == loads.begun else { return }
         let known = Set(incidents.map(\.id))
         incidents = (incidents + list.incidents.filter { !known.contains($0.id) }).sorted(by: SecurityService.newestFirst)
         more = list.more
@@ -248,7 +259,7 @@ struct SecurityListView: View {
     var body: some View {
         let _ = PerfProbe.body("SecurityListView")
         Group {
-            if model.isLoading && model.incidents.isEmpty {
+            if model.showsLoading {
                 loadingState
             } else if let error = model.errorMessage, model.incidents.isEmpty {
                 errorState(error)
@@ -281,7 +292,7 @@ struct SecurityListView: View {
             }
         }
         .task {
-            if model.incidents.isEmpty { await model.load() }
+            if model.needsLoad { await model.load() }
         }
         .safeAreaInset(edge: .top) {
             if isDemo { DemoBanner() }

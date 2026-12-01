@@ -18,8 +18,17 @@ final class ThreatDigestModel {
     private(set) var snapshot: DigestSnapshot? {
         didSet { rank() }
     }
-    private(set) var isLoading = false
-    private(set) var errorMessage: String?
+    private var loads = LoadOrder()
+    var isLoading: Bool { loads.isLoading }
+    /// How the last load that ended by itself failed. A load that is out hides it, and one
+    /// that is cancelled brings it back.
+    private var failure: String?
+    var errorMessage: String? { isLoading ? nil : failure }
+    /// A load ended by itself, answered or not. One cancelled leaves at most the copy kept
+    /// on the phone, and the next visit asks the feeds.
+    @ObservationIgnored private var hasRead = false
+    /// Whether a visit starts a load.
+    var needsLoad: Bool { snapshot == nil || !hasRead }
     /// What the filter shows. An item shows when it is in any of these.
     var categories: Set<DigestCategory> {
         didSet {
@@ -120,19 +129,23 @@ final class ThreatDigestModel {
     /// the last few minutes, by this tenant or another, is reused. With nothing on screen,
     /// the last copy kept on the phone paints first.
     func load(refresh: Bool = false) async {
-        isLoading = true
-        errorMessage = nil
-        defer { isLoading = false }
-        if snapshot == nil, let last = await provider.lastDigest() {
+        let mine = loads.begin()
+        // Asked again after the wait: another load can have put a digest there meanwhile.
+        if snapshot == nil, let last = await provider.lastDigest(), snapshot == nil {
             snapshot = last
         }
         do {
-            snapshot = try await refresh ? provider.refreshedDigest() : provider.digest()
-            if snapshot?.statuses.allSatisfy({ !$0.isAvailable }) == true {
-                errorMessage = "None of the feeds answered. Check your connection and try again."
-            }
+            let read = try await refresh ? provider.refreshedDigest() : provider.digest()
+            // A cancelled read answers too, with its feeds down as unavailable.
+            guard loads.ended(mine) else { return }
+            snapshot = read
+            hasRead = true
+            failure = read.statuses.allSatisfy({ !$0.isAvailable })
+                ? "None of the feeds answered. Check your connection and try again." : nil
         } catch {
-            errorMessage = "Couldn't load the digest. Check your connection and try again."
+            guard loads.ended(mine) else { return }
+            hasRead = true
+            failure = "Couldn't load the digest. Check your connection and try again."
         }
     }
 
@@ -200,7 +213,7 @@ struct ThreatDigestListView: View {
             }
         }
         .task {
-            if model.snapshot == nil { await model.load() }
+            if model.needsLoad { await model.load() }
         }
         .onAppear { model.beginVisit() }
         .onDisappear { model.markSeen() }

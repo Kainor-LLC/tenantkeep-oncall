@@ -23,6 +23,9 @@ final class TenantPulseModel {
             if case .loaded = self { return true }
             return false
         }
+
+        /// No read of it has ended by itself.
+        var isUnread: Bool { self == .idle || self == .loading }
     }
 
     enum CardKind: Hashable { case health, messages, expiring, score }
@@ -44,7 +47,17 @@ final class TenantPulseModel {
     /// Cards whose last refresh failed while what they showed before stays on screen.
     private(set) var stale: Set<CardKind> = []
     private(set) var score: Card<SecureScoreSummary?> = .idle
-    private(set) var isLoading = false
+    private var loads = LoadOrder()
+    var isLoading: Bool { loads.isLoading }
+    /// What the cards showed before the loads that are out, for a cancelled one to go back to.
+    @ObservationIgnored private var beforeLoad = Shown()
+    private struct Shown {
+        var health: Card<ServiceHealthReport> = .idle
+        var messages: Card<[ServiceMessage]> = .idle
+        var expiring: Card<[ExpiringItem]> = .idle
+        var score: Card<SecureScoreSummary?> = .idle
+        var stale: Set<CardKind> = []
+    }
     /// Sign in again, for cards Microsoft refused with a claims challenge. One tap is one
     /// sign-in, then every card is read again: one sign-in renews them all where they go
     /// through one registration, and a card still refused is offered on the next tap.
@@ -53,9 +66,12 @@ final class TenantPulseModel {
     /// from the offer, so it goes with the button while the cards are read again after a
     /// sign-in rather than staying up alone until the load ends.
     var signInLine: String? { signInAgain.offer.line }
-    /// How each card's read ended in the load running, handed to `signInAgain` when it ends.
-    @ObservationIgnored private var loadFailures: [CardKind: Error] = [:]
-    @ObservationIgnored private var loadAnswered: Set<CardKind> = []
+    /// How each card's read ended in one load, handed to `signInAgain` when it ends.
+    @MainActor
+    private final class Outcomes {
+        var failures: [CardKind: Error] = [:]
+        var answered: Set<CardKind> = []
+    }
     /// The cards in the order a load hands them on, so the card one tap signs in for does
     /// not depend on which read answered first.
     private static let cardOrder: [CardKind] = [.health, .messages, .expiring, .score]
@@ -86,57 +102,78 @@ final class TenantPulseModel {
         return false
     }
 
+    /// Whether a visit starts a load: no card has an answer, or one was not read to its end
+    /// because its load was cancelled.
+    var needsLoad: Bool {
+        !hasLoadedAnything || health.isUnread || messages.isUnread || expiring.isUnread || score.isUnread
+    }
+
     /// A card already on screen stays there while it is read again, and is replaced only
     /// when its new answer arrives: a refresh no longer blanks the cards, or the item open
-    /// in the iPad detail.
+    /// in the iPad detail. A load that was cancelled, or that a newer one overtook, shows
+    /// nothing more; with none other out, the cards it had not answered go back to what
+    /// they said.
     func load() async {
-        isLoading = true
-        defer { isLoading = false }
+        if !loads.isLoading { beforeLoad = Shown(health: health, messages: messages, expiring: expiring, score: score, stale: stale) }
+        let mine = loads.begin()
+        let outcomes = Outcomes()
         if !health.isLoaded { health = .loading }
         if !messages.isLoaded { messages = .loading }
         if !expiring.isLoaded { expiring = .loading }
         if !score.isLoaded { score = .loading }
-        loadFailures = [:]
-        loadAnswered = []
         let started = Date()
         // Each card fills as its own read finishes, so a slow Expiring card no longer
         // holds back Secure Score.
         await withTaskGroup(of: Void.self) { group in
             group.addTask { @MainActor in
-                let new = await self.card(.health) { try await self.provider.health() }
+                guard let new = await self.card(.health, mine, outcomes, { try await self.provider.health() }) else { return }
                 self.health = self.refreshed(self.health, new, .health)
             }
             group.addTask { @MainActor in
-                let new = await self.card(.messages) { try await self.provider.messages() }
+                guard let new = await self.card(.messages, mine, outcomes, { try await self.provider.messages() }) else { return }
                 self.messages = self.refreshed(self.messages, new, .messages)
             }
             group.addTask { @MainActor in
-                let new = await self.card(.expiring) { ExpiryWindow.relevant(try await self.provider.expiringItems()) }
+                guard let new = await self.card(.expiring, mine, outcomes, { ExpiryWindow.relevant(try await self.provider.expiringItems()) }) else { return }
                 self.expiring = self.refreshed(self.expiring, new, .expiring)
             }
             group.addTask { @MainActor in
-                let new = await self.card(.score) { try await self.provider.secureScore() }
+                guard let new = await self.card(.score, mine, outcomes, { try await self.provider.secureScore() }) else { return }
                 self.score = self.refreshed(self.score, new, .score)
             }
         }
-        let outcomes: [(read: String, failure: Error?)] = Self.cardOrder.compactMap { kind in
-            if loadAnswered.contains(kind) { return (read: String(describing: kind), failure: nil) }
-            return loadFailures[kind].map { (read: String(describing: kind), failure: $0) }
+        guard loads.ended(mine) else {
+            if !loads.isLoading { goBack(to: beforeLoad) }
+            return
         }
-        _ = signInAgain.readsEnded(outcomes) { [weak self] in await self?.load() }
+        let ended: [(read: String, failure: Error?)] = Self.cardOrder.compactMap { kind in
+            if outcomes.answered.contains(kind) { return (read: String(describing: kind), failure: nil) }
+            return outcomes.failures[kind].map { (read: String(describing: kind), failure: $0) }
+        }
+        _ = signInAgain.readsEnded(ended) { [weak self] in await self?.load() }
         // Only the first read Microsoft refuses hears why; the cards read beside it or after
         // it find nobody signed in, which reaches here as consent required. Once the end is
         // heard they say it too, and ask for no permission (M4's first review, R1-2).
         if let ended = signInAgain.endedLine {
-            health = Self.saysTheEnd(health, loadFailures[.health], ended)
-            messages = Self.saysTheEnd(messages, loadFailures[.messages], ended)
-            expiring = Self.saysTheEnd(expiring, loadFailures[.expiring], ended)
-            score = Self.saysTheEnd(score, loadFailures[.score], ended)
+            health = Self.saysTheEnd(health, outcomes.failures[.health], ended)
+            messages = Self.saysTheEnd(messages, outcomes.failures[.messages], ended)
+            expiring = Self.saysTheEnd(expiring, outcomes.failures[.expiring], ended)
+            score = Self.saysTheEnd(score, outcomes.failures[.score], ended)
         }
         await DiagnosticsRecorder.shared.record(
             .graphRead, hasLoadedAnything ? .success : .unknown,
             endpointTemplate: "/v1.0/admin/serviceAnnouncement",
             durationMs: Int(Date().timeIntervalSince(started) * 1000))
+    }
+
+    /// After a cancelled load: a card that has an answer keeps it, and any other says what it
+    /// said before.
+    private func goBack(to before: Shown) {
+        if !health.isLoaded { health = before.health }
+        if !messages.isLoaded { messages = before.messages }
+        if !expiring.isLoaded { expiring = before.expiring }
+        if !score.isLoaded { score = before.score }
+        stale.formIntersection(before.stale)
     }
 
     /// A failed card whose read met the end, or found nobody signed in after it, says
@@ -173,13 +210,16 @@ final class TenantPulseModel {
         }
     }
 
-    private func card<T: Equatable>(_ kind: CardKind, _ work: @escaping () async throws -> T) async -> Card<T> {
+    /// What a card's read came to, or nil when its load has nothing more to show.
+    private func card<T: Equatable>(_ kind: CardKind, _ load: Int, _ outcomes: Outcomes, _ work: @escaping () async throws -> T) async -> Card<T>? {
         do {
             let value = try await work()
-            loadAnswered.insert(kind)
+            guard loads.isCurrent(load) else { return nil }
+            outcomes.answered.insert(kind)
             return .loaded(value)
         } catch {
-            loadFailures[kind] = error
+            guard loads.isCurrent(load) else { return nil }
+            outcomes.failures[kind] = error
             let typed = error as? TenantPulseError
             return .failed(message: Self.describe(error), needsConsent: typed == .consentRequired)
         }
@@ -281,7 +321,7 @@ struct TenantPulseView: View {
         .toolbarBackground(.visible, for: .navigationBar)
         .refreshable { await model.load() }
         .task {
-            if !model.hasLoadedAnything { await model.load() }
+            if model.needsLoad { await model.load() }
         }
         .safeAreaInset(edge: .top) {
             if isDemo { DemoBanner() }

@@ -677,7 +677,8 @@ final class SignInTriageModel {
             signInsError = nil
             lastFailureWasConsent = false
             let started = Date()
-            defer { isLoadingSignIns = false }
+            // A reload that came since has stopped this one, and the indicator is its own.
+            defer { if !Task.isCancelled { isLoadingSignIns = false } }
             do {
                 let events = try await provider.signIns(query)
                 guard !Task.isCancelled else { return }

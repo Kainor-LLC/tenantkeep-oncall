@@ -16,7 +16,10 @@ import PlatformSecurity
 @Observable
 final class ApprovalsModel {
     private(set) var pending: [PendingApproval] = []
-    private(set) var loading = false
+    private var loads = LoadOrder()
+    var isLoading: Bool { loads.isLoading }
+    /// A load ended by itself, answered or not. A cancelled one is no answer, so the list
+    /// is not called empty for it, and the next visit loads.
     private(set) var loaded = false
     private(set) var errorMessage: String?
     private(set) var deciding: String?
@@ -53,18 +56,25 @@ final class ApprovalsModel {
     }
 
     func load() async {
-        loading = true
-        defer { loading = false; loaded = true }
+        let mine = loads.begin()
         do {
-            pending = try await provider.pending()
+            let read = try await provider.pending()
+            // A cancelled read can answer with one of its two lists missing.
+            guard loads.ended(mine) else { return }
+            loaded = true
+            pending = read
             errorMessage = nil
             signInAgain.readAnswered()
         } catch let error as ApprovalsError {
+            guard loads.ended(mine) else { return }
+            loaded = true
             let line = signInAgain.readFailed(error) { [weak self] in await self?.load() }
             // After Microsoft's end, a read that finds nobody signed in says the end, not a
             // permission (M4's first review, R1-2).
             errorMessage = signInAgain.endedLine ?? line ?? error.message
         } catch {
+            guard loads.ended(mine) else { return }
+            loaded = true
             errorMessage = ApprovalsError.unavailable.message
         }
     }
@@ -216,7 +226,7 @@ struct ApprovalsListView: View {
     var body: some View {
         SelectionList(selection: $selection) {
             Section {
-                if model.loading && !model.loaded {
+                if !model.loaded {
                     HStack(spacing: 8) { ProgressView(); Text("Reading PIM requests").font(.footnote).foregroundStyle(.secondary) }
                 } else if let error = model.errorMessage {
                     Label(error, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
