@@ -174,3 +174,32 @@ enum ListWidthPreset: String, CaseIterable, Identifiable {
         UserDefaults.standard.set(rawValue, forKey: Self.key)
     }
 }
+
+/// The three-column shell's widths. Before iOS 26 an iPad tiles every column it shows and
+/// gives the detail what is left over: 104 points on an iPad mini in portrait, 194 on an
+/// 11-inch iPad (measured on iOS 18.6). Where a readable detail does not fit beside the
+/// modules and the list, the modules become a menu in the list's toolbar, as they are on an
+/// open fold. From iOS 26 the system keeps the detail's width itself.
+struct ShellColumns: Equatable {
+    static let detailMinimum: CGFloat = 320
+    static let listMinimum: CGFloat = 250
+    /// No list width leaves too little from here up.
+    static let everythingFits: CGFloat = HingeLayout.sidebarWidth + ListWidthPreset.wide.tiledIdeal + detailMinimum
+
+    @MainActor static var tilesEverything: Bool {
+        if #available(iOS 26, *) { return false }
+        return UIDevice.current.userInterfaceIdiom == .pad
+    }
+
+    let sidebarFits: Bool
+    /// A module list that does not fit is as wide as the shell: iOS then refuses to show it,
+    /// to a swipe from the edge as much as to a button.
+    let sidebar: CGFloat
+    let list: CGFloat
+
+    init(width: CGFloat, list ideal: CGFloat) {
+        sidebarFits = width >= HingeLayout.sidebarWidth + ideal + Self.detailMinimum
+        sidebar = sidebarFits ? HingeLayout.sidebarWidth : width
+        list = sidebarFits ? ideal : max(Self.listMinimum, min(ideal, width - Self.detailMinimum))
+    }
+}

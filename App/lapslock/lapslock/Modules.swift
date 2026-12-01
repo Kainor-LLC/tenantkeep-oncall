@@ -344,6 +344,12 @@ struct ModuleShell: View {
     /// hinge. In a compact width the shell is a stack and the fold is nobody's problem.
     private var hingeOpen: Bool { hinge.isOpen && sizeClass == .regular }
 
+    /// The shell's width where iOS tiles every column, which is an iPad before iOS 26.
+    @State private var shellWidth: CGFloat = .infinity
+    private var columns: ShellColumns {
+        ShellColumns(width: sizeClass == .regular ? shellWidth : .infinity, list: listWidth.tiledIdeal)
+    }
+
     init(
         isDemo: Bool,
         isPro: Bool,
@@ -424,16 +430,34 @@ struct ModuleShell: View {
                 }
             } else {
                 NavigationSplitView(columnVisibility: $columnVisibility, preferredCompactColumn: $compactColumn) {
+                    // Each column's width comes last: under a toolbar modifier iOS 18 ignores it.
                     sidebar
-                        .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 320)
+                        .toolbar(removing: columns.sidebarFits ? nil : .sidebarToggle)
+                        .navigationSplitViewColumnWidth(min: 220, ideal: columns.sidebar, max: max(320, columns.sidebar))
                 } content: {
                     moduleColumn
                         .environment(\.listIsBesideDetail, sizeClass == .regular)
-                        .navigationSplitViewColumnWidth(min: 250, ideal: listWidth.tiledIdeal)
+                        .toolbar {
+                            if !columns.sidebarFits {
+                                ToolbarItem(placement: .topBarLeading) { modulesMenu }
+                            }
+                        }
+                        .safeAreaInset(edge: .top, spacing: 0) {
+                            if !columns.sidebarFits { updateBanner }
+                        }
+                        .navigationSplitViewColumnWidth(min: 250, ideal: columns.list)
                 } detail: {
                     detailColumn
                 }
                 .navigationSplitViewStyle(.balanced)
+                // Measured only where iOS tiles the columns, and not past the width where
+                // everything fits, so a wide window's resize still re-runs nothing.
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    ShellColumns.tilesEverything ? min(proxy.size.width.rounded(.down), ShellColumns.everythingFits) : .infinity
+                } action: { width in shellWidth = width }
+                .onChange(of: columns.sidebarFits) { _, fits in
+                    columnVisibility = fits ? .all : .doubleColumn
+                }
             }
         }
         .background { HingeMonitor(posture: $hinge) }
@@ -492,8 +516,11 @@ struct ModuleShell: View {
             // A capped refresh keeps the person whose page is open in the list, however it
             // was opened, and forgets them once it closes.
             directoryModel.openPersonId = id
+            // A tap in the directory opens the person here. The list is given the state itself:
+            // given a binding that did this on the way, a stack on iOS 18 kept the page on top,
+            // with nobody on it, when another module opened.
             // Their sign-ins stop being read, and are forgotten, with their page.
-            if id == nil { triageModel.select(nil) }
+            if id != triageModel.selectedUser?.id { triageModel.select(id.flatMap { directoryModel.entry($0)?.user }) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .revealMeterDidChange)) { _ in
             listModel.refreshRemaining()
@@ -663,7 +690,9 @@ struct ModuleShell: View {
                 // the two confirmations, `PersonColumn` then opens their actions.
                 selectedModule = .people
                 _ = await ScreenshotRoute.first { directoryModel.visible.first?.id }
-                openPerson("jane.okafor@demo.example")
+                // Selected before the stack is sent to the detail below. Sent first, iOS 18 put
+                // the empty detail on the stack and then the person, in either order.
+                await openPerson("jane.okafor@demo.example").value
             case "groups":
                 selectedModule = .groups
             case "group", "group-add":
@@ -721,7 +750,8 @@ struct ModuleShell: View {
     /// Opens a person's page from an address: an alert, an incident, a saved search. Found
     /// in the directory, or asked of Graph when not loaded yet. When nobody has the address
     /// the search field gets it instead, so what was asked for is still on screen.
-    private func openPerson(_ address: String) {
+    @discardableResult
+    private func openPerson(_ address: String) -> Task<Void, Never> {
         Task {
             if let user = await directoryModel.person(withAddress: address) {
                 directoryModel.query = ""
@@ -754,19 +784,6 @@ struct ModuleShell: View {
     private var makeGroupPage: ((String) -> GroupPageModel)? {
         guard AppModule.groups.isEnabled, isPro || isDemo else { return nil }
         return { id in groups.makePage(id, groupDirectory.entry(id)?.group) }
-    }
-
-    /// The directory's selection. A tap opens the person here, before the detail column is
-    /// built, so their page never shows the person before them.
-    private var personSelection: Binding<String?> {
-        Binding(
-            get: { selectedPersonId },
-            set: { id in
-                if let id, id != triageModel.selectedUser?.id {
-                    triageModel.select(directoryModel.entry(id)?.user)
-                }
-                selectedPersonId = id
-            })
     }
 
     // MARK: - columns
@@ -901,13 +918,20 @@ struct ModuleShell: View {
         .safeAreaInset(edge: .top) {
             if isDemo {
                 DemoBanner()
-            } else if let updateWaiting {
-                // Inside this column, under its own navigation bar. Across the top of the
-                // whole app it sat over the back button and nothing could be backed out of.
-                Button { showingSettings = true } label: { ReadUpgradeBanner(waiting: updateWaiting) }
-                    .buttonStyle(.plain)
-                    .accessibilityHint("Opens Settings")
+            } else {
+                updateBanner
             }
+        }
+    }
+
+    @ViewBuilder
+    private var updateBanner: some View {
+        if !isDemo, let updateWaiting {
+            // Inside this column, under its own navigation bar. Across the top of the
+            // whole app it sat over the back button and nothing could be backed out of.
+            Button { showingSettings = true } label: { ReadUpgradeBanner(waiting: updateWaiting) }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens Settings")
         }
     }
 
@@ -932,7 +956,7 @@ struct ModuleShell: View {
                 PeopleView(
                     directory: directoryModel,
                     isDemo: isDemo,
-                    selection: personSelection,
+                    selection: $selectedPersonId,
                     requestConsent: signInTriage.requestConsent,
                     requestSecondAddressConsent: signInTriage.requestSecondAddressConsent
                 )
