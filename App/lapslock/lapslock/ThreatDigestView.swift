@@ -229,7 +229,7 @@ struct ThreatDigestListView: View {
 
     private var digestList: some View {
         SelectionList(selection: $selection) {
-            Section {
+            ScrollingSection {
                 if model.categories.isEmpty {
                     Text("No categories are chosen. Pick some in the filter at the top.")
                         .font(.subheadline)
@@ -258,7 +258,7 @@ struct ThreatDigestListView: View {
                 Text("This Week")
             }
             if !model.news.isEmpty {
-                Section {
+                ScrollingSection {
                     ForEach(model.news, id: \.item.id) { entry in
                         NavigationLink(value: entry.item.id) {
                             DigestCardRow(item: entry.item, ranking: entry.ranking, isNew: model.isNew(entry.item))
@@ -270,7 +270,7 @@ struct ThreatDigestListView: View {
                 }
             }
             if !model.rest.isEmpty {
-                Section {
+                ScrollingSection {
                     if model.showRest {
                         ForEach(model.rest, id: \.item.id) { entry in
                             NavigationLink(value: entry.item.id) {
@@ -290,7 +290,7 @@ struct ThreatDigestListView: View {
                 }
             }
             if !model.unavailable.isEmpty {
-                Section {
+                ScrollingSection {
                     ForEach(model.unavailable, id: \.source) { status in
                         if case .unavailable(let reason) = status.state {
                             VStack(alignment: .leading, spacing: 2) {
@@ -358,10 +358,17 @@ struct DigestCardRow: View {
     let ranking: DigestRanking
     let isNew: Bool
     var compact = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
+        // At the accessibility sizes the badge goes above the title, and the title is whole:
+        // side by side on a narrow screen each broke the other.
+        let large = typeSize.isAccessibilitySize
+        let titleLine = large
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
         VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+            titleLine {
                 if isNew {
                     // Primary text on a tinted capsule, like every other pill in the
                     // app: an accent dot vanished on a selected row.
@@ -374,7 +381,7 @@ struct DigestCardRow: View {
                 }
                 Text(item.title)
                     .font(.body.weight(.medium))
-                    .lineLimit(compact ? 2 : 3)
+                    .lineLimit(large ? nil : compact ? 2 : 3)
             }
             Text(item.subtitle)
                 .font(.caption)

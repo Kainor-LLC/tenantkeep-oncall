@@ -225,7 +225,7 @@ struct ApprovalsListView: View {
 
     var body: some View {
         SelectionList(selection: $selection) {
-            Section {
+            ScrollingSection(note: "Requests to activate a role or a PIM group where you are an approver. Your decision is recorded in the tenant's audit log as you.") {
                 if !model.loaded {
                     HStack(spacing: 8) { ProgressView(); Text("Reading PIM requests").font(.footnote).foregroundStyle(.secondary) }
                 } else if let error = model.errorMessage {
@@ -251,8 +251,6 @@ struct ApprovalsListView: View {
                 }
             } header: {
                 Text("Waiting for You")
-            } footer: {
-                Text("Requests to activate a role or a PIM group where you are an approver. Your decision is recorded in the tenant's audit log as you.")
             }
         }
         .refreshable { await model.load() }

@@ -355,7 +355,7 @@ struct TenantPulseView: View {
 
     @ViewBuilder
     private var healthSection: some View {
-        Section("Service Health") {
+        ScrollingSection {
             switch model.health {
             case .idle, .loading:
                 loadingRow("Checking service health…")
@@ -400,6 +400,8 @@ struct TenantPulseView: View {
                 }
             }
             if model.stale.contains(.health) { staleRow }
+        } header: {
+            Text("Service Health")
         }
     }
 
@@ -407,7 +409,7 @@ struct TenantPulseView: View {
 
     @ViewBuilder
     private var messagesSection: some View {
-        Section {
+        ScrollingSection(note: messagesNote) {
             switch model.messages {
             case .idle, .loading:
                 loadingRow("Reading Message Center…")
@@ -447,18 +449,19 @@ struct TenantPulseView: View {
             if model.stale.contains(.messages) { staleRow }
         } header: {
             Text("Message Center")
-        } footer: {
-            if case .loaded = model.messages {
-                Text("Action required and plan-for-change posts, deadlines first.")
-            }
         }
+    }
+
+    private var messagesNote: String? {
+        guard case .loaded = model.messages else { return nil }
+        return "Action required and plan-for-change posts, deadlines first."
     }
 
     // MARK: expiring
 
     @ViewBuilder
     private var expiringSection: some View {
-        Section {
+        ScrollingSection {
             switch model.expiring {
             case .idle, .loading:
                 loadingRow("Checking secrets, certificates and tokens…")
@@ -515,7 +518,7 @@ struct TenantPulseView: View {
 
     @ViewBuilder
     private var scoreSection: some View {
-        Section("Secure Score") {
+        ScrollingSection {
             switch model.score {
             case .idle, .loading:
                 loadingRow("Reading Secure Score…")
@@ -545,6 +548,8 @@ struct TenantPulseView: View {
                 }
             }
             if model.stale.contains(.score) { staleRow }
+        } header: {
+            Text("Secure Score")
         }
     }
 

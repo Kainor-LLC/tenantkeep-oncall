@@ -11,6 +11,14 @@ import GroupWritesKit
 // Each of those opens on this page's own stack, so Back returns to the person, not to the
 // directory.
 
+extension DirectoryUser {
+    /// The address they sign in with. Nil when they have none, or an empty one.
+    var signInAddress: String? {
+        guard let upn = userPrincipalName, !upn.isEmpty else { return nil }
+        return upn
+    }
+}
+
 /// What the person's page opens.
 enum PersonPage: Hashable {
     case actions
@@ -74,7 +82,7 @@ struct PersonColumn: View {
     private func destination(_ page: PersonPage) -> some View {
         switch page {
         case .actions, .leaver:
-            if let makeUserActions = people.makeUserActions, let upn = user.userPrincipalName {
+            if let makeUserActions = people.makeUserActions, let upn = user.signInAddress {
                 let target = UserActionTarget(userId: user.id, userPrincipalName: upn, displayName: user.displayName)
                 PersonActionsPage(
                     make: { makeUserActions(target) },
@@ -153,7 +161,7 @@ struct PersonView: View {
             filterSection
             signInsSection
         }
-        .navigationTitle(user.displayName ?? user.userPrincipalName ?? "Person")
+        .navigationTitle(user.displayName ?? user.signInAddress ?? "Person")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.visible, for: .navigationBar)
         .task(id: String(snapshotTick) + "#" + String(refreshTick)) { await loadSnapshot() }
@@ -166,7 +174,7 @@ struct PersonView: View {
     private var isGuest: Bool { DirectoryEntry(user).isGuest }
 
     private var target: UserActionTarget? {
-        guard let upn = user.userPrincipalName else { return nil }
+        guard let upn = user.signInAddress else { return nil }
         return UserActionTarget(userId: user.id, userPrincipalName: upn, displayName: user.displayName)
     }
 
@@ -184,7 +192,7 @@ struct PersonView: View {
     private var personSection: some View {
         Section {
             HStack(spacing: 8) {
-                Text(user.userPrincipalName ?? user.mail ?? user.id)
+                Text(user.signInAddress ?? user.mail ?? user.id)
                     .font(Brand.data(13))
                     .textSelection(.enabled)
                     .lineLimit(2)
@@ -196,7 +204,8 @@ struct PersonView: View {
                         .background(Color.secondary.opacity(0.16), in: Capsule())
                 }
             }
-            if actionsAvailable {
+            // Both need an address; without one they would open an empty page.
+            if actionsAvailable, target != nil {
                 NavigationLink(value: PersonPage.actions) {
                     Label("Actions", systemImage: "person.badge.shield.checkmark")
                 }
@@ -227,7 +236,7 @@ struct PersonView: View {
                 HStack(spacing: 8) { ProgressView(); Text("Reading their account").font(.footnote).foregroundStyle(.secondary) }
             }
         } header: {
-            Text(user.displayName ?? user.userPrincipalName ?? "")
+            Text(user.displayName ?? user.signInAddress ?? "")
         }
     }
 

@@ -332,7 +332,7 @@ struct SecurityListView: View {
                     .listRowBackground(Color.clear)
             }
             if model.more != nil {
-                Section {
+                ScrollingSection(note: "More incidents match than were loaded.") {
                     Button {
                         Task { await model.loadMore() }
                     } label: {
@@ -343,8 +343,6 @@ struct SecurityListView: View {
                         }
                     }
                     .disabled(model.isLoadingMore)
-                } footer: {
-                    Text("More incidents match than were loaded.")
                 }
             }
         }
@@ -766,6 +764,8 @@ struct SecurityDetailView: View {
 struct FlowChips: View {
     let values: [String]
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     var body: some View {
         FlowLayout(spacing: 6) {
             ForEach(Array(values.enumerated()), id: \.offset) { _, value in
@@ -773,8 +773,9 @@ struct FlowChips: View {
                     .font(.caption)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.secondary.opacity(0.12), in: Capsule())
-                    .fixedSize()
+                    // A chip on more than one line would lose its corners to a capsule.
+                    .background(Color.secondary.opacity(0.12),
+                                in: typeSize.isAccessibilitySize ? AnyShape(RoundedRectangle(cornerRadius: 16)) : AnyShape(Capsule()))
             }
         }
     }
@@ -782,7 +783,9 @@ struct FlowChips: View {
 
 /// Left-to-right, wrapping to a new line when the next item does not fit. A grid with
 /// adaptive columns was tried first and clipped "Credential access" to "Credential ac…"
-/// because every column takes the width of the narrowest fit, not of its own chip.
+/// because every column takes the width of the narrowest fit, not of its own chip. An item
+/// wider than the whole line wraps inside itself: at its own width it made the row wider than
+/// the screen, which cut the row off at both edges.
 struct FlowLayout: Layout {
     var spacing: CGFloat = 6
 
@@ -796,29 +799,36 @@ struct FlowLayout: Layout {
         for (index, origin) in placed.origins.enumerated() {
             subviews[index].place(
                 at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y),
-                proposal: .unspecified)
+                proposal: placed.proposals[index])
         }
     }
 
-    private func place(in width: CGFloat, subviews: Subviews) -> (size: CGSize, origins: [CGPoint]) {
+    private func place(in width: CGFloat, subviews: Subviews) -> (size: CGSize, origins: [CGPoint], proposals: [ProposedViewSize]) {
         var origins: [CGPoint] = []
+        var proposals: [ProposedViewSize] = []
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
         var maxX: CGFloat = 0
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            var proposal = ProposedViewSize.unspecified
+            var size = subview.sizeThatFits(proposal)
+            if size.width > width {
+                proposal = ProposedViewSize(width: width, height: nil)
+                size = subview.sizeThatFits(proposal)
+            }
             if x > 0, x + size.width > width {
                 x = 0
                 y += rowHeight + spacing
                 rowHeight = 0
             }
             origins.append(CGPoint(x: x, y: y))
+            proposals.append(proposal)
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
             maxX = max(maxX, x - spacing)
         }
-        return (CGSize(width: maxX, height: y + rowHeight), origins)
+        return (CGSize(width: maxX, height: y + rowHeight), origins, proposals)
     }
 }
 

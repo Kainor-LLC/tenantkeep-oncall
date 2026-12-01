@@ -95,6 +95,62 @@ public enum Brand {
     public static let fieldLabel = Font.system(.caption2, design: .monospaced, weight: .medium)
 }
 
+// MARK: - list headers and notes
+
+/// A section of a module's list whose header and note scroll with its rows. A plain list pins
+/// a section's own header and footer over its rows, and at the largest text sizes they covered
+/// them. Here each belongs to a section with no rows, so there is nothing to pin it over. The
+/// margins keep the spacing one section has where a list puts space between sections.
+struct ScrollingSection<Content: View, Header: View>: View {
+    /// What a list beside a detail puts above and below the rows of a section with a header or
+    /// a note, at every text size, on an iPhone and an iPad. The header's or the note's own
+    /// section brings it on its side of the rows; the other side is set here.
+    private static var besideDetailSpace: CGFloat { 8 }
+
+    let note: String?
+    @Environment(\.listIsBesideDetail) private var besideDetail
+    let content: Content
+    let header: Header
+
+    init(note: String? = nil, @ViewBuilder content: () -> Content, @ViewBuilder header: () -> Header) {
+        self.note = note
+        self.content = content()
+        self.header = header()
+    }
+
+    var body: some View {
+        let hasHeader = Header.self != EmptyView.self
+        if hasHeader {
+            Section {} header: { header }.space(.bottom, 0)
+        }
+        Section { content }
+            .space(.top, besideDetail && note != nil && !hasHeader ? Self.besideDetailSpace : nil)
+            .space(.bottom, note != nil ? 0 : besideDetail && hasHeader ? Self.besideDetailSpace : nil)
+            // Above a note, where one section draws a line only in a list beside a detail.
+            .listSectionSeparator(note != nil && besideDetail ? .visible : .automatic, edges: .bottom)
+            // Under a header, where one section draws no line.
+            .listSectionSeparator(hasHeader ? .hidden : .automatic, edges: .top)
+        if let note {
+            Section {} footer: { Text(note) }.space(.top, 0)
+        }
+    }
+}
+
+extension ScrollingSection where Header == EmptyView {
+    init(note: String?, @ViewBuilder content: () -> Content) {
+        self.init(note: note, content: content) { EmptyView() }
+    }
+}
+
+private extension View {
+    /// The space on one side of a section, or nil for the list's own. Before iOS 26 it is always
+    /// the list's own.
+    @ViewBuilder
+    func space(_ edge: Edge.Set, _ length: CGFloat?) -> some View {
+        if #available(iOS 26.0, *) { listSectionMargins(edge, length) } else { self }
+    }
+}
+
 // MARK: - selected rows
 
 /// A list beside a detail column. Its selected row is filled with `Brand.selection`; the
@@ -112,6 +168,11 @@ struct SelectionList<Content: View>: View {
 }
 
 extension EnvironmentValues {
+    /// The module's list is the middle of three columns, in the style iOS gives a list there.
+    /// Set by the module shell: the columns' own size class is compact either way. Not set
+    /// in a stack, or on the iPhone Duo open, where the list is the first of two columns.
+    @Entry var listIsBesideDetail: Bool = false
+
     /// Set on a list row's content by `legibleWhenSelected`.
     @Entry var rowIsSelected: Bool = false
 }

@@ -137,7 +137,8 @@ final class WalkthroughLayoutTests: XCTestCase {
         let footers = list.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionFooter)
             .filter { $0.bounds.height > 60 }
         XCTAssertEqual(footers.count, 0)
-        XCTAssertEqual(list.numberOfItems(inSection: 0), EmailHunt.allCases.count + 1, "the queries, then the note")
+        // The first section is the header's own.
+        XCTAssertEqual(list.numberOfItems(inSection: 1), EmailHunt.allCases.count + 1, "the queries, then the note")
     }
 
     // MARK: - W4

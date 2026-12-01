@@ -97,28 +97,19 @@ final class EmailHuntModel {
 struct EmailHuntListView: View {
     let isDemo: Bool
     @Binding var selection: String?
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        // At the accessibility sizes a style whose headers scroll away: a plain list's pinned
-        // two-line header sat over a query as it passed.
-        Group {
-            if typeSize.isAccessibilitySize {
-                list.listStyle(.grouped)
-            } else {
-                list
+        list
+            .navigationTitle(AppModule.security.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .top) {
+                if isDemo { DemoBanner() }
             }
-        }
-        .navigationTitle(AppModule.security.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .top) {
-            if isDemo { DemoBanner() }
-        }
     }
 
     private var list: some View {
         SelectionList(selection: $selection) {
-            Section {
+            ScrollingSection {
                 ForEach(EmailHunt.allCases) { hunt in
                     NavigationLink(value: hunt.rawValue) {
                         Label {
@@ -144,7 +135,7 @@ struct EmailHuntListView: View {
             } header: {
                 Text("Investigate Email")
             }
-            Section {
+            ScrollingSection {
                 Text("Quarantine is not in Microsoft Graph, so this app cannot list or release quarantined messages.")
                     .font(.footnote)
                 Link(destination: URL(string: "https://security.microsoft.com/quarantine")!) {

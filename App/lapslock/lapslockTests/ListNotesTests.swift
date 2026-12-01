@@ -1,0 +1,438 @@
+import XCTest
+import SwiftUI
+import AuthKit
+import InventoryKit
+import SecurityKit
+import SignInTriageKit
+import GroupWritesKit
+import ConditionalAccessKit
+import ThreatDigestKit
+import TenantPulseKit
+import ApprovalsKit
+import UserActionsKit
+@testable import lapslock
+
+// Notes and headers over a list's rows (C1), a Threat Digest row wider than its screen (C2),
+// and the page of a person with no sign-in address. Each list is run inside a split view of the
+// shell's shape, which is what makes it plain, and scrolled from end to end. The shell's own
+// bars and the iPhone Duo's displays are seen in captures, not run here.
+
+@MainActor
+final class ListNotesTests: XCTestCase {
+    private var windows: [UIWindow] = []
+
+    override func tearDown() async throws {
+        windows.forEach { $0.isHidden = true }
+        windows = []
+    }
+
+    private func host(_ view: AnyView, width: CGFloat, height: CGFloat, wide: Bool = false) throws -> UIView {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        window.traitOverrides.horizontalSizeClass = wide ? .regular : .compact
+        window.rootViewController = UIHostingController(rootView: view)
+        window.isHidden = false
+        window.layoutIfNeeded()
+        windows.append(window)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        return try XCTUnwrap(window.rootViewController?.view)
+    }
+
+    private func lists(_ view: UIView) -> [UICollectionView] {
+        ((view as? UICollectionView).map { [$0] } ?? []) + view.subviews.flatMap(lists)
+    }
+
+    /// The shell's two shapes: modules, list and detail, which is a stack in a compact width,
+    /// and list and detail, which is the iPhone Duo open.
+    private enum Shape: CaseIterable { case stack, columns, open }
+
+    private func shell(_ content: some View, _ shape: Shape) -> AnyView {
+        switch shape {
+        case .stack, .columns:
+            return AnyView(NavigationSplitView(columnVisibility: .constant(.doubleColumn), preferredCompactColumn: .constant(.content)) {
+                Text("Modules")
+            } content: { content } detail: { Text("Detail") }.navigationSplitViewStyle(.balanced))
+        case .open:
+            return AnyView(NavigationSplitView(columnVisibility: .constant(.all)) { content } detail: { Text("Detail") }
+                .navigationSplitViewStyle(.balanced))
+        }
+    }
+
+    /// Scrolls a list from its top to its end. How many headers and notes it met, and the
+    /// worst a row was covered by one, in points.
+    private func scrolled(_ list: UICollectionView) -> (met: Set<String>, covered: CGFloat) {
+        var met: Set<String> = [], covered: CGFloat = 0
+        var y = -list.adjustedContentInset.top
+        // Read again at each step: the rows still to come are only estimated.
+        func end() -> CGFloat { list.contentSize.height - list.bounds.height + list.adjustedContentInset.bottom }
+        var last = false
+        while !last {
+            last = y >= end()
+            list.contentOffset.y = y
+            list.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            for kind in [UICollectionView.elementKindSectionHeader, UICollectionView.elementKindSectionFooter] {
+                for path in list.indexPathsForVisibleSupplementaryElements(ofKind: kind) {
+                    guard let view = list.supplementaryView(forElementKind: kind, at: path), view.bounds.height > 4 else { continue }
+                    met.insert(kind + String(path.section))
+                    for cell in list.visibleCells { covered = max(covered, cell.frame.intersection(view.frame).height) }
+                }
+            }
+            y = min(y + 90, max(y, end()))
+        }
+        return (met, covered)
+    }
+
+    /// What a list draws, in grey, one byte for each point.
+    private func pixels(_ view: UIView) -> [UInt8] {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(bounds: view.bounds, format: format).image { _ in
+            view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+        }
+        guard let cg = image.cgImage else { return [] }
+        var bytes = [UInt8](repeating: 0, count: cg.width * cg.height)
+        let context = CGContext(data: &bytes, width: cg.width, height: cg.height, bitsPerComponent: 8, bytesPerRow: cg.width,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        context?.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+        return bytes
+    }
+
+    // MARK: - C1
+
+    private struct MoreIncidents: SecurityProviding {
+        func incidents() async throws -> [SecurityIncident] { DemoSecurityProvider.incidents(now: Date()) }
+        func incidents(matching filter: SecurityFilter) async throws -> IncidentList {
+            IncidentList(incidents: try await incidents(), more: URL(string: "https://graph.example/more"))
+        }
+        func incidentSummaries(matching filter: SecurityFilter) async throws -> IncidentList? { nil }
+        func incident(id: String) async throws -> SecurityIncident { throw SecurityError.cancelled }
+        func reset() async {}
+    }
+
+    private func devicesWithShortcuts() async throws -> DeviceListModel {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "ListNotesTests"))
+        defaults.removePersistentDomain(forName: "ListNotesTests")
+        let store = DeviceShortcutStore(defaults: defaults)
+        let inventory = DemoInventoryProvider(latency: .zero)
+        let devices = DeviceListModel(inventory: inventory, shortcutStore: store, tenantId: "t")
+        await devices.load()
+        for device in devices.devices.prefix(2) { devices.toggleFavourite(device) }
+        for device in devices.devices.dropFirst(2).prefix(2) { store.recordVisit(device.id, tenantId: "t") }
+        let again = DeviceListModel(inventory: inventory, shortcutStore: store, tenantId: "t")
+        await again.load()
+        XCTAssertEqual(again.favouriteDevices.count, 2)
+        XCTAssertEqual(again.recentDevices.count, 2)
+        return again
+    }
+
+    /// Every list a module column shows that has a header or a note, loaded, with how many of
+    /// them it has.
+    private func moduleLists() async throws -> [(name: String, count: Int, view: AnyView)] {
+        let policies = ConditionalAccessListModel(provider: DemoConditionalAccessProvider(latency: .zero))
+        await policies.load()
+        let approvals = ApprovalsModel(provider: DemoApprovalsProvider(latency: .zero))
+        await approvals.load()
+        let incidents = SecurityListModel(provider: MoreIncidents())
+        await incidents.load()
+        let pulse = TenantPulseModel(provider: DemoTenantPulseProvider(latency: .zero))
+        await pulse.load()
+        let digest = ThreatDigestModel(provider: DemoThreatDigestProvider(latency: .zero))
+        await digest.load()
+        let again = try await devicesWithShortcuts()
+        let people = PeopleDirectoryModel(provider: DemoSignInTriageProvider(latency: .zero))
+        let groups = GroupDirectoryModel(provider: DemoGroupWritesProvider(latency: .zero))
+        people.loadIfNeeded()
+        groups.loadIfNeeded()
+        for _ in 0..<50 where people.entries.isEmpty || groups.visible.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+        return [
+            ("Conditional Access", 1, AnyView(ConditionalAccessListView(model: policies, isDemo: false, selection: .constant(nil)))),
+            ("Approvals", 2, AnyView(ApprovalsListView(model: approvals, isDemo: false, selection: .constant(nil)))),
+            ("Incidents", 1, AnyView(SecurityListView(model: incidents, isDemo: false, selection: .constant(nil)))),
+            ("Tenant Pulse", 5, AnyView(TenantPulseView(model: pulse, isDemo: false, selection: .constant(nil)))),
+            ("Threat Digest", 2, AnyView(ThreatDigestListView(model: digest, isDemo: false, selection: .constant(nil)))),
+            ("Email", 2, AnyView(EmailHuntListView(isDemo: false, selection: .constant(nil)))),
+            ("Devices", 2, AnyView(DeviceListView(model: again, isDemo: false, selection: .constant(nil), searchPresented: .constant(false)))),
+            ("People", 0, AnyView(PeopleView(directory: people, isDemo: false, selection: .constant(nil)))),
+            ("Groups", 0, AnyView(GroupsView(directory: groups, isDemo: false, selection: .constant(nil)))),
+        ]
+    }
+
+    func testNoHeaderOrNoteCoversARowInAnyModulesList() async throws {
+        for (name, count, view) in try await moduleLists() {
+            for shape in Shape.allCases {
+                for size in [DynamicTypeSize.large, .accessibility1, .accessibility5] where shape == .stack || size != .accessibility1 {
+                    let at = "\(name), \(shape), \(size)"
+                    let wide = shape != .stack
+                    let root = try host(AnyView(shell(view, shape).dynamicTypeSize(size)),
+                                        width: wide ? 956 : 400, height: wide ? 440 : 660, wide: wide)
+                    let list = try XCTUnwrap(lists(root).first { $0.window != nil && $0.numberOfSections > 0 }, at)
+                    let (met, covered) = scrolled(list)
+                    XCTAssertGreaterThanOrEqual(met.count, count, at)
+                    if name == "People" || name == "Groups" { XCTAssertGreaterThan(list.numberOfItems(inSection: 0), 5, at) }
+                    XCTAssertLessThan(covered, 1, "\(at): \(met)")
+                    windows.removeLast().isHidden = true
+                }
+            }
+        }
+    }
+
+    /// The lists in the detail column and the Activate form do not pin: iOS gives them a style
+    /// whose headers and footers scroll.
+    func testADetailListAndAFormDoNotPin() throws {
+        let rows = Section { ForEach(0..<30, id: \.self) { Text("Row \($0)") } } header: { Text("Header") } footer: { Text("Note") }
+        let more = Section { ForEach(0..<30, id: \.self) { Text("Row \($0)") } } header: { Text("Second") } footer: { Text("Note") }
+        for wide in [false, true] {
+            let detail = NavigationSplitView(columnVisibility: .constant(.doubleColumn), preferredCompactColumn: .constant(.detail)) {
+                Text("Modules")
+            } content: { Text("Content") } detail: { NavigationStack { List { rows; more } } }
+            let views = [AnyView(detail), shell(Form { rows; more }, wide ? .columns : .stack)]
+            for (index, view) in views.enumerated() {
+                let root = try host(view, width: wide ? 956 : 400, height: wide ? 440 : 660, wide: wide)
+                let list = try XCTUnwrap(lists(root).first { $0.numberOfSections > 0 })
+                let (met, covered) = scrolled(list)
+                XCTAssertEqual(met.count, 4, "\(index) \(wide)")
+                XCTAssertLessThan(covered, 1, "\(index) \(wide)")
+            }
+        }
+    }
+
+    /// Sections whose rows are followed by a header, by a note, and by neither.
+    private func sections(_ type: DynamicTypeSize, plainStyle: Bool, scrolling: Bool) -> AnyView {
+        let note = "A note that is long enough to go over two lines on a narrow screen, as these are."
+        func rows(_ name: String) -> some View { ForEach(0..<2, id: \.self) { Text(name + String($0)) } }
+        let list = List {
+            if scrolling {
+                ScrollingSection(note: note) { rows("A") } header: { Text("First") }
+                ScrollingSection { rows("B") } header: { Text("Second") }
+                ScrollingSection { rows("C") } header: { Text("Third") }
+                Section { rows("D") }
+                ScrollingSection(note: "A note") { rows("E") }
+            } else {
+                Section { rows("A") } header: { Text("First") } footer: { Text(note) }
+                Section { rows("B") } header: { Text("Second") }
+                Section { rows("C") } header: { Text("Third") }
+                Section { rows("D") }
+                Section { rows("E") } footer: { Text("A note") }
+            }
+        }.dynamicTypeSize(type)
+        return plainStyle ? AnyView(list.listStyle(.plain)) : AnyView(list)
+    }
+
+    /// At rest nothing moved: the header, the rows and the note are where one section puts them,
+    /// in each of the shell's shapes and in a list that asks for the plain style, as Devices does.
+    func testAScrollingSectionLooksLikeASection() throws {
+        for (shape, plainStyle) in Shape.allCases.flatMap({ [($0, false), ($0, true)] }) {
+            for type in DynamicTypeSize.allCases where !type.isAccessibilitySize {
+                let at = "\(shape), plain style \(plainStyle), \(type)"
+                var pictures: [[UInt8]] = [], ends: [CGFloat] = []
+                func frames(scrolling: Bool) throws -> [CGRect] {
+                    let content = shell(sections(type, plainStyle: plainStyle, scrolling: scrolling)
+                        .environment(\.listIsBesideDetail, shape == .columns && !plainStyle), shape)
+                    let root = try host(content, width: shape == .stack ? 400 : 956, height: 1300, wide: shape != .stack)
+                    defer { windows.removeLast().isHidden = true }
+                    let list = try XCTUnwrap(lists(root).first { $0.numberOfSections > 0 })
+                    pictures.append(pixels(list))
+                    ends.append(list.contentSize.height)
+                    let heads = [UICollectionView.elementKindSectionHeader, UICollectionView.elementKindSectionFooter]
+                        .flatMap { list.visibleSupplementaryViews(ofKind: $0) }.map(\.frame)
+                    return (list.visibleCells.map(\.frame) + heads).filter { $0.height > 4 }.sorted { $0.minY < $1.minY }
+                }
+                let one = try frames(scrolling: false)
+                let scrolling = try frames(scrolling: true)
+                XCTAssertEqual(one.count, 15, at)
+                XCTAssertEqual(one.count, scrolling.count, at)
+                XCTAssertEqual(ends[0], ends[1], accuracy: 1, at)
+                for (a, b) in zip(one, scrolling) {
+                    XCTAssertEqual(a.minY, b.minY, accuracy: 1, at)
+                    XCTAssertEqual(a.height, b.height, accuracy: 1, at)
+                }
+                // The same picture, give or take the end of the line above each of the two notes:
+                // no line drawn or lost between rows.
+                XCTAssertEqual(pictures[0].count, pictures[1].count, at)
+                XCTAssertLessThan(zip(pictures[0], pictures[1]).filter { abs(Int($0) - Int($1)) > 12 }.count, 20, at)
+            }
+        }
+    }
+
+    /// The space from the last row above a header to that header, at each such place in a list.
+    private func gaps(_ list: UICollectionView) -> [CGFloat] {
+        (1..<list.numberOfSections).compactMap { section in
+            let rows = list.numberOfItems(inSection: section - 1)
+            guard rows > 0,
+                  let header = list.layoutAttributesForSupplementaryElement(ofKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: section)),
+                  let row = list.layoutAttributesForItem(at: IndexPath(item: rows - 1, section: section - 1)) else { return nil }
+            return header.frame.minY - row.frame.maxY
+        }
+    }
+
+    /// The shell itself, three columns wide and then folded into a stack, as a window made
+    /// narrow is: its lists keep the spacing of plain sections in the same shape.
+    func testTheShellsListsKeepTheirSpacing() async throws {
+        let kept = AppModule.lastUsed
+        defer { AppModule.lastUsed = kept }
+        let devices = try await devicesWithShortcuts()
+        for (module, plainStyle) in [(AppModule.tenantPulse, false), (.credentials, true)] {
+            AppModule.lastUsed = module
+            let root = try host(AnyView(moduleShell(devices)), width: 1300, height: 1300, wide: true)
+            let window = windows.removeLast()
+            defer { window.isHidden = true }
+            for wide in [true, false] {
+                let at = "\(module), wide \(wide)"
+                let reference = List {
+                    Section { Text("A") } header: { Text("First") }
+                    Section { Text("B") } header: { Text("Second") }
+                }
+                let shape = shell(plainStyle ? AnyView(reference.listStyle(.plain)) : AnyView(reference), wide ? .columns : .stack)
+                let plain = try host(shape, width: wide ? 1300 : 400, height: 1300, wide: wide)
+                let expected = try XCTUnwrap(gaps(XCTUnwrap(lists(plain).first { $0.numberOfSections > 0 })).first, at)
+                windows.removeLast().isHidden = true
+
+                if !wide {
+                    window.traitOverrides.horizontalSizeClass = .compact
+                    window.frame.size.width = 400
+                }
+                try await Task.sleep(for: .seconds(1))
+                // The sidebar's list has fewer rows.
+                let list = try XCTUnwrap(lists(root).filter { $0.window != nil }.max { count($0) < count($1) }, at)
+                let found = gaps(list)
+                XCTAssertFalse(found.isEmpty, at)
+                for gap in found { XCTAssertEqual(gap, expected, accuracy: 1, at) }
+            }
+        }
+    }
+
+    private func count(_ list: UICollectionView) -> Int {
+        (0..<list.numberOfSections).map { list.numberOfItems(inSection: $0) }.reduce(0, +)
+    }
+
+    private func moduleShell(_ devices: DeviceListModel) -> ModuleShell {
+        ModuleShell(
+            isDemo: true, isPro: true,
+            credentials: CredentialsColumns(makeListModel: { devices }, detailBuilder: { _ in fatalError("opened") }),
+            conditionalAccess: ConditionalAccessColumns(
+                makeListModel: { ConditionalAccessListModel(provider: DemoConditionalAccessProvider()) },
+                makeDetailModel: { ConditionalAccessDetailModel(policy: $0, provider: DemoConditionalAccessProvider()) }),
+            signInTriage: PeopleColumns(makeModel: { SignInTriageModel(provider: DemoSignInTriageProvider()) },
+                                        makeDirectory: { PeopleDirectoryModel(provider: DemoSignInTriageProvider()) }),
+            groups: GroupsColumns(
+                makeDirectory: { GroupDirectoryModel(provider: DemoGroupWritesProvider()) },
+                makePage: { id, _ in GroupPageModel(groupId: id, provider: DemoGroupWritesProvider(), policy: GroupWritePolicy(mode: .all), writesAllowed: false) }),
+            tenantPulse: TenantPulseColumns(makeModel: { TenantPulseModel(provider: DemoTenantPulseProvider(latency: .zero)) }),
+            security: SecurityColumns(
+                makeModel: { SecurityListModel(provider: DemoSecurityProvider()) },
+                makeDigestModel: { ThreatDigestModel(provider: DemoThreatDigestProvider()) }),
+            settingsBuilder: { fatalError("opened") },
+            privilegedColumn: nil,
+            makeApprovals: { ApprovalsModel(provider: DemoApprovalsProvider(latency: .zero)) },
+            openRoute: .constant(nil),
+            savedSearches: nil)
+    }
+
+    // MARK: - C2
+
+    private func size(_ view: some View, width: CGFloat, _ type: DynamicTypeSize) -> CGSize {
+        UIHostingController(rootView: view.dynamicTypeSize(type)).sizeThatFits(in: CGSize(width: width, height: 10_000))
+    }
+
+    private func digestRow(title: String, isNew: Bool, compact: Bool = false) -> DigestCardRow {
+        let item = DigestItem(id: "CVE-2026-0001", kind: .vulnerability, title: title, summary: "Summary", sources: [.kev, .msrc], published: Date())
+        let all = DigestRanking(signals: DigestSignal.allCases, score: 1)
+        return DigestCardRow(item: item, ranking: all, isNew: isNew, compact: compact)
+    }
+
+    private let longTitle = "Microsoft SharePoint Server Deserialization of Untrusted Data Vulnerability"
+
+    /// A row wider than the screen is centered on it and cut at both edges.
+    func testADigestRowIsNoWiderThanItsScreen() {
+        for type in DynamicTypeSize.allCases {
+            for width: CGFloat in [230, 320, 400] {
+                for compact in [false, true] {
+                    XCTAssertLessThanOrEqual(size(digestRow(title: longTitle, isNew: true, compact: compact), width: width, type).width, width + 0.5,
+                                             "\(type) in \(width)")
+                }
+            }
+        }
+    }
+
+    func testADigestRowsTitleAndBadgeAreWholeAtTheAccessibilitySizes() {
+        let width: CGFloat = 320
+        for type in DynamicTypeSize.allCases where type.isAccessibilitySize {
+            func title(_ text: String) -> CGFloat { size(Text(text).font(.body.weight(.medium)), width: width, type).height }
+            let badge = size(Text("New").font(.caption2.weight(.semibold)).padding(.vertical, 2), width: 1000, type).height
+            for compact in [false, true] {
+                let long = size(digestRow(title: longTitle, isNew: true, compact: compact), width: width, type).height
+                let short = size(digestRow(title: "A", isNew: true, compact: compact), width: width, type).height
+                let seen = size(digestRow(title: "A", isNew: false, compact: compact), width: width, type).height
+                XCTAssertEqual(long - short, title(longTitle) - title("A"), accuracy: 1, "\(type): the whole title")
+                XCTAssertEqual(short - seen, badge + 4, accuracy: 1, "\(type): the badge, on one line of its own")
+            }
+        }
+    }
+
+    /// At the ordinary sizes the badge is beside the title, which keeps to its lines.
+    func testADigestRowIsAsItWasAtTheOrdinarySizes() {
+        for type in DynamicTypeSize.allCases where !type.isAccessibilitySize {
+            let seen = size(digestRow(title: "A", isNew: false), width: 400, type).height
+            let badge = size(Text("New").font(.caption2.weight(.semibold)), width: 400, type).height
+            XCTAssertLessThan(size(digestRow(title: "A", isNew: true), width: 400, type).height - seen, badge / 2, "\(type): beside")
+            let line = size(Text("A").font(.body.weight(.medium)), width: 400, type).height
+            for (compact, lines) in [(false, 3.0), (true, 2.0)] {
+                let short = size(digestRow(title: "A", isNew: false, compact: compact), width: 400, type).height
+                let long = size(digestRow(title: String(repeating: longTitle + " ", count: 4), isNew: false, compact: compact), width: 400, type).height
+                XCTAssertEqual(long - short, line * (lines - 1), accuracy: 4, "\(type)")
+            }
+        }
+    }
+
+    /// A chip that fits keeps its own width, on one line. One that does not wraps inside it.
+    func testAChipIsNeverWiderThanItsLine() {
+        for type in DynamicTypeSize.allCases {
+            let chip = size(FlowChips(values: ["Exploitation more likely"]), width: 5_000, type)
+            let alone = size(Text("Exploitation more likely").font(.caption).padding(.horizontal, 8).padding(.vertical, 4).fixedSize(), width: 5_000, type)
+            XCTAssertEqual(chip.width, alone.width, accuracy: 1, "\(type)")
+            XCTAssertEqual(chip.height, alone.height, accuracy: 1, "\(type)")
+            let narrow = size(FlowChips(values: ["Exploitation more likely"]), width: chip.width * 0.7, type)
+            XCTAssertLessThanOrEqual(narrow.width, chip.width * 0.7 + 0.5, "\(type)")
+            XCTAssertGreaterThan(narrow.height, chip.height * 1.4, "\(type)")
+        }
+    }
+
+    // MARK: - a person with no sign-in address
+
+    func testAPersonWithNoAddressHasNoActionsOrLeaverRows() throws {
+        func rows(_ user: DirectoryUser) throws -> Int {
+            let provider = DemoSignInTriageProvider(latency: .zero)
+            let model = SignInTriageModel(provider: provider)
+            model.select(user)
+            let people = PeopleColumns(makeModel: { model }, makeDirectory: { PeopleDirectoryModel(provider: provider) },
+                                       makeUserActions: { _ in fatalError("opened") }, makeGroups: { _ in fatalError("opened") })
+            let root = try host(AnyView(PersonColumn(user: user, model: model, people: people, isDemo: false)), width: 400, height: 800)
+            defer { windows.removeLast().isHidden = true }
+            return try XCTUnwrap(lists(root).first).numberOfItems(inSection: 0)
+        }
+        func person(_ address: String?) -> DirectoryUser { DirectoryUser(id: "u", displayName: "Ada", userPrincipalName: address) }
+        XCTAssertEqual(try rows(person("ada@demo.example")), 4, "the address, Actions, Leaver Checklist and Groups")
+        XCTAssertEqual(try rows(person(nil)), 2, "who they are and Groups")
+        XCTAssertEqual(try rows(person("")), 2, "who they are and Groups")
+    }
+
+    /// Nothing of an empty address is asked of the account either: its state is not read.
+    func testAnEmptyAddressIsNoAddressToThePageAndItsModel() async throws {
+        for address in [nil, "", "ada@demo.example"] {
+            let user = DirectoryUser(id: "u", displayName: "Ada", userPrincipalName: address)
+            let has = address?.isEmpty == false
+            let provider = DemoSignInTriageProvider(latency: .zero)
+            let model = SignInTriageModel(provider: provider)
+            model.select(user)
+            XCTAssertEqual(model.hasNoSignInAddress, !has)
+            var asked = 0
+            let people = PeopleColumns(makeModel: { model }, makeDirectory: { PeopleDirectoryModel(provider: provider) },
+                                       snapshot: { _ in asked += 1; return PersonSnapshot() })
+            _ = try host(AnyView(PersonColumn(user: user, model: model, people: people, isDemo: false)), width: 400, height: 800)
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(asked, has ? 1 : 0, "\(address ?? "nil")")
+        }
+    }
+}

@@ -995,6 +995,8 @@ struct DeviceListView: View {
             }
         }
         .listStyle(.plain)
+        // A style of its own, so the same one beside a detail as in a stack.
+        .environment(\.listIsBesideDetail, false)
     }
 
     /// Part of a serial number typed while the list stopped short: what Intune cannot find,
@@ -1025,7 +1027,7 @@ struct DeviceListView: View {
         systemImage: String
     ) -> some View {
         if !devices.isEmpty {
-            Section {
+            ScrollingSection {
                 ForEach(devices) { device in
                     NavigationLink(value: device.id) {
                         DeviceRow(device: device)

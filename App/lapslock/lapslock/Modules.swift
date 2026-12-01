@@ -428,6 +428,7 @@ struct ModuleShell: View {
                         .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 320)
                 } content: {
                     moduleColumn
+                        .environment(\.listIsBesideDetail, sizeClass == .regular)
                         .navigationSplitViewColumnWidth(min: 250, ideal: listWidth.tiledIdeal)
                 } detail: {
                     detailColumn

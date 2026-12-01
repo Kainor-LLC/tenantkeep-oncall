@@ -311,7 +311,9 @@ struct ConditionalAccessListView: View {
 
     private var policyList: some View {
         SelectionList(selection: $selection) {
-            Section {
+            ScrollingSection(note: model.sortOrder == .name
+                             ? "Read-only. Sorted by name; anything changed in the last \(ConditionalAccessListModel.recentWindowDays) days carries a badge."
+                             : "Read-only. Sorted by last change, newest first; anything changed in the last \(ConditionalAccessListModel.recentWindowDays) days carries a badge.") {
                 // A refresh failed with policies on screen: said here, above them, with what
                 // fits. It used to show nothing at all.
                 if let problem = model.problemOverRows {
@@ -324,10 +326,6 @@ struct ConditionalAccessListView: View {
                             .legibleWhenSelected(policy.id == selection)
                     }
                 }
-            } footer: {
-                Text(model.sortOrder == .name
-                     ? "Read-only. Sorted by name; anything changed in the last \(ConditionalAccessListModel.recentWindowDays) days carries a badge."
-                     : "Read-only. Sorted by last change, newest first; anything changed in the last \(ConditionalAccessListModel.recentWindowDays) days carries a badge.")
             }
             if !model.query.isEmpty && model.visible.isEmpty {
                 Text("No policies match \"\(model.query)\"")

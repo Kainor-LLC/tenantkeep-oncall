@@ -664,10 +664,7 @@ final class SignInTriageModel {
     /// The selected person has no sign-in address, so there is nothing to ask the sign-in log.
     var hasNoSignInAddress: Bool { selectedUser != nil && signInAddress == nil }
 
-    private var signInAddress: String? {
-        guard let upn = selectedUser?.userPrincipalName, !upn.isEmpty else { return nil }
-        return upn
-    }
+    private var signInAddress: String? { selectedUser?.signInAddress }
 
     /// Pull to refresh: the same reload, waited for, so the indicator stays until the rows
     /// have changed rather than snapping back at once.
