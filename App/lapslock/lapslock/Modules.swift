@@ -452,8 +452,8 @@ struct ModuleShell: View {
                 .navigationSplitViewStyle(.balanced)
                 // Measured only where iOS tiles the columns, and not past the width where
                 // everything fits, so a wide window's resize still re-runs nothing.
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    ShellColumns.tilesEverything ? min(proxy.size.width.rounded(.down), ShellColumns.everythingFits) : .infinity
+                .onGeometryChange(for: CGFloat.self) { [tiles = ShellColumns.tilesEverything] proxy in
+                    tiles ? min(proxy.size.width.rounded(.down), ShellColumns.everythingFits) : .infinity
                 } action: { width in shellWidth = width }
                 .onChange(of: columns.sidebarFits) { _, fits in
                     columnVisibility = fits ? .all : .doubleColumn
