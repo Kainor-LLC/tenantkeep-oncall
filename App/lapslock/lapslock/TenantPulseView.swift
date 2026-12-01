@@ -262,7 +262,7 @@ struct TenantPulseView: View {
     @Environment(\.signInAfterSessionEnded) private var signInAfterEnd
 
     var body: some View {
-        List(selection: $selection) {
+        SelectionList(selection: $selection) {
             if model.signInAgain.endHeard != nil, model.endedLineAboveCards != nil || signInAfterEnd != nil {
                 Section {
                     if let line = model.endedLineAboveCards { Text(line).font(.footnote) }
@@ -345,10 +345,11 @@ struct TenantPulseView: View {
                                         .font(.caption2.weight(.semibold))
                                         .padding(.horizontal, 6).padding(.vertical, 2)
                                         .background((issue.isIncident ? Color.orange : Color.secondary).opacity(0.16), in: Capsule())
-                                    Text(issue.service ?? "").font(.caption).foregroundStyle(.secondary)
+                                    Text(issue.service ?? "").font(.caption).rowSecondary()
                                 }
                                 Text(issue.title ?? issue.id).font(.subheadline)
                             }
+                            .legibleWhenSelected(selection == TenantPulseSelection.issue(issue.id))
                         }
                         .tag(TenantPulseSelection.issue(issue.id))
                     }
@@ -392,11 +393,12 @@ struct TenantPulseView: View {
                                             .background(Color.secondary.opacity(0.16), in: Capsule())
                                     }
                                     if message.isMajorChange == true {
-                                        Text("Major change").font(.caption2).foregroundStyle(.secondary)
+                                        Text("Major change").font(.caption2).rowSecondary()
                                     }
                                 }
                                 Text(message.title ?? message.id).font(.subheadline)
                             }
+                            .legibleWhenSelected(selection == TenantPulseSelection.message(message.id))
                         }
                         .tag(TenantPulseSelection.message(message.id))
                     }
@@ -439,7 +441,7 @@ struct TenantPulseView: View {
                                     HStack(spacing: 6) {
                                         Text(item.kind.label)
                                             .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .rowSecondary()
                                         // A pill rather than red text: red on the selection
                                         // highlight was unreadable.
                                         Text(daysText(item))
@@ -448,6 +450,7 @@ struct TenantPulseView: View {
                                             .background((bucket == .expired ? Color.red : Color.secondary).opacity(0.16), in: Capsule())
                                     }
                                 }
+                                .legibleWhenSelected(selection == TenantPulseSelection.expiring(item.id))
                             }
                             .tag(TenantPulseSelection.expiring(item.id))
                         }

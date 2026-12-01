@@ -1863,7 +1863,9 @@ struct RevealButtons: View {
         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
         layout {
             Button(action: onCopy) {
-                Label("Copy", systemImage: "doc.on.doc")
+                // The icon's color by name: in a list row it takes the tint, which is the
+                // button's own fill.
+                Label { Text("Copy") } icon: { Image(systemName: "doc.on.doc").foregroundStyle(.white) }
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                     .frame(maxWidth: .infinity)

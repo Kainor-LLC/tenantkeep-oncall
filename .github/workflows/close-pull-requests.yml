@@ -22,7 +22,7 @@ jobs:
         with:
           script: |
             const body = [
-              "Thanks for taking the time. LAPSlock does not accept pull requests — not because of this",
+              "Thanks for taking the time. TenantKeep On-Call does not accept pull requests, not because of this",
               "one, but because the project is source-available rather than open source, and Kainor LLC",
               "has to remain the sole copyright holder to enforce the license. CONTRIBUTING.md explains.",
               "",

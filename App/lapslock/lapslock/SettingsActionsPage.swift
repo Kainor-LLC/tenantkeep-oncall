@@ -106,8 +106,10 @@ struct SettingsActionsPage: View {
                 Off by default. Turning this on asks Microsoft Entra ID for permission to \
                 **modify** devices in your tenant, not just read them; your administrator \
                 may need to approve it. It adds sync, restart, remote lock, locate and \
-                BitLocker key rotation to every device screen. Each action asks before it \
-                fires, is queued by Intune, and is written to the shift log.
+                BitLocker key rotation to every device screen. Every action but sync asks \
+                before it fires. Sync goes on one tap, unless your organization's \
+                confirmation.level is strict; then it asks too. Each is queued by Intune and \
+                written to the shift log.
 
                 Leaving it off means TenantKeep only ever requests read access.
                 """)
@@ -406,7 +408,7 @@ struct SettingsActionsPage: View {
             Text("""
                 Off by default. Turning this on lets a Mac's screen reveal the local admin password Intune creates when the Mac enrolls through Automated Device Enrollment.
 
-                Microsoft puts reading a Mac's admin password under the same permission as remote actions, so turning this on asks for that permission, and your administrator may need to approve it. TenantKeep uses it here only to read the password. Device actions stay off until you allow them above, and each still asks before it is sent.
+                Microsoft puts reading a Mac's admin password under the same permission as remote actions, so turning this on asks for that permission, and your administrator may need to approve it. TenantKeep uses it here only to read the password. Device actions stay off until you allow them above, and every one but sync still asks before it is sent. Sync goes on one tap, unless your organization's confirmation.level is strict.
 
                 Experimental. This is built from Microsoft's documentation and has not yet been confirmed on a Mac enrolled through Automated Device Enrollment, so it may not work for you. It uses a Microsoft beta API, which can change. Your account also needs an Intune role that can view macOS admin passwords. Each reveal is confirmed and hides after 60 seconds, as on Windows.
                 """)

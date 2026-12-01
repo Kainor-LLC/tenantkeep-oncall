@@ -97,26 +97,52 @@ final class EmailHuntModel {
 struct EmailHuntListView: View {
     let isDemo: Bool
     @Binding var selection: String?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        List(selection: $selection) {
+        // At the accessibility sizes a style whose headers scroll away: a plain list's pinned
+        // two-line header sat over a query as it passed.
+        Group {
+            if typeSize.isAccessibilitySize {
+                list.listStyle(.grouped)
+            } else {
+                list
+            }
+        }
+        .navigationTitle(AppModule.security.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .top) {
+            if isDemo { DemoBanner() }
+        }
+    }
+
+    private var list: some View {
+        SelectionList(selection: $selection) {
             Section {
                 ForEach(EmailHunt.allCases) { hunt in
                     NavigationLink(value: hunt.rawValue) {
                         Label {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(hunt.title)
-                                Text(hunt.detail).font(.caption).foregroundStyle(.secondary)
+                                Text(hunt.detail).font(.caption).rowSecondary()
                             }
                         } icon: {
-                            Image(systemName: hunt.symbol)
+                            Image(systemName: hunt.symbol).rowTextColor(Brand.accent)
                         }
+                        .legibleWhenSelected(hunt.rawValue == selection)
                     }
                 }
+                // A row, not the section's footer, as the incident list's note is: a plain
+                // list pins a footer to the bottom of the screen, and at the largest text
+                // size it covered the queries.
+                Text("Fixed, read-only advanced hunting queries, written in the app's open source. Needs Microsoft Defender for Office 365, and a role that can run hunting queries.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .selectionDisabled()
             } header: {
                 Text("Investigate Email")
-            } footer: {
-                Text("Fixed, read-only advanced hunting queries, written in the app's open source. Needs Microsoft Defender for Office 365, and a role that can run hunting queries.")
             }
             Section {
                 Text("Quarantine is not in Microsoft Graph, so this app cannot list or release quarantined messages.")
@@ -127,11 +153,6 @@ struct EmailHuntListView: View {
             } header: {
                 Text("Quarantine")
             }
-        }
-        .navigationTitle(AppModule.security.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .top) {
-            if isDemo { DemoBanner() }
         }
     }
 }

@@ -1165,10 +1165,14 @@ final class AddDevicesModel: Identifiable {
 struct GroupColumn: View {
     let groupId: String
     let make: (String) -> GroupPageModel
+    let isDemo: Bool
     let openPerson: ((DirectoryMember) -> Void)?
 
     var body: some View {
+        // Here rather than on the page: a person's groups open the same page under the
+        // banner the person's own stack carries.
         GroupPageView(make: { make(groupId) }, openPerson: openPerson)
+            .demoBanner(isDemo)
     }
 }
 

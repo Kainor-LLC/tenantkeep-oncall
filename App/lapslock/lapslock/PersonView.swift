@@ -27,6 +27,7 @@ struct PersonColumn: View {
     let user: DirectoryUser
     let model: SignInTriageModel
     let people: PeopleColumns
+    let isDemo: Bool
     /// A group's page, for a group in the person's groups. Nil where the Groups module is
     /// off or not in this plan, and then no group opens from here.
     var makeGroupPage: ((String) -> GroupPageModel)? = nil
@@ -47,8 +48,9 @@ struct PersonColumn: View {
                 groupsAvailable: people.makeGroups != nil,
                 snapshot: people.snapshot,
                 snapshotTick: snapshotTick)
+            .demoBanner(isDemo)
             .navigationDestination(for: PersonPage.self) { page in
-                destination(page)
+                destination(page).demoBanner(isDemo)
             }
         }
         .onChange(of: path) { old, new in

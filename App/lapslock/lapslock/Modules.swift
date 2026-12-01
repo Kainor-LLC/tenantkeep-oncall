@@ -124,6 +124,36 @@ enum AppModule: String, CaseIterable, Identifiable {
     }
 
     private static let lastUsedKey = "settings.lastModule"
+
+    /// What a shell that has just become wide should open, or nil to leave it alone. A compact
+    /// stack on its module list has no module, and beside a closed sidebar that is an empty
+    /// "Choose a module": the last one used opens instead, as it does at a launch that starts
+    /// wide. Only on screen: iOS also turns the app both ways for its snapshots on the way to
+    /// the background, and that must open nothing.
+    static func toOpen(selected: AppModule?, wide: Bool, active: Bool) -> AppModule? {
+        guard wide, active, selected == nil else { return nil }
+        return lastUsed.isEnabled ? lastUsed : enabled.first
+    }
+}
+
+/// Opens the last-used module when the window becomes wide with none open. Its own modifier,
+/// so the shell does not read the scene's phase.
+struct OpensModuleWhenWide: ViewModifier {
+    @Binding var selected: AppModule?
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: sizeClass) { open() }
+            .onChange(of: scenePhase) { open() }
+    }
+
+    private func open() {
+        if let module = AppModule.toOpen(selected: selected, wide: sizeClass == .regular, active: scenePhase == .active) {
+            selected = module
+        }
+    }
 }
 
 extension Notification.Name {
@@ -405,6 +435,7 @@ struct ModuleShell: View {
             }
         }
         .background { HingeMonitor(posture: $hinge) }
+        .modifier(OpensModuleWhenWide(selected: $selectedModule))
         .onChange(of: hingeOpen) { _, open in
             // Back from the fold, all three columns come back as they were at launch.
             if !open { columnVisibility = .all }
@@ -817,9 +848,11 @@ struct ModuleShell: View {
                     Label {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(module.title)
+                            // Full strength on the selected module, whose grey fill left
+                            // the secondary color hard to read.
                             Text(module.subtitle)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(module == selectedModule ? .primary : .secondary)
                         }
                     } icon: {
                         Image(systemName: module.symbol)
@@ -933,7 +966,8 @@ struct ModuleShell: View {
             )
         case .security?:
             securityContent
-                .safeAreaInset(edge: .top) { securityTabPicker }
+                // No gap: rows showed in it, between this and the list's demo banner.
+                .safeAreaInset(edge: .top, spacing: 0) { securityTabPicker }
         case .privilegedAccess?:
             privilegedContent
                 .safeAreaInset(edge: .top) { privilegedTabPicker }
@@ -1047,7 +1081,7 @@ struct ModuleShell: View {
             }
         case .people?:
             if let id = selectedPersonId, let user = triageModel.selectedUser, user.id == id {
-                PersonColumn(user: user, model: triageModel, people: signInTriage,
+                PersonColumn(user: user, model: triageModel, people: signInTriage, isDemo: isDemo,
                              makeGroupPage: makeGroupPage, openPerson: openPersonFromGroup)
                     .id(user.id)
             } else {
@@ -1061,7 +1095,7 @@ struct ModuleShell: View {
             }
         case .groups?:
             if let id = selectedGroupId, let makeGroupPage {
-                GroupColumn(groupId: id, make: makeGroupPage, openPerson: openPersonFromGroup)
+                GroupColumn(groupId: id, make: makeGroupPage, isDemo: isDemo, openPerson: openPersonFromGroup)
                     .id(id)
             } else {
                 ContentUnavailableView {

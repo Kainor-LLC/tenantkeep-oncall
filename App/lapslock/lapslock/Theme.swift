@@ -49,6 +49,11 @@ public enum Brand {
     /// taken on faith.
     public static let accentOnField = fixed(0x6E96C2)
 
+    /// The fill behind a list's selected row, where iOS takes it from the list's tint (iPad,
+    /// beside a detail). Fixed in both appearances: the row's text is white on it, and the
+    /// lifted accent left white at 3.09:1. Dark enough for white on every pill a row carries.
+    public static let selection = fixed(0x385682)
+
     private static func fixed(_ hex: UInt32) -> Color { Color(uiColor: uiFixed(hex)) }
 
     private static func uiFixed(_ hex: UInt32) -> UIColor {
@@ -88,6 +93,49 @@ public enum Brand {
     /// which is true of the content rather than decorative. Pair with
     /// `.textCase(.uppercase)` rather than uppercasing the string.
     public static let fieldLabel = Font.system(.caption2, design: .monospaced, weight: .medium)
+}
+
+// MARK: - selected rows
+
+/// A list beside a detail column. Its selected row is filled with `Brand.selection`; the
+/// controls inside its rows keep the accent.
+struct SelectionList<Content: View>: View {
+    @Binding var selection: String?
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        List(selection: $selection) {
+            Group { content() }.tint(Brand.accent)
+        }
+        .tint(Brand.selection)
+    }
+}
+
+extension EnvironmentValues {
+    /// Set on a list row's content by `legibleWhenSelected`.
+    @Entry var rowIsSelected: Bool = false
+}
+
+extension View {
+    /// For a list row's content: its `rowSecondary` and `rowTextColor` text takes full strength
+    /// on the selected row, whose fill, accent or grey, left it hard to read. Told by the list,
+    /// because iOS does not raise `backgroundProminence` here.
+    func legibleWhenSelected(_ selected: Bool) -> some View { environment(\.rowIsSelected, selected) }
+
+    /// A row's secondary text.
+    func rowSecondary() -> some View { modifier(RowText(style: AnyShapeStyle(.secondary))) }
+
+    /// A row's coloured text. The words say it either way.
+    func rowTextColor(_ color: Color) -> some View { modifier(RowText(style: AnyShapeStyle(color))) }
+}
+
+private struct RowText: ViewModifier {
+    let style: AnyShapeStyle
+    @Environment(\.rowIsSelected) private var selected
+
+    func body(content: Content) -> some View {
+        content.foregroundStyle(selected ? AnyShapeStyle(.primary) : style)
+    }
 }
 
 // MARK: - shared primitives
@@ -174,7 +222,7 @@ struct StatusPill: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(kind.color.opacity(0.14), in: Capsule())
-            .foregroundStyle(kind.color)
+            .rowTextColor(kind.color)
     }
 }
 
@@ -235,16 +283,28 @@ struct DemoBanner: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         // Opaque backing, layered: a solid system background first so scrolled content
-        // can't show through, then the orange wash on top for the warning colour.
+        // can't show through, then the orange wash on top for the warning colour. The color
+        // by name, not the `.background` style: in a sidebar column that style is clear.
+        // Out to the screen's edges, past the safe area at either side.
         .background {
             ZStack {
-                Rectangle().fill(.background)
+                Rectangle().fill(Color(.systemBackground))
                 Rectangle().fill(Brand.accent.opacity(0.16))
             }
+            .ignoresSafeArea(edges: .horizontal)
         }
         .foregroundStyle(Brand.accent)
         .overlay(alignment: .bottom) {
-            Divider()
+            Divider().ignoresSafeArea(edges: .horizontal)
+        }
+    }
+}
+
+extension View {
+    /// The banner above a page of demo data, as every list and device screen has it.
+    func demoBanner(_ isDemo: Bool) -> some View {
+        safeAreaInset(edge: .top) {
+            if isDemo { DemoBanner() }
         }
     }
 }

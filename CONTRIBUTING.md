@@ -1,4 +1,4 @@
-# Contributing to LAPSlock
+# Contributing to TenantKeep On-Call
 
 Thank you for looking. Here is how this repository works, and why.
 
@@ -7,7 +7,7 @@ Thank you for looking. Here is how this repository works, and why.
 **Bug reports and feature requests are welcome as GitHub Issues.** Pull requests are not
 accepted and are closed automatically.
 
-That is not a comment on anyone's code. LAPSlock is source-available under PolyForm Strict
+That is not a comment on anyone's code. TenantKeep On-Call is source-available under PolyForm Strict
 with an additional permission for security review, it is not open source, and Kainor LLC
 must remain the sole copyright holder so the license can be enforced and, if ever necessary,
 changed without tracking down every past contributor for consent. Accepting a patch would

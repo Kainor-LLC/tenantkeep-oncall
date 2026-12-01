@@ -214,7 +214,7 @@ struct ApprovalsListView: View {
     @Binding var selection: String?
 
     var body: some View {
-        List(selection: $selection) {
+        SelectionList(selection: $selection) {
             Section {
                 if model.loading && !model.loaded {
                     HStack(spacing: 8) { ProgressView(); Text("Reading PIM requests").font(.footnote).foregroundStyle(.secondary) }
@@ -231,9 +231,10 @@ struct ApprovalsListView: View {
                                 Text(approval.requester).font(.body.weight(.medium))
                                 Text(approval.targetLabel).font(.subheadline)
                                 Text([approval.durationText, approval.requestedText.map { "asked " + $0 }].compactMap { $0 }.joined(separator: " · "))
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(.caption).rowSecondary()
                             }
                             .padding(.vertical, 2)
+                            .legibleWhenSelected(approval.id == selection)
                             .accessibilityElement(children: .combine)
                         }
                     }

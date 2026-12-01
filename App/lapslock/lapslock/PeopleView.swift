@@ -788,7 +788,7 @@ struct PeopleView: View {
 
     private var list: some View {
         ScrollViewReader { proxy in
-            List(selection: $selection) {
+            SelectionList(selection: $selection) {
                 // A refresh or a later page failed with people on screen: said here, above
                 // them, with what fits. It used to show nothing at all.
                 if let problem = directory.problemOverRows {
@@ -805,6 +805,7 @@ struct PeopleView: View {
                     // from it, beside the list on iPad and pushed over it on iPhone.
                     NavigationLink(value: entry.id) {
                         PersonRow(entry: entry)
+                            .legibleWhenSelected(entry.id == selection)
                     }
                 }
                 // Under the results, quietly: second addresses are not searched here yet.
@@ -1008,7 +1009,7 @@ struct PersonRow: View {
                 if let address = entry.address, address != entry.title {
                     Text(address)
                         .font(Brand.data(12))
-                        .foregroundStyle(.secondary)
+                        .rowSecondary()
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }

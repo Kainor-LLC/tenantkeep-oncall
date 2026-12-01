@@ -417,9 +417,10 @@ struct TourView: View {
                         .tag(item.id)
                 }
             }
-            .tabViewStyle(.page(indexDisplayMode: .always))
-            // The dots on a plain background, so they can be seen in light appearance.
-            .indexViewStyle(.page(backgroundDisplayMode: .always))
+            .tabViewStyle(.page(indexDisplayMode: .never))
+
+            TourPageIndicator(page: $page, count: pages.count)
+                .padding(.top, 8)
 
             buttons
                 .padding(.horizontal, 24)
@@ -481,6 +482,33 @@ struct TourView: View {
     }
 }
 
+/// Which page of the tour this is. The system's dots were white on light in light appearance,
+/// so the current page is told by shape as well: a bar among dots.
+struct TourPageIndicator: View {
+    @Binding var page: Int
+    let count: Int
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(0..<count, id: \.self) { index in
+                Capsule()
+                    .fill(index == page ? Brand.accent : Color.secondary)
+                    .frame(width: index == page ? 24 : 8, height: 8)
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Page")
+        .accessibilityValue("\(page + 1) of \(count)")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: page = min(page + 1, count - 1)
+            case .decrement: page = max(page - 1, 0)
+            @unknown default: break
+            }
+        }
+    }
+}
+
 /// One page: its symbol, title and points. Scrolls, so the largest text sizes fit.
 private struct TourPageView: View {
     let page: TourPage
@@ -527,8 +555,7 @@ private struct TourPageView: View {
                 }
             }
             .padding(.horizontal, 24)
-            // Room above the page dots.
-            .padding(.bottom, 56)
+            .padding(.bottom, 24)
         }
     }
 }

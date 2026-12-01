@@ -215,7 +215,7 @@ struct ThreatDigestListView: View {
     }
 
     private var digestList: some View {
-        List(selection: $selection) {
+        SelectionList(selection: $selection) {
             Section {
                 if model.categories.isEmpty {
                     Text("No categories are chosen. Pick some in the filter at the top.")
@@ -229,6 +229,7 @@ struct ThreatDigestListView: View {
                     ForEach(model.cards, id: \.item.id) { entry in
                         NavigationLink(value: entry.item.id) {
                             DigestCardRow(item: entry.item, ranking: entry.ranking, isNew: model.isNew(entry.item))
+                                .legibleWhenSelected(entry.item.id == selection)
                         }
                     }
                 }
@@ -248,6 +249,7 @@ struct ThreatDigestListView: View {
                     ForEach(model.news, id: \.item.id) { entry in
                         NavigationLink(value: entry.item.id) {
                             DigestCardRow(item: entry.item, ranking: entry.ranking, isNew: model.isNew(entry.item))
+                                .legibleWhenSelected(entry.item.id == selection)
                         }
                     }
                 } header: {
@@ -260,6 +262,7 @@ struct ThreatDigestListView: View {
                         ForEach(model.rest, id: \.item.id) { entry in
                             NavigationLink(value: entry.item.id) {
                                 DigestCardRow(item: entry.item, ranking: entry.ranking, isNew: model.isNew(entry.item), compact: true)
+                                    .legibleWhenSelected(entry.item.id == selection)
                             }
                         }
                     } else if !model.rest.isEmpty {
@@ -362,12 +365,12 @@ struct DigestCardRow: View {
             }
             Text(item.subtitle)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .rowSecondary()
                 .lineLimit(1)
             if !compact, !item.summary.isEmpty {
                 Text(item.summary)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .rowSecondary()
                     .lineLimit(2)
             }
             if !ranking.signals.isEmpty {
@@ -384,7 +387,7 @@ struct DigestCardRow: View {
                 }
             }
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .rowSecondary()
         }
         .padding(.vertical, 3)
         .accessibilityElement(children: .combine)

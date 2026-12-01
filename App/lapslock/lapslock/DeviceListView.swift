@@ -927,7 +927,7 @@ struct DeviceListView: View {
     // MARK: - states
 
     private var deviceList: some View {
-        List(selection: $selection) {
+        SelectionList(selection: $selection) {
             // A refresh, a page or the background fill failed with devices on screen: said
             // here, above them, with what fits, unless it was a page asked for by hand at the
             // end of the list, which is answered there. It used to show nothing at all.
@@ -960,6 +960,7 @@ struct DeviceListView: View {
                 // beside a detail pane on iPad and above a pushed one on iPhone.
                 NavigationLink(value: device.id) {
                     DeviceRow(device: device)
+                        .legibleWhenSelected(device.id == selection)
                 }
                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
                     Button {
@@ -1028,6 +1029,7 @@ struct DeviceListView: View {
                 ForEach(devices) { device in
                     NavigationLink(value: device.id) {
                         DeviceRow(device: device)
+                            .legibleWhenSelected(device.id == selection)
                     }
                 }
             } header: {
@@ -1187,6 +1189,11 @@ struct DeviceListView: View {
 
 struct DeviceRow: View {
     let device: ManagedDeviceSummary
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    /// At the accessibility sizes one line cut every name to its first few characters, and
+    /// two devices could not be told apart.
+    private var lines: Int? { typeSize.isAccessibilitySize ? nil : 1 }
 
     private var icon: String {
         switch device.platform {
@@ -1210,7 +1217,7 @@ struct DeviceRow: View {
                 // Device name is an identifier, so it's monospaced like other data.
                 Text(device.deviceName)
                     .font(Brand.data(15, weight: .medium))
-                    .lineLimit(1)
+                    .lineLimit(lines)
 
                 // primaryUserLabel prefers the display name, then UPN, then email. Search matches on
                 // all three, so a row showing only the UPN could match on a field it never displayed,
@@ -1218,13 +1225,13 @@ struct DeviceRow: View {
                 if let user = device.primaryUserLabel {
                     Text(user)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .rowSecondary()
+                        .lineLimit(lines)
                 } else if let model = device.model {
                     Text(model)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .rowSecondary()
+                        .lineLimit(lines)
                 }
 
                 HStack(spacing: 6) {

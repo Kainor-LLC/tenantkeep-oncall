@@ -1,5 +1,5 @@
 name: Feature request
-description: Something LAPSlock should do, or do differently.
+description: Something TenantKeep On-Call should do, or do differently.
 labels: ["enhancement"]
 body:
   - type: checkboxes
@@ -23,7 +23,7 @@ body:
   - type: dropdown
     id: role
     attributes:
-      label: How you use LAPSlock
+      label: How you use TenantKeep On-Call
       options:
         - Administrator in one organization
         - MSP working across customer tenants

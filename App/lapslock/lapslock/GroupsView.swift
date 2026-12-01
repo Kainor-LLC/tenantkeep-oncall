@@ -424,7 +424,7 @@ struct GroupsView: View {
 
     private var list: some View {
         ScrollViewReader { proxy in
-            List(selection: $selection) {
+            SelectionList(selection: $selection) {
                 if let problem = directory.problemOverRows {
                     RowsProblemRow(message: problem, signIn: directory.signInAgain,
                                    consentRequired: directory.lastFailureWasConsent, requestConsent: requestConsent) { await directory.tryAgain() }
@@ -436,6 +436,7 @@ struct GroupsView: View {
                 ForEach(directory.visible) { entry in
                     NavigationLink(value: entry.id) {
                         GroupListRow(group: entry.group)
+                            .legibleWhenSelected(entry.id == selection)
                     }
                 }
             }
@@ -550,11 +551,11 @@ struct GroupListRow: View {
             // One line of words that wraps at any text size, as a person's groups show theirs.
             Text(([group.kind.label] + group.listBadges.map(\.label)).joined(separator: " · "))
                 .font(.caption)
-                .foregroundStyle(group.listBadges.contains(where: \.isBlocking) ? Color.orange : Color.secondary)
+                .rowTextColor(group.listBadges.contains(where: \.isBlocking) ? Color.orange : Color.secondary)
             if let mail = group.mail, !mail.isEmpty {
                 Text(mail)
                     .font(Brand.data(12))
-                    .foregroundStyle(.secondary)
+                    .rowSecondary()
                     .lineLimit(1)
                     .truncationMode(.middle)
             }

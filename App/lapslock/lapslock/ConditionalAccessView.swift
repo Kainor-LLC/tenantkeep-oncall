@@ -299,7 +299,7 @@ struct ConditionalAccessListView: View {
     }
 
     private var policyList: some View {
-        List(selection: $selection) {
+        SelectionList(selection: $selection) {
             Section {
                 // A refresh failed with policies on screen: said here, above them, with what
                 // fits. It used to show nothing at all.
@@ -310,6 +310,7 @@ struct ConditionalAccessListView: View {
                 ForEach(model.visible) { policy in
                     NavigationLink(value: policy.id) {
                         ConditionalAccessRow(policy: policy)
+                            .legibleWhenSelected(policy.id == selection)
                     }
                 }
             } footer: {
@@ -401,7 +402,7 @@ struct ConditionalAccessRow: View {
                 } else if let date = policy.lastChanged {
                     Text("Changed " + relative(date))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .rowSecondary()
                 }
             }
         }
@@ -433,7 +434,7 @@ struct PolicyStatePill: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(color.opacity(0.14), in: Capsule())
-            .foregroundStyle(color)
+            .rowTextColor(color)
     }
 }
 

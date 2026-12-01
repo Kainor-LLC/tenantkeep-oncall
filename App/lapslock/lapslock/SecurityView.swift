@@ -289,7 +289,7 @@ struct SecurityListView: View {
     }
 
     private var incidentList: some View {
-        List(selection: $selection) {
+        SelectionList(selection: $selection) {
             Section {
                 // A refresh failed with incidents on screen: said here, above them, with what
                 // fits. It used to show nothing at all.
@@ -308,6 +308,7 @@ struct SecurityListView: View {
                 ForEach(model.visible) { incident in
                     NavigationLink(value: incident.id) {
                         SecurityIncidentRow(incident: incident)
+                            .legibleWhenSelected(incident.id == selection)
                     }
                 }
                 // A row, not the section's footer, for the same reason as the Threat Digest's
@@ -399,40 +400,45 @@ struct SecurityListView: View {
 
 struct SecurityIncidentRow: View {
     let incident: SecurityIncident
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(incident.title)
                 .font(.body.weight(.medium))
                 .lineLimit(2)
-            HStack(spacing: 6) {
+            // Side by side, or one under another at the accessibility sizes, where side by
+            // side broke the status mid-word.
+            let layout = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 6))
+            layout {
                 SeverityPill(severity: incident.severity)
                 Text(incident.status.label)
                     .font(.caption)
-                    .foregroundStyle(incident.isOpen ? .primary : .secondary)
+                    .rowTextColor(incident.isOpen ? .primary : .secondary)
                 if incident.alertsIncluded {
-                    Text("·").foregroundStyle(.secondary)
+                    if !typeSize.isAccessibilitySize { Text("·").rowSecondary() }
                     Text(alertCount)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .rowSecondary()
                 }
-                Spacer(minLength: 0)
+                if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
                 Text(relative(incident.lastActivity))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .rowSecondary()
             }
             // The summary wraps rather than truncates: "1 user, 3 mailboxes, 1 IP
             // address" cut to "1 user, 3 mailb…" tells the reader nothing.
             if !incident.evidenceSummary.isEmpty {
                 Text(incident.evidenceSummary)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .rowSecondary()
                     .lineLimit(2)
             }
             if let assignedTo = incident.assignedTo, !assignedTo.isEmpty {
                 Text("Assigned to " + assignedTo)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .rowSecondary()
                     .lineLimit(1)
             }
         }
@@ -472,6 +478,9 @@ struct SeverityPill: View {
         // the meaning.
         Text(severity.label)
             .font(.caption2.weight(.semibold))
+            // One word, never broken: what is beside it gives way.
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(color.opacity(0.28), in: Capsule())
