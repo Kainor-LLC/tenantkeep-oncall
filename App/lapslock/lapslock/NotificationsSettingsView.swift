@@ -16,6 +16,7 @@ struct NotificationTenant: Identifiable, Equatable {
 @MainActor
 @Observable
 final class NotificationsSettingsModel {
+    nonisolated deinit {} // DeinitPathTests
     private(set) var preferences = NotificationPreferences()
     var permissionMessage: String?
     /// Shown under the field it is about, per organization.

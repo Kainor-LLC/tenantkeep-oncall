@@ -9,6 +9,7 @@ import TenantPulseKit
 @MainActor
 @Observable
 final class MacModel {
+    nonisolated deinit {} // app-test-check.sh
     enum Mode: Equatable { case signedOut, demo, live }
 
     private(set) var mode: Mode = .signedOut

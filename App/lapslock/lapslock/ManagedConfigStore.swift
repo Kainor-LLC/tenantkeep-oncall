@@ -12,6 +12,7 @@ import ManagedConfigKit
 @MainActor
 @Observable
 final class ManagedConfigStore {
+    nonisolated deinit {} // DeinitPathTests
     static let shared = ManagedConfigStore()
 
     private(set) var config: ManagedConfiguration

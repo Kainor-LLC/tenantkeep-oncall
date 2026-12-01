@@ -8,6 +8,7 @@ import SavedSearchKit
 @MainActor
 @Observable
 final class SavedSearchLibrary {
+    nonisolated deinit {} // DeinitPathTests
     private(set) var all: [SavedSearch] = []
     /// Why the last save did not happen, in words for an alert.
     var problem: String?

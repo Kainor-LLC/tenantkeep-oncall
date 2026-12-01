@@ -8,6 +8,7 @@ import WatchBridgeKit
 @MainActor
 @Observable
 final class WatchModel: NSObject {
+    nonisolated deinit {} // DeinitPathTests
     private(set) var glance: WatchGlance? {
         didSet { updateComplications(glance) }
     }

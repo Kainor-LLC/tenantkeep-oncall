@@ -184,6 +184,7 @@ struct CrossTenantSearchSetup {
 @MainActor
 @Observable
 final class CrossTenantSearchModel {
+    nonisolated deinit {} // DeinitPathTests
     struct Row: Identifiable {
         let target: CrossTenantTarget
         var outcome: CrossTenantOutcome

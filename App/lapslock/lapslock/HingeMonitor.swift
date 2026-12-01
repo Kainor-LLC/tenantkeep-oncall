@@ -62,6 +62,7 @@ struct HingeMonitor: UIViewRepresentable {
 
     @MainActor
     final class Coordinator {
+        nonisolated deinit {} // DeinitPathTests
         var binding: Binding<HingePosture>
 
         init(binding: Binding<HingePosture>) {

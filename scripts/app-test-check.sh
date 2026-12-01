@@ -19,3 +19,29 @@ else
   echo "❌ app-test-check failed. Full log: $log"
   exit 1
 fi
+
+# The Mac menu bar app has no tests of its own. What DeinitPathTests checks in the iPhone and
+# watch binaries is checked in the Mac's here: no class with a deinit the compiler runs on the
+# main actor ("fZ" ends its name), except the one in Xcode's generated asset symbols, which
+# nothing makes. The build goes where verify.sh's Mac build goes, so after it there is nothing
+# to compile.
+mac=DerivedData/verify
+if ! xcodebuild -project App/lapslock/lapslock.xcodeproj -scheme TenantKeepMac \
+     -destination 'generic/platform=macOS' -configuration Debug -derivedDataPath "$mac" \
+     CODE_SIGNING_ALLOWED=NO -quiet build >"$log" 2>&1; then
+  tail -20 "$log"
+  echo "❌ app-test-check failed: the Mac app did not build. Full log: $log"
+  exit 1
+fi
+names=$(nm "$mac/Build/Products/Debug/TenantKeep Menu Bar.app/Contents/MacOS/TenantKeep Menu Bar.debug.dylib")
+if ! grep -q 'MacModelCfD$' <<<"$names"; then
+  echo "❌ app-test-check failed: the Mac app's binary has no names to read, so its deinits cannot be checked."
+  exit 1
+fi
+isolated=$(grep -E 'fZ$' <<<"$names" | grep -v ResourceBundleClass || true)
+if [[ -n "$isolated" ]]; then
+  print -r -- "$isolated"
+  echo "❌ app-test-check failed: write \`nonisolated deinit {}\` in these Mac app classes (see SignInAgain.swift)."
+  exit 1
+fi
+echo "✅ app-test-check: no Mac app class has a deinit run on the main actor"

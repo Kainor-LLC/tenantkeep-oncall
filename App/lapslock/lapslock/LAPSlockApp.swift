@@ -83,6 +83,7 @@ struct LAPSlockApp: App {
 /// validates broker responses with a nonce instead (the logs show V2-broker-nonce), which
 /// is what makes nil acceptable here rather than merely tolerated.
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    nonisolated deinit {} // DeinitPathTests
     func application(
         _ application: UIApplication,
         willFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
@@ -302,6 +303,7 @@ enum OrganizationWipe {
 /// comes, so the last one queued, which follows the last switch to commit, decides.
 @MainActor
 final class OneAtATime {
+    nonisolated deinit {} // DeinitPathTests
     private var last: Task<Void, Never>?
 
     /// Returns what `work` returned, once it has run.
@@ -327,6 +329,7 @@ final class ObserverToken {
 @MainActor
 @Observable
 final class AppRootModel {
+    nonisolated deinit {} // DeinitPathTests
     enum Mode: Equatable {
         case signedOut
         case demo

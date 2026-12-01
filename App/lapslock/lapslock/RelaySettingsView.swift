@@ -135,6 +135,7 @@ struct RelayDependencies {
 @MainActor
 @Observable
 final class RelayCoordinator {
+    nonisolated deinit {} // DeinitPathTests
     static let shared = RelayCoordinator(.live())
 
     enum Status: Equatable {

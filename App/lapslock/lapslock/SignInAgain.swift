@@ -21,6 +21,14 @@ import DeviceActionsKit
 @MainActor
 @Observable
 final class SignInAgain {
+    /// Written out here and in every class of this target that does no work of its own when
+    /// it goes. The target is isolated to the main actor by default, and to a class with no
+    /// deinit written the compiler gives one that runs through `swift_task_deinitOnExecutor`,
+    /// the runtime's from iOS 18.4 on. In iOS 18.6's runtime that aborts when the last
+    /// reference goes on the main thread, outside a task, while a task-local value is bound,
+    /// as it is under XCTest. This one reads nothing, and what the object held is released on
+    /// the thread that let go of it. `DeinitPathTests` fails for the next class without one.
+    nonisolated deinit {}
     private(set) var offer = SignInRenewalOffer()
     /// Why the last Sign in again did not finish, for the screen to show.
     private(set) var note: String?

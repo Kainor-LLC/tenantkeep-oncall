@@ -28,6 +28,7 @@ import ManagedConfigKit
 @MainActor
 @Observable
 final class DeviceDetailModel {
+    nonisolated deinit {} // DeinitPathTests
     // Displayed state
     var metadata: CredentialMetadata?
     var isLoadingMetadata = false

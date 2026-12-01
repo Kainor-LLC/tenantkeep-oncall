@@ -28,6 +28,7 @@ import PlatformSecurity
 @MainActor
 @Observable
 final class AppLockModel {
+    nonisolated deinit {} // DeinitPathTests
 
     /// How long the app may sit in the background before it re-locks.
     ///
@@ -141,6 +142,7 @@ final class AppLockModel {
 /// presenter.
 @MainActor
 final class AppLockPresenter {
+    nonisolated deinit {} // DeinitPathTests
     private weak var scene: UIWindowScene?
     private var model: AppLockModel?
     private var window: UIWindow?
@@ -198,6 +200,7 @@ struct WindowSceneReader: UIViewRepresentable {
     func updateUIView(_ view: ReaderView, context: Context) {}
 
     final class ReaderView: UIView {
+        nonisolated deinit {} // DeinitPathTests
         private let onWindow: (@MainActor (UIWindow) -> Void)?
         private let found: @MainActor (UIWindowScene) -> Void
 

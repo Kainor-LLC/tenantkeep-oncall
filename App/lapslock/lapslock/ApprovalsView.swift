@@ -15,6 +15,7 @@ import PlatformSecurity
 @MainActor
 @Observable
 final class ApprovalsModel {
+    nonisolated deinit {} // DeinitPathTests
     private(set) var pending: [PendingApproval] = []
     private var loads = LoadOrder()
     var isLoading: Bool { loads.isLoading }

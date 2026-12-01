@@ -26,6 +26,7 @@ struct StateModel<Model: AnyObject & Observable>: DynamicProperty {
     var projectedValue: Bindable<Model> { Bindable(wrappedValue) }
 
     private final class Holder {
+        nonisolated deinit {} // DeinitPathTests
         private var model: Model?
 
         func model(_ make: @MainActor () -> Model) -> Model {

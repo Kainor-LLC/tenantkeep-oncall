@@ -447,6 +447,7 @@ struct PrivilegedAccessView: View {
 @MainActor
 @Observable
 final class ActivateFormState {
+    nonisolated deinit {} // DeinitPathTests
     enum Phase: Equatable {
         case loading
         case ready

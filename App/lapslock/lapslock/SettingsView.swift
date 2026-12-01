@@ -22,6 +22,7 @@ import StoreKit
 @MainActor
 @Observable
 final class AppSettings {
+    nonisolated deinit {} // DeinitPathTests
     static let shared = AppSettings()
 
     /// Whether device actions are enabled: sync, restart, lock, locate and BitLocker key

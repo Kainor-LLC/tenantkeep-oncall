@@ -498,6 +498,7 @@ struct AlertSources {
 /// restores one silently.
 @MainActor
 final class SessionAuth {
+    nonisolated deinit {} // DeinitPathTests
     static let shared = SessionAuth()
     /// Each window's sign-in manager and root, held weakly: every iPad window builds its
     /// own. Until this fix's third review (R3-1) one was kept, the manager of the window
@@ -670,6 +671,7 @@ struct AlertRoute: Equatable {
 
 /// Shows alerts while the app is open, and routes a tap to its module.
 final class AlertsNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    nonisolated deinit {} // DeinitPathTests
     static let shared = AlertsNotificationDelegate()
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {

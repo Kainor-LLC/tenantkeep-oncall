@@ -20,6 +20,7 @@ import PlatformSecurity
 @MainActor
 @Observable
 final class DeviceActionsModel {
+    nonisolated deinit {} // DeinitPathTests
     private(set) var record: DeviceRecord?
     private(set) var isLoadingRecord = false
     private(set) var recordError: String?

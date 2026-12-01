@@ -15,6 +15,7 @@ import ThreatDigestKit
 @MainActor
 @Observable
 final class ThreatDigestModel {
+    nonisolated deinit {} // DeinitPathTests
     private(set) var snapshot: DigestSnapshot? {
         didSet { rank() }
     }

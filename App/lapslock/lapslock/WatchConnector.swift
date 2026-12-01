@@ -26,6 +26,7 @@ import ManagedConfigKit
 
 @MainActor
 final class WatchConnector: NSObject {
+    nonisolated deinit {} // DeinitPathTests
     static let shared = WatchConnector()
 
     struct Handlers {
@@ -242,6 +243,7 @@ extension MSALAuthManager: WriteRouteSetting {}
 
 /// Carries WatchConnectivity's reply handler across to the main actor. It is called once.
 private final class ReplyBox: @unchecked Sendable {
+    nonisolated deinit {} // DeinitPathTests
     let send: ([String: Any]) -> Void
     init(_ send: @escaping ([String: Any]) -> Void) { self.send = send }
 }
@@ -330,6 +332,7 @@ enum WatchHandlers {
     /// What the live handlers keep between pushes, for one tenant's session.
     @MainActor
     final class Memory {
+        nonisolated deinit {} // DeinitPathTests
         /// Expiring items change by the day, and reading them walks every app registration.
         static let expiringLife: TimeInterval = 6 * 3_600
         private var expiring: (items: [ExpiringItem], at: Date)?
@@ -495,6 +498,7 @@ enum WatchHandlers {
 
     /// What the glance's reads failed with, kept while they run together (W1).
     final class GlanceFailures: @unchecked Sendable {
+        nonisolated deinit {} // DeinitPathTests
         private let lock = NSLock()
         private var kept: [Error] = []
 

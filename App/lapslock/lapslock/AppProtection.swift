@@ -55,6 +55,7 @@ struct AppProtectionToken: Sendable {
 @MainActor
 @Observable
 final class AppProtection {
+    nonisolated deinit {} // DeinitPathTests
     static let shared = AppProtection()
 
     private(set) var state: AppProtectionState = .idle

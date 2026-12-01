@@ -271,6 +271,7 @@ struct TourReplay: Equatable {
 /// to give, the first other window on the sign-in screen with nothing to say shows it (M3).
 @MainActor
 final class TourWindows {
+    nonisolated deinit {} // DeinitPathTests
     static let shared = TourWindows()
 
     private struct Window { weak var tour: FirstLaunchTour? }

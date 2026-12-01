@@ -206,6 +206,7 @@ final class ConditionalAccessListModel {
 @MainActor
 @Observable
 final class ConditionalAccessDetailModel {
+    nonisolated deinit {} // DeinitPathTests
     let policy: ConditionalAccessPolicy
     private(set) var changes: [PolicyChange]?
     private(set) var isLoadingChanges = false

@@ -14,6 +14,7 @@ import SavedSearchKit
 @MainActor
 @Observable
 final class EmailHuntModel {
+    nonisolated deinit {} // DeinitPathTests
     var value = ""
     var window: HuntWindow = .day
     private(set) var running = false

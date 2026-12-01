@@ -12,6 +12,7 @@ import DiagnosticsKit
 @MainActor
 @Observable
 final class TenantPulseModel {
+    nonisolated deinit {} // DeinitPathTests
 
     enum Card<Value: Equatable>: Equatable {
         case idle
@@ -69,6 +70,7 @@ final class TenantPulseModel {
     /// How each card's read ended in one load, handed to `signInAgain` when it ends.
     @MainActor
     private final class Outcomes {
+        nonisolated deinit {} // DeinitPathTests
         var failures: [CardKind: Error] = [:]
         var answered: Set<CardKind> = []
     }

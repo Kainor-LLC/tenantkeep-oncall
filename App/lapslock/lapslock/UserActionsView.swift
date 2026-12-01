@@ -21,6 +21,7 @@ import DeviceActionsKit
 @MainActor
 @Observable
 final class UserActionsModel {
+    nonisolated deinit {} // DeinitPathTests
     private(set) var working: UserActionKind?
     private(set) var note: String?
     /// A destructive action undone in its ten seconds, or a method wipe skipped after it
