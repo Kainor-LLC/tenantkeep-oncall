@@ -788,7 +788,7 @@ struct PeopleView: View {
         .navigationTitle("People")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.visible, for: .navigationBar)
-        .searchable(text: $directory.query, prompt: "Name or sign-in address")
+        .listSearch(text: $directory.query, prompt: "Name or sign-in address")
         .refreshable { await directory.refresh() }
         .task { directory.loadIfNeeded() }
         .safeAreaInset(edge: .top) {

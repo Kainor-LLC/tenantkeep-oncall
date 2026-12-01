@@ -272,7 +272,7 @@ struct SecurityListView: View {
         .navigationTitle("Security")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.visible, for: .navigationBar)
-        .searchable(text: $model.query, prompt: "Incident, alert, user or device")
+        .listSearch(text: $model.query, prompt: "Incident, alert, user or device")
         .refreshable { await model.load() }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

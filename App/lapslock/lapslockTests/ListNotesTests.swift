@@ -128,7 +128,7 @@ final class ListNotesTests: XCTestCase {
     }
 
     /// Every list a module column shows that has a header or a note, loaded, with how many of
-    /// them it has.
+    /// them it has apart from its rows. Before iOS 26 a note is a row.
     private func moduleLists() async throws -> [(name: String, count: Int, view: AnyView)] {
         let policies = ConditionalAccessListModel(provider: DemoConditionalAccessProvider(latency: .zero))
         await policies.load()
@@ -146,11 +146,13 @@ final class ListNotesTests: XCTestCase {
         people.loadIfNeeded()
         groups.loadIfNeeded()
         for _ in 0..<50 where people.entries.isEmpty || groups.visible.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+        var note = 0
+        if #available(iOS 26, *) { note = 1 }
         return [
-            ("Conditional Access", 1, AnyView(ConditionalAccessListView(model: policies, isDemo: false, selection: .constant(nil)))),
-            ("Approvals", 2, AnyView(ApprovalsListView(model: approvals, isDemo: false, selection: .constant(nil)))),
-            ("Incidents", 1, AnyView(SecurityListView(model: incidents, isDemo: false, selection: .constant(nil)))),
-            ("Tenant Pulse", 5, AnyView(TenantPulseView(model: pulse, isDemo: false, selection: .constant(nil)))),
+            ("Conditional Access", note, AnyView(ConditionalAccessListView(model: policies, isDemo: false, selection: .constant(nil)))),
+            ("Approvals", 1 + note, AnyView(ApprovalsListView(model: approvals, isDemo: false, selection: .constant(nil)))),
+            ("Incidents", note, AnyView(SecurityListView(model: incidents, isDemo: false, selection: .constant(nil)))),
+            ("Tenant Pulse", 4 + note, AnyView(TenantPulseView(model: pulse, isDemo: false, selection: .constant(nil)))),
             ("Threat Digest", 2, AnyView(ThreatDigestListView(model: digest, isDemo: false, selection: .constant(nil)))),
             ("Email", 2, AnyView(EmailHuntListView(isDemo: false, selection: .constant(nil)))),
             ("Devices", 2, AnyView(DeviceListView(model: again, isDemo: false, selection: .constant(nil), searchPresented: .constant(false)))),
@@ -252,6 +254,52 @@ final class ListNotesTests: XCTestCase {
                 // no line drawn or lost between rows.
                 XCTAssertEqual(pictures[0].count, pictures[1].count, at)
                 XCTAssertLessThan(zip(pictures[0], pictures[1]).filter { abs(Int($0) - Int($1)) > 12 }.count, 20, at)
+            }
+        }
+    }
+
+    /// Before iOS 26 a note below a list's rows and a note that is a row, as the incidents' is, are
+    /// drawn alike: the same lines, and no more ink in one than in the other. From iOS 26 the system
+    /// spaces the lines of a footer a little closer.
+    func testANoteBelowTheRowsLooksLikeANoteThatIsARow() throws {
+        if #available(iOS 26, *) { throw XCTSkip("iOS 18 to 25") }
+        let note = "Read-only. Sorted by last change, newest first; anything changed in the last 7 days carries a badge."
+        for shape in [Shape.stack, .columns] {
+            for type in [DynamicTypeSize.large, .accessibility2] {
+                let at = "\(shape), \(type)"
+                let notes = List {
+                    ScrollingSection(note: note) { Text("A") }
+                    Section { Text(note).font(.footnote).foregroundStyle(.secondary).listRowSeparator(.hidden).listRowBackground(Color.clear) }
+                }.dynamicTypeSize(type).environment(\.listIsBesideDetail, shape == .columns)
+                let root = try host(shell(notes, shape), width: shape == .stack ? 400 : 956, height: 900, wide: shape != .stack)
+                let list = try XCTUnwrap(lists(root).first { $0.numberOfSections > 0 }, at)
+                let bytes = pixels(list), width = Int(list.bounds.width)
+                /// How tall the words in a part of the list are, and how much ink they take.
+                func words(_ frame: CGRect) -> (height: Int, ink: Double) {
+                    let top = Int(frame.minY - list.bounds.minY) + 2, bottom = Int(frame.maxY - list.bounds.minY) - 2
+                    var ink = 0.0, lines: [Int] = []
+                    for y in top..<bottom {
+                        // Clear of the edges, and of the line between sections.
+                        let row = bytes[(y * width + 12)..<((y + 1) * width - 12)]
+                        let paper = Int(row.max() ?? 255), marks = row.map { Double(paper - Int($0)) / Double(max(paper, 1)) }
+                        guard let most = marks.max(), most > 0.1, marks.filter({ $0 > 0.1 }).count < row.count * 4 / 5 else { continue }
+                        lines.append(y)
+                        ink += marks.reduce(0, +)
+                    }
+                    return ((lines.max() ?? 0) - (lines.min() ?? 0), ink)
+                }
+                let last = list.numberOfSections - 1
+                // The note is a row of the section, or a footer of its own.
+                let below = try XCTUnwrap((0..<last).compactMap {
+                    list.layoutAttributesForSupplementaryElement(ofKind: UICollectionView.elementKindSectionFooter, at: IndexPath(item: 0, section: $0))
+                }.map(\.frame).first { $0.height > 8 }
+                    ?? (list.numberOfItems(inSection: 0) > 1 ? list.layoutAttributesForItem(at: IndexPath(item: 1, section: 0))?.frame : nil), at)
+                let row = try XCTUnwrap(list.layoutAttributesForItem(at: IndexPath(item: 0, section: last)), at).frame
+                let a = words(below), b = words(row)
+                XCTAssertGreaterThan(b.ink, 0, at)
+                XCTAssertEqual(Double(a.height), Double(b.height), accuracy: 3, at)
+                XCTAssertEqual(a.ink / b.ink, 1, accuracy: 0.15, at)
+                windows.removeLast().isHidden = true
             }
         }
     }

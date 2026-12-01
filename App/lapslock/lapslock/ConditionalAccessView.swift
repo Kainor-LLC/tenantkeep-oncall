@@ -285,7 +285,7 @@ struct ConditionalAccessListView: View {
         // Inline: the large title truncates to "Conditional Acce…" in a 290 pt column.
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.visible, for: .navigationBar)
-        .searchable(text: $model.query, prompt: "Policy name")
+        .listSearch(text: $model.query, prompt: "Policy name")
         .refreshable { await model.load() }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

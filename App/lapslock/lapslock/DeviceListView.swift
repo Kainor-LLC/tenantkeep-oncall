@@ -886,7 +886,7 @@ struct DeviceListView: View {
         .navigationTitle("Devices")
         // Opaque nav bar: otherwise list rows scroll visibly behind the title.
         .toolbarBackground(.visible, for: .navigationBar)
-        .searchable(text: $model.query, isPresented: $searchPresented, prompt: "Device, user, or serial")
+        .listSearch(text: $model.query, isPresented: $searchPresented, prompt: "Device, user, or serial")
         .refreshable { await model.load() }
         .onChange(of: model.userNamesEnabled) { _, on in
             if on { model.userNamesTurnedOn() }

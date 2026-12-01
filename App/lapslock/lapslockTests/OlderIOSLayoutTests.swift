@@ -201,6 +201,126 @@ final class OlderIOSLayoutTests: XCTestCase {
         }
     }
 
+    // MARK: - search
+
+    /// Where a list asks for its search field to stay on screen.
+    func testOnlyAnOlderStackAsksForItsSearchField() {
+        var older = true
+        if #available(iOS 26, *) { older = false }
+        XCTAssertEqual(ListSearch.staysOnScreen(besideDetail: false), older)
+        XCTAssertEqual(ListSearch.staysOnScreen(besideDetail: true), older && UIDevice.current.userInterfaceIdiom == .phone)
+    }
+
+    /// The search field a finger would reach, or nil with none on screen.
+    private func searchField(_ window: UIWindow) -> UISearchTextField? {
+        views(window, as: UISearchTextField.self).first { field in
+            let frame = field.convert(field.bounds, to: window)
+            guard field.window != nil, frame.height > 20, window.bounds.contains(frame) else { return false }
+            return window.hitTest(CGPoint(x: frame.midX, y: frame.midY), with: nil)?.isDescendant(of: field) ?? false
+        }
+    }
+
+    private func list(in window: UIWindow) throws -> UICollectionView {
+        try XCTUnwrap(views(window, as: UICollectionView.self).filter { $0.window != nil }.max { rows($0) < rows($1) })
+    }
+
+    /// Scrolls to the end in steps, as a finger does: a field that hides does so on the way.
+    private func scrollToEnd(_ list: UICollectionView) {
+        for _ in 0..<12 {
+            let end = max(-list.adjustedContentInset.top, list.contentSize.height - list.bounds.height + list.adjustedContentInset.bottom)
+            list.contentOffset.y = min(list.contentOffset.y + 60, end)
+            wait(0.03)
+        }
+        wait(0.3)
+    }
+
+    /// The five searchable lists, loaded, in a stack: the field is there when the list opens and
+    /// at its end, at the largest text size too, and what is typed reaches the model.
+    func testASearchableListShowsItsFieldInAStack() async throws {
+        if #available(iOS 26, *) { throw XCTSkip("iOS 18 to 25") }
+        let devices = DeviceListModel(inventory: DemoInventoryProvider(latency: .zero))
+        let policies = ConditionalAccessListModel(provider: DemoConditionalAccessProvider(latency: .zero))
+        let incidents = SecurityListModel(provider: DemoSecurityProvider())
+        let people = directory()
+        let groups = GroupDirectoryModel(provider: DemoGroupWritesProvider(latency: .zero))
+        await devices.load()
+        await policies.load()
+        await incidents.load()
+        people.loadIfNeeded()
+        groups.loadIfNeeded()
+        for _ in 0..<50 where people.entries.isEmpty || groups.visible.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+        let lists: [(name: String, typed: String, query: () -> String, shown: () -> Int, view: AnyView)] = [
+            ("Devices", "KIOSK", { devices.query }, { devices.visibleDevices.count },
+             AnyView(DeviceListView(model: devices, isDemo: true, selection: .constant(nil), searchPresented: .constant(false)))),
+            ("People", "Bea", { people.query }, { people.visible.count },
+             AnyView(PeopleView(directory: people, isDemo: true, selection: .constant(nil)))),
+            ("Groups", "vpn", { groups.query }, { groups.visible.count },
+             AnyView(GroupsView(directory: groups, isDemo: true, selection: .constant(nil)))),
+            ("Conditional Access", "legacy", { policies.query }, { policies.visible.count },
+             AnyView(ConditionalAccessListView(model: policies, isDemo: true, selection: .constant(nil)))),
+            ("Incidents", "OAuth", { incidents.query }, { incidents.visible.count },
+             AnyView(SecurityListView(model: incidents, isDemo: true, selection: .constant(nil)))),
+        ]
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        for (name, typed, query, shown, view) in lists {
+            for size in [DynamicTypeSize.large, .accessibility5] {
+                let at = "\(name), \(size)"
+                let window = UIWindow(windowScene: scene)
+                window.frame = CGRect(x: 0, y: 0, width: 393, height: 700)
+                window.traitOverrides.horizontalSizeClass = .compact
+                window.rootViewController = UIHostingController(rootView: NavigationSplitView(
+                    columnVisibility: .constant(.doubleColumn), preferredCompactColumn: .constant(.content)) {
+                        Text("Modules")
+                    } content: { view } detail: { Text("Detail") }.dynamicTypeSize(size))
+                window.isHidden = false
+                windows.append(window)
+                try await Task.sleep(for: .seconds(1.5))
+                XCTAssertNotNil(searchField(window), "\(at), opened")
+                let list = try list(in: window)
+                XCTAssertGreaterThan(rows(list), 3, at)
+                scrollToEnd(list)
+                let field = try XCTUnwrap(searchField(window), "\(at), scrolled")
+                let all = shown()
+                field.text = typed
+                field.sendActions(for: .editingChanged)
+                try await Task.sleep(for: .seconds(0.8))
+                XCTAssertEqual(query(), typed, at)
+                XCTAssertEqual(shown(), 1, at)
+                XCTAssertGreaterThan(all, 1, at)
+                field.text = ""
+                field.sendActions(for: .editingChanged)
+                try await Task.sleep(for: .seconds(0.5))
+                XCTAssertEqual(query(), "", at)
+                window.isHidden = true
+            }
+        }
+    }
+
+    /// An older iPad's window made narrow becomes a stack, and wide again: the field is there
+    /// while narrow, scrolled or not, and what was typed stays.
+    func testANarrowedIPadWindowShowsItsSearchField() throws {
+        try XCTSkipUnless(ShellColumns.tilesEverything, "an iPad before iOS 26")
+        AppModule.lastUsed = .people
+        let people = directory()
+        let window = try host(Alert(), directory: people, wide: 1376)
+        wait(1.5)
+        XCTAssertNotNil(searchField(window), "wide")
+        people.query = "a"
+        window.traitOverrides.horizontalSizeClass = .compact
+        window.frame.size.width = 400
+        wait(1.5)
+        let field = try XCTUnwrap(searchField(window), "narrow")
+        XCTAssertEqual(field.text, "a")
+        scrollToEnd(try list(in: window))
+        XCTAssertNotNil(searchField(window), "narrow, scrolled")
+        window.traitOverrides.horizontalSizeClass = .regular
+        window.frame.size.width = 1376
+        wait(1.5)
+        XCTAssertEqual(people.query, "a")
+        // Beside a detail the field scrolls away with the list, as the system has it.
+        XCTAssertEqual(views(window, as: UISearchTextField.self).map(\.text), ["a"], "wide again")
+    }
+
     // MARK: - a person's page in a stack
 
     /// The titles of the stack's screens. An empty page has none.

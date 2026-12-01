@@ -107,6 +107,13 @@ struct ScrollingSection<Content: View, Header: View>: View {
     /// section brings it on its side of the rows; the other side is set here.
     private static var besideDetailSpace: CGFloat { 8 }
 
+    /// Before iOS 26 a plain list draws a footer larger and semibold, in its header's style, and
+    /// one given the size of the other notes was drawn on a grey band. There the note is a row,
+    /// as the incidents' is.
+    private static var noteIsARow: Bool {
+        if #available(iOS 26, *) { false } else { true }
+    }
+
     let note: String?
     @Environment(\.listIsBesideDetail) private var besideDetail
     let content: Content
@@ -123,14 +130,24 @@ struct ScrollingSection<Content: View, Header: View>: View {
         if hasHeader {
             Section {} header: { header }.space(.bottom, 0)
         }
-        Section { content }
+        Section {
+            content
+            if Self.noteIsARow, let note {
+                Text(note)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .selectionDisabled()
+            }
+        }
             .space(.top, besideDetail && note != nil && !hasHeader ? Self.besideDetailSpace : nil)
             .space(.bottom, note != nil ? 0 : besideDetail && hasHeader ? Self.besideDetailSpace : nil)
             // Above a note, where one section draws a line only in a list beside a detail.
-            .listSectionSeparator(note != nil && besideDetail ? .visible : .automatic, edges: .bottom)
+            .listSectionSeparator(note != nil && besideDetail && !Self.noteIsARow ? .visible : .automatic, edges: .bottom)
             // Under a header, where one section draws no line.
             .listSectionSeparator(hasHeader ? .hidden : .automatic, edges: .top)
-        if let note {
+        if !Self.noteIsARow, let note {
             Section {} footer: { Text(note) }.space(.top, 0)
         }
     }
@@ -148,6 +165,39 @@ private extension View {
     @ViewBuilder
     func space(_ edge: Edge.Set, _ length: CGFloat?) -> some View {
         if #available(iOS 26.0, *) { listSectionMargins(edge, length) } else { self }
+    }
+}
+
+// MARK: - search
+
+extension View {
+    /// The search field of a module's list: on screen when the list opens and while it scrolls.
+    func listSearch(text: Binding<String>, isPresented: Binding<Bool>? = nil, prompt: LocalizedStringKey) -> some View {
+        modifier(ListSearch(text: text, isPresented: isPresented, prompt: prompt))
+    }
+}
+
+/// Before iOS 26 a list in a stack hides its search field under the title until it is pulled
+/// down, on an iPhone and in a narrow iPad window, so there it is asked to stay. Beside a detail
+/// on an iPad, and from iOS 26, the system's own place shows it.
+struct ListSearch: ViewModifier {
+    @Binding var text: String
+    let isPresented: Binding<Bool>?
+    let prompt: LocalizedStringKey
+    @Environment(\.listIsBesideDetail) private var besideDetail
+
+    @MainActor static func staysOnScreen(besideDetail: Bool) -> Bool {
+        if #available(iOS 26, *) { return false }
+        return !besideDetail || UIDevice.current.userInterfaceIdiom == .phone
+    }
+
+    func body(content: Content) -> some View {
+        let placement: SearchFieldPlacement = Self.staysOnScreen(besideDetail: besideDetail) ? .navigationBarDrawer(displayMode: .always) : .automatic
+        if let isPresented {
+            content.searchable(text: $text, isPresented: isPresented, placement: placement, prompt: prompt)
+        } else {
+            content.searchable(text: $text, placement: placement, prompt: prompt)
+        }
     }
 }
 

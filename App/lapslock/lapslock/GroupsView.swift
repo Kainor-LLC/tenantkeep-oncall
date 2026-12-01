@@ -396,7 +396,7 @@ struct GroupsView: View {
         .navigationTitle("Groups")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.visible, for: .navigationBar)
-        .searchable(text: $directory.query, prompt: "Group name, mail or description")
+        .listSearch(text: $directory.query, prompt: "Group name, mail or description")
         .refreshable { await directory.refresh() }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) { typeFilter }
