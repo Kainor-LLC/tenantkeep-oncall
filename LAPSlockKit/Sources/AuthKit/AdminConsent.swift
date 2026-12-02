@@ -109,7 +109,7 @@ public enum ConsentState: Sendable, Equatable {
         case .granted:
             return "TenantKeep On-Call is connected to your organization."
         case .organizationApprovalRequired:
-            return "Your organization hasn't approved TenantKeep On-Call yet. Reading local administrator passwords requires an administrator to approve it once for everyone."
+            return "Your organization hasn't approved TenantKeep On-Call yet. It reads devices, LAPS passwords and BitLocker keys, sign-ins, policies, service health and security, and an Entra administrator approves it once for everyone."
         case .grantedForThisUserOnly:
             return "TenantKeep On-Call works for you, but nobody else in your organization can sign in yet. A tenant-wide approval fixes that in one step."
         case .roleMissing:

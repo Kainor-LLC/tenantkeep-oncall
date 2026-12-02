@@ -164,6 +164,19 @@ final class ConsentDiagnosticsTests: XCTestCase {
         }
     }
 
+    /// The sign-in banner for an organization that has not approved the app describes the
+    /// whole read-only app, in the sign-in screen's and the approval sheet's terms, and the
+    /// one-time approval by an Entra administrator, not only local administrator passwords.
+    func test_organizationApprovalExplanationDescribesTheWholeReadOnlyApp() {
+        let text = ConsentState.organizationApprovalRequired.explanation
+        for words in ["devices", "LAPS passwords", "BitLocker keys", "sign-ins", "policies",
+                      "service health", "security", "Entra administrator", "once for everyone"] {
+            XCTAssertTrue(text.contains(words), words)
+        }
+        XCTAssertFalse(text.contains("local administrator passwords requires"))
+        XCTAssertFalse(text.contains("\u{2014}"), "no em dash")
+    }
+
     func test_grantedStateOffersNoAction() {
         XCTAssertNil(ConsentState.granted.actionLabel)
     }
