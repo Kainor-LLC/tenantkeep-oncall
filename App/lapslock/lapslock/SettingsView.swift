@@ -260,9 +260,9 @@ struct SettingsView: View {
     var hasSession: Bool = true
 
     @Environment(\.dismiss) private var dismiss
-    /// The first-launch tour, shown again from About. Nil in previews.
+    /// The first-launch tour, shown again from Help. Nil in previews.
     @Environment(FirstLaunchTour.self) private var tour: FirstLaunchTour?
-    /// The tour shown again from About. View state, so it ends with this Settings (R2-1).
+    /// The tour shown again from Help. View state, so it ends with this Settings (R2-1).
     @State private var tourReplay = TourReplay()
 
     // Free tier
@@ -278,7 +278,7 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            scrolledForShot(Form {
                 accountSection
                 if let registrations, registrations.waiting != nil {
                     ReadUpgradeSection(registrations: registrations)
@@ -288,6 +288,7 @@ struct SettingsView: View {
                 }
                 freeTierSection
                 pagesSection
+                SettingsHelpSection(replay: $tourReplay, tour: tour)
                 // The plan stays on the first page, where App Review has to find the
                 // purchase without knowing where to look; below the pages, because the
                 // plans arrive late and pushed the page rows down under a finger.
@@ -296,7 +297,7 @@ struct SettingsView: View {
                 #if DEBUG
                 debugSection
                 #endif
-            }
+            })
             .task {
                 refreshMeter()
                 // Defensive: if a previous visit left the purchase spinner up because
@@ -321,8 +322,8 @@ struct SettingsView: View {
             // On the NavigationStack, not a Section: a Section re-renders on every form
             // state change, which dismissed a sheet the instant it opened once before.
             .manageSubscriptionsSheet(isPresented: $showingManageSubscriptions)
-            // The tour again, over Settings, whole-screen on iPad too. Here rather than on
-            // the About page, for the reason above.
+            // The tour again, over Settings, whole-screen on iPad too. On the stack, for the
+            // reason above.
             .fullScreenCover(isPresented: Binding(
                 get: { tourReplay.isShowing },
                 set: { if !$0 { tourReplay.end(recordingIn: tour) } })) {
@@ -335,6 +336,26 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    /// `-LAPSlockShot settings-help`, in demo data: scrolled to Help, for its screenshot,
+    /// which cannot scroll. The form as it is in every other launch and in a release build.
+    @ViewBuilder
+    private func scrolledForShot(_ form: some View) -> some View {
+        #if DEBUG
+        if ScreenshotRoute.requestedInDemo == "settings-help" {
+            ScrollViewReader { proxy in
+                form.task {
+                    try? await Task.sleep(for: .seconds(1))
+                    proxy.scrollTo(SettingsHelpSection.anchor, anchor: .center)
+                }
+            }
+        } else {
+            form
+        }
+        #else
+        form
+        #endif
     }
 
     // MARK: - pages
@@ -405,8 +426,7 @@ struct SettingsView: View {
         case .diagnostics:
             SettingsDiagnosticsPage(tenantId: tenantId, lastAuthFailure: lastAuthFailure)
         case .about:
-            SettingsAboutPage(tenantId: tenantId, isDemo: isDemo,
-                              showTourAgain: tour == nil ? nil : { tourReplay.begin(over: tour) })
+            SettingsAboutPage(tenantId: tenantId, isDemo: isDemo)
         }
     }
 

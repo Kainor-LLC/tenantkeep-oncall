@@ -2,7 +2,7 @@ import SwiftUI
 import AuthKit
 
 // The first-launch tour (Q25): four short pages the first time the app opens, before the
-// sign-in screen, and again from Settings, About. Asked for and scoped by Connor on
+// sign-in screen, and again from Settings, Help. Asked for and scoped by Connor on
 // 2026-11-28: "Short: 3-4 pages", and shown whether or not the app is managed, so no
 // managed configuration key turns it off.
 //
@@ -259,7 +259,7 @@ final class FirstLaunchTour {
     #endif
 }
 
-/// The tour shown again from Settings, About, over Settings. Held as view state by the
+/// The tour shown again from Settings, Help, over Settings. Held as view state by the
 /// Settings that presents it, not by the root's `FirstLaunchTour`, so a replay ends with that
 /// Settings however it goes away (the session ending, a new one beginning, a tapped alert
 /// that switches organization or sample customer and rebuilds the shell): a new Settings
@@ -269,7 +269,7 @@ struct TourReplay: Equatable {
     /// The tour's `erasures` when this replay began.
     private var erasuresAtBegin = 0
 
-    /// Settings, About, Show the tour again.
+    /// Settings, Help, Show the tour (`SettingsHelpSection`).
     @MainActor
     mutating func begin(over tour: FirstLaunchTour?) {
         isShowing = true

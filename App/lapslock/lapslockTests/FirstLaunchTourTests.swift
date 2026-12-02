@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 import AuthKit
 @testable import lapslock
 
@@ -8,8 +9,8 @@ import AuthKit
 // between windows when another window records it or gives it up (M3). Each test has settings
 // and windows of its own, so nothing reaches the app hosting the tests. What these do not reach
 // is the view itself: that the root's signed-out branch draws `TourView` for `.tour`, that
-// the root's first task attaches its tour, and that About's row begins a replay, are seen
-// in the screenshots and on the phone, not run here.
+// the root's first task attaches its tour, and that tapping Help's row calls its action, are
+// seen in the screenshots and on the phone, not run here. The action itself is run below.
 
 @MainActor
 final class FirstLaunchTourTests: XCTestCase {
@@ -117,6 +118,55 @@ final class FirstLaunchTourTests: XCTestCase {
         replay.end(recordingIn: tour)
         XCTAssertTrue(tour.hasBeenSeen)
         XCTAssertFalse(tour.isShowing)
+    }
+
+    /// Help's row on the first page of Settings, as `SettingsView` gives it the sheet's replay.
+    private func helpSection(_ replay: Binding<TourReplay>, tour: FirstLaunchTour?) -> SettingsHelpSection {
+        SettingsHelpSection(replay: replay, tour: tour)
+    }
+
+    /// Settings, Help, Show the tour begins the same replay About's row began, over Settings
+    /// and not in place of the sign-in screen, and ending it records the tour seen, as before.
+    /// A restored session skipped the tour: this is how that person finds it.
+    func testHelpShowsTheTourAgainAndEndingItRecordsItSeen() {
+        let (defaults, _) = settings()
+        let tour = window(defaults, root: signedOutRoot())
+        tour.reasonShown()
+        XCTAssertFalse(tour.hasBeenSeen)
+        var replay = TourReplay()
+        let help = helpSection(Binding(get: { replay }, set: { replay = $0 }), tour: tour)
+        XCTAssertTrue(help.isOffered)
+        help.showTour()
+        XCTAssertTrue(replay.isShowing, "the row begins the replay")
+        XCTAssertFalse(tour.isShowing, "the replay is over Settings, not in place of the sign-in screen")
+        XCTAssertFalse(tour.hasBeenSeen, "beginning it records nothing")
+        replay.end(recordingIn: tour)
+        XCTAssertFalse(replay.isShowing)
+        XCTAssertTrue(tour.hasBeenSeen)
+        XCTAssertFalse(window(defaults, root: signedOutRoot()).isShowing)
+    }
+
+    /// Help's replay is begun at the tour's erasures, as About's was: a wipe while it is open
+    /// leaves the tour unrecorded when it ends.
+    func testHelpReplayAfterAWipeRecordsNothing() {
+        let (defaults, name) = settings()
+        let windows = TourWindows()
+        let tour = window(defaults, in: windows, root: signedOutRoot())
+        tour.skip()
+        var replay = TourReplay()
+        helpSection(Binding(get: { replay }, set: { replay = $0 }), tour: tour).showTour()
+        XCTAssertTrue(replay.isShowing)
+        AppProtection.eraseSettings(in: defaults, domain: name)
+        windows.settingsErased()
+        replay.end(recordingIn: tour)
+        XCTAssertFalse(tour.hasBeenSeen, "a wipe since the row began it erased the record, and nothing records it again")
+    }
+
+    /// No tour, as in previews: no row.
+    func testHelpIsNotOfferedWithoutATour() {
+        var replay = TourReplay()
+        let help = helpSection(Binding(get: { replay }, set: { replay = $0 }), tour: nil)
+        XCTAssertFalse(help.isOffered)
     }
 
     /// An install whose session began, restored or signed in, has been opened before.

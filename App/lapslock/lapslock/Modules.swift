@@ -769,8 +769,9 @@ struct ModuleShell: View {
             case "email":
                 selectedModule = .security
                 securityTab = .email
-            case "settings", "settings-actions":
-                // `SettingsView` pushes Actions and Permissions for the second.
+            case "settings", "settings-actions", "settings-help":
+                // `SettingsView` pushes Actions and Permissions for the second, and scrolls
+                // to Help for the third.
                 showingSettings = true
             default:
                 break

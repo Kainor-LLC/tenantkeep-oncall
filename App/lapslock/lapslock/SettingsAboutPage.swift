@@ -3,8 +3,6 @@ import SwiftUI
 struct SettingsAboutPage: View {
     let tenantId: String?
     let isDemo: Bool
-    /// Shows the first-launch tour again, over Settings. Nil in previews.
-    var showTourAgain: (() -> Void)? = nil
     @State private var copiedTenantId = false
 
     var body: some View {
@@ -31,10 +29,6 @@ struct SettingsAboutPage: View {
                     LabeledContent("Tenant ID", value: copiedTenantId ? "Copied" : "Copy")
                 }
                 .buttonStyle(.plain)
-            }
-            if let showTourAgain {
-                Button("Show the tour again", action: showTourAgain)
-                    .accessibilityHint("Shows the pages from the first launch.")
             }
             Link("Privacy policy", destination: URL(string: "https://kainor.com/privacy")!)
             Link("Terms", destination: URL(string: "https://kainor.com/terms")!)
