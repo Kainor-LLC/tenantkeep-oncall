@@ -155,7 +155,7 @@ final class ListNotesTests: XCTestCase {
             ("Tenant Pulse", 4 + note, AnyView(TenantPulseView(model: pulse, isDemo: false, selection: .constant(nil)))),
             ("Threat Digest", 2, AnyView(ThreatDigestListView(model: digest, isDemo: false, selection: .constant(nil)))),
             ("Email", 2, AnyView(EmailHuntListView(isDemo: false, selection: .constant(nil)))),
-            ("Devices", 2, AnyView(DeviceListView(model: again, isDemo: false, selection: .constant(nil), searchPresented: .constant(false)))),
+            ("Devices", 3, AnyView(DeviceListView(model: again, isDemo: false, selection: .constant(nil), searchPresented: .constant(false)))),
             ("People", 0, AnyView(PeopleView(directory: people, isDemo: false, selection: .constant(nil)))),
             ("Groups", 0, AnyView(GroupsView(directory: groups, isDemo: false, selection: .constant(nil)))),
         ]
@@ -347,6 +347,105 @@ final class ListNotesTests: XCTestCase {
                 let found = gaps(list)
                 XCTAssertFalse(found.isEmpty, at)
                 for gap in found { XCTAssertEqual(gap, expected, accuracy: 1, at) }
+            }
+        }
+    }
+
+    /// A device list with this many pinned and recently opened devices, loaded again from the
+    /// store as a launch does.
+    private func devices(pinned: Int, recent: Int) async throws -> DeviceListModel {
+        let suite = "ListNotesTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = DeviceShortcutStore(defaults: defaults)
+        let inventory = DemoInventoryProvider(latency: .zero)
+        let first = DeviceListModel(inventory: inventory, shortcutStore: store, tenantId: "t")
+        await first.load()
+        for device in first.devices.prefix(pinned) { first.toggleFavourite(device) }
+        for device in first.devices.dropFirst(pinned).prefix(recent) { store.recordVisit(device.id, tenantId: "t") }
+        let model = DeviceListModel(inventory: inventory, shortcutStore: store, tenantId: "t")
+        await model.load()
+        XCTAssertEqual(model.favouriteDevices.count, pinned)
+        XCTAssertEqual(model.recentDevices.count, recent)
+        return model
+    }
+
+    /// The words of every header a list has, by section, met by scrolling it from end to end,
+    /// and whether each is a header to VoiceOver.
+    private func headers(_ list: UICollectionView) -> [Int: (words: String, isHeader: Bool)] {
+        var found: [Int: (words: String, isHeader: Bool)] = [:]
+        func labels(_ object: NSObject) -> [(String, UIAccessibilityTraits)] {
+            var all: [(String, UIAccessibilityTraits)] = []
+            if let label = object.accessibilityLabel, !label.isEmpty { all.append((label, object.accessibilityTraits)) }
+            for element in (object.accessibilityElements ?? []).compactMap({ $0 as? NSObject }) { all += labels(element) }
+            if let view = object as? UIView { for subview in view.subviews { all += labels(subview) } }
+            return all
+        }
+        var y = -list.adjustedContentInset.top
+        func end() -> CGFloat { list.contentSize.height - list.bounds.height + list.adjustedContentInset.bottom }
+        var last = false
+        while !last {
+            last = y >= end()
+            list.contentOffset.y = y
+            list.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            for path in list.indexPathsForVisibleSupplementaryElements(ofKind: UICollectionView.elementKindSectionHeader) {
+                guard found[path.section] == nil,
+                      let view = list.supplementaryView(forElementKind: UICollectionView.elementKindSectionHeader, at: path),
+                      view.bounds.height > 4 else { continue }
+                let read = labels(view)
+                guard !read.isEmpty else { continue }
+                found[path.section] = (read.map(\.0).joined(separator: " "), read.contains { $0.1.contains(.header) })
+            }
+            y = min(y + 90, max(y, end()))
+        }
+        return found
+    }
+
+    /// Whenever a pinned or recent device is shown above it, the full list starts under a header
+    /// of its own, All Devices, read as a header, in every shape of the shell and at the default
+    /// and the largest text size. With nothing above it, or while searching, there is none.
+    func testTheFullListHasAHeaderWheneverAShortcutIsAboveIt() async throws {
+        // SwiftUI builds the elements VoiceOver reads only while accessibility is on, so it is
+        // turned on for this test, as an assistive app turns it on, and back as it was after.
+        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW), "libAccessibility")
+        typealias Enabled = @convention(c) () -> Bool
+        typealias SetEnabled = @convention(c) (Bool) -> Void
+        let enabled = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSApplicationAccessibilityEnabled")), to: Enabled.self)
+        let setEnabled = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSApplicationAccessibilitySetEnabled")), to: SetEnabled.self)
+        let wasEnabled = enabled()
+        setEnabled(true)
+        defer { setEnabled(wasEnabled) }
+        let cases: [(pinned: Int, recent: Int, query: String, expected: [String])] = [
+            (2, 2, "", ["Favourites", "Recent", "All Devices"]),
+            (0, 2, "", ["Recent", "All Devices"]),
+            (2, 0, "", ["Favourites", "All Devices"]),
+            (0, 0, "", []),
+            (2, 2, "KIOSK", []),
+        ]
+        for (pinned, recent, query, expected) in cases {
+            let model = try await devices(pinned: pinned, recent: recent)
+            model.query = query
+            try await Task.sleep(for: .milliseconds(600))
+            let view = AnyView(DeviceListView(model: model, isDemo: false, selection: .constant(nil), searchPresented: .constant(false)))
+            for shape in Shape.allCases {
+                for size in [DynamicTypeSize.large, .accessibility5] {
+                    let at = "pinned \(pinned), recent \(recent), query \(query), \(shape), \(size)"
+                    let wide = shape != .stack
+                    let root = try host(AnyView(shell(view, shape).dynamicTypeSize(size)),
+                                        width: wide ? 956 : 400, height: wide ? 440 : 660, wide: wide)
+                    defer { windows.removeLast().isHidden = true }
+                    let list = try XCTUnwrap(lists(root).first { $0.window != nil && $0.numberOfSections > 0 }, at)
+                    let found = headers(list)
+                    let order = found.keys.sorted()
+                    XCTAssertEqual(order.map { found[$0]!.words }, expected, at)
+                    for section in order { XCTAssertTrue(found[section]!.isHeader, "\(at): \(found[section]!.words)") }
+                    // The devices are the rows straight after the header, every one of them.
+                    if let all = order.last, found[all]?.words == "All Devices" {
+                        XCTAssertEqual(list.numberOfItems(inSection: all), 0, at)
+                        XCTAssertGreaterThanOrEqual(list.numberOfItems(inSection: all + 1), model.visibleDevices.count, at)
+                    }
+                }
             }
         }
     }

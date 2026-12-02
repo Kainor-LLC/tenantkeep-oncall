@@ -954,49 +954,66 @@ struct DeviceListView: View {
                 shortcutSection("Recent", model.recentDevices, systemImage: "clock")
             }
 
-            ForEach(model.visibleDevices) { device in
-                // A value link, not a destination link: the shell owns the selection and
-                // builds the detail column from it, which is what makes the same row work
-                // beside a detail pane on iPad and above a pushed one on iPhone.
-                NavigationLink(value: device.id) {
-                    DeviceRow(device: device)
-                        .legibleWhenSelected(device.id == selection)
+            // Under a header of its own whenever a shortcut section is above it: with none,
+            // the first recent device and the same device in the list read as one shown twice.
+            if model.query.isEmpty && !(model.favouriteDevices.isEmpty && model.recentDevices.isEmpty) {
+                ScrollingSection {
+                    allDevices
+                } header: {
+                    sectionHeader("All Devices", systemImage: "list.bullet")
                 }
-                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                    Button {
-                        model.toggleFavourite(device)
-                    } label: {
-                        Label(model.isFavourite(device) ? "Unpin" : "Pin",
-                              systemImage: model.isFavourite(device) ? "star.slash" : "star")
-                    }
-                    .tint(Brand.accent)
-                }
-            }
-
-            if model.offersToLoadTheRest {
-                serialOffer
-            }
-
-            if !model.query.isEmpty && model.visibleDevices.isEmpty {
-                noSearchResults
-            } else if !model.query.isEmpty, let note = partialSearchNote {
-                // Results exist but may not be all of them. Said beneath the results rather
-                // than not at all: a list that looks complete and is not is the same lie as
-                // an empty one, just harder to notice.
-                Text(note)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .listRowSeparator(.hidden)
-            }
-
-            if model.hasMore && model.query.isEmpty {
-                loadMoreRow
+            } else {
+                allDevices
             }
         }
         .listStyle(.plain)
         // A style of its own, so the same one beside a detail as in a stack.
         .environment(\.listIsBesideDetail, false)
+    }
+
+    /// Every device the list shows, and what follows them: the offer to load the rest, the
+    /// search notes and the paging row.
+    @ViewBuilder
+    private var allDevices: some View {
+        ForEach(model.visibleDevices) { device in
+            // A value link, not a destination link: the shell owns the selection and
+            // builds the detail column from it, which is what makes the same row work
+            // beside a detail pane on iPad and above a pushed one on iPhone.
+            NavigationLink(value: device.id) {
+                DeviceRow(device: device)
+                    .legibleWhenSelected(device.id == selection)
+            }
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                Button {
+                    model.toggleFavourite(device)
+                } label: {
+                    Label(model.isFavourite(device) ? "Unpin" : "Pin",
+                          systemImage: model.isFavourite(device) ? "star.slash" : "star")
+                }
+                .tint(Brand.accent)
+            }
+        }
+
+        if model.offersToLoadTheRest {
+            serialOffer
+        }
+
+        if !model.query.isEmpty && model.visibleDevices.isEmpty {
+            noSearchResults
+        } else if !model.query.isEmpty, let note = partialSearchNote {
+            // Results exist but may not be all of them. Said beneath the results rather
+            // than not at all: a list that looks complete and is not is the same lie as
+            // an empty one, just harder to notice.
+            Text(note)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .listRowSeparator(.hidden)
+        }
+
+        if model.hasMore && model.query.isEmpty {
+            loadMoreRow
+        }
     }
 
     /// Part of a serial number typed while the list stopped short: what Intune cannot find,
@@ -1035,10 +1052,17 @@ struct DeviceListView: View {
                     }
                 }
             } header: {
-                Label(title, systemImage: systemImage)
-                    .font(.footnote)
+                sectionHeader(title, systemImage: systemImage)
             }
         }
+    }
+
+    /// The header of Favourites, Recent and All Devices, one style for all three, and a header
+    /// to VoiceOver: a list's own section header is read as plain text.
+    private func sectionHeader(_ title: String, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.footnote)
+            .accessibilityAddTraits(.isHeader)
     }
 
     @ViewBuilder
