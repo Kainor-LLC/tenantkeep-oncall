@@ -122,7 +122,7 @@
 		8751893130904643006C9B7C /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
 		87518996309052DA006C9B7C /* TenantKeepMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; name = TenantKeepMac.app; path = "TenantKeep Menu Bar.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		87518AA630905A1B006C9B7C /* RelayNotificationService.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = RelayNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
-		8769AA9B304A08C70093ADD6 /* LAPSlock.storekit */ = {isa = PBXFileReference; lastKnownFileType = text; path = LAPSlock.storekit; sourceTree = "<group>"; };
+		8769AA9B304A08C70093ADD6 /* TenantKeepOnCall.storekit */ = {isa = PBXFileReference; lastKnownFileType = text; path = TenantKeepOnCall.storekit; sourceTree = "<group>"; };
 		876E002B30B5EB9700543575 /* lapslockTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = lapslockTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -276,7 +276,7 @@
 		8734CC47302FB6650056D699 = {
 			isa = PBXGroup;
 			children = (
-				8769AA9B304A08C70093ADD6 /* LAPSlock.storekit */,
+				8769AA9B304A08C70093ADD6 /* TenantKeepOnCall.storekit */,
 				8734CC52302FB6650056D699 /* lapslock */,
 				8751889530904259006C9B7C /* OnCallWatch Watch App */,
 				8751893330904643006C9B7C /* OnCallComplications */,

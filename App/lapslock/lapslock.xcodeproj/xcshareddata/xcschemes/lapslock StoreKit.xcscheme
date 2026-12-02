@@ -58,7 +58,7 @@
          </CommandLineArgument>
       </CommandLineArguments>
       <StoreKitConfigurationFileReference
-         identifier = "../../LAPSlock.storekit">
+         identifier = "../../TenantKeepOnCall.storekit">
       </StoreKitConfigurationFileReference>
    </LaunchAction>
    <ProfileAction

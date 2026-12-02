@@ -25,6 +25,15 @@ final class SubscriptionCatalogueTests: XCTestCase {
         XCTAssertEqual(Set(SubscriptionProduct.allCases.map(\.groupIdentifier)).count, 1)
     }
 
+    func test_theGroupIsNamedForTenantKeepOnCall() {
+        // An internal name only: nothing persists it, sends it or compares it with StoreKit.
+        // Apple knows the group by its ID, 22652016, which the StoreKit file carries.
+        XCTAssertEqual(SubscriptionProduct.subscriptionGroup, "tenantkeep.oncall")
+        for product in SubscriptionProduct.allCases {
+            XCTAssertEqual(product.groupIdentifier, "tenantkeep.oncall", product.rawValue)
+        }
+    }
+
     func test_serviceLevelsRankMSPHighestAndYearlyAboveMonthly() {
         // This order must match App Store Connect, because it is what drives Apple's
         // upgrade and downgrade behaviour. MSP top, so Pro-to-MSP is an immediate prorated

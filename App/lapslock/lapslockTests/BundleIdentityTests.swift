@@ -76,8 +76,26 @@ final class BundleIdentityTests: XCTestCase {
         }
     }
 
+    // The "lapslock StoreKit" scheme names its StoreKit configuration by a path relative to
+    // the project's xcshareddata folder. A renamed file the scheme does not follow leaves the
+    // scheme running with no configuration, and Xcode says nothing until a purchase fails.
+    func testTheStoreKitSchemePointsAtTheStoreKitFile() throws {
+        let scheme = sourceFile("lapslock.xcodeproj/xcshareddata/xcschemes/lapslock StoreKit.xcscheme")
+        let xml = try String(contentsOf: scheme, encoding: .utf8)
+        let block = try XCTUnwrap(xml.range(of: "<StoreKitConfigurationFileReference"), "the scheme has no StoreKit configuration")
+        let rest = xml[block.upperBound...]
+        let open = try XCTUnwrap(rest.range(of: "identifier = \""))
+        let close = try XCTUnwrap(rest[open.upperBound...].range(of: "\""))
+        let identifier = String(rest[open.upperBound..<close.lowerBound])
+        let target = sourceFile("lapslock.xcodeproj/xcshareddata")
+            .appendingPathComponent(identifier)
+            .standardizedFileURL
+        XCTAssertEqual(target.lastPathComponent, "TenantKeepOnCall.storekit")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path), target.path)
+    }
+
     func testTheStoreKitFileSellsExactlyTheCataloguesProducts() throws {
-        let data = try Data(contentsOf: sourceFile("LAPSlock.storekit"))
+        let data = try Data(contentsOf: sourceFile("TenantKeepOnCall.storekit"))
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let groups = (root["subscriptionGroups"] as? [[String: Any]]) ?? []
         let products = groups.flatMap { ($0["subscriptions"] as? [[String: Any]]) ?? [] }
@@ -90,7 +108,7 @@ final class BundleIdentityTests: XCTestCase {
     // old app's group was 22357230; a StoreKit file left on it tests purchases against the
     // wrong group.
     func testTheStoreKitFileUsesTheNewAppsSubscriptionGroup() throws {
-        let data = try Data(contentsOf: sourceFile("LAPSlock.storekit"))
+        let data = try Data(contentsOf: sourceFile("TenantKeepOnCall.storekit"))
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let groups = (root["subscriptionGroups"] as? [[String: Any]]) ?? []
         XCTAssertEqual(groups.compactMap { $0["id"] as? String }, ["22652016"])

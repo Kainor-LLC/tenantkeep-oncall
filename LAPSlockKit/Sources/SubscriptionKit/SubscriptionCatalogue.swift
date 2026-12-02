@@ -57,7 +57,7 @@ public enum SubscriptionProduct: String, CaseIterable, Sendable {
     /// different capability, not a bigger Pro". That was wrong: the tier LATTICE in
     /// `merge` concerns the organization licence, where Enterprise is paid but cannot switch
     /// tenants. Between the two things Apple sells, MSP strictly dominates Pro.
-    public static let subscriptionGroup = "lapslock.pro"
+    public static let subscriptionGroup = "tenantkeep.oncall"
 
     public var groupIdentifier: String { Self.subscriptionGroup }
 
