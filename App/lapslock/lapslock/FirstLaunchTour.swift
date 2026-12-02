@@ -7,11 +7,12 @@ import SwiftUI
 //
 // Seen once per install, recorded in plain UserDefaults: whether somebody has read the
 // tour is not sensitive and is not a seventh Keychain item. Skip, Sign in and Try the demo
-// all record it, and so does a session beginning, restored or signed in, because somebody
-// who has signed in has opened the app before. An Intune selective wipe erases the app's
-// settings (`AppProtection.eraseFilesAndSettings`), this one with them, so a wiped app shows
-// the tour again, at once in a window already on the sign-in screen, and after a replay from
-// Settings that the wipe found open; `docs/APP-PROTECTION.md` says so. Never over a reason,
+// all record it (Sign in then starts the sign-in, as the sign-in screen's button does), and
+// so does a session beginning, restored or signed in, because somebody who has signed in has
+// opened the app before. An Intune selective wipe erases the app's settings
+// (`AppProtection.eraseFilesAndSettings`), this one with them, so a wiped app shows the tour
+// again, at once in a window already on the sign-in screen, and after a replay from Settings
+// that the wipe found open; `docs/APP-PROTECTION.md` says so. Never over a reason,
 // though: when the sign-in screen has something to say (`signInError`, as after Microsoft
 // ended the session or an erase for a disabled account), it shows with it, and the tour waits
 // for a later signed-out moment with nothing to say, or the next launch (the main session's
@@ -154,9 +155,18 @@ final class FirstLaunchTour {
     /// Skip, on any page.
     func skip() { recordSeen() }
 
-    /// Sign in, on the last page: to the sign-in screen, which says what is asked for and
-    /// offers the approval link, rather than straight into Microsoft's prompt.
-    func signIn() { recordSeen() }
+    /// Sign in, on the last page: recorded seen, then the same sign-in the sign-in screen's
+    /// button starts (`AppRootModel.signIn()`), so Microsoft's page opens at once rather than
+    /// after a second Sign in button. The tour closes first, so the sign-in screen is under
+    /// Microsoft's page, says Signing in while it is open, and shows what a cancel or an
+    /// error leaves, as it would for a sign-in started there. Seen on a phone, 2026-12-01:
+    /// two sign-in buttons in a row read as a mistake. The task is handed back so a test can
+    /// wait for it; the tour's button does not.
+    @discardableResult
+    func signIn(_ root: AppRootModel) -> Task<Void, Never> {
+        recordSeen()
+        return Task { await root.signIn() }
+    }
 
     /// Try the demo, on the last page: the same demo mode as the sign-in screen's button.
     func tryDemo(_ root: AppRootModel) {
@@ -337,7 +347,7 @@ final class TourWindows {
 /// The pages, swipeable, with page dots and Skip on every page.
 struct TourView: View {
     enum Ending {
-        /// Before the sign-in screen: Sign in, or Try the demo.
+        /// Before the sign-in screen: Sign in, which starts the sign-in, or Try the demo.
         case firstLaunch(signIn: () -> Void, tryDemo: () -> Void)
         /// From Settings: Done.
         case replay(done: () -> Void)
@@ -443,7 +453,7 @@ struct TourView: View {
                             .padding(.vertical, 10)
                     }
                     .buttonStyle(.borderedProminent)
-                    .accessibilityHint("Goes to the sign-in screen.")
+                    .accessibilityHint("Opens the Microsoft sign-in.")
                     Button(action: tryDemo) {
                         Text("Try the demo")
                             .frame(maxWidth: .infinity)

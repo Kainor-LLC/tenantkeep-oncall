@@ -70,8 +70,9 @@ final class FirstLaunchTourTests: XCTestCase {
     /// Finished with Sign in, it reaches the sign-in screen and is not shown again.
     func testSignInReachesTheSignInScreenAndIsNotShownAgain() {
         let (defaults, _) = settings()
-        let tour = window(defaults, root: signedOutRoot())
-        tour.signIn()
+        let signedOut = signedOutRoot()
+        let tour = window(defaults, root: signedOut)
+        tour.signIn(signedOut)
         XCTAssertEqual(FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: tour.isShowing, hasReason: false), .signIn)
         XCTAssertFalse(window(defaults, root: signedOutRoot()).isShowing)
     }
@@ -291,7 +292,8 @@ final class FirstLaunchTourTests: XCTestCase {
         for finish in ["skip", "signIn"] {
             let (defaults, _) = settings()
             let windows = TourWindows()
-            let first = window(defaults, in: windows, root: signedOutRoot())
+            let firstRoot = signedOutRoot()
+            let first = window(defaults, in: windows, root: firstRoot)
             let second = window(defaults, in: windows, root: signedOutRoot())
             XCTAssertTrue(first.isShowing, finish)
             XCTAssertFalse(second.isShowing, finish)
@@ -299,7 +301,7 @@ final class FirstLaunchTourTests: XCTestCase {
                            "the second window goes straight to the sign-in screen")
             second.signedOut()
             XCTAssertFalse(second.isShowing, "not at its own signed-out moment either, while the first shows it")
-            if finish == "skip" { first.skip() } else { first.signIn() }
+            if finish == "skip" { first.skip() } else { first.signIn(firstRoot) }
             XCTAssertTrue(first.hasBeenSeen && second.hasBeenSeen, finish)
             second.signedOut()
             XCTAssertFalse(second.isShowing, "recorded once for the install: " + finish)

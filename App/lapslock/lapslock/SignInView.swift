@@ -102,7 +102,7 @@ public struct SignInView: View {
                     .accessibilityLabel("Settings")
                 }
             }
-            Text("Local administrator passwords from Microsoft Entra ID and Intune, on the device you actually carry.")
+            Text("LAPS passwords, BitLocker keys, sign-in problems, PIM roles and tenant health, from Entra ID and Intune to your phone.")
                 .font(.body)
                 .foregroundStyle(.secondary)
         }
@@ -128,39 +128,51 @@ public struct SignInView: View {
 
     private var capabilities: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("What TenantKeep asks for")
+            // True of `SignInScopes.all`, which the sign-in asks the read registration for
+            // (`AppRegistration.read`, read-only), and of the requests made later: the
+            // password or key read at the first reveal, each module's reads once it is
+            // opened, and each kind of change through its own registration once its switch
+            // is on. Change these words when any of that changes.
+            Text("What TenantKeep Asks For")
                 .font(.headline)
+                .accessibilityAddTraits(.isHeader)
             InfoRow(
                 icon: "laptopcomputer.and.iphone",
-                title: "Read your device inventory",
-                detail: "So you can search for a device by name, user, or serial number."
+                title: "Read your devices",
+                detail: "At sign-in, your devices and which have a LAPS password, through an app that cannot change anything."
             )
             InfoRow(
                 icon: "key.fill",
-                title: "Read local administrator passwords",
-                detail: "Requested separately, the first time you tap Reveal, not when you sign in."
+                title: "Passwords and keys when you reveal one",
+                detail: "Asked for the first time you reveal a password or recovery key."
+            )
+            InfoRow(
+                icon: "square.grid.2x2",
+                title: "More only when you use it",
+                detail: "Each module asks for its reads once you open it. Changes stay off until you turn them on in Settings."
             )
         }
     }
 
     private var assurances: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("How it stays safe")
+            Text("How It Stays Safe")
                 .font(.headline)
+                .accessibilityAddTraits(.isHeader)
             InfoRow(
                 icon: "arrow.left.arrow.right",
                 title: "Straight from Microsoft to your device",
-                detail: "There's no middleman server. Passwords go from Microsoft Graph to this device and nowhere else, so there's nothing in between that could see, store, or log them."
+                detail: "Requests go from this device to Microsoft Graph. Passwords and keys never pass through a Kainor server."
             )
             InfoRow(
                 icon: "person.badge.key.fill",
                 title: "Your roles still decide",
-                detail: "TenantKeep acts as you. Without a directory role that can read passwords, it can't either, including just-in-time roles activated through PIM."
+                detail: "TenantKeep acts as you, so it can do only what your roles allow, including roles activated through PIM."
             )
             InfoRow(
                 icon: "doc.text.magnifyingglass",
-                title: "Every retrieval is audited",
-                detail: "Reads appear in your own tenant's audit log, exactly as they would from the admin center."
+                title: "Every reveal is audited",
+                detail: "Each password or key you reveal is in your own tenant's audit log, as it would be from the admin center."
             )
             InfoRow(
                 icon: confirm.symbol,
@@ -172,8 +184,9 @@ public struct SignInView: View {
 
     private var approvalNote: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("First time in your organization?")
+            Text("First Time in Your Organization?")
                 .font(.headline)
+                .accessibilityAddTraits(.isHeader)
             Text("An Entra administrator approves TenantKeep once for everyone. If you're approving now, choose **Consent on behalf of your organization**. Without it, TenantKeep will work only for your own account and your team will be blocked.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)

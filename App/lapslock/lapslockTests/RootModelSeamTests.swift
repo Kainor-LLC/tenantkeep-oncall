@@ -75,6 +75,9 @@ private actor StandInSignIn: AppSignIn {
     /// Instant alerts, by the sign-in library's identifier, it hands over when asked.
     private var signsIn: AdminAccount?
     private var cached: (id: String, token: String)?
+    /// What the next interactive sign-in throws, when set, as Microsoft's page or the
+    /// sign-in library would.
+    private var signInFailure: AuthError?
     /// Whether the manager has no session once a restore is done, as when another window
     /// signed out in between.
     private var loseSessionAfterRestore = false
@@ -127,6 +130,7 @@ private actor StandInSignIn: AppSignIn {
         signsIn = account
         self.cached = cached
     }
+    func failingSignIn(with error: AuthError?) { signInFailure = error }
     func answering(_ standing: SessionStanding, hold: Bool = false) {
         answer = standing
         holdNextCheck = hold
@@ -192,6 +196,10 @@ private actor StandInSignIn: AppSignIn {
 
     func signIn(handingOver scopes: [String], from earlier: (@Sendable (String) -> Bool)?)
         async throws -> (account: AdminAccount, earlierToken: String?) {
+        if let signInFailure {
+            events.add("signIn")
+            throw signInFailure
+        }
         guard let signsIn else { throw AuthError.userCancelled }
         events.add("signIn")
         let handed = cached.flatMap { cached in earlier?(cached.id) == true ? cached.token : nil }
@@ -1117,5 +1125,105 @@ final class StayingPutOnTheRootTests: RootModelSeamTestCase {
         XCTAssertEqual(validatedAfter, validated, "no validation for the tenant it is in")
         XCTAssertEqual(begunAfter, begun, "no new session")
         XCTAssertEqual(root.liveSession?.tenantId, customerA)
+    }
+}
+
+// MARK: - the tour's Sign in (seen on a phone, 2026-12-01)
+
+/// The tour's last page has a Sign in button. It starts the same sign-in as the sign-in
+/// screen's Sign in with Microsoft, through the root's one `signIn()`, so Microsoft's page
+/// opens at once instead of after a second sign-in button. Whatever the sign-in ends in, the
+/// window lands where that button's sign-in would have left it: live, or on the sign-in
+/// screen with the same error or approval banner, or none after a cancel. What these do not
+/// run is the view: that `TourView`'s button calls `FirstLaunchTour.signIn(_:)` with the
+/// window's root is one closure in the root view, seen in the captures and on the phone.
+final class TourSignInOnTheRootTests: RootModelSeamTestCase {
+
+    /// Where a sign-in left the window.
+    private struct Landing: Equatable {
+        let mode: AppRootModel.Mode
+        let error: String?
+        let consent: ConsentState?
+        let calls: [String]
+        let screen: FirstLaunchTour.SignedOutScreen?
+    }
+
+    private func landing(tourShowing: Bool) -> Landing {
+        let screen: FirstLaunchTour.SignedOutScreen? = root.mode == .signedOut
+            ? FirstLaunchTour.signedOutScreen(restoring: false, tourShowing: tourShowing, hasReason: root.signInError != nil)
+            : nil
+        return Landing(mode: root.mode, error: root.signInError, consent: root.consentState,
+                       calls: events.all, screen: screen)
+    }
+
+    /// A fresh root, its first window's tour showing, and the sign-in set to end as `ending`.
+    private func freshWindow(ending: AuthError?) async -> FirstLaunchTour {
+        makeRoot(registeredBy: nil)
+        if let ending {
+            await signIn.failingSignIn(with: ending)
+        } else {
+            await signIn.signingIn(person, cached: nil)
+        }
+        let suite = "lapslockTests.tourSignIn." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let tour = FirstLaunchTour(defaults: defaults, windows: TourWindows())
+        tour.attach(to: root)
+        return tour
+    }
+
+    /// The tour's Sign in, as its button runs it.
+    private func signInFromTheTour(ending: AuthError?) async -> (Landing, FirstLaunchTour) {
+        let tour = await freshWindow(ending: ending)
+        XCTAssertTrue(tour.isShowing, "the tour is on screen before its Sign in")
+        let started = tour.signIn(root)
+        XCTAssertFalse(tour.isShowing, "the tour closes as the sign-in starts, so the sign-in screen is under Microsoft's page")
+        await started.value
+        return (landing(tourShowing: tour.isShowing), tour)
+    }
+
+    /// The sign-in screen's Sign in with Microsoft, as its button runs it, the tour skipped.
+    private func signInFromTheSignInScreen(ending: AuthError?) async -> Landing {
+        let tour = await freshWindow(ending: ending)
+        tour.skip()
+        await root.signIn()
+        return landing(tourShowing: tour.isShowing)
+    }
+
+    func testTheToursSignInStartsTheSignInOnceAndGoesLive() async {
+        let (fromTour, tour) = await signInFromTheTour(ending: nil)
+        XCTAssertEqual(fromTour.calls, ["signIn"], "one sign-in, started by the tour's button")
+        XCTAssertEqual(fromTour.mode, .live(person))
+        XCTAssertTrue(tour.hasBeenSeen)
+
+        let fromScreen = await signInFromTheSignInScreen(ending: nil)
+        XCTAssertEqual(fromTour, fromScreen)
+    }
+
+    /// A cancel, a consent problem and the other errors leave the window on the sign-in
+    /// screen, saying what a sign-in started there would say.
+    func testWhateverTheSignInEndsInLandsWhereTheSignInScreensWould() async {
+        let endings: [AuthError] = [
+            .userCancelled,
+            .consentRequired,
+            .tenantMismatch,
+            .underlying("the network went away"),
+        ]
+        for ending in endings {
+            let (fromTour, tour) = await signInFromTheTour(ending: ending)
+            XCTAssertEqual(fromTour.calls, ["signIn"], "\(ending)")
+            XCTAssertEqual(fromTour.mode, .signedOut, "\(ending)")
+            XCTAssertEqual(fromTour.screen, .signIn, "the sign-in screen, not the tour again: \(ending)")
+            XCTAssertTrue(tour.hasBeenSeen, "\(ending)")
+            if case .userCancelled = ending {
+                XCTAssertNil(fromTour.error, "a cancel is not an error")
+                XCTAssertNil(fromTour.consent)
+            } else {
+                XCTAssertTrue(fromTour.error != nil || fromTour.consent != nil, "something to say: \(ending)")
+            }
+
+            let fromScreen = await signInFromTheSignInScreen(ending: ending)
+            XCTAssertEqual(fromTour, fromScreen, "\(ending)")
+        }
     }
 }

@@ -2671,7 +2671,7 @@ struct AppRootView: View {
         startingPage = 0
         #endif
         return TourView(
-            ending: .firstLaunch(signIn: { tour.signIn() }, tryDemo: { tour.tryDemo(root) }),
+            ending: .firstLaunch(signIn: { tour.signIn(root) }, tryDemo: { tour.tryDemo(root) }),
             onSkip: { tour.skip() },
             startingPage: startingPage)
     }
