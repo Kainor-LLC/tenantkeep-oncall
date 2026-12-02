@@ -30,6 +30,10 @@ final class NotificationsSettingsModel {
         let tenant: NotificationTenant
     }
     var confirmingClear: ListClearing?
+    /// "Notify me" being turned off for the organization Instant alerts are on for, waiting
+    /// for the administrator's answer: turn them off too, or keep them (2.0 (16), decided by
+    /// Connor 2026-12-02).
+    var confirmingInstantAlertsOff: NotificationTenant?
 
     let tenants: [NotificationTenant]
     @ObservationIgnored private let store: any NotificationPreferencesStoring
@@ -37,14 +41,24 @@ final class NotificationsSettingsModel {
     /// Whether leaving these accounts in this organization clears its list on the alert
     /// service: Instant alerts' answer, `RelayCoordinator.clearsBreakGlassList`. Nil in demo.
     @ObservationIgnored private let clearsOrganizationList: (@MainActor (_ tenantId: String, _ own: [String]) -> Bool)?
+    /// Instant alerts, asked whether they are on for an organization whose "Notify me" is
+    /// being turned off, and turned off through their own turn-off when the answer says so.
+    /// The app's is `RelayCoordinator.shared`. Nil in demo.
+    @ObservationIgnored private let instantAlerts: RelayCoordinator?
+    /// Asks iOS whether this app may show notifications. The app's asks iOS; a test says.
+    @ObservationIgnored private let askToNotify: @MainActor () async -> Bool
 
     /// Reads nothing: Settings builds one of these on every redraw and keeps the first, so
     /// the Keychain read waits for `loadIfNeeded`, once, when the section appears.
     init(tenants: [NotificationTenant], store: any NotificationPreferencesStoring,
-         clearsOrganizationList: (@MainActor (_ tenantId: String, _ own: [String]) -> Bool)? = nil) {
+         clearsOrganizationList: (@MainActor (_ tenantId: String, _ own: [String]) -> Bool)? = nil,
+         instantAlerts: RelayCoordinator? = nil,
+         askToNotify: (@MainActor () async -> Bool)? = nil) {
         self.tenants = tenants
         self.store = store
         self.clearsOrganizationList = clearsOrganizationList
+        self.instantAlerts = instantAlerts
+        self.askToNotify = askToNotify ?? { await AlertsRunner.requestAuthorization() }
     }
 
     func loadIfNeeded() {
@@ -67,9 +81,28 @@ final class NotificationsSettingsModel {
         return prefs(for: tenant)
     }
 
+    /// Whether Instant alerts for `tenant` are part way through a turn-on or an Update. Their
+    /// own switch cannot be changed then, so "Notify me" for that organization waits too:
+    /// nothing here asks or runs their turn-off until they finish (R2-1).
+    func waitsForInstantAlerts(_ tenant: NotificationTenant) -> Bool {
+        guard let instantAlerts, instantAlerts.areOn(actingOn: tenant.id) else { return false }
+        if case .working = instantAlerts.status { return true }
+        return false
+    }
+
+    /// Said under "Notify me" while it waits for Instant alerts.
+    static let waitingLine = "Instant alerts are being updated. You can change this when they finish."
+
     func setEnabled(_ on: Bool, for tenant: NotificationTenant) async {
+        if waitsForInstantAlerts(tenant) { return }
+        if !on, instantAlerts?.areOn(actingOn: tenant.id) == true {
+            // Asked first, and nothing changes until the answer: Instant alerts can stay on
+            // without these notifications, or go with them.
+            confirmingInstantAlertsOff = tenant
+            return
+        }
         if on {
-            guard await AlertsRunner.requestAuthorization() else {
+            guard await askToNotify() else {
                 permissionMessage = "Notifications are turned off for TenantKeep in iOS Settings. Turn them on there, then come back."
                 return
             }
@@ -80,6 +113,32 @@ final class NotificationsSettingsModel {
         value.label = tenant.label
         value.paused = false
         save(value)
+    }
+
+    /// Answered: "Notify me" goes off for `tenant`, and with `instantAlertsToo` Instant
+    /// alerts are turned off by their own turn-off, the one their switch uses, saying and
+    /// doing what it does there. Kept, they stay as they are.
+    func turnOffNotifications(for tenant: NotificationTenant, instantAlertsToo: Bool) async {
+        confirmingInstantAlertsOff = nil
+        // A turn-on or Update began while the question was up: nothing changes, as their
+        // switch's Turn Off cannot be reached then either. "Notify me" stays on.
+        if instantAlertsToo, waitsForInstantAlerts(tenant) { return }
+        var value = current(tenant)
+        value.enabled = false
+        value.label = tenant.label
+        value.paused = false
+        save(value)
+        // Asked again at the answer: the organization may have turned Notifications off
+        // while the question was up, and its own turn-off then keeps the key until the
+        // service is told.
+        if instantAlertsToo, let instantAlerts, instantAlerts.areOn(actingOn: tenant.id) {
+            await instantAlerts.turnOff()
+        }
+    }
+
+    /// Cancelled: "Notify me" stays on, and Instant alerts as they are.
+    func cancelInstantAlertsQuestion() {
+        confirmingInstantAlertsOff = nil
     }
 
     func setKind(_ kind: AlertKind, on: Bool, for tenant: NotificationTenant) {
@@ -211,6 +270,26 @@ struct NotificationsSettingsSection: View {
                 set: { on in Task { await model.setEnabled(on, for: tenant) } })) {
                 Text("Notify me")
             }
+            .disabled(model.waitsForInstantAlerts(tenant))
+            // On this organization's own row, as the clear question is, for the same reason.
+            .alert("Turn Off Instant Alerts Too?", isPresented: Binding(
+                get: { model.confirmingInstantAlertsOff?.id == tenant.id },
+                set: { if !$0 { model.cancelInstantAlertsQuestion() } }), presenting: model.confirmingInstantAlertsOff) { asked in
+                Button("Turn off both", role: .destructive) {
+                    Task { await model.turnOffNotifications(for: asked, instantAlertsToo: true) }
+                }
+                Button("Keep Instant alerts") {
+                    Task { await model.turnOffNotifications(for: asked, instantAlertsToo: false) }
+                }
+                Button("Cancel", role: .cancel) { model.cancelInstantAlertsQuestion() }
+            } message: { asked in
+                Text(Self.instantAlertsQuestion(asked))
+            }
+            if model.waitsForInstantAlerts(tenant) {
+                Text(NotificationsSettingsModel.waitingLine)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             if prefs.enabled && prefs.paused {
                 Label("Paused until you sign in again", systemImage: "pause.circle")
                     .font(.footnote)
@@ -248,6 +327,15 @@ struct NotificationsSettingsSection: View {
     static func clearMessage(_ clearing: NotificationsSettingsModel.ListClearing) -> String {
         clearing.upn + " is the last break-glass account for " + clearing.tenant.label
             + ". Removing it clears the break-glass list on Kainor's alert service for the whole organization, not only on this phone, so no phone there gets Instant alerts for break-glass sign-ins. That lasts until a phone signed in as a Global Administrator or Security Administrator sends accounts again, which another such phone that still lists accounts does at its next daily check-in, without anyone acting. This phone clears the list the next time it checks in: at its daily check-in, or when you tap Update under Instant Alerts. If Instant alerts are turned off before then, signing out included, nothing is cleared."
+    }
+
+    /// What the question before "Notify me" goes off says, while Instant alerts are on for
+    /// that organization. What turning them off does is said in the words their own Turn Off
+    /// question uses.
+    static func instantAlertsQuestion(_ tenant: NotificationTenant) -> String {
+        let off = RelaySettingsSection.turnOffQuestion
+        return "Instant alerts are on for " + tenant.label + ". You can keep them without these notifications, or turn them off too. If you turn them off, "
+            + off.prefix(1).lowercased() + off.dropFirst()
     }
 
     /// When the background check last read everything due for this organization. iOS

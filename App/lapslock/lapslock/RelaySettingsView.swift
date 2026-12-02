@@ -280,6 +280,19 @@ final class RelayCoordinator {
     var isOn: Bool { status != .off }
     var isRegistered: Bool { if case .on = status { return true }; return false }
 
+    /// The organization Instant alerts act on, by tenant ID, lowercased: the person's own,
+    /// whichever one the app is working in (D1). Nil without a session.
+    var actingOnTenant: String? { setup?.tenantId }
+
+    /// Whether Instant alerts are on, as their switch shows them, and act on `tenantId`.
+    /// Notifications asks before "Notify me" goes off there (2.0 (16), decided by Connor
+    /// 2026-12-02). Not while the organization has turned Notifications off: its own
+    /// turn-off is under way then (`followOrganization`), and the person's turn-off would
+    /// delete the alert key before the service is told.
+    func areOn(actingOn tenantId: String) -> Bool {
+        isOn && !turnedOffByOrganization && actingOnTenant != nil && actingOnTenant == tenantId.lowercased()
+    }
+
     /// At every launch, as Apple asks: a token can change, and a registration that failed
     /// or whose callback was missed otherwise never happens again.
     func registerIfOn() {
@@ -1104,7 +1117,7 @@ private extension Data {
 #endif
 
 struct RelaySettingsSection: View {
-    let relay = RelayCoordinator.shared
+    let relay: RelayCoordinator
 
     /// What Settings says while the organization's turn-off waits for the service to be told.
     static func removalWaits(by date: Date?) -> String {
@@ -1115,11 +1128,31 @@ struct RelaySettingsSection: View {
     /// in a customer is not removed by turning off, since no customer token is used (D1):
     /// the service ends it by its own rule, 30 days after the phone last checked in there.
     static let turnOffQuestion = "This phone is removed from Kainor's alert service and its alert key is deleted. If an earlier version of TenantKeep turned Instant alerts on while you were working in a customer's organization, that registration is not removed now. The service ends it within 30 days, since this phone no longer checks in for a customer."
+    /// What the section says in place of the switch while "Notify me" is off for the
+    /// organization Instant alerts act on, and beside it when they are already on.
+    static func notificationsFirst(_ organization: String?) -> String {
+        "Turn on notifications for " + (organization ?? "your organization") + " above first. Instant alerts then deliver some of them within a minute."
+    }
     let isPro: Bool
     let isDemo: Bool
+    /// Whether "Notify me" is on for the organization Instant alerts act on. Turning them on
+    /// is offered only then: they take its break-glass accounts, which Notifications shows
+    /// only with "Notify me" on (2.0 (16), decided by Connor 2026-12-02).
+    let notificationsOn: Bool
+    /// That organization's name as Notifications shows it, for the line in the switch's place.
+    let organizationLabel: String?
     @State private var confirmingOn = false
     @State private var confirmingOff = false
     @Environment(\.scenePhase) private var scenePhase
+
+    /// The app's is `RelayCoordinator.shared`; a test gives its own.
+    init(isPro: Bool, isDemo: Bool, notificationsOn: Bool, organizationLabel: String?, relay: RelayCoordinator? = nil) {
+        self.relay = relay ?? .shared
+        self.isPro = isPro
+        self.isDemo = isDemo
+        self.notificationsOn = notificationsOn
+        self.organizationLabel = organizationLabel
+    }
 
     var body: some View {
         Section {
@@ -1145,34 +1178,16 @@ struct RelaySettingsSection: View {
                     Label(notice, systemImage: "building.2")
                         .font(.footnote)
                 }
-                Toggle(isOn: Binding(
-                    get: { relay.isOn },
-                    set: { on in if on { confirmingOn = true } else { confirmingOff = true } })) {
-                    Text("Instant alerts")
-                    Text("Break-glass sign-ins, Conditional Access changes and security incidents, within minutes")
+                // Turning on is offered once "Notify me" is on for the organization they act
+                // on. Instant alerts already on stay shown, with their Turn Off, so nothing
+                // here turns them off without the person choosing (an earlier build allowed
+                // them on alone).
+                if notificationsOn || relay.isOn {
+                    instantAlertsSwitch
                 }
-                .disabled(isWorking)
-                .task { await relay.refreshPermission() }
-                // The screen's opening: a sign-in to TenantKeep Alerts lost to Microsoft's
-                // end is said now, not at the next check-in (fix 10).
-                .task { await relay.lookForAlertsSignIn() }
-                // Back from Settings, where the answer may have changed.
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { Task { await relay.refreshPermission() } }
-                }
-                // On the row that asks, not the Section: a Section's modifiers are copied
-                // onto each of its rows, and the copies race to present.
-                .alert("Turn On Instant Alerts?", isPresented: $confirmingOn) {
-                    Button("Turn on") { Task { await relay.turnOn() } }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("Kainor's alert service will read your organization's sign-in log for the break-glass accounts you name, its Conditional Access audit log and its security incidents, with read-only access your organization approves once, and alert this phone within minutes. It keeps identifiers only, never names, addresses or log content, and encrypts every alert for this phone. The privacy policy has the details.")
-                }
-                .alert("Turn Off Instant Alerts?", isPresented: $confirmingOff) {
-                    Button("Turn off", role: .destructive) { Task { await relay.turnOff() } }
-                    Button("Keep on", role: .cancel) {}
-                } message: {
-                    Text(Self.turnOffQuestion)
+                if !notificationsOn {
+                    Label(Self.notificationsFirst(organizationLabel), systemImage: "bell.badge")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 statusRows
             }
@@ -1180,6 +1195,38 @@ struct RelaySettingsSection: View {
             Text("Instant Alerts")
         } footer: {
             Text("Off by default. Part of Pro. The break-glass accounts are the ones set for your organization under Notifications above. Your organization can remove TenantKeep Watch in Microsoft Entra ID at any time, which stops all reading.")
+        }
+    }
+
+    private var instantAlertsSwitch: some View {
+        Toggle(isOn: Binding(
+            get: { relay.isOn },
+            set: { on in if on { confirmingOn = true } else { confirmingOff = true } })) {
+            Text("Instant alerts")
+            Text("Break-glass sign-ins, Conditional Access changes and security incidents, within minutes")
+        }
+        .disabled(isWorking)
+        .task { await relay.refreshPermission() }
+        // The screen's opening: a sign-in to TenantKeep Alerts lost to Microsoft's
+        // end is said now, not at the next check-in (fix 10).
+        .task { await relay.lookForAlertsSignIn() }
+        // Back from Settings, where the answer may have changed.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await relay.refreshPermission() } }
+        }
+        // On the row that asks, not the Section: a Section's modifiers are copied
+        // onto each of its rows, and the copies race to present.
+        .alert("Turn On Instant Alerts?", isPresented: $confirmingOn) {
+            Button("Turn on") { Task { await relay.turnOn() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Kainor's alert service will read your organization's sign-in log for the break-glass accounts you name, its Conditional Access audit log and its security incidents, with read-only access your organization approves once, and alert this phone within minutes. It keeps identifiers only, never names, addresses or log content, and encrypts every alert for this phone. The privacy policy has the details.")
+        }
+        .alert("Turn Off Instant Alerts?", isPresented: $confirmingOff) {
+            Button("Turn off", role: .destructive) { Task { await relay.turnOff() } }
+            Button("Keep on", role: .cancel) {}
+        } message: {
+            Text(Self.turnOffQuestion)
         }
     }
 
