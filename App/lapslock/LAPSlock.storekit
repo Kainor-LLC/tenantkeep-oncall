@@ -32,7 +32,7 @@
   },
   "subscriptionGroups" : [
     {
-      "id" : "22357230",
+      "id" : "22652016",
       "localizations" : [
         {
           "description" : "",
@@ -88,7 +88,7 @@
           "productID" : "com.kainor.tenantkeep.oncall.msp.yearly",
           "recurringSubscriptionPeriod" : "P1Y",
           "referenceName" : "MSP Yearly",
-          "subscriptionGroupID" : "22357230",
+          "subscriptionGroupID" : "22652016",
           "type" : "RecurringSubscription",
           "winbackOffers" : [
 
@@ -140,7 +140,7 @@
           "productID" : "com.kainor.tenantkeep.oncall.pro.yearly",
           "recurringSubscriptionPeriod" : "P1Y",
           "referenceName" : "Pro Yearly",
-          "subscriptionGroupID" : "22357230",
+          "subscriptionGroupID" : "22652016",
           "type" : "RecurringSubscription",
           "winbackOffers" : [
 
@@ -192,7 +192,7 @@
           "productID" : "com.kainor.tenantkeep.oncall.pro.monthly",
           "recurringSubscriptionPeriod" : "P1M",
           "referenceName" : "Pro Monthly",
-          "subscriptionGroupID" : "22357230",
+          "subscriptionGroupID" : "22652016",
           "type" : "RecurringSubscription",
           "winbackOffers" : [
 

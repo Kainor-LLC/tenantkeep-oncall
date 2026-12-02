@@ -85,4 +85,19 @@ final class BundleIdentityTests: XCTestCase {
         XCTAssertEqual(ids, Set(SubscriptionProduct.allCases.map(\.rawValue)))
         XCTAssertTrue(ids.allSatisfy { $0.hasPrefix(appID + ".") })
     }
+
+    // TenantKeep On-Call's subscription group in App Store Connect, created 2026-12-01. The
+    // old app's group was 22357230; a StoreKit file left on it tests purchases against the
+    // wrong group.
+    func testTheStoreKitFileUsesTheNewAppsSubscriptionGroup() throws {
+        let data = try Data(contentsOf: sourceFile("LAPSlock.storekit"))
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let groups = (root["subscriptionGroups"] as? [[String: Any]]) ?? []
+        XCTAssertEqual(groups.compactMap { $0["id"] as? String }, ["22652016"])
+        let products = groups.flatMap { ($0["subscriptions"] as? [[String: Any]]) ?? [] }
+        XCTAssertEqual(products.count, SubscriptionProduct.allCases.count)
+        for product in products {
+            XCTAssertEqual(product["subscriptionGroupID"] as? String, "22652016", product["productID"] as? String ?? "")
+        }
+    }
 }
