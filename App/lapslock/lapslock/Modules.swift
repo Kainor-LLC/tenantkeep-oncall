@@ -94,13 +94,36 @@ enum AppModule: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Pro-only modules, decision D2. Demo mode shows them so App Review can evaluate.
-    var requiresPro: Bool {
+    /// How much of the module is Pro, decision D2. Demo mode shows all of it so App Review
+    /// can evaluate.
+    ///
+    /// The module list's tag reads this. The Pro prompts themselves are written in
+    /// `ModuleShell` module by module, and for Security tab by tab, each as `isPro || isDemo`:
+    /// there is no one list both read, so this is the list, and a change to a prompt changes
+    /// it too. Security's Incidents and Email tabs are Pro; its Digest tab is free.
+    var proShare: ProShare {
         switch self {
-        case .people: return true
-        case .groups: return true
-        case .security:     return true
-        default:            return false
+        case .people:   return .whole
+        case .groups:   return .whole
+        case .security: return .part
+        default:        return .none
+        }
+    }
+
+    enum ProShare { case none, whole, part }
+
+    /// Pro-only modules, decision D2, in whole or in part.
+    var requiresPro: Bool { proShare != .none }
+
+    /// The module list's tag for a module that opens to a Pro prompt, or nil where nothing
+    /// does: with Pro (Pro, MSP or an organization licence, all of which make `isPro` true)
+    /// and in demo, which unlocks everything. The same test the prompts make.
+    func proTag(isPro: Bool, isDemo: Bool) -> ModuleProTag? {
+        guard !(isPro || isDemo) else { return nil }
+        switch proShare {
+        case .none:  return nil
+        case .whole: return ModuleProTag(summary: "Pro", note: nil)
+        case .part:  return ModuleProTag(summary: "Pro, except the Digest tab", note: "The Digest tab is free.")
         }
     }
 
@@ -134,6 +157,30 @@ enum AppModule: String, CaseIterable, Identifiable {
     static func toOpen(selected: AppModule?, wide: Bool, active: Bool) -> AppModule? {
         guard wide, active, selected == nil else { return nil }
         return lastUsed
+    }
+}
+
+/// What the module list says about a module that is Pro, on a free install.
+struct ModuleProTag: Equatable {
+    /// The tag's word, the same on every Pro module.
+    var badge: String { "Pro" }
+    /// One line for the modules menu and for VoiceOver: "Pro", or what is not.
+    let summary: String
+    /// Said under the description on the module list, for a module only part of which is Pro.
+    let note: String?
+}
+
+/// The tag beside a module's name. Text, so it does not rely on colour.
+struct ProTagView: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .overlay(Capsule().strokeBorder(.secondary, lineWidth: 1))
+            .fixedSize()
     }
 }
 
@@ -832,7 +879,10 @@ struct ModuleShell: View {
         Menu {
             Picker("Module", selection: $selectedModule) {
                 ForEach(AppModule.enabled) { module in
-                    Label(module.title, systemImage: module.symbol).tag(AppModule?.some(module))
+                    // In the name's own line: a picker's menu on iOS 18 drops a second one.
+                    let tag = module.proTag(isPro: isPro, isDemo: isDemo)
+                    Label(tag.map { module.title + " (" + $0.summary + ")" } ?? module.title, systemImage: module.symbol)
+                        .tag(AppModule?.some(module))
                 }
             }
             Divider()
@@ -866,15 +916,36 @@ struct ModuleShell: View {
     private var sidebar: some View {
         List(selection: $selectedModule) {
             ForEach(AppModule.enabled) { module in
+                let proTag = module.proTag(isPro: isPro, isDemo: isDemo)
                 NavigationLink(value: module) {
                     Label {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(module.title)
+                            if let proTag {
+                                // Beside the name where both fit, under it where they do not,
+                                // so the name wraps rather than truncating.
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(spacing: 6) {
+                                        Text(module.title)
+                                        ProTagView(text: proTag.badge)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(module.title)
+                                        ProTagView(text: proTag.badge)
+                                    }
+                                }
+                            } else {
+                                Text(module.title)
+                            }
                             // Full strength on the selected module, whose grey fill left
                             // the secondary color hard to read.
                             Text(module.subtitle)
                                 .font(.caption)
                                 .foregroundStyle(module == selectedModule ? .primary : .secondary)
+                            if let note = proTag?.note {
+                                Text(note)
+                                    .font(.caption)
+                                    .foregroundStyle(module == selectedModule ? .primary : .secondary)
+                            }
                         }
                     } icon: {
                         Image(systemName: module.symbol)
@@ -888,7 +959,8 @@ struct ModuleShell: View {
                 // selection, so the highlight showed only for a moment after a tap: never at
                 // launch, and gone after a sheet or a tab in another column.
                 .tag(module)
-                .accessibilityLabel(module.title)
+                // The tag is read with the name, the free part included.
+                .accessibilityLabel(proTag.map { module.title + ", " + $0.summary } ?? module.title)
                 .accessibilityHint(module.subtitle)
             }
         }
