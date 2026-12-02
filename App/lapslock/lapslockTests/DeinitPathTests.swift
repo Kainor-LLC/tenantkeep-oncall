@@ -58,10 +58,13 @@ final class DeinitPathTests: XCTestCase {
     private let deviceTarget = DeviceActionTarget(managedDeviceId: "md-1", deviceName: "LT-FIELD-207", platform: .windows,
                                                   ownerType: "company", hasEntraIdentity: true)
 
-    /// Every class here that a test can build, and every other holder of a `SignInAgain`.
-    /// Not here: the ones that are private, or that live as long as the process
-    /// (`AppSettings`, `AppProtection`, `ManagedConfigStore`, `WatchConnector`). The symbol
-    /// test covers them.
+    /// `SignInAgain`, some of the classes that hold one, and other classes a test can build.
+    /// Not here: these holders of a `SignInAgain`, which have a deinit written of their own, so
+    /// the compiler gives them none on the main actor (`SecurityListModel`,
+    /// `PeopleDirectoryModel`, `SignInTriageModel`, `PersonGroupsModel`, `GroupDirectoryModel`,
+    /// `GroupPageModel`, `AddMembersModel`, `AddDevicesModel`); the ones that are private; and
+    /// the ones that live as long as the process (`AppSettings`, `AppProtection`,
+    /// `ManagedConfigStore`, `WatchConnector`). The symbol test covers them all.
     private func everyClass() -> [Made] {
         let policy = DemoConditionalAccessProvider.policies(now: Date())[0]
         let device = device, deviceTarget = deviceTarget
