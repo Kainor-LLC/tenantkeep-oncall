@@ -148,7 +148,7 @@ on macOS without a tenant or a network connection. The MSAL implementation is iO
 building the app target is the check that covers it:
 
 ```
-xcodebuild -project App/lapslock/lapslock.xcodeproj -scheme lapslock \
+xcodebuild -project App/lapslock/lapslock.xcodeproj -scheme "TenantKeep On-Call" \
   -destination 'generic/platform=iOS' -configuration Debug CODE_SIGNING_ALLOWED=NO build
 ```
 

@@ -76,11 +76,12 @@ final class BundleIdentityTests: XCTestCase {
         }
     }
 
-    // The "lapslock StoreKit" scheme names its StoreKit configuration by a path relative to
-    // the project's xcshareddata folder. A renamed file the scheme does not follow leaves the
-    // scheme running with no configuration, and Xcode says nothing until a purchase fails.
+    // The "TenantKeep On-Call StoreKit" scheme names its StoreKit configuration by a path
+    // relative to the project's xcshareddata folder. A renamed file the scheme does not follow
+    // leaves the scheme running with no configuration, and Xcode says nothing until a purchase
+    // fails.
     func testTheStoreKitSchemePointsAtTheStoreKitFile() throws {
-        let scheme = sourceFile("lapslock.xcodeproj/xcshareddata/xcschemes/lapslock StoreKit.xcscheme")
+        let scheme = sourceFile("lapslock.xcodeproj/xcshareddata/xcschemes/TenantKeep On-Call StoreKit.xcscheme")
         let xml = try String(contentsOf: scheme, encoding: .utf8)
         let block = try XCTUnwrap(xml.range(of: "<StoreKitConfigurationFileReference"), "the scheme has no StoreKit configuration")
         let rest = xml[block.upperBound...]

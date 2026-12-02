@@ -8,7 +8,7 @@
 #
 # Needs a Debug build for the simulator already installed on a booted simulator:
 #
-#     xcodebuild -project App/lapslock/lapslock.xcodeproj -scheme lapslock \
+#     xcodebuild -project App/lapslock/lapslock.xcodeproj -scheme "TenantKeep On-Call" \
 #       -destination 'generic/platform=iOS Simulator' -configuration Debug build
 #     xcrun simctl install <udid> <path to lapslock.app>
 #

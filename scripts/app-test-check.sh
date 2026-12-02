@@ -40,7 +40,7 @@ bundle_count() {
 }
 
 log=$(mktemp -t app-test-check)
-if xcodebuild test -project App/lapslock/lapslock.xcodeproj -scheme lapslock \
+if xcodebuild test -project App/lapslock/lapslock.xcodeproj -scheme "TenantKeep On-Call" \
      -destination "$destination" -only-testing:lapslockTests >"$log" 2>&1; then
   counted=$(bundle_count "$log")
   if [[ -n $counted ]]; then
