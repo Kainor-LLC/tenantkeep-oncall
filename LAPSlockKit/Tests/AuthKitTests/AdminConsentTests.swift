@@ -86,6 +86,19 @@ final class AdminConsentLinkTests: XCTestCase {
         XCTAssertTrue(msg.lowercased().contains("audit"))
     }
 
+    /// The message describes the whole read-only app, not only LAPS (issue 2: an organization
+    /// approving for passwords alone left BitLocker keys unapproved), in plain words.
+    func test_requestMessageDescribesTheWholeReadOnlyApp() {
+        let msg = AdminConsentLink.requestMessage(consentURL: AdminConsentLink.url(registration: .read))
+        for words in ["LAPS passwords", "BitLocker recovery keys", "sign-ins", "policies", "service health",
+                      "security", "only reads", "cannot change anything", "delegated", "their own directory role",
+                      "audit log"] {
+            XCTAssertTrue(msg.contains(words), words)
+        }
+        XCTAssertFalse(msg.contains("every retrieval"))
+        XCTAssertFalse(msg.contains("\u{2014}"), "no em dash")
+    }
+
     func test_requestMessageWorksWithoutURL() {
         let msg = AdminConsentLink.requestMessage(consentURL: nil)
         XCTAssertFalse(msg.isEmpty)

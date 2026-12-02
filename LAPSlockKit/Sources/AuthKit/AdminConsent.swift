@@ -63,7 +63,7 @@ public enum AdminConsentLink {
         var lines = [
             "\(appName) needs one-time approval from a Microsoft Entra administrator before our team can use it.",
             "",
-            "It reads device inventory from Intune and local administrator passwords from Entra ID. It uses delegated access only, so each person still needs their own directory role to see a password, and every retrieval is recorded in our audit log.",
+            "It only reads, and cannot change anything: devices from Intune and Entra ID, Windows LAPS passwords and BitLocker recovery keys, people and their sign-ins, Conditional Access and other policies, PIM roles, service health and security. It uses delegated access only, acting as the person signed in, so each person still needs their own directory role to see anything, and every password or key someone reveals is recorded in our audit log.",
             ""
         ]
         if let consentURL {

@@ -56,9 +56,11 @@ public struct SignInView: View {
                     consentBanner(consentState)
                 }
 
+                // Above what TenantKeep asks for, not below it, so an administrator sees the
+                // approval for the organization without scrolling.
+                approvalNote
                 capabilities
                 assurances
-                approvalNote
 
                 Spacer(minLength: 8)
             }
@@ -190,6 +192,11 @@ public struct SignInView: View {
             Text("An Entra administrator approves TenantKeep once for everyone. If you're approving now, choose **Consent on behalf of your organization**. Without it, TenantKeep will work only for your own account and your team will be blocked.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+            // The link this opens is the one the sheet shares: both are `consentURL`.
+            if let consentURL {
+                OrganizationApprovalButton(url: consentURL)
+                    .font(.subheadline.weight(.semibold))
+            }
             Button("Send the approval link to an administrator") {
                 showingApprovalSheet = true
             }
@@ -236,6 +243,30 @@ private struct InfoRow: View {
                 Text(detail).font(.footnote).foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+/// Opens Microsoft's organization approval in Safari, through the system's `openURL`: not a
+/// sign-in and not MSAL, so nothing in the app waits for it, and the person comes back to the
+/// app on their own. The tour's last page and the sign-in screen both show it, with the link
+/// `AppRootModel.consentURL` builds: the read-only app with every permission On-Call asks it
+/// for, BitLocker's two included, so an organization approved this way is never asked again.
+struct OrganizationApprovalButton: View {
+    /// What is said beside it on the tour.
+    static let explanation = "For administrators: an Entra administrator can approve TenantKeep for the whole organization once, and then nobody is asked."
+    static let title = "Approve for your organization"
+
+    let url: URL
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Button {
+            openURL(url)
+        } label: {
+            Label(Self.title, systemImage: "building.2")
+        }
+        .accessibilityLabel(Self.title)
+        .accessibilityHint("For an Entra administrator. Opens Microsoft's approval page in Safari.")
     }
 }
 
@@ -289,7 +320,7 @@ struct AdminApprovalSheet: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Who can approve").font(.headline)
-                        Text("Global Administrator or Privileged Role Administrator. Reading local administrator passwords is an admin-restricted permission in Microsoft Entra ID, so it can't be self-approved by an ordinary user.")
+                        Text("Global Administrator or Privileged Role Administrator. TenantKeep reads devices, LAPS passwords and BitLocker keys, people and their sign-ins, policies, roles, service health and security. Microsoft Entra ID lets only an administrator approve permissions like these, so an ordinary user can't approve them.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }

@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthKit
 
 // The first-launch tour (Q25): four short pages the first time the app opens, before the
 // sign-in screen, and again from Settings, About. Asked for and scoped by Connor on
@@ -174,6 +175,15 @@ final class FirstLaunchTour {
         root.enterDemoMode()
     }
 
+    /// The last page's ending before the sign-in screen: Sign in, Try the demo, and the
+    /// organization approval for administrators. The approval is the sign-in screen's link,
+    /// `AppRootModel.consentURL`, so the tour and the sign-in screen open the same URL, built
+    /// in one place: the read-only app with every permission On-Call asks it for. Opening it
+    /// records nothing, so the tour is still there when the person comes back from Safari.
+    func ending(for root: AppRootModel) -> TourView.Ending {
+        .firstLaunch(signIn: { self.signIn(root) }, tryDemo: { self.tryDemo(root) }, approvalURL: root.consentURL)
+    }
+
     /// Skip or Done on the tour shown again from Settings (`TourReplay`), begun when
     /// `erasures` was `erasuresAtBegin`. After a wipe since then the record is gone and
     /// nothing records it again, so the tour shows on the signed-out screen afterwards.
@@ -347,8 +357,9 @@ final class TourWindows {
 /// The pages, swipeable, with page dots and Skip on every page.
 struct TourView: View {
     enum Ending {
-        /// Before the sign-in screen: Sign in, which starts the sign-in, or Try the demo.
-        case firstLaunch(signIn: () -> Void, tryDemo: () -> Void)
+        /// Before the sign-in screen: Sign in, which starts the sign-in, or Try the demo, and
+        /// on the last page the organization approval for administrators, when there is a link.
+        case firstLaunch(signIn: () -> Void, tryDemo: () -> Void, approvalURL: URL?)
         /// From Settings: Done.
         case replay(done: () -> Void)
     }
@@ -376,6 +387,12 @@ struct TourView: View {
     }
 
     private var isLastPage: Bool { page == pages.count - 1 }
+
+    /// The organization approval shown on the last page: before the sign-in screen only.
+    private var approvalURL: URL? {
+        if case .firstLaunch(_, _, let url) = ending { return url }
+        return nil
+    }
 
     var body: some View {
         Group {
@@ -424,7 +441,8 @@ struct TourView: View {
 
             TabView(selection: $page) {
                 ForEach(pages) { item in
-                    TourPageView(page: item, number: item.id + 1, of: pages.count)
+                    TourPageView(page: item, number: item.id + 1, of: pages.count,
+                                 approvalURL: item.id == pages.count - 1 ? approvalURL : nil)
                         .tag(item.id)
                 }
             }
@@ -444,7 +462,7 @@ struct TourView: View {
     private var buttons: some View {
         if isLastPage {
             switch ending {
-            case .firstLaunch(let signIn, let tryDemo):
+            case .firstLaunch(let signIn, let tryDemo, _):
                 VStack(spacing: 12) {
                     Button(action: signIn) {
                         Label("Sign in", systemImage: "person.crop.circle.badge.checkmark")
@@ -520,11 +538,15 @@ struct TourPageIndicator: View {
     }
 }
 
-/// One page: its symbol, title and points. Scrolls, so the largest text sizes fit.
+/// One page: its symbol, title and points. Scrolls, so the largest text sizes fit. The last
+/// page before the sign-in screen also has the organization approval, in the page rather than
+/// under the buttons, so at the largest text sizes it scrolls with the page instead of
+/// squeezing it; at the default size it fits without scrolling on an iPhone.
 private struct TourPageView: View {
     let page: TourPage
     let number: Int
     let of: Int
+    var approvalURL: URL? = nil
 
     var body: some View {
         ScrollView {
@@ -564,6 +586,20 @@ private struct TourPageView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
                 }
+
+                if let approvalURL {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(OrganizationApprovalButton.explanation)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        OrganizationApprovalButton(url: approvalURL)
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                }
             }
             .padding(.horizontal, 24)
             .padding(.bottom, 24)
@@ -572,7 +608,8 @@ private struct TourPageView: View {
 }
 
 #Preview("Tour") {
-    TourView(ending: .firstLaunch(signIn: {}, tryDemo: {}), onSkip: {})
+    TourView(ending: .firstLaunch(signIn: {}, tryDemo: {}, approvalURL: AdminConsentLink.url(registration: .read)),
+             onSkip: {}, startingPage: TourPage.all.count - 1)
 }
 
 #Preview("Tour from Settings") {
