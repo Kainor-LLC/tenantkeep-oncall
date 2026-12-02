@@ -13,8 +13,9 @@ final class DemoTenantPulseProviderTests: XCTestCase {
         XCTAssertTrue(health.activeIssues.contains { !$0.isIncident })
 
         let messages = try await provider.messages()
-        XCTAssertEqual(messages.count, 4, "the plain stay-informed post is filtered out")
-        XCTAssertEqual(messages.first?.id, "MC900101", "soonest deadline first")
+        XCTAssertEqual(messages.count, 5, "the plain stay-informed post is filtered out")
+        XCTAssertEqual(messages.map(\.id).prefix(2), ["MC900106", "MC900101"], "soonest deadline first, the one already past at the top")
+        XCTAssertEqual(messages.filter { $0.isOverdue(now: now) }.map(\.id), ["MC900106"], "one post is past due, for the overdue tag")
 
         let items = try await provider.expiringItems()
         let relevant = ExpiryWindow.relevant(items, now: now)

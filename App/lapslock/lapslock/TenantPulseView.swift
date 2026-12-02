@@ -29,7 +29,7 @@ final class TenantPulseModel {
         var isUnread: Bool { self == .idle || self == .loading }
     }
 
-    enum CardKind: Hashable { case health, messages, expiring, score }
+    enum CardKind: Hashable { case health, expiring, messages, score }
 
     /// The expiring items in one bucket, worked out once per load.
     struct ExpiringGroup: Equatable, Identifiable {
@@ -74,9 +74,10 @@ final class TenantPulseModel {
         var failures: [CardKind: Error] = [:]
         var answered: Set<CardKind> = []
     }
-    /// The cards in the order a load hands them on, so the card one tap signs in for does
-    /// not depend on which read answered first.
-    private static let cardOrder: [CardKind] = [.health, .messages, .expiring, .score]
+    /// The cards in the order the screen shows them and a load hands them on, so the card one
+    /// tap signs in for does not depend on which read answered first. Expiring comes before
+    /// Message Center: below a long Message Center list it was off the bottom and not found.
+    static let cardOrder: [CardKind] = [.health, .expiring, .messages, .score]
     /// How far back the Secure Score change looks. Seven days or thirty; remembered.
     var scoreWindowDays: Int {
         didSet { UserDefaults.standard.set(scoreWindowDays, forKey: Self.scoreWindowKey) }
@@ -93,13 +94,13 @@ final class TenantPulseModel {
     }
 
     var needsConsent: Bool {
-        [health.needsConsent, messages.needsConsent, expiring.needsConsent, score.needsConsent].contains(true)
+        [health.needsConsent, expiring.needsConsent, messages.needsConsent, score.needsConsent].contains(true)
     }
 
     var hasLoadedAnything: Bool {
         if case .loaded = health { return true }
-        if case .loaded = messages { return true }
         if case .loaded = expiring { return true }
+        if case .loaded = messages { return true }
         if case .loaded = score { return true }
         return false
     }
@@ -107,7 +108,7 @@ final class TenantPulseModel {
     /// Whether a visit starts a load: no card has an answer, or one was not read to its end
     /// because its load was cancelled.
     var needsLoad: Bool {
-        !hasLoadedAnything || health.isUnread || messages.isUnread || expiring.isUnread || score.isUnread
+        !hasLoadedAnything || health.isUnread || expiring.isUnread || messages.isUnread || score.isUnread
     }
 
     /// A card already on screen stays there while it is read again, and is replaced only
@@ -120,8 +121,8 @@ final class TenantPulseModel {
         let mine = loads.begin()
         let outcomes = Outcomes()
         if !health.isLoaded { health = .loading }
-        if !messages.isLoaded { messages = .loading }
         if !expiring.isLoaded { expiring = .loading }
+        if !messages.isLoaded { messages = .loading }
         if !score.isLoaded { score = .loading }
         let started = Date()
         // Each card fills as its own read finishes, so a slow Expiring card no longer
@@ -132,12 +133,12 @@ final class TenantPulseModel {
                 self.health = self.refreshed(self.health, new, .health)
             }
             group.addTask { @MainActor in
-                guard let new = await self.card(.messages, mine, outcomes, { try await self.provider.messages() }) else { return }
-                self.messages = self.refreshed(self.messages, new, .messages)
-            }
-            group.addTask { @MainActor in
                 guard let new = await self.card(.expiring, mine, outcomes, { ExpiryWindow.relevant(try await self.provider.expiringItems()) }) else { return }
                 self.expiring = self.refreshed(self.expiring, new, .expiring)
+            }
+            group.addTask { @MainActor in
+                guard let new = await self.card(.messages, mine, outcomes, { try await self.provider.messages() }) else { return }
+                self.messages = self.refreshed(self.messages, new, .messages)
             }
             group.addTask { @MainActor in
                 guard let new = await self.card(.score, mine, outcomes, { try await self.provider.secureScore() }) else { return }
@@ -158,8 +159,8 @@ final class TenantPulseModel {
         // heard they say it too, and ask for no permission (M4's first review, R1-2).
         if let ended = signInAgain.endedLine {
             health = Self.saysTheEnd(health, outcomes.failures[.health], ended)
-            messages = Self.saysTheEnd(messages, outcomes.failures[.messages], ended)
             expiring = Self.saysTheEnd(expiring, outcomes.failures[.expiring], ended)
+            messages = Self.saysTheEnd(messages, outcomes.failures[.messages], ended)
             score = Self.saysTheEnd(score, outcomes.failures[.score], ended)
         }
         await DiagnosticsRecorder.shared.record(
@@ -172,8 +173,8 @@ final class TenantPulseModel {
     /// said before.
     private func goBack(to before: Shown) {
         if !health.isLoaded { health = before.health }
-        if !messages.isLoaded { messages = before.messages }
         if !expiring.isLoaded { expiring = before.expiring }
+        if !messages.isLoaded { messages = before.messages }
         if !score.isLoaded { score = before.score }
         stale.formIntersection(before.stale)
     }
@@ -313,9 +314,10 @@ struct TenantPulseView: View {
             }
             if let line = model.signInLine { signInSection(line) }
             if model.needsConsent, requestConsent != nil { consentSection }
+            // In `TenantPulseModel.cardOrder`.
             healthSection
-            messagesSection
             expiringSection
+            messagesSection
             scoreSection
         }
         .navigationTitle("Tenant Pulse")
@@ -425,11 +427,12 @@ struct TenantPulseView: View {
                         NavigationLink(value: TenantPulseSelection.message(message.id)) {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
-                                    if let due = message.actionRequiredByDateTime {
-                                        Text("Due " + due.formatted(date: .abbreviated, time: .omitted))
+                                    // Overdue is in the words, not only the red.
+                                    if let due = message.dueLabel() {
+                                        Text(due)
                                             .font(.caption2.weight(.semibold))
                                             .padding(.horizontal, 6).padding(.vertical, 2)
-                                            .background(Color.orange.opacity(0.16), in: Capsule())
+                                            .background((message.isOverdue() ? Color.red : Color.orange).opacity(0.16), in: Capsule())
                                     } else {
                                         Text(message.categoryLabel)
                                             .font(.caption2.weight(.semibold))
@@ -663,7 +666,7 @@ private struct MessageDetail: View {
                 if message.isMajorChange == true {
                     DataRow(label: "Major change", value: "Yes", monospaced: false)
                 }
-                DataRow(label: "Action by", value: message.actionRequiredByDateTime?.formatted(date: .abbreviated, time: .omitted), monospaced: false)
+                DataRow(label: "Action by", value: message.actionByLabel(), monospaced: false)
                 DataRow(label: "Published", value: message.startDateTime?.formatted(date: .abbreviated, time: .omitted), monospaced: false)
                 DataRow(label: "Updated", value: message.lastModifiedDateTime?.formatted(date: .abbreviated, time: .omitted), monospaced: false)
                 DataRow(label: "Services", value: message.services?.joined(separator: ", "), monospaced: false)

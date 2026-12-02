@@ -1,8 +1,8 @@
 import Foundation
 
 // Demo tenant pulse. One degraded service with an active incident, an advisory, Message
-// Center posts with and without deadlines, expiring items in every bucket and of every
-// kind, and a Secure Score that moved this week.
+// Center posts with and without deadlines (one already past), expiring items in every
+// bucket and of every kind, and a Secure Score that moved this week.
 
 public actor DemoTenantPulseProvider: TenantPulseProviding {
 
@@ -132,6 +132,12 @@ public actor DemoTenantPulseProvider: TenantPulseProviding {
                 category: "planForChange", severity: "high", isMajorChange: true,
                 actionRequiredByDateTime: days(45, from: now), startDateTime: days(-14, from: now),
                 lastModifiedDateTime: days(-1, from: now), services: ["Microsoft Entra"], tags: ["Admin impact"]),
+            // Its action date has passed, so the card shows it as overdue.
+            ServiceMessage(
+                id: "MC900106", title: "Action required: move SMTP AUTH clients off basic authentication",
+                category: "preventOrFixIssue", severity: "high", isMajorChange: false,
+                actionRequiredByDateTime: days(-6, from: now), startDateTime: days(-60, from: now),
+                lastModifiedDateTime: days(-10, from: now), services: ["Exchange Online"], tags: ["Admin impact"]),
         ]
     }
 

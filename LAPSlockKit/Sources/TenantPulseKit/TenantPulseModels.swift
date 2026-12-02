@@ -118,6 +118,32 @@ public struct ServiceMessage: Codable, Sendable, Equatable, Identifiable {
     }
 
     public var categoryLabel: String { TenantPulseVocabulary.messageCategoryLabel(category) }
+
+    /// Whether the action date fell on a day before today, both days taken in `calendar`'s
+    /// time zone, which is how the row shows the date. A post due today is not overdue.
+    public func isOverdue(now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        guard let due = actionRequiredByDateTime else { return false }
+        return calendar.startOfDay(for: due) < calendar.startOfDay(for: now)
+    }
+
+    /// The action date as the row and the detail show it, such as "Jul 31, 2026".
+    public func actionDay(calendar: Calendar = .current, locale: Locale = .current) -> String? {
+        actionRequiredByDateTime?.formatted(
+            Date.FormatStyle(date: .abbreviated, time: .omitted, locale: locale, calendar: calendar, timeZone: calendar.timeZone))
+    }
+
+    /// The row's tag for a post with an action date: "Due Jul 31, 2026", or "Overdue, due Jul
+    /// 31, 2026" once that day has passed. In words, so it does not rest on colour.
+    public func dueLabel(now: Date = Date(), calendar: Calendar = .current, locale: Locale = .current) -> String? {
+        guard let day = actionDay(calendar: calendar, locale: locale) else { return nil }
+        return isOverdue(now: now, calendar: calendar) ? "Overdue, due " + day : "Due " + day
+    }
+
+    /// The detail's Action by value: the date, and "overdue" after it once that day has passed.
+    public func actionByLabel(now: Date = Date(), calendar: Calendar = .current, locale: Locale = .current) -> String? {
+        guard let day = actionDay(calendar: calendar, locale: locale) else { return nil }
+        return isOverdue(now: now, calendar: calendar) ? day + ", overdue" : day
+    }
 }
 
 public enum MessageOrdering {

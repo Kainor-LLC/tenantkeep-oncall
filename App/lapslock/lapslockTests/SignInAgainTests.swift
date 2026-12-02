@@ -465,6 +465,7 @@ final class DeviceScreenThreeSectionsSignInTests: XCTestCase {
 
 private let healthScope = "ServiceHealth.Read.All"
 private let messagesScope = "ServiceMessage.Read.All"
+private let expiringScope = "Application.Read.All"
 
 /// The demo's cards after a revoke: health and messages are refused with a claims challenge
 /// until a sign-in with the claims after the revoke. One sign-in renews every card on the one
@@ -514,7 +515,10 @@ private final class PulseStandIn: TenantPulseProviding, @unchecked Sendable {
         try refuse(messagesScope)
         return try await demo.messages()
     }
-    func expiringItems() async throws -> [ExpiringItem] { try await demo.expiringItems() }
+    func expiringItems() async throws -> [ExpiringItem] {
+        try refuse(expiringScope)
+        return try await demo.expiringItems()
+    }
     func secureScore() async throws -> SecureScoreSummary? {
         if scoreNotAuthorized { throw TenantPulseError.notAuthorized }
         return try await demo.secureScore()
@@ -583,6 +587,26 @@ final class TenantPulseSignInAgainTests: XCTestCase {
 
         await model.signInAgain.signIn()
         XCTAssertEqual(auth.withClaims.map(\.scopes), [[healthScope], [messagesScope]])
+        XCTAssertTrue(model.messages.isLoaded)
+        XCTAssertNil(model.signInLine)
+    }
+
+    /// The cards are offered in the order the screen shows them: Expiring above Message Center
+    /// (Connor's iPhone, 2026-12-01). With both refused, each on its own registration, the first
+    /// tap signs in for Expiring and the second for Message Center.
+    func testExpiringIsOfferedBeforeMessageCenter() async {
+        let auth = SessionAuth()
+        let model = TenantPulseModel(provider: PulseStandIn(auth: auth, ownRegistration: [messagesScope, expiringScope],
+                                                            refuses: [messagesScope, expiringScope]))
+        await model.load()
+        XCTAssertEqual(model.signInLine, SignInRenewal.needsRenewingLine)
+        await model.signInAgain.signIn()
+        XCTAssertEqual(auth.withClaims.map(\.scopes), [[expiringScope]])
+        XCTAssertTrue(model.expiring.isLoaded)
+        XCTAssertFalse(model.messages.isLoaded)
+
+        await model.signInAgain.signIn()
+        XCTAssertEqual(auth.withClaims.map(\.scopes), [[expiringScope], [messagesScope]])
         XCTAssertTrue(model.messages.isLoaded)
         XCTAssertNil(model.signInLine)
     }

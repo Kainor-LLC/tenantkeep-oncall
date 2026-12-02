@@ -62,7 +62,7 @@ enum AppModule: String, CaseIterable, Identifiable {
         case .privilegedAccess:  return "Activate an eligible role or group"
         case .people:            return "Sign-ins, account state, actions and leavers"
         case .groups:            return "Every group, its owners and members"
-        case .tenantPulse:       return "Health, Message Center, expiries, Secure Score"
+        case .tenantPulse:       return "Health, expiries, Message Center, Secure Score"
         case .conditionalAccess: return "Policies, read-only, and what changed"
         case .security:          return "Incidents, alerts and who was involved"
         }
@@ -1224,7 +1224,7 @@ struct ModuleShell: View {
                 ContentUnavailableView {
                     Label("Tenant Pulse", systemImage: "waveform.path.ecg")
                 } description: {
-                    Text("Tap an incident, a Message Center post or an expiring item for the detail.")
+                    Text("Tap an incident, an expiring item or a Message Center post for the detail.")
                 }
             }
         case .conditionalAccess?:

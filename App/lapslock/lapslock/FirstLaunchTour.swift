@@ -53,7 +53,7 @@ struct TourPage: Identifiable, Equatable {
                 Point(symbol: "person.badge.key",
                       text: "Privileged Access activates a role or group you are eligible for in PIM, once you turn it on in Settings."),
                 Point(symbol: "waveform.path.ecg",
-                      text: "Tenant Pulse shows service health, Message Center, expiring secrets and certificates, and Secure Score."),
+                      text: "Tenant Pulse shows service health, expiring secrets and certificates, Message Center, and Secure Score."),
             ]),
         TourPage(
             id: 1, symbol: "arrow.left.arrow.right",
