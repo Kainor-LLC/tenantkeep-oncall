@@ -53,6 +53,10 @@ struct PrivilegedAccessView: View {
     /// Cancel or Done, the shell's navigation bar is already there, and a nested
     /// NavigationStack inside a collapsed split view is the one thing SwiftUI refuses.
     var isEmbedded: Bool = false
+    /// Where the person came from, which decides what the screen says once something is
+    /// activated. The module list unless a caller says otherwise, so a way in nobody named
+    /// gets the words that send nobody back to a screen.
+    var entry: ActivationEntry = .moduleList
 
     @Environment(\.dismiss) private var dismiss
 
@@ -66,6 +70,13 @@ struct PrivilegedAccessView: View {
     func holding(_ state: ActivateFormState) -> PrivilegedAccessView {
         var copy = self
         copy.state = state
+        return copy
+    }
+
+    /// This view, opened from `entry`.
+    func opened(from entry: ActivationEntry) -> PrivilegedAccessView {
+        var copy = self
+        copy.entry = entry
         return copy
     }
 
@@ -103,7 +114,11 @@ struct PrivilegedAccessView: View {
                 if isEmbedded { startOverSection }
             }
         }
-        .navigationTitle("Activate Access")
+        // The column carries the module's name, inline, as every other module's column
+        // does. As a large "Activate Access" under the tab picker's inset, iOS 27 on iPhone
+        // drew no title at all, only the back button (Connor's iPhone, 2026-12-01).
+        .navigationTitle(isEmbedded ? AppModule.privilegedAccess.title : "Activate Access")
+        .navigationBarTitleDisplayMode(isEmbedded ? .inline : .automatic)
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             if !isEmbedded {
@@ -249,10 +264,7 @@ struct PrivilegedAccessView: View {
                     LabeledContent("Expires", value: SettingsView.relative(until))
                 }
             } footer: {
-                Text("""
-                    Go back and try the reveal again. Microsoft can take a few seconds to \
-                    apply a new role, so if it still refuses, wait a moment and retry.
-                    """)
+                Text(entry.activatedFooter)
             }
         case .provisioning(let requestId, let until):
             // Accepted, nobody to chase. Not dressed as finished either: it is not usable
@@ -267,11 +279,7 @@ struct PrivilegedAccessView: View {
             } header: {
                 Text("Accepted, No Approval Needed")
             } footer: {
-                Text("""
-                    Microsoft accepted the activation and is applying it now. Nobody has to \
-                    approve anything. This usually takes a few seconds. Check again, or go \
-                    back and try the reveal.
-                    """)
+                Text(entry.provisioningFooter)
             }
         case .pendingApproval(let requestId):
             // Deliberately NOT dressed as success. No checkmark, no accent colour. And
@@ -285,11 +293,7 @@ struct PrivilegedAccessView: View {
             } header: {
                 Text("Requested, Not Yet Active")
             } footer: {
-                Text("""
-                    Your organization requires someone to approve this activation, so nothing \
-                    has changed yet. You will not be able to read the password until it is \
-                    approved. Approvers are usually notified by email straight away.
-                    """)
+                Text(entry.pendingApprovalFooter)
             }
         case .requested(let requestId, let status):
             // Honest about not knowing. Blaming an approver would be a guess, and so would
@@ -397,7 +401,8 @@ struct PrivilegedAccessView: View {
     private func failureSection(_ problem: PrivilegedFailure) -> some View {
         Section {
             Text(problem.title).font(.subheadline.weight(.semibold))
-            Text(problem.explanation).font(.footnote).foregroundStyle(.secondary)
+            Text(problem.isAlreadyActive ? entry.alreadyActiveExplanation : problem.explanation)
+                .font(.footnote).foregroundStyle(.secondary)
 
             // Recoverable right here rather than by sending the user to Settings. Consent is
             // granted per organization, so an admin who works across tenants will meet this
@@ -438,6 +443,78 @@ struct PrivilegedAccessView: View {
 
     private func performActivation() async {
         await s.activate(using: activate)
+    }
+}
+
+/// The ways into Activate, each with what the screen says after an activation. A screen
+/// that sent the person here to get a role tells them to go back and try again; the module
+/// list and Settings sent nobody anywhere, so they say the access is active and stop there.
+/// The Mac menu bar app and the watch have their own words and never show this screen.
+enum ActivationEntry: Hashable, CaseIterable, Identifiable {
+    /// Privileged Access opened from the module list: the module's own column.
+    case moduleList
+    /// "Activate a role now" in Settings, Actions and Permissions.
+    case settings
+    /// "Activate your role" under a reveal refused for a missing role, on a device's screen.
+    case refusedReveal
+    /// "Activate your role" in a device's actions.
+    case deviceAction
+    /// "Activate your role" in a person's actions, a leaver checklist step, or a leaver's
+    /// device.
+    case userAction
+
+    var id: Self { self }
+
+    /// The screen to go back to and try again, if one sent the person here.
+    enum Return: Equatable { case reveal, action, none }
+
+    var returnsTo: Return {
+        switch self {
+        case .refusedReveal: return .reveal
+        case .deviceAction, .userAction: return .action
+        case .moduleList, .settings: return .none
+        }
+    }
+
+    /// Under "Access activated".
+    var activatedFooter: String {
+        let delay = "Microsoft can take a few seconds to apply a new role, so if it still refuses, wait a moment and retry."
+        switch returnsTo {
+        case .reveal: return "Go back and try the reveal again. " + delay
+        case .action: return "Go back and try the action again. " + delay
+        case .none: return "Your access is active. Microsoft can take a few seconds to apply a new role, so if something it allows is still refused, wait a moment and try again."
+        }
+    }
+
+    /// Under "Activating now", accepted with nobody to approve.
+    var provisioningFooter: String {
+        let accepted = "Microsoft accepted the activation and is applying it now. Nobody has to approve anything. This usually takes a few seconds."
+        switch returnsTo {
+        case .reveal: return accepted + " Check again, or go back and try the reveal."
+        case .action: return accepted + " Check again, or go back and try the action."
+        case .none: return accepted + " Check again to see whether it is active."
+        }
+    }
+
+    /// Under "Already active", when Activate is tapped on access that is already active.
+    var alreadyActiveExplanation: String {
+        let nothing = "That access is already active, so there is nothing to do."
+        switch returnsTo {
+        case .reveal: return nothing + " If the reveal is still refused, the role may not be one that can read local administrator passwords. Cloud Device Administrator is the least-privileged role that can."
+        case .action: return nothing + " If the action is still refused, the role may not be one that allows it."
+        case .none: return nothing
+        }
+    }
+
+    /// Under "Waiting for approval".
+    var pendingApprovalFooter: String {
+        let waiting = "Your organization requires someone to approve this activation, so nothing has changed yet."
+        let notified = " Approvers are usually notified by email straight away."
+        switch returnsTo {
+        case .reveal: return waiting + " You will not be able to read the password until it is approved." + notified
+        case .action: return waiting + " You will not be able to run the action until it is approved." + notified
+        case .none: return waiting + notified
+        }
     }
 }
 
@@ -713,6 +790,9 @@ struct PrivilegedFailure: Equatable {
     /// True when reading what can be activated met a claims challenge, so the sheet offers
     /// Sign in again.
     var isSignInRenewal = false
+    /// True for "Already active", whose explanation the form takes from the way it was
+    /// opened, so only a refused reveal is told about a reveal.
+    var isAlreadyActive = false
     /// The scopes of the request that met a refused refresh, a read's or Activate's own, so
     /// the sheet says the session ended and offers what the session check gives. Nil
     /// otherwise.
@@ -755,11 +835,9 @@ struct PrivilegedFailure: Equatable {
             explanation = "TenantKeep hasn't been granted permission in this organization yet. Consent is granted per organization, so signing in somewhere new needs it again. If Microsoft refuses, these are directory permissions and need an Entra administrator to approve them; an Intune Administrator cannot."
         case .alreadyActive:
             title = "Already active"
-            explanation = """
-                That access is already active, so there is nothing to do. If the reveal is \
-                still refused, the role may not be one that can read local administrator \
-                passwords. Cloud Device Administrator is the least-privileged role that can.
-                """
+            // The form shows the words for the way it was opened in its place.
+            explanation = ActivationEntry.refusedReveal.alreadyActiveExplanation
+            isAlreadyActive = true
         case .signInRenewal:
             title = "Your sign-in needs renewing"
             explanation = SignInRenewal.needsRenewingLine

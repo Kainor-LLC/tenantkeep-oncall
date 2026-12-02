@@ -116,7 +116,8 @@ private extension PersonPage {
 }
 
 /// Actions and the leaver checklist, one page with the switch between them in its title bar.
-private struct PersonActionsPage: View {
+/// Internal rather than private so a test can host it and tap its "Activate your role".
+struct PersonActionsPage: View {
     let make: () -> UserActionsModel
     @State var mode: PersonActionsView.Mode
     let makeDeviceActions: ((DeviceActionTarget) -> DeviceActionsModel)?
@@ -132,7 +133,7 @@ private struct PersonActionsPage: View {
                               ? { showingPrivilegedSheet = true } : nil,
                           makeDeviceActions: makeDeviceActions)
             .sheet(isPresented: $showingPrivilegedSheet) {
-                if let privilegedSheet { privilegedSheet() }
+                if let privilegedSheet { privilegedSheet().opened(from: .userAction) }
             }
     }
 }

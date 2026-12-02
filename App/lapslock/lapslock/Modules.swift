@@ -1092,7 +1092,7 @@ struct ModuleShell: View {
         switch privilegedTab {
         case .activate:
             if let privilegedColumn {
-                privilegedColumn().holding(activateForm)
+                privilegedColumn().opened(from: .moduleList).holding(activateForm)
             } else {
                 ContentUnavailableView {
                     Label("Needs a signed-in account", systemImage: "person.badge.key")

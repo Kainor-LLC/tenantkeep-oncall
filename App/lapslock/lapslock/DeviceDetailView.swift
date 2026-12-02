@@ -1081,7 +1081,12 @@ struct DeviceDetailView: View {
     /// kept running out of sight, and sent a wipe with no Undo on screen.
     var makeActionsModel: (() -> DeviceActionsModel)? = nil
     var settings: AppSettings = .shared
-    @State private var showingPrivilegedSheet = false
+    /// The activation sheet, up while set, and which button opened it: the refused reveal's
+    /// or the device actions', so the screen says which one to go back and try again. One
+    /// value, so the first sheet cannot be built from a second value set in the same tap
+    /// (review R1-1: a Bool and a separate entry gave the reveal's words to the actions'
+    /// button the first time).
+    @State private var privilegedSheetEntry: ActivationEntry?
 
     var body: some View {
         let _ = PerfProbe.body("DeviceDetailView")
@@ -1093,7 +1098,7 @@ struct DeviceDetailView: View {
                 DeviceActionsContainer(
                     make: { [model] in model.linked(makeActionsModel()) },
                     activate: privilegedSheet != nil && settings.privilegedActivationEnabled
-                        ? { showingPrivilegedSheet = true } : nil)
+                        ? { privilegedSheetEntry = .deviceAction } : nil)
             } else {
                 DeviceActionsDisabledSection()
             }
@@ -1109,8 +1114,8 @@ struct DeviceDetailView: View {
         // Hide the whole screen from the app-switcher snapshot while a password is up.
         // Attached here rather than to the Section. A Section re-renders on every form
         // state change, which dismissed a sheet the instant it opened once before.
-        .sheet(isPresented: $showingPrivilegedSheet) {
-            if let privilegedSheet { privilegedSheet() }
+        .sheet(item: $privilegedSheetEntry) { entry in
+            if let privilegedSheet { privilegedSheet().opened(from: entry) }
         }
         .onDisappear {
             // A countdown on this device stops when its screen goes: an action is sent
@@ -1277,7 +1282,7 @@ struct DeviceDetailView: View {
                    privilegedSheet != nil,
                    settings.privilegedActivationEnabled {
                     Button {
-                        showingPrivilegedSheet = true
+                        privilegedSheetEntry = .refusedReveal
                     } label: {
                         Label("Activate your role", systemImage: "person.badge.key")
                             .font(.footnote.weight(.medium))

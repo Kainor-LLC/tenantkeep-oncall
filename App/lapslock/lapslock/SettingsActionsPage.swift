@@ -48,7 +48,7 @@ struct SettingsActionsPage: View {
         // On the page, not the Section: a Section re-renders on every form state change,
         // which dismissed the sheet the instant it opened.
         .sheet(isPresented: $showingPrivilegedSheet) {
-            if let privilegedSheet { privilegedSheet() }
+            if let privilegedSheet { privilegedSheet().opened(from: .settings) }
         }
     }
 
