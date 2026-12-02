@@ -39,7 +39,9 @@ private final class ScopedAuth: AuthManaging, @unchecked Sendable {
 /// Answers by the first route whose fragment the URL holds, and records every request with
 /// its headers. Unmatched requests get an empty list.
 private final class GroupsStub: URLProtocol {
-    struct Route { let fragment: String; let status: Int; let body: String }
+    /// `plainTextOnly` answers as Graph answers a `$count` read: 415 unless the request
+    /// accepts text/plain, and the number as text/plain when it does.
+    struct Route { let fragment: String; let status: Int; let body: String; var plainTextOnly = false }
     struct Sent { let url: String; let method: String; let headers: [String: String] }
     nonisolated(unsafe) static var routes: [Route] = []
     nonisolated(unsafe) static var sentRequests: [Sent] = []
@@ -63,10 +65,20 @@ private final class GroupsStub: URLProtocol {
             Self.sentRequests.append(Sent(url: url, method: request.httpMethod ?? "GET", headers: request.allHTTPHeaderFields ?? [:]))
             return Self.routes.first { url.contains($0.fragment) }
         }
-        let status = route?.status ?? 200
-        let body = route?.body ?? #"{"value":[]}"#
+        var status = route?.status ?? 200
+        var body = route?.body ?? #"{"value":[]}"#
+        var contentType = "application/json"
+        if route?.plainTextOnly == true {
+            let accept = request.value(forHTTPHeaderField: "Accept") ?? ""
+            if accept.contains("text/plain") || accept.contains("*/*") {
+                contentType = "text/plain"
+            } else {
+                status = 415
+                body = #"{"error":{"code":"Request_UnsupportedMediaType","message":"The supported type(s) 'text/plain' do not match any of the acceptable MIME types"}}"#
+            }
+        }
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
-                                       headerFields: ["Content-Type": "application/json", "request-id": "rid"])!
+                                       headerFields: ["Content-Type": contentType, "request-id": "rid"])!
         let answer = { [client] in
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(body.utf8))
@@ -445,8 +457,8 @@ final class GroupPageReadTests: XCTestCase {
     override func setUp() {
         super.setUp()
         GroupsStub.reset([
-            .init(fragment: "/members/$count", status: 200, body: "12"),
-            .init(fragment: "/owners/$count", status: 200, body: "2"),
+            .init(fragment: "/members/$count", status: 200, body: "12", plainTextOnly: true),
+            .init(fragment: "/owners/$count", status: 200, body: "2", plainTextOnly: true),
             .init(fragment: "/groups/g1?", status: 200,
                   body: groupJSON("g1", "HD-VPN Users", extra: #""assignedLicenses":[{"skuId":"sku"}],"groupTypes":[],"securityEnabled":true,"mailEnabled":false"#)),
             .init(fragment: "conditionalAccess", status: 200,
@@ -471,6 +483,31 @@ final class GroupPageReadTests: XCTestCase {
         XCTAssertTrue(groupRead.contains("$select=" + DirectoryGroup.pageFields.joined(separator: ",")), groupRead)
         XCTAssertEqual(GroupsStub.sent("/owners/$count").first?.headers["ConsistencyLevel"], "eventual")
         XCTAssertEqual(Set(page.badges(GroupWritePolicy(mode: .all))), [.conditionalAccess, .licensing, .appAccess])
+    }
+
+    /// Graph answers a `$count` read only as text/plain, and 415 to one that accepts only
+    /// application/json. Build 15 sent application/json, so both counts said "Couldn't
+    /// count" on every group (2026-12-02). The stand-in answers as Graph does.
+    func testBothCountsAskForPlainTextAndAreRead() async throws {
+        let page = try await Harness().service.page(for: "g1", administrativeUnit: "Helpdesk")
+        XCTAssertEqual(page.memberCount, 12)
+        XCTAssertEqual(page.ownerCount, 2)
+        XCTAssertEqual(page.facts.memberCount, 12)
+        for fragment in ["/members/$count", "/owners/$count"] {
+            let sent = try XCTUnwrap(GroupsStub.sent(fragment).first, fragment)
+            XCTAssertEqual(sent.headers["Accept"], "text/plain", fragment)
+            XCTAssertEqual(sent.headers["ConsistencyLevel"], "eventual", fragment)
+        }
+        XCTAssertEqual(GroupsStub.sent("/groups/g1?").first?.headers["Accept"], "application/json",
+                       "the group's own read still asks for JSON")
+    }
+
+    /// The facts shown before a member change read the member count the same way.
+    func testTheFactsBeforeAChangeReadTheMemberCount() async throws {
+        let service = Harness().service
+        let facts = await service.facts(for: DirectoryGroup(id: "g1", displayName: "HD-VPN Users"), in: GroupWriteContext())
+        XCTAssertEqual(facts.memberCount, 12)
+        XCTAssertEqual(GroupsStub.sent("/members/$count").first?.headers["Accept"], "text/plain")
     }
 
     func testEveryReadIsInTheReadOnlyRegistrationAndNoneIsAWrite() async throws {

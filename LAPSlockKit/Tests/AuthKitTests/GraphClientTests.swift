@@ -176,6 +176,18 @@ final class GraphClientTests: XCTestCase {
         XCTAssertEqual(sent.httpMethod, "GET")
     }
 
+    /// A request that names its own Accept sends that one in place of application/json:
+    /// a `$count` read, which Graph answers only as text/plain (2026-12-02).
+    func test_aRequestThatNamesItsOwnAcceptSendsThatOne() async throws {
+        StubProtocol.replies = ["policies": [.init(status: 200, body: "3")]]
+        var request = policies()
+        request.headers = ["Accept": "text/plain"]
+        let response = try await client.send(request)
+        let sent = try XCTUnwrap(StubProtocol.requests.first)
+        XCTAssertEqual(sent.value(forHTTPHeaderField: "Accept"), "text/plain")
+        XCTAssertEqual(String(data: response.data, encoding: .utf8), "3")
+    }
+
     func test_theTokenIsRequestedSilentlyForTheRequestScopes() async throws {
         StubProtocol.replies = ["policies": [.init(status: 200, body: policyBody)]]
         _ = try await client.send(policies())

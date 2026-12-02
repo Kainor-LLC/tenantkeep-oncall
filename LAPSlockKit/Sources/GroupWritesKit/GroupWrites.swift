@@ -582,9 +582,14 @@ public actor GroupWritesService: GroupWritesProviding {
 
     func memberCount(_ group: DirectoryGroup, hearing heard: SessionEndRecorder? = nil) async -> Int? {
         let request = GraphRequest(path: "/groups/" + group.id + "/members/$count", template: "/groups/{id}/members/$count",
-                                   headers: ["ConsistencyLevel": "eventual"], scopes: GroupWriteScopes.reads)
+                                   headers: Self.countHeaders, scopes: GroupWriteScopes.reads)
         return await count(request, hearing: heard)
     }
+
+    /// The headers of a `$count` read. Graph answers one only as text/plain, and refuses it
+    /// with 415 when the request accepts only application/json, which is what GraphClient
+    /// sends unless a request names its own Accept (reproduced against Kainor, 2026-12-02).
+    static let countHeaders = ["ConsistencyLevel": "eventual", "Accept": "text/plain"]
 
     /// A `$count` read: Graph answers with the number as plain text. Nil when it could not
     /// be read.

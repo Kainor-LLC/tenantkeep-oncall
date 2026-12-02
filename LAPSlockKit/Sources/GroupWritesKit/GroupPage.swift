@@ -5,8 +5,8 @@ import ActionGateKit
 // A group's page and the member changes made from it (GROUPS-MODULE-PLAN.md, parts 2 and 3).
 //
 //   GET /groups/{id}?$select=...                 Directory.Read.All
-//   GET /groups/{id}/members/$count               Directory.Read.All, ConsistencyLevel eventual
-//   GET /groups/{id}/owners/$count                Directory.Read.All, ConsistencyLevel eventual
+//   GET /groups/{id}/members/$count               Directory.Read.All, ConsistencyLevel eventual, Accept text/plain
+//   GET /groups/{id}/owners/$count                Directory.Read.All, ConsistencyLevel eventual, Accept text/plain
 //   and the facts the person's side already reads: Conditional Access, app access, PIM.
 //   GET /devices?$search=...                      Directory.Read.All, ConsistencyLevel eventual
 //
@@ -351,7 +351,7 @@ extension GroupWritesService: GroupDirectoryProviding {
                                         query: [URLQueryItem(name: "$select", value: DirectoryGroup.pageFields.joined(separator: ","))],
                                         scopes: GroupWriteScopes.reads)
         let ownersRequest = GraphRequest(path: "/groups/" + groupId + "/owners/$count", template: "/groups/{id}/owners/$count",
-                                         headers: ["ConsistencyLevel": "eventual"], scopes: GroupWriteScopes.reads)
+                                         headers: GroupWritesService.countHeaders, scopes: GroupWriteScopes.reads)
         async let group = readGroup(groupRequest)
         async let context = context(administrativeUnit: administrativeUnit, hearing: heard)
         async let pim = pimState(probe, hearing: heard)
