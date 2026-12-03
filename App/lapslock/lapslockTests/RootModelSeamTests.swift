@@ -107,6 +107,9 @@ private actor StandInSignIn: AppSignIn {
     private var holdNextTenantRead = false
     private var heldTenantRead: CheckedContinuation<Void, Never>?
 
+    /// What the read registration holds, for the session it was heard in.
+    private var granted = GrantedReadScopes()
+
     private(set) var drops = 0
     /// How many times a session's write routes were set: once for each session the root
     /// began to build.
@@ -150,6 +153,9 @@ private actor StandInSignIn: AppSignIn {
     /// The manager acts as nobody, as when another window signed out, while this window's
     /// root still holds its session.
     func actAsNobody() { person = nil }
+    /// What the read registration holds, kept for the session going on as the sign-in
+    /// library's manager keeps it after a sign-in or a session check (`GrantedReadScopes`).
+    func granting(_ scopes: [String]) { granted.keep(scopes, for: currentSession) }
 
     // MARK: - AppSignIn
 
@@ -174,6 +180,7 @@ private actor StandInSignIn: AppSignIn {
     var registrationRoute: RegistrationRoute { RegistrationRoute() }
     var customersWaitingToMove: Set<String> { waitingCustomers }
     var lastAuthFailure: AuthFailureDetail? { nil }
+    var grantedReadScopes: [String]? { granted.current(for: currentSession) }
 
     var pendingReadUpdate: ReadUpdate? {
         get async {
@@ -580,6 +587,26 @@ final class SessionCheckOnTheRootTests: RootModelSeamTestCase {
 // MARK: - sign-out
 
 final class SignOutOnTheRootTests: RootModelSeamTestCase {
+
+    /// The read registration's granted permissions reach the root's sign-in through
+    /// `AppSignIn`, for the session they were heard in, and go with it (V2.1-ITEM9-PLANS.md,
+    /// part 9b, loop 2). Nothing on screen reads them yet.
+    func testTheGrantedReadPermissionsAreCarriedForTheSessionAndGoWithIt() async throws {
+        makeRoot()
+        let seam: any AppSignIn = signIn
+        let nothingYet = await seam.grantedReadScopes
+        XCTAssertNil(nothingYet, "nothing before a session")
+        await restored()
+        let granted = ["DeviceManagementManagedDevices.Read.All", "Device.Read.All", "BitLockerKey.Read.All"]
+        await signIn.granting(granted)
+        let carried = await seam.grantedReadScopes
+        XCTAssertEqual(carried, granted)
+
+        await root.signOut()
+
+        let afterSignOut = await seam.grantedReadScopes
+        XCTAssertNil(afterSignOut, "gone with the session")
+    }
 
     /// A phone registered for an organization's Instant alerts keeps receiving them until it
     /// is unregistered, and unregistering needs the sign-in: so the service is told first,

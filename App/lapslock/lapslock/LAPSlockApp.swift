@@ -2964,6 +2964,9 @@ nonisolated protocol AppSignIn: AnyObject, WriteRouteSetting, InstantAlertsSignI
     var customersWaitingToMove: Set<String> { get async }
     var lastAuthFailure: AuthFailureDetail? { get async }
     var lastSessionStanding: SessionStanding? { get async }
+    /// What the read registration holds, as the last sign-in or session check through it
+    /// said, for the session going on (V2.1-ITEM9-PLANS.md, part 9b). Nothing reads it yet.
+    var grantedReadScopes: [String]? { get async }
     func restoreSession() async -> AdminAccount?
     func signIn(handingOver scopes: [String], from earlier: (@Sendable (String) -> Bool)?)
         async throws -> (account: AdminAccount, earlierToken: String?)

@@ -913,6 +913,7 @@ private actor AskingSignIn: AppSignIn {
     var customersWaitingToMove: Set<String> { [] }
     var lastAuthFailure: AuthFailureDetail? { nil }
     var lastSessionStanding: SessionStanding? { nil }
+    var grantedReadScopes: [String]? { nil }
     var pendingReadUpdate: ReadUpdate? { nil }
     func restoreSession() async -> AdminAccount? { nil }
     func signIn(handingOver scopes: [String], from earlier: (@Sendable (String) -> Bool)?) async throws -> (account: AdminAccount, earlierToken: String?) {

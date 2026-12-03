@@ -136,6 +136,17 @@ public actor MSALAuthManager: AuthManaging {
     private var lastFailure: AuthFailureDetail?
     public var lastAuthFailure: AuthFailureDetail? { lastFailure }
 
+    /// The permissions Microsoft said the read registration holds, from the last sign-in
+    /// or session check through it (V2.1-ITEM9-PLANS.md, part 9b). In this actor's memory
+    /// only, for the session they were heard in, and cleared with it. The rules are
+    /// `GrantedReadScopes`', in AuthKit, where a test runs them.
+    private var granted = GrantedReadScopes()
+
+    /// The read registration's granted permissions, while the session they were heard in
+    /// goes on. Nil before the first sign-in or session check through the read registration,
+    /// while the session lives on the original one, and once it has ended. Nothing reads it yet.
+    public var grantedReadScopes: [String]? { granted.current(for: currentSession) }
+
     /// The customer tenant an MSP has switched into. Nil means "the signed-in account's own
     /// tenant", which is the only state a single-organization administrator is ever in.
     ///
@@ -312,6 +323,7 @@ public actor MSALAuthManager: AuthManaging {
         let account = try Self.account(from: result)
         self.pinnedAccount = account
         self.sessionOnOriginal = false
+        keepGranted(from: result, heardAt: "signIn")
         // Signed in with credentials: the next sign-in here asks as usual, and the first
         // through each other registration still asks for credentials. The customers still
         // waiting to move stay with the person who began the list, and anyone else starts
@@ -432,6 +444,8 @@ public actor MSALAuthManager: AuthManaging {
         // asks nobody (no session cached) must not be read as Microsoft's answer.
         lastSessionStanding = nil
         restoreProblem = nil
+        // A restore begins a session of its own, and its check says what it holds.
+        granted.clear()
         starts.forget()
         // `SessionRestore` holds the decision and its reasons. In short: an install from
         // before the split has its session on the original registration and none on the
@@ -491,6 +505,7 @@ public actor MSALAuthManager: AuthManaging {
             restoreProblem = error as? AuthError
             starts.forget()
             pinnedAccount = nil
+            granted.clear()
             tenantSwitch.startOver { activeTenant = nil }
             sessionOnOriginal = false
             return nil
@@ -805,6 +820,7 @@ public actor MSALAuthManager: AuthManaging {
     /// where the request was asked, as every silent request's is (`SilentRequest`): an
     /// answer for a session that has ended since is that session's, and reads `unknown`.
     public func checkSession() async -> SessionStanding {
+        let askedThroughRead = primaryRegistration == .read
         guard let account = pinnedAccount,
               let home = TenantPin(expected: account.tenantId),
               let app = try? application(for: primaryRegistration),
@@ -817,6 +833,13 @@ public actor MSALAuthManager: AuthManaging {
             silent.authority = try MSALAADAuthority(url: home.authorityURL)
             let result = try await acquireSilent(app, silent)
             try home.validate(returnedTenantId: Self.tenantId(of: result))
+            // The answer already in hand is read for what the read registration holds, so an
+            // approval made since shows within one check. Only through the read registration,
+            // and only while the session asked for still lives there: an answer from the
+            // original registration says nothing about the read one.
+            if askedThroughRead, primaryRegistration == .read, pinnedAccount?.id == account.id {
+                keepGranted(from: result, heardAt: "sessionCheck")
+            }
             standing = .current
         } catch let failure as MSALFailure {
             standing = failure.standing
@@ -857,6 +880,7 @@ public actor MSALAuthManager: AuthManaging {
             end: {
                 ledger.endSession()
                 pinnedAccount = nil
+                granted.clear()
                 // A switch still out commits nothing after the end (Q1b).
                 tenantSwitch.startOver { activeTenant = nil }
                 sessionOnOriginal = false
@@ -963,6 +987,7 @@ public actor MSALAuthManager: AuthManaging {
     private func clearSession(forgettingReadRoutes: Bool = true) {
         ledger.endSession()
         pinnedAccount = nil
+        granted.clear()
         // Sign-out and the erase: a switch still out commits nothing after them, even once
         // the same person has signed in again (Q1b).
         tenantSwitch.startOver { activeTenant = nil }
@@ -1215,6 +1240,20 @@ public actor MSALAuthManager: AuthManaging {
     /// where it was heard: at home, or in the customer asked, by the person's name for it.
     private func ended(_ failure: MSALFailure) -> AuthError {
         .sessionEnded(SessionEndHeard.from(failure.standing, askedIn: failure.tenant, name: customerName))
+    }
+
+    // MARK: - what the read registration holds (V2.1-ITEM9-PLANS.md, part 9b)
+
+    /// Keeps what a successful answer through the read registration says it holds, for the
+    /// session going on: the token's `scp` when it has one, otherwise the answer's `scopes`
+    /// (`GrantedReadScopes.choose`). The token is only read, never kept. In development
+    /// builds one line says how the two compare, in counts and true or false only.
+    private func keepGranted(from result: MSALResult, heardAt step: String) {
+        let chosen = GrantedReadScopes.choose(resultScopes: result.scopes, accessToken: result.accessToken)
+        granted.keep(chosen.scopes, for: currentSession)
+        #if DEBUG
+        print(chosen.report.line(heardAt: step))
+        #endif
     }
 
     // MARK: - debug logging
