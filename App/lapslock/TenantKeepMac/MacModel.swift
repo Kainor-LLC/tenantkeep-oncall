@@ -133,6 +133,9 @@ final class MacModel {
     @ObservationIgnored private var deviceList: MenuBarDeviceList?
     @ObservationIgnored private var pulse: (any TenantPulseProviding)?
     @ObservationIgnored private var privileged: PrivilegedAccessService?
+    /// Demo data's eligible access, in place of `privileged`, never beside it: it holds no
+    /// sign-in and sends nothing.
+    @ObservationIgnored private var demoPrivileged: DemoPrivilegedAccessProvider?
     /// The one device read running, and what a second request for one does meanwhile
     /// (`MenuBarDeviceReads`): it waits rather than paging the tenant again beside it, a
     /// Refresh after a carry-on reads from the top once that ends, and a read of a session
@@ -313,6 +316,7 @@ final class MacModel {
         deviceList = nil
         pulse = nil
         privileged = nil
+        demoPrivileged = nil
         devicesWanted = false
         devices = []
         results = []
@@ -384,6 +388,7 @@ final class MacModel {
         deviceList = MenuBarDeviceList(inventory: DemoInventoryProvider(latency: .milliseconds(200), pageSize: 200))
         pulse = DemoTenantPulseProvider()
         privileged = nil
+        demoPrivileged = DemoPrivilegedAccessProvider(latency: .milliseconds(200))
         sessionCheckedAt = Date()
         startStatusRefresh()
         Task { await refreshAll() }
@@ -409,6 +414,7 @@ final class MacModel {
         deviceList = MenuBarDeviceList(inventory: DeviceInventoryService(auth: auth, pageSize: 1000))
         pulse = TenantPulseService(graph: GraphClient(auth: auth))
         privileged = PrivilegedAccessService(auth: auth)
+        demoPrivileged = nil
         startStatusRefresh()
         Task { await refreshAll() }
     }
@@ -578,12 +584,13 @@ final class MacModel {
 
     func loadRoles() async {
         guard !Policy.current().privilegedAccessOff else { eligible = []; rolesError = Policy.privilegedAccessOffMessage; readNotMade(.roles); return }
-        guard let privileged else { eligible = []; rolesError = mode == .demo ? "Demo data has no roles to activate." : nil; readNotMade(.roles); return }
+        let reader: (any PrivilegedAccessProviding)? = mode == .demo ? demoPrivileged : privileged
+        guard let reader else { eligible = []; rolesError = nil; readNotMade(.roles); return }
         let started = generation
         rolesLoading = true
         defer { rolesLoading = false }
         do {
-            let read = try await privileged.eligibleAccess()
+            let read = try await reader.eligibleAccess()
             guard generation == started else { return }
             eligible = read
             rolesError = nil
@@ -625,6 +632,16 @@ final class MacModel {
     func activate(_ access: EligibleAccess, justification: String, duration: String) async -> String {
         // The organization's switch, at the moment of acting, as on the watch.
         guard !Policy.current().privilegedAccessOff else { return Policy.privilegedAccessOffMessage }
+        if mode == .demo, let demoPrivileged {
+            // Demo data: no sign-in and no session check, since nothing is sent anywhere.
+            // The same words as a real activation, and that it was demo.
+            busy = true
+            defer { busy = false }
+            let line = await MenuBarActivation.activate(
+                access, justification: justification, duration: duration, through: demoPrivileged,
+                signIn: {}, check: { .go })
+            return line + " " + DemoPrivilegedAccessProvider.nothingSentLine
+        }
         guard mode == .live, let privileged, let session else { return "Sign in to activate." }
         busy = true
         defer { busy = false }

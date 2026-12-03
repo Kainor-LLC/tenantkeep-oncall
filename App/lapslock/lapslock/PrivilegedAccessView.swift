@@ -53,6 +53,9 @@ struct PrivilegedAccessView: View {
     /// Cancel or Done, the shell's navigation bar is already there, and a nested
     /// NavigationStack inside a collapsed split view is the one thing SwiftUI refuses.
     var isEmbedded: Bool = false
+    /// Demo data: the closures are the demo provider's, which sends nothing. The screen says
+    /// so where the live flow would ask Microsoft to sign in, and under the outcome.
+    var isDemo: Bool = false
     /// Where the person came from, which decides what the screen says once something is
     /// activated. The module list unless a caller says otherwise, so a way in nobody named
     /// gets the words that send nobody back to a screen.
@@ -127,7 +130,12 @@ struct PrivilegedAccessView: View {
                 }
             }
         }
-        .task { if !s.hasLoaded { await load() } }
+        .task {
+            if !s.hasLoaded { await load() }
+            #if DEBUG
+            await activateForScreenshot()
+            #endif
+        }
         .refreshable { await load() }
         .disabled(s.phase == .activating)
     }
@@ -189,7 +197,9 @@ struct PrivilegedAccessView: View {
             parts.append("The longest it permits is \(ActivationPolicy.label(hours: hours)).")
         }
         if s.activePolicy.authenticationContextClaim != nil {
-            parts.append("It also requires you to verify your identity, so expect a sign-in prompt.")
+            parts.append(isDemo
+                ? "It also requires you to verify your identity. This is demo data, so there is no sign-in prompt."
+                : "It also requires you to verify your identity, so expect a sign-in prompt.")
         }
         return parts.joined(separator: " ")
     }
@@ -244,10 +254,7 @@ struct PrivilegedAccessView: View {
             .disabled(!s.canActivate)
             AwayTenantNote()
         } footer: {
-            Text("""
-                Microsoft may ask you to sign in again. That is required: it will not grant \
-                privileged access unless you have verified your identity in this session.
-                """)
+            Text(isDemo ? Self.demoActivateFooter : Self.activateFooter)
         }
     }
 
@@ -264,7 +271,7 @@ struct PrivilegedAccessView: View {
                     LabeledContent("Expires", value: SettingsView.relative(until))
                 }
             } footer: {
-                Text(entry.activatedFooter)
+                Text(isDemo ? Self.demoActivatedFooter : entry.activatedFooter)
             }
         case .provisioning(let requestId, let until):
             // Accepted, nobody to chase. Not dressed as finished either: it is not usable
@@ -385,6 +392,16 @@ struct PrivilegedAccessView: View {
         }
     }
 
+    /// Under Activate. With a real account, the step-up line.
+    static let activateFooter = "Microsoft may ask you to sign in again. That is required: it will not grant privileged access unless you have verified your identity in this session."
+
+    /// Under Activate in demo data, in place of the step-up line: nothing is sent, so nobody
+    /// is asked to sign in.
+    static let demoActivateFooter = "This is demo data, so nothing is sent to Microsoft and you are not asked to sign in. With a real account, Microsoft may ask you to sign in again before it grants privileged access."
+
+    /// Under "Access activated" in demo data.
+    static let demoActivatedFooter = DemoPrivilegedAccessProvider.nothingSentLine + " The access shows as active in the demo until the time above, and nothing in any organization changed."
+
     /// Microsoft's own status word, shown only when there is one.
     ///
     /// Safe to display: it is a fixed Graph enumeration like `PendingScheduleCreation`, not
@@ -443,6 +460,61 @@ struct PrivilegedAccessView: View {
 
     private func performActivation() async {
         await s.activate(using: activate)
+    }
+
+    #if DEBUG
+    /// `-LAPSlockShot privileged-active`, in demo data only: chooses Cloud Device
+    /// Administrator and taps Activate, for the screenshot of a demo activation. The demo
+    /// provider's closures are the only ones this runs with.
+    private func activateForScreenshot() async {
+        guard isDemo, ScreenshotRoute.requestedInDemo == "privileged-active", s.outcome == nil else { return }
+        guard let access = s.eligible.first(where: { $0.label == "Cloud Device Administrator" }) ?? s.eligible.first else { return }
+        s.selected = access
+        await s.loadPolicy(for: access, using: policy)
+        s.duration = s.activePolicy.offeredDurations.last?.iso ?? s.duration
+        // A reason, as a person would type one: the policy requires it, and Activate is
+        // disabled without it. Tapped only when the button would be enabled.
+        s.justification = "Device LT-FIELD-207 will not enroll"
+        guard s.canActivate else { return }
+        await performActivation()
+    }
+    #endif
+}
+
+extension PrivilegedAccessView {
+    /// The module column in demo data: the same screen, rows, reason, ticket, duration and
+    /// outcomes, with the demo provider behind every closure. Nothing here holds the live
+    /// service, the window or a sign-in, so nothing can reach Microsoft: no consent to
+    /// request, no sign-in after an end, and the step-up line says it is demo.
+    static func demo(_ provider: DemoPrivilegedAccessProvider) -> PrivilegedAccessView {
+        PrivilegedAccessView(
+            deviceName: nil,
+            loadEligible: {
+                do { return .success(try await provider.eligibleAccess()) }
+                catch let error as PrivilegedAccessError { return .failure(error) }
+                catch { return .failure(.transport) }
+            },
+            activate: { access, justification, ticket, duration, policy in
+                do {
+                    return .success(try await provider.activate(
+                        access, justification: justification, ticketNumber: ticket, duration: duration, policy: policy))
+                } catch let error as PrivilegedAccessError {
+                    return .failure(error)
+                } catch {
+                    return .failure(.transport)
+                }
+            },
+            requestConsent: nil,
+            policy: { await provider.policy(for: $0) },
+            recheck: { requestId, access in
+                do { return .success(try await provider.status(ofRequest: requestId, for: access)) }
+                catch let error as PrivilegedAccessError { return .failure(error) }
+                catch { return .failure(.transport) }
+            },
+            signInAfterEnd: nil,
+            isEmbedded: true,
+            isDemo: true
+        )
     }
 }
 

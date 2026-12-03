@@ -167,7 +167,10 @@ final class ResumeWindowScreenTests: XCTestCase {
     private func confirmRestartAndMeetTheChallenge(_ model: DeviceActionsModel) async -> Date {
         let before = Date()
         model.confirmed(.restart)
-        await settle { model.pendingChallenge != nil }
+        // The challenge is on screen before the send has ended: `handle` still reads the
+        // shift log, and Continue sign-in does nothing while `working` is set. Wait for both,
+        // or a loaded machine taps it in that gap and the resume never runs.
+        await settle { model.pendingChallenge != nil && model.working == nil }
         XCTAssertEqual(FirstWriteChallenged.sentWrites, 1)
         guard let pending = model.pendingChallenge else {
             XCTFail("expected Continue sign-in, got \(String(describing: model.errorMessage))")

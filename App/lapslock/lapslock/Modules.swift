@@ -725,7 +725,8 @@ struct ModuleShell: View {
             case "mac":
                 selectedModule = .credentials
                 selectedDeviceId = await ScreenshotRoute.first { listModel.visibleDevices.first { $0.platform == .macOS }?.id }
-            case "privileged":
+            case "privileged", "privileged-active":
+                // For the second, `PrivilegedAccessView` then activates a demo role.
                 selectedModule = .privilegedAccess
             case "approvals":
                 selectedModule = .privilegedAccess
@@ -1087,7 +1088,8 @@ struct ModuleShell: View {
         }
     }
 
-    /// Activate (needs a signed-in account) or Approvals, one segmented control above either.
+    /// Activate or Approvals, one segmented control above either. Demo data and a signed-in
+    /// window both give Activate a column; the placeholder is for a shell given none.
     @ViewBuilder
     private var privilegedContent: some View {
         switch privilegedTab {
@@ -1098,7 +1100,7 @@ struct ModuleShell: View {
                 ContentUnavailableView {
                     Label("Needs a signed-in account", systemImage: "person.badge.key")
                 } description: {
-                    Text("Demo data has no roles to activate. The Approvals tab shows sample requests.")
+                    Text("Sign in to activate an eligible role or group. The Approvals tab shows requests.")
                 }
                 .navigationTitle(AppModule.privilegedAccess.title)
                 .navigationBarTitleDisplayMode(.inline)

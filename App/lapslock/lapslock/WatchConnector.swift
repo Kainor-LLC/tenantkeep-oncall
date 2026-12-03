@@ -301,31 +301,55 @@ enum WatchHandlers {
     static let strictApproveOnPhoneMessage = "Not sent. Your organization asks you to approve on your iPhone."
     static let strictApproveOnPhoneNotice = "Your organization asks for the requester's name, Face ID and ten seconds to undo before an approval. Approve it in TenantKeep on your iPhone."
 
-    /// Fixed for the session, so the demo role's countdown counts down across refreshes.
-    @MainActor static let demoRoleEnds = Date().addingTimeInterval(2 * 3600 + 14 * 60)
-
-    /// Demo: the demo approvals provider, fixed counts, and no activation. Quiet is the
+    /// Demo: the demo approvals provider, fixed counts, and the demo eligible access the
+    /// phone's Activate tab uses, so a demo activation on either shows on both. Quiet is the
     /// second sample customer, whose counts are all zero, so the wrist follows a switch.
+    /// Nothing here holds a sign-in or the live service: an activation changes the demo
+    /// provider's list and says it was demo.
     @MainActor
-    static func demo(approvals: any ApprovalsProviding, quiet: Bool = false) -> WatchConnector.Handlers {
+    static func demo(approvals: any ApprovalsProviding, privileged: DemoPrivilegedAccessProvider,
+                     quiet: Bool = false) -> WatchConnector.Handlers {
         WatchConnector.Handlers(
             glance: {
                 let pending = (try? await approvals.pending()) ?? []
+                // Privileged Access off: none of it shown, as on the live glance.
+                let privilegedOff = privilegedAccessOff
+                let eligible = privilegedOff ? [] : (try? await privileged.eligibleAccess()) ?? []
+                let active = privilegedOff ? [] : await privileged.activeAccess()
                 return WatchGlance(
                     updatedAt: Date(), tenant: quiet ? "fabrikam.example (sample)" : "Demo tenant", isDemo: true,
                     health: quiet
                         ? .init(degradedServices: 0, openIncidents: 0, expiringSoon: 0, secureScorePercent: 72)
                         : .init(degradedServices: 1, openIncidents: 2, expiringSoon: 3, secureScorePercent: 61),
-                    activeRoles: quiet ? [] : [.init(name: "Intune Administrator", endsAt: demoRoleEnds)],
-                    eligible: [.init(id: "demo-gr", name: "Global Reader", isGroup: false),
-                               .init(id: "demo-ops", name: "Ops On-Call (PIM)", isGroup: true)],
+                    activeRoles: active.map { .init(name: $0.name, endsAt: $0.endsAt) },
+                    eligible: eligible.map { access in
+                        var isGroup = false
+                        if case .group = access.kind { isGroup = true }
+                        return .init(id: access.id, name: access.label, isGroup: isGroup)
+                    },
                     approvals: pending.map(summary))
             },
             decide: { id, approve, reason in
                 await decide(approvals, id: id, approve: approve, reason: reason, known: [])
             },
-            activate: { _, _, _ in
-                WatchReply(outcome: .failed, message: "Demo data has no roles to activate. Sign in on your iPhone to use this.")
+            activate: { id, reason, hours in
+                guard !privilegedAccessOff else {
+                    return WatchReply(outcome: .failed, message: privilegedAccessOffMessage)
+                }
+                guard let access = (try? await privileged.eligibleAccess())?.first(where: { $0.id == id }) else {
+                    return WatchReply(outcome: .failed, message: "That access is no longer eligible.")
+                }
+                let name = access.label
+                let demo = " " + DemoPrivilegedAccessProvider.nothingSentLine
+                do {
+                    _ = try await privileged.activate(access, justification: reason, ticketNumber: nil,
+                                                      duration: "PT" + String(hours) + "H", policy: nil)
+                    return WatchReply(outcome: .done, message: name + " is active." + demo)
+                } catch PrivilegedAccessError.alreadyActive {
+                    return WatchReply(outcome: .failed, message: name + " is already active." + demo)
+                } catch {
+                    return WatchReply(outcome: .failed, message: activationFailed(error, name: name).message + demo)
+                }
             })
     }
 

@@ -2170,6 +2170,10 @@ private let demoUserActions = DemoUserActionsProvider()
 private let demoGroupWrites = DemoGroupWritesProvider(large: PerfProbe.largeDemo)
 private let demoApprovals = DemoApprovalsProvider()
 private let demoQuietApprovals = DemoApprovalsProvider(quiet: true)
+/// Demo eligible access, one for each sample customer, kept for the session so a demo
+/// activation shows on the watch and stays active on a return to the tab.
+private let demoPrivileged = DemoPrivilegedAccessProvider()
+private let demoQuietPrivileged = DemoPrivilegedAccessProvider(quiet: true)
 
 /// Demo notification choices: in memory, never the Keychain, and never checked in the
 /// background because there is no tenant to check.
@@ -2267,7 +2271,8 @@ struct AppRootView: View {
         switch root.mode {
         case .demo:
             let quiet = root.demoCustomer == .fabrikam
-            WatchConnector.shared.configure(WatchHandlers.demo(approvals: quiet ? demoQuietApprovals : demoApprovals, quiet: quiet))
+            WatchConnector.shared.configure(WatchHandlers.demo(approvals: quiet ? demoQuietApprovals : demoApprovals,
+                                                               privileged: quiet ? demoQuietPrivileged : demoPrivileged, quiet: quiet))
         case .live:
             if let session = root.liveSession {
                 WatchConnector.shared.configure(WatchHandlers.live(
@@ -2405,8 +2410,9 @@ struct AppRootView: View {
                         subscriptions: root.subscriptions
                     )
                 },
-                // No account, nothing to activate. The column says so rather than hiding.
-                privilegedColumn: nil,
+                // The same screen with the demo provider, which sends nothing and holds no
+                // sign-in (`PrivilegedAccessView.demo`).
+                privilegedColumn: { PrivilegedAccessView.demo(quiet ? demoQuietPrivileged : demoPrivileged) },
                 makeApprovals: { ApprovalsModel(provider: quiet ? demoQuietApprovals : demoApprovals) },
                 openRoute: $root.openRoute,
                 savedSearches: root.demoSavedSearches,
