@@ -83,6 +83,10 @@ public enum ConsentState: Sendable, Equatable {
     /// Nobody has consented for this tenant yet, and the signed-in user may not be
     /// able to. Show the "ask an administrator" path with a shareable link.
     case organizationApprovalRequired
+    /// An administrator was shown Microsoft's approval page and declined it (AADSTS65004,
+    /// OAuth `access_denied`), so nothing was approved. The same remedy as
+    /// `organizationApprovalRequired`: the approval link, for when they change their mind.
+    case declined
     /// The signed-in user personally consented, but the organization hasn't, so this
     /// account works while others fail. Worth surfacing even though nothing looks
     /// broken for the current user.
@@ -97,6 +101,8 @@ public enum ConsentState: Sendable, Equatable {
             return "Connected"
         case .organizationApprovalRequired:
             return "Approval needed from an administrator"
+        case .declined:
+            return "Approval declined"
         case .grantedForThisUserOnly:
             return "Approved for your account only"
         case .roleMissing:
@@ -110,6 +116,8 @@ public enum ConsentState: Sendable, Equatable {
             return "TenantKeep On-Call is connected to your organization."
         case .organizationApprovalRequired:
             return "Your organization hasn't approved TenantKeep On-Call yet. It reads devices, LAPS passwords and BitLocker keys, sign-ins, policies, service health and security, and an Entra administrator approves it once for everyone."
+        case .declined:
+            return "An administrator declined TenantKeep on Microsoft's page, so nothing was approved."
         case .grantedForThisUserOnly:
             return "TenantKeep On-Call works for you, but nobody else in your organization can sign in yet. A tenant-wide approval fixes that in one step."
         case .roleMissing:
@@ -133,7 +141,7 @@ public enum ConsentState: Sendable, Equatable {
     public var actionLabel: String? {
         switch self {
         case .granted, .roleMissing: return nil
-        case .organizationApprovalRequired, .grantedForThisUserOnly: return "Get the approval link"
+        case .organizationApprovalRequired, .declined, .grantedForThisUserOnly: return "Get the approval link"
         }
     }
 }
@@ -147,12 +155,36 @@ public enum ConsentDiagnostics {
     /// AADSTS900971 / AADSTS90094, admin consent required for the requested scopes.
     static let consentCodes = ["AADSTS65001", "AADSTS90094", "AADSTS900971"]
 
+    /// AADSTS65004, the user declined to consent. Matched as a whole code, so a longer code
+    /// that starts with these digits is not read as a decline.
+    static let declinedCode = "AADSTS65004"
+
+    /// The OAuth error Microsoft returns with a decline. Matched as a whole word, so Graph's
+    /// `accessDenied` or `Authorization_RequestDenied` never reads as one.
+    static let declinedOAuthError = "access_denied"
+
+    private static func containsWhole(_ word: String, in text: String) -> Bool {
+        text.range(of: "(?<![A-Za-z0-9_])" + word + "(?![A-Za-z0-9_])",
+                   options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     /// Inspects an error message for a consent-related Entra code.
     public static func state(fromErrorDescription description: String?) -> ConsentState? {
         guard let description, !description.isEmpty else { return nil }
         let upper = description.uppercased()
         if consentCodes.contains(where: { upper.contains($0) }) {
             return .organizationApprovalRequired
+        }
+        // Checked after the codes above, so a description that also carries one of them is
+        // classified as it was before `declined` existed.
+        // `access_denied` is a general OAuth error: it counts as a decline only when no other
+        // AADSTS code says what happened (AADSTS50105, not assigned to the app, for one).
+        if containsWhole(declinedCode, in: description) {
+            return .declined
+        }
+        if containsWhole(declinedOAuthError, in: description),
+           description.range(of: "AADSTS[0-9]+", options: [.regularExpression, .caseInsensitive]) == nil {
+            return .declined
         }
         // Graph returns 403 with this shape when consent exists but the role does not.
         if upper.contains("AUTHORIZATION_REQUESTDENIED") || upper.contains("INSUFFICIENT PRIVILEGES") {
@@ -171,5 +203,19 @@ public enum ConsentDiagnostics {
         default:
             return nil
         }
+    }
+
+    /// Reads the allowlisted detail of a failed sign-in, which is where a decline shows: the
+    /// error description the code came from is never kept (`AuthFailureDetail`), and
+    /// `AuthError` carries only `MSAL error <code>` for an MSAL failure.
+    public static func state(from detail: AuthFailureDetail) -> ConsentState? {
+        if let code = detail.aadErrorCode {
+            if consentCodes.contains(code) { return .organizationApprovalRequired }
+            if code == declinedCode { return .declined }
+            // Any other code says what happened, so `access_denied` beside it is not a decline.
+            return nil
+        }
+        if detail.oauthError == declinedOAuthError { return .declined }
+        return nil
     }
 }

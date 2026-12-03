@@ -156,7 +156,7 @@ final class ConsentDiagnosticsTests: XCTestCase {
 
     func test_everyStateHasTitleAndExplanation() {
         let states: [ConsentState] = [
-            .granted, .organizationApprovalRequired, .grantedForThisUserOnly, .roleMissing
+            .granted, .organizationApprovalRequired, .declined, .grantedForThisUserOnly, .roleMissing
         ]
         for state in states {
             XCTAssertFalse(state.title.isEmpty, "\(state) needs a title")
