@@ -179,7 +179,17 @@ in your hand. `BadDeviceToken` is an address that is not valid for the service i
 registered for: an old address, or a development build's address registered as production
 or the reverse. The service drops such an address after the one refusal, as it does an
 address Apple answers 410 for, and a phone still in use registers again at its next
-check-in.
+check-in. `DeviceTokenNotForTopic` is an address registered for another app, such as one an
+earlier build registered under the bundle ID `com.kainor.lapslock`. The service drops such
+an address too, counted the same way, but only at the end of a run in which Apple took at
+least one alert (a `202`), for any organization. The relay sends every alert under one APNs
+topic. A topic that matches no phone would give every phone this refusal, and one alert Apple
+took rules that out, so a run in which Apple took nothing drops none of these addresses. It
+does not rule out a topic set to another app's bundle ID, such as the old one, that some
+stored phone still matches: that phone's alert would be taken and the current phones in the
+same run dropped, each registering again at its next check-in. A `store` failure while
+dropping one is counted as for `BadDeviceToken`: `failures=` one more and
+`failed=store 503 x1`, with the alert counted once in `notSent=502x1`.
 
 `found=` comes after `outcomes=` and says how many new break-glass sign-ins each read found,
 by the read's name, or `none`: `found=nonInteractiveSignIns x2, signIns x1` is two

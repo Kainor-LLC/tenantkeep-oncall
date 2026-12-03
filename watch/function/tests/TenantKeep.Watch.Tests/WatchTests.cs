@@ -779,8 +779,15 @@ public class WatchTests
         public override Task<Azure.Response> UpdateEntityAsync<T>(T entity, Azure.ETag ifMatch, Azure.Data.Tables.TableUpdateMode mode = Azure.Data.Tables.TableUpdateMode.Merge, CancellationToken cancellationToken = default) =>
             Stores && WriteFails(entity.RowKey) is null ? Store(entity, ifMatch) : Written(entity.RowKey);
 
-        public override Task<Azure.Response> DeleteEntityAsync(string partitionKey, string rowKey, Azure.ETag ifMatch = default, CancellationToken cancellationToken = default) =>
-            DeleteFails(rowKey) is { } e ? Task.FromException<Azure.Response>(e) : Task.FromResult<Azure.Response>(new TableAnswer(204));
+        /// <summary>The partition and row key of every row a delete was asked for and did not fail, in order.</summary>
+        public List<(string Partition, string Row)> Deleted { get; } = [];
+
+        public override Task<Azure.Response> DeleteEntityAsync(string partitionKey, string rowKey, Azure.ETag ifMatch = default, CancellationToken cancellationToken = default)
+        {
+            if (DeleteFails(rowKey) is { } e) return Task.FromException<Azure.Response>(e);
+            Deleted.Add((partitionKey, rowKey));
+            return Task.FromResult<Azure.Response>(new TableAnswer(204));
+        }
 
         Task<Azure.Response> Written(string rowKey) =>
             WriteFails(rowKey) is { } e ? Task.FromException<Azure.Response>(e) : Task.FromResult<Azure.Response>(new TableAnswer(204));
@@ -1096,6 +1103,133 @@ public class WatchTests
         var devices = new Table { DeleteFails = _ => new Azure.RequestFailedException(500, "busy") };
         Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=store 500 x1 skipped=none notSent=none outcomes=410 device_unregistered production x1; newest 410 device_unregistered production found=signIns x1 held=none",
             await LineAsync([Org], AppleRefuses(410, Unregistered), devices: devices));
+    }
+
+    // Decided by Connor 2026-12-03, V2.1-PLAN item 12: four old rows in Kainor, most likely
+    // registered under the bundle ID com.kainor.lapslock, were refused DeviceTokenNotForTopic
+    // on every alert and stayed until they aged out. Such an address is now dropped as a
+    // BadDeviceToken one is, but only in a run in which Apple took an alert, since a wrong
+    // topic at the relay would give every phone the same refusal.
+
+    const string NotForTopic = """{"error":"apns_rejected","message":"Apple refused the notification: DeviceTokenNotForTopic."}""";
+
+    /// <summary>The row key of the one phone <see cref="RunAsync"/> seeds for each organization.</summary>
+    static readonly string SeededPhone = DeviceRecord.KeyFor(new string('c', 64));
+
+    /// <summary>A run with one alert for each organization's phone, which the relay answers in turn, in the order given.</summary>
+    static Func<string, HttpResponseMessage> RelayAnswersInTurn(params (int Status, string Body)[] answers)
+    {
+        var next = 0;
+        return path =>
+        {
+            if (Is(path, "signIns")) return OneSignIn();
+            if (path != RelayRoute) return Reply(200);
+            var (status, body) = answers[next++];
+            return Reply(status, body);
+        };
+    }
+
+    [Fact]
+    public void AnAddressForAnotherAppIsToldApartFromADeadOne()
+    {
+        Assert.True(TenantWatch.AddressForAnotherApp(502, "DeviceTokenNotForTopic"));
+        Assert.False(TenantWatch.DeadAddress(502, "DeviceTokenNotForTopic"));
+        Assert.False(TenantWatch.AddressForAnotherApp(502, "BadDeviceToken"));
+        Assert.False(TenantWatch.AddressForAnotherApp(410, null));
+        Assert.False(TenantWatch.AddressForAnotherApp(429, "DeviceTokenNotForTopic"));
+        Assert.False(TenantWatch.AddressForAnotherApp(502, null));
+    }
+
+    [Fact]
+    public async Task AnAddressForAnotherAppIsDroppedOnceAppleTookAnAlertInTheSameRun()
+    {
+        // Refused before any alert was taken: dropped at the end of the run, once the other
+        // phone's 202 has proved the topic. Counted once, as a BadDeviceToken alert is.
+        var devices = new Table();
+        Assert.Equal("TenantWatch organizations=2 alerts=1 failures=1 failed=none skipped=none notSent=502x1 outcomes=202 production x1, 502 DeviceTokenNotForTopic production x1; newest 202 production found=signIns x2 held=none",
+            await LineAsync([Org, OtherOrg], RelayAnswersInTurn((502, NotForTopic), (202, "")), devices: devices));
+        Assert.Equal([(Org, SeededPhone)], devices.Deleted);
+
+        // Refused after one was taken: the same.
+        devices = new Table();
+        Assert.Equal("TenantWatch organizations=2 alerts=1 failures=1 failed=none skipped=none notSent=502x1 outcomes=202 production x1, 502 DeviceTokenNotForTopic production x1; newest 502 DeviceTokenNotForTopic production found=signIns x2 held=none",
+            await LineAsync([Org, OtherOrg], RelayAnswersInTurn((202, ""), (502, NotForTopic)), devices: devices));
+        Assert.Equal([(OtherOrg, SeededPhone)], devices.Deleted);
+    }
+
+    [Fact]
+    public async Task ARefusalForAnotherReasonIsNotDroppedEvenWhenAppleTookAnAlertInTheRun()
+    {
+        // Only DeviceTokenNotForTopic waits for the run's end: any other 502 Apple gives, or
+        // one with no reason, keeps its phone, as before (first review, R1-3).
+        foreach (var body in new[]
+        {
+            """{"error":"apns_rejected","message":"Apple refused the notification: TopicDisallowed."}""",
+            """{"error":"apns_rejected","message":"Apple refused the notification: PayloadTooLarge."}""",
+            "",
+        })
+        {
+            var devices = new Table();
+            await LineAsync([Org, OtherOrg], RelayAnswersInTurn((502, body), (202, "")), devices: devices);
+            Assert.Empty(devices.Deleted);
+        }
+    }
+
+    [Fact]
+    public async Task OnlyTheRefusedPhoneIsDroppedWhenAnotherPhoneOfTheSameOrganizationTookTheAlert()
+    {
+        // Kainor's case: rows registered for another app beside a phone in use, in one
+        // organization. The refused row goes, the phone that took the alert stays (first review, R1-4).
+        var devices = new Table();
+        var oldAddress = new string('d', 64);
+        using var oldPhone = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        devices.Held.Add(new DeviceRecord
+        {
+            PartitionKey = Org, RowKey = DeviceRecord.KeyFor(oldAddress), DeviceToken = oldAddress, Environment = "production",
+            PublicKey = Base64Url.Encode(Hpke.PublicBytes(oldPhone)), LastSeen = DateTimeOffset.UtcNow.AddDays(-20),
+        });
+        // The old row was seeded first, so it is sent to first; the phone RunAsync seeds is second.
+        Assert.Equal("TenantWatch organizations=1 alerts=1 failures=1 failed=none skipped=none notSent=502x1 outcomes=202 production x1, 502 DeviceTokenNotForTopic production x1; newest 202 production found=signIns x1 held=none",
+            await LineAsync([Org], RelayAnswersInTurn((502, NotForTopic), (202, "")), devices: devices));
+        Assert.Equal([(Org, DeviceRecord.KeyFor(oldAddress))], devices.Deleted);
+        Assert.NotEqual(SeededPhone, DeviceRecord.KeyFor(oldAddress));
+    }
+
+    [Fact]
+    public async Task ARunInWhichEveryAlertIsNotForTheTopicDropsNothing()
+    {
+        // What a wrong APNs topic at the relay looks like: every phone refused the same way.
+        var devices = new Table();
+        Assert.Equal("TenantWatch organizations=2 alerts=0 failures=2 failed=none skipped=none notSent=502x2 outcomes=502 DeviceTokenNotForTopic production x2; newest 502 DeviceTokenNotForTopic production found=signIns x2 held=none",
+            await LineAsync([Org, OtherOrg], RelayAnswersInTurn((502, NotForTopic), (502, NotForTopic)), devices: devices));
+        Assert.Empty(devices.Deleted);
+
+        // One organization, one phone, refused: nothing proves the topic, so nothing goes.
+        devices = new Table();
+        Assert.Equal("TenantWatch organizations=1 alerts=0 failures=1 failed=none skipped=none notSent=502x1 outcomes=502 DeviceTokenNotForTopic production x1; newest 502 DeviceTokenNotForTopic production found=signIns x1 held=none",
+            await LineAsync([Org], AppleRefuses(502, NotForTopic), devices: devices));
+        Assert.Empty(devices.Deleted);
+    }
+
+    [Fact]
+    public async Task AFailedDropOfAnAddressForAnotherAppIsTheStoresAndTheAlertIsCountedOnce()
+    {
+        var devices = new Table { DeleteFails = _ => new Azure.RequestFailedException(500, "busy") };
+        Assert.Equal("TenantWatch organizations=2 alerts=1 failures=2 failed=store 500 x1 skipped=none notSent=502x1 outcomes=202 production x1, 502 DeviceTokenNotForTopic production x1; newest 202 production found=signIns x2 held=none",
+            await LineAsync([Org, OtherOrg], RelayAnswersInTurn((502, NotForTopic), (202, "")), devices: devices));
+        Assert.Empty(devices.Deleted);
+    }
+
+    [Fact]
+    public async Task ADeadAddressIsStillDroppedAtOnceWithNoAlertTakenInTheRun()
+    {
+        // BadDeviceToken and 410 need no alert taken: their refusal says nothing about the topic.
+        foreach (var (status, body) in new[] { (502, BadDeviceToken), (410, Unregistered) })
+        {
+            var devices = new Table();
+            await LineAsync([Org, OtherOrg], RelayAnswersInTurn((status, body), (status, body)), devices: devices);
+            Assert.Equal([(Org, SeededPhone), (OtherOrg, SeededPhone)], devices.Deleted);
+        }
     }
 
     [Fact]

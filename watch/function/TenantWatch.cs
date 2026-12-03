@@ -39,6 +39,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         var whatFound = new Found();
         var whatHeld = new Found();
         var secondTries = new Budget(10);
+        var notForTopic = new NotForTopicAddresses();
         foreach (var tenant in await store.TenantsAsync(ct))
         {
             // One organization's failure, whatever it is, must not end the run for the
@@ -46,7 +47,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
             // registered key that cannot be used once stopped everyone later in the list.
             try
             {
-                var (watched, sent, failed) = await WatchOneAsync(tenant, slow, notSent, outcomes, whatFailed, whatSkipped, whatFound, whatHeld, secondTries, ct);
+                var (watched, sent, failed) = await WatchOneAsync(tenant, slow, notSent, outcomes, whatFailed, whatSkipped, whatFound, whatHeld, secondTries, notForTopic, ct);
                 if (watched) organizations++;
                 alerts += sent;
                 failures += failed;
@@ -59,6 +60,22 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                 whatFailed.Add(whatFailed.At, Kind(e));
             }
         }
+        // Addresses Apple refused as DeviceTokenNotForTopic are dropped only now, and only when
+        // Apple took at least one alert in this run: see NotForTopicAddresses. A drop that
+        // fails is the store's failure, as for a dead address, and the alert is not counted again.
+        if (notForTopic.TopicAccepted)
+            foreach (var (tenantId, rowKey) in notForTopic.Addresses)
+            {
+                try
+                {
+                    await store.DeleteDeviceAsync(tenantId, rowKey, ct);
+                }
+                catch (Exception e) when (!ct.IsCancellationRequested)
+                {
+                    failures++;
+                    whatFailed.Add(Store, Kind(e));
+                }
+            }
         // Counts only: no tenant, account, policy or device. The relay's answers to alerts
         // that did not go are counted by status, because the relay keeps no request log and
         // nothing else says why a phone was not reached. `outcomes` says the same for every
@@ -195,6 +212,31 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         status == 410 || (status == 502 && reason == "BadDeviceToken");
 
     /// <summary>
+    /// An address registered for another app, such as one an earlier build registered under
+    /// the bundle ID com.kainor.lapslock: Apple refuses it on every alert, as it does a dead
+    /// address. It is not dropped at once, because DeviceTokenNotForTopic is also what every
+    /// phone would get if the relay's APNs topic were wrong.
+    /// </summary>
+    internal static bool AddressForAnotherApp(int status, string? reason) =>
+        status == 502 && reason == "DeviceTokenNotForTopic";
+
+    /// <summary>
+    /// The addresses a run found registered for another app, each once, and whether Apple
+    /// took any alert in the run, for any organization. The relay sends every alert, sandbox
+    /// or production, under one APNs topic. A topic that matches no phone would give every
+    /// phone this refusal, and one alert Apple took rules that out, so a run in which Apple
+    /// took nothing drops none of them, as a night that finds too many organizations gone
+    /// deletes none (Housekeeping.TooManyGone). It does not rule out a topic set to another
+    /// app's bundle ID that some stored phone still matches: that phone would take its alert
+    /// and the current phones in the same run would be dropped, until each checks in again.
+    /// </summary>
+    internal sealed class NotForTopicAddresses
+    {
+        public HashSet<(string TenantId, string RowKey)> Addresses { get; } = [];
+        public bool TopicAccepted { get; set; }
+    }
+
+    /// <summary>
     /// What became of each alert in a run, as counts: the relay's status, its word for an
     /// alert that did not go (Apple's own, when Apple refused), and whether the phone's
     /// address is for Apple's production or sandbox service. "202 production x1, 502
@@ -257,7 +299,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         }
     }
 
-    async Task<(bool Watched, int Alerts, int Failures)> WatchOneAsync(TenantRecord tenant, bool slow, Dictionary<int, int> notSent, Outcomes outcomes, Failed whatFailed, Skipped whatSkipped, Found whatFound, Found whatHeld, Budget secondTries, CancellationToken ct)
+    async Task<(bool Watched, int Alerts, int Failures)> WatchOneAsync(TenantRecord tenant, bool slow, Dictionary<int, int> notSent, Outcomes outcomes, Failed whatFailed, Skipped whatSkipped, Found whatFound, Found whatHeld, Budget secondTries, NotForTopicAddresses notForTopic, CancellationToken ct)
     {
         // No more phones than an organization may register, so no organization's alerts can
         // hold the run, or the relay's one ceiling, for long (second review, R2-5).
@@ -355,6 +397,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                     if (status == 202)
                     {
                         alerts++;
+                        notForTopic.TopicAccepted = true;
                         if (a == nonInteractiveAlert) nonInteractiveTaken = true;
                     }
                     // Anything but Apple's own 410 is an alert that did not go. Counted, so a
@@ -380,6 +423,9 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                             whatFailed.Add(Store, Kind(e));
                         }
                     }
+                    // Counted above as any 502 is, and dropped at the end of the run, if at all.
+                    else if (AddressForAnotherApp(status, reason))
+                        notForTopic.Addresses.Add((tenant.TenantId, device.RowKey));
                 }
                 catch (Exception e) when (!ct.IsCancellationRequested)
                 {
