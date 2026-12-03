@@ -99,6 +99,46 @@ final class AdminConsentLinkTests: XCTestCase {
         XCTAssertFalse(msg.contains("\u{2014}"), "no em dash")
     }
 
+    /// From the sign-in screen and the tour nothing is approved yet, so the message asks for
+    /// the whole app and names no area as missing.
+    func test_requestMessageWithNothingMissingAsksForTheWholeApp() {
+        let msg = AdminConsentLink.requestMessage(consentURL: nil)
+        XCTAssertTrue(msg.hasPrefix("TenantKeep On-Call needs one-time approval from a Microsoft Entra administrator before our team can use it."))
+        XCTAssertFalse(msg.contains("already uses it"))
+    }
+
+    /// From the banner's sheet the app is in use and only some areas are missing, so the
+    /// message names them and keeps every fact of the full message.
+    func test_requestMessageNamesTheMissingAreas() {
+        let url = AdminConsentLink.url(registration: .read, tenant: "contoso.com")
+        let one = AdminConsentLink.requestMessage(consentURL: url, missing: [.bitLockerKeys])
+        XCTAssertTrue(one.hasPrefix("TenantKeep On-Call needs a Microsoft Entra administrator to approve its access to BitLocker recovery keys for our organization."), one)
+        XCTAssertTrue(one.contains("Our team already uses it, but cannot see this in the app until it is approved."), one)
+        XCTAssertFalse(one.contains("these"), one)
+        XCTAssertFalse(one.contains("one-time approval"))
+        XCTAssertFalse(one.contains("before our team can use it"))
+        for words in ["only reads", "cannot change anything", "delegated", "their own directory role",
+                      "audit log", "grants access for the whole organization", "on behalf of your organization",
+                      url!.absoluteString] {
+            XCTAssertTrue(one.contains(words), words)
+        }
+        XCTAssertFalse(one.contains("\u{2014}"), "no em dash")
+
+        let pulse = AdminConsentLink.requestMessage(consentURL: nil, missing: [.tenantPulse])
+        XCTAssertTrue(pulse.hasPrefix("TenantKeep On-Call needs a Microsoft Entra administrator to approve its access to Tenant Pulse for our organization."), pulse)
+        XCTAssertTrue(pulse.contains("cannot see this in the app until it is approved."), pulse)
+
+        let people = AdminConsentLink.requestMessage(consentURL: nil, missing: [.people])
+        XCTAssertTrue(people.hasPrefix("TenantKeep On-Call needs a Microsoft Entra administrator to approve its access to user accounts for our organization."), people)
+        XCTAssertTrue(people.contains("cannot see this in the app until it is approved."), people)
+
+        let three = AdminConsentLink.requestMessage(consentURL: nil, missing: [.lapsPasswords, .bitLockerKeys, .signInLogs])
+        XCTAssertTrue(three.hasPrefix("TenantKeep On-Call needs a Microsoft Entra administrator to approve its access to LAPS passwords, BitLocker recovery keys and sign-in logs for our organization."), three)
+        XCTAssertTrue(three.contains("Our team already uses it, but cannot see these in the app until they are approved."), three)
+        XCTAssertFalse(three.contains("cannot see this in the app"), three)
+        XCTAssertFalse(three.contains("Approval link:"))
+    }
+
     func test_requestMessageWorksWithoutURL() {
         let msg = AdminConsentLink.requestMessage(consentURL: nil)
         XCTAssertFalse(msg.isEmpty)

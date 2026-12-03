@@ -227,6 +227,14 @@
     from the device. The same list, with every permission, is published as
     <a href="/app-registrations.json">app-registrations.json</a>.</p>
 
+    <p>After you sign in, and each time the app checks your session again, it compares the read
+    permissions your organization has approved for the read-only app with the ones it needs. If any are
+    missing in your own organization, a line above the module list names them, for example BitLocker recovery keys, and opens the
+    approval link with a message you can send to an administrator. It reads only the list of permissions
+    Microsoft returns with the sign-in, makes no extra request and stores nothing. A permission approved
+    for your account alone counts as approved, so the line cannot show a gap that only other people in
+    your organization would meet.</p>
+
     <div class="note">
       <strong>Coming from LAPSlock.</strong> TenantKeep On-Call is a new app, not an update to
       LAPSlock: install it from the App Store. Nothing carries over from LAPSlock, so everyone signs in

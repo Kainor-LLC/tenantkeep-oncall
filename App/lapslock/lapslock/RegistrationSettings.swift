@@ -232,7 +232,7 @@ struct ReadApprovalSheet: View {
                         // opened through the system.
                         OrganizationApprovalButton(url: url)
                             .font(.body.weight(.semibold))
-                        ShareLink(item: url, message: Text(AdminConsentLink.requestMessage(consentURL: url))) {
+                        ShareLink(item: url, message: Text(AdminConsentLink.requestMessage(consentURL: url, missing: notice.areas))) {
                             Label("Share with an administrator", systemImage: "square.and.arrow.up")
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)

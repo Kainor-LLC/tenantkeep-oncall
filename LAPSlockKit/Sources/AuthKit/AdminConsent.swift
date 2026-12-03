@@ -59,9 +59,26 @@ public enum AdminConsentLink {
 
     /// Message an admin can forward to whoever holds Global Administrator or Privileged
     /// Role Administrator. Written to be pasted into Teams or email as-is.
-    public static func requestMessage(appName: String = "TenantKeep On-Call", consentURL: URL?) -> String {
-        var lines = [
-            "\(appName) needs one-time approval from a Microsoft Entra administrator before our team can use it.",
+    ///
+    /// - Parameter missing: the read areas the organization has not approved, when the app is
+    ///   already in use and only these are missing (the banner's sheet). Empty, the default,
+    ///   for the sign-in screen and the tour, where nothing is approved yet.
+    public static func requestMessage(appName: String = "TenantKeep On-Call", consentURL: URL?,
+                                      missing: [ReadPermissionArea] = []) -> String {
+        let opening: [String]
+        if missing.isEmpty {
+            opening = ["\(appName) needs one-time approval from a Microsoft Entra administrator before our team can use it."]
+        } else {
+            opening = [
+                "\(appName) needs a Microsoft Entra administrator to approve its access to "
+                    + ReadPermissionCheck.list(missing.map(\.name)) + " for our organization.",
+                "",
+                missing.count == 1
+                    ? "Our team already uses it, but cannot see this in the app until it is approved."
+                    : "Our team already uses it, but cannot see these in the app until they are approved."
+            ]
+        }
+        var lines = opening + [
             "",
             "It only reads, and cannot change anything: devices from Intune and Entra ID, Windows LAPS passwords and BitLocker recovery keys, people and their sign-ins, Conditional Access and other policies, PIM roles, service health and security. It uses delegated access only, acting as the person signed in, so each person still needs their own directory role to see anything, and every password or key someone reveals is recorded in our audit log.",
             ""
