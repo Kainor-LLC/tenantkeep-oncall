@@ -374,5 +374,6 @@ public enum DiagnosticEndpoint {
     public static let deviceLocalCredentials = "/v1.0/directory/deviceLocalCredentials/{entraDeviceId}"
     public static let macLocalAdminDetail = "/beta/deviceManagement/managedDevices/{id}/retrieveDeviceLocalAdminAccountDetail"
     public static let macLocalAdminPassword = "/beta/deviceManagement/managedDevices/{id}/retrieveMacOSManagedDeviceLocalAdminAccountDetail"
+    public static let macFileVaultKey = "/beta/deviceManagement/managedDevices/{id}/getFileVaultKey"
     public static let macRotate = "/beta/deviceManagement/managedDevices/{id}/rotateLocalAdminPassword"
 }

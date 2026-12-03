@@ -58,6 +58,7 @@ final class DiagnosticEventTests: XCTestCase {
         // into one of these constants, this test would fail.
         XCTAssertTrue(DiagnosticEndpoint.deviceLocalCredentials.contains("{entraDeviceId}"))
         XCTAssertTrue(DiagnosticEndpoint.macLocalAdminDetail.contains("{id}"))
+        XCTAssertEqual(DiagnosticEndpoint.macFileVaultKey, "/beta/deviceManagement/managedDevices/{id}/getFileVaultKey")
         XCTAssertFalse(DiagnosticEndpoint.managedDevicesList.contains("-"),
                        "A GUID would introduce hyphens into the template.")
     }

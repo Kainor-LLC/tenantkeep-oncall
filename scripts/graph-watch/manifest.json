@@ -107,6 +107,14 @@
    "smoke": null
   },
   {
+   "id": "fileVault.reveal",
+   "kit": "CredentialKit",
+   "method": "GET",
+   "version": "beta",
+   "path": "/deviceManagement/managedDevices/{id}/getFileVaultKey",
+   "smoke": null
+  },
+  {
    "id": "tap.issue",
    "kit": "CredentialKit",
    "method": "POST",

@@ -36,6 +36,9 @@ public enum LapsCredentialScopes {
     /// the Settings switch, never at sign-in. DeviceActionsKit writes the same string out
     /// rather than import it, and a test pins the two together.
     public static let macOSReveal = "DeviceManagementManagedDevices.PrivilegedOperations.All"
+    /// A Mac's FileVault recovery key (FileVaultKeyService.swift). The same permission as the
+    /// Mac password reveal, so no new permission or registration, asked for at the same switch.
+    public static let fileVaultKey = macOSReveal
     /// BitLocker recovery key metadata (no key values). Never requested at sign-in: on a
     /// Windows device's screen, the list asks for it silently, and where the organization
     /// has not granted it the section offers a button that asks for it alone.

@@ -246,6 +246,10 @@ final class BiometricPolicyTests: XCTestCase {
     func test_eachPurposeSaysWhatIsBeingConfirmed() {
         XCTAssertEqual(BiometricPolicy.promptReason(for: .revealRecoveryKey(device: "DESKTOP-FRONT01")),
                        "Confirm it's you to reveal a BitLocker recovery key for DESKTOP-FRONT01.")
+        XCTAssertEqual(BiometricPolicy.promptReason(for: .revealFileVaultKey(device: "MBP-FRONT01")),
+                       "Confirm it's you to reveal the FileVault recovery key for MBP-FRONT01.")
+        XCTAssertEqual(BiometricPolicy.promptReason(for: .revealFileVaultKey(device: " ")),
+                       "Confirm it's you to reveal the FileVault recovery key.")
         XCTAssertEqual(BiometricPolicy.promptReason(for: .openApp), "Confirm it's you to open TenantKeep.")
         XCTAssertEqual(BiometricPolicy.promptReason(for: .deviceAction(title: "Retire", device: "DESKTOP-FRONT01")),
                        "Confirm it's you to send Retire to DESKTOP-FRONT01.")
@@ -265,7 +269,7 @@ final class BiometricPolicyTests: XCTestCase {
 
     func test_onlyARevealedPasswordIsCalledAPassword() {
         let others: [BiometricPurpose] = [
-            .revealRecoveryKey(device: "D"), .openApp, .deviceAction(title: "Wipe", device: "D"),
+            .revealRecoveryKey(device: "D"), .revealFileVaultKey(device: "D"), .openApp, .deviceAction(title: "Wipe", device: "D"),
             .userAction(title: "Block sign-in", person: "P"), .issueTemporaryAccessPass(person: "P"),
             .groupChange(adding: true, member: "P", group: "G"), .approval(approve: false, requester: "P"),
         ]

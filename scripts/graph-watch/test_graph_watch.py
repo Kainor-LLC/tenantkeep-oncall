@@ -74,6 +74,8 @@ class SmokeGuardTests(unittest.TestCase):
                      "/informationProtection/bitlocker/recoveryKeys/x?$select=key",
                      "/informationProtection/bitlocker/recoveryKeys/x",
                      "/deviceManagement/managedDevices/x/retrieveDeviceLocalAdminAccountDetail",
+                     "/deviceManagement/managedDevices/x/retrieveMacOSManagedDeviceLocalAdminAccountDetail",
+                     "/deviceManagement/managedDevices/x/getFileVaultKey",
                      "/me/authentication/temporaryAccessPassMethods"]:
             self.assertIsNotNone(smoke.refuse({"method": "GET", "path": "", "smoke": path}), path)
         self.assertIsNotNone(smoke.refuse({"method": "POST", "path": "", "smoke": "/me"}))

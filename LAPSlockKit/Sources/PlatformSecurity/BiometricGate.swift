@@ -44,6 +44,7 @@ public enum BiometricKind: String, Sendable, Equatable {
 public enum BiometricPurpose: Sendable, Equatable {
     case revealPassword(device: String?)
     case revealRecoveryKey(device: String?)
+    case revealFileVaultKey(device: String?)
     case openApp
     /// A device write, by the title it was confirmed under, such as "Retire".
     case deviceAction(title: String, device: String?)
@@ -85,6 +86,8 @@ public enum BiometricPolicy {
             return "Confirm it's you to reveal the local administrator password" + named(" for ", device) + "."
         case .revealRecoveryKey(let device):
             return "Confirm it's you to reveal a BitLocker recovery key" + named(" for ", device) + "."
+        case .revealFileVaultKey(let device):
+            return "Confirm it's you to reveal the FileVault recovery key" + named(" for ", device) + "."
         case .openApp:
             return "Confirm it's you to open TenantKeep."
         case .deviceAction(let title, let device):

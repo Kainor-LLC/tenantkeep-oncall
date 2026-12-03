@@ -33,7 +33,7 @@ from pathlib import Path
 
 GRAPH = "https://graph.microsoft.com/"
 # Paths and selects that return a secret. The live check never sends one.
-FORBIDDEN = re.compile(r"\$select=[^&]*\b(credentials|key|temporaryAccessPass)\b|recoveryKeys/[^?/]+|retrieveDeviceLocalAdminAccountDetail|temporaryAccessPassMethods", re.I)
+FORBIDDEN = re.compile(r"\$select=[^&]*\b(credentials|key|temporaryAccessPass)\b|recoveryKeys/[^?/]+|retrieveDeviceLocalAdminAccountDetail|retrieveMacOSManagedDeviceLocalAdminAccountDetail|getFileVaultKey|temporaryAccessPassMethods", re.I)
 GRAPH_WORDS = re.compile(r"\b(Microsoft Graph|Graph API)\b", re.I)
 LICENSE_CODES = re.compile(r"NonPremiumTenant|PremiumLicense|LicenseRequired|not licensed|license", re.I)
 BREAK_WORDS = re.compile(r"\b(retir\w*|deprecat\w*|remov\w*|no longer|breaking|end of support)\b", re.I)
