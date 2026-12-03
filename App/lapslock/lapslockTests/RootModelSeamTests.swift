@@ -109,6 +109,15 @@ private actor StandInSignIn: AppSignIn {
 
     /// What the read registration holds, for the session it was heard in.
     private var granted = GrantedReadScopes()
+    /// What Microsoft says the read registration holds at each sign-in, restore and session
+    /// check that succeeds, kept as the sign-in library's manager keeps it then. Nil keeps
+    /// nothing, as a session on the original registration does.
+    private var heardGranted: [String]?
+    /// The allowlisted detail the last failed sign-in left, as the sign-in library's manager
+    /// keeps it (`AuthFailureDetail`).
+    private var failureDetail: AuthFailureDetail?
+    /// Whether the person's own organization still reads through the original registration.
+    private var ownWaiting = false
 
     private(set) var drops = 0
     /// How many times a session's write routes were set: once for each session the root
@@ -134,6 +143,16 @@ private actor StandInSignIn: AppSignIn {
         self.cached = cached
     }
     func failingSignIn(with error: AuthError?) { signInFailure = error }
+    /// The next sign-in fails with `error`, leaving `detail` as its kept failure.
+    func failingSignIn(with error: AuthError, detail: AuthFailureDetail?) {
+        signInFailure = error
+        failureDetail = detail
+    }
+    /// What the next sign-ins, restores and session checks hear the read registration holds.
+    func hearing(granted scopes: [String]?) { heardGranted = scopes }
+    /// The person's own organization has not moved to the read registration yet:
+    /// `pendingReadUpdate` answers `.ownOrganization` at home.
+    func ownOrganizationWaiting() { ownWaiting = true }
     func answering(_ standing: SessionStanding, hold: Bool = false) {
         answer = standing
         holdNextCheck = hold
@@ -179,14 +198,22 @@ private actor StandInSignIn: AppSignIn {
     var committedHome: Bool { operating == nil }
     var registrationRoute: RegistrationRoute { RegistrationRoute() }
     var customersWaitingToMove: Set<String> { waitingCustomers }
-    var lastAuthFailure: AuthFailureDetail? { nil }
+    var lastAuthFailure: AuthFailureDetail? { failureDetail }
     var grantedReadScopes: [String]? { granted.current(for: currentSession) }
+
+    /// Keeps what was heard for the session going on, as the sign-in library's manager does
+    /// after a sign-in or a session check through the read registration.
+    private func keepHeard() {
+        if let heardGranted { granted.keep(heardGranted, for: currentSession) }
+    }
 
     var pendingReadUpdate: ReadUpdate? {
         get async {
             // Taken where the manager is when asked, then held when asked: whatever commits
             // meanwhile lands after the reader looked.
-            let value: ReadUpdate? = operating.map { waitingCustomers.contains($0.lowercased()) } == true ? .thisCustomer : nil
+            let value: ReadUpdate? = operating == nil
+                ? (ownWaiting ? .ownOrganization : nil)
+                : (operating.map { waitingCustomers.contains($0.lowercased()) } == true ? .thisCustomer : nil)
             if holdNextReadUpdate {
                 holdNextReadUpdate = false
                 await withCheckedContinuation { heldReadUpdate = $0 }
@@ -197,6 +224,7 @@ private actor StandInSignIn: AppSignIn {
 
     func restoreSession() async -> AdminAccount? {
         person = restores
+        keepHeard()
         defer { if loseSessionAfterRestore { person = nil } }
         return restores
     }
@@ -211,6 +239,7 @@ private actor StandInSignIn: AppSignIn {
         events.add("signIn")
         let handed = cached.flatMap { cached in earlier?(cached.id) == true ? cached.token : nil }
         person = signsIn
+        keepHeard()
         return (signsIn, handed)
     }
 
@@ -255,6 +284,7 @@ private actor StandInSignIn: AppSignIn {
             await withCheckedContinuation { heldCheck = $0 }
         }
         if answer.endsTheSession { _ = kept.keep(answer, endingSession: ledger.ended) }
+        if answer == .current { keepHeard() }
         lastSessionStanding = answer
         return answer
     }
@@ -1251,6 +1281,189 @@ final class TourSignInOnTheRootTests: RootModelSeamTestCase {
 
             let fromScreen = await signInFromTheSignInScreen(ending: ending)
             XCTAssertEqual(fromTour, fromScreen, "\(ending)")
+        }
+    }
+}
+
+// MARK: - the read registration's approvals
+
+/// What the root does with the read registration's granted permissions, and with an
+/// approval an administrator declined (V2.1-ITEM9-PLANS.md, part 9b, loop 3): the banner
+/// above the module list is `missingReadAreas`, and the sign-in screen's banner is
+/// `consentState`.
+final class ReadApprovalOnTheRootTests: RootModelSeamTestCase {
+
+    /// Everything On-Call asks the read registration for, as Microsoft spells some of it.
+    private var everything: [String] {
+        AppRegistration.read.scopes.map { $0 == "BitLockerKey.Read.All" ? "BitlockerKey.Read.All" : $0 }
+    }
+
+    /// The same without the two BitLocker permissions, as on the device check.
+    private var allButBitLocker: [String] {
+        let bitLocker = Set(ReadPermissionArea.bitLockerKeys.permissions.map { $0.lowercased() })
+        return AppRegistration.read.scopes.filter { !bitLocker.contains($0.lowercased()) }
+    }
+
+    /// A sign-in through the root's own Sign in, hearing `granted`.
+    private func signedIn(hearing granted: [String]?) async {
+        root?.wentToBackground()
+        makeRoot(registeredBy: nil)
+        await signIn.hearing(granted: granted)
+        await signIn.signingIn(person, cached: nil)
+        await root.signIn()
+        XCTAssertEqual(root.mode, .live(person), "signed in")
+    }
+
+    func testASignInMissingBitLockerShowsTheBannerNamingIt() async {
+        await signedIn(hearing: allButBitLocker)
+        XCTAssertEqual(root.missingReadAreas, [.bitLockerKeys])
+        XCTAssertEqual(root.missingReadAreas.flatMap(ReadPermissionCheck.sentence(for:)),
+                       "Your organization hasn't approved BitLocker recovery keys for TenantKeep.")
+    }
+
+    func testASignInWithEverythingShowsNone() async {
+        await signedIn(hearing: everything)
+        XCTAssertNil(root.missingReadAreas)
+        XCTAssertEqual(root.readPermissions, .allGranted)
+    }
+
+    /// An empty list, or none at all, is unknown, and unknown is never shown as missing.
+    func testAnUnknownListShowsNone() async {
+        for granted in [[], nil] as [[String]?] {
+            await signedIn(hearing: granted)
+            XCTAssertNil(root.missingReadAreas, "\(String(describing: granted))")
+            XCTAssertEqual(root.readPermissions, .unknown)
+        }
+    }
+
+    /// A restore at launch reads it too: the restore asked Microsoft through the session check.
+    func testARestoreMissingBitLockerShowsTheBanner() async {
+        makeRoot()
+        await signIn.hearing(granted: allButBitLocker)
+        await restored()
+        XCTAssertEqual(root.missingReadAreas, [.bitLockerKeys])
+    }
+
+    /// The demo shows none, whatever the last session heard: after a sign-out, and even
+    /// entered straight from a live session that heard BitLocker missing.
+    func testTheDemoShowsNone() async {
+        await signedIn(hearing: allButBitLocker)
+        XCTAssertNotNil(root.missingReadAreas, "shown in the live session")
+        await root.signOut()
+        root.enterDemoMode()
+        XCTAssertEqual(root.mode, .demo)
+        XCTAssertNil(root.missingReadAreas, "not in the demo after a sign-out")
+
+        await signedIn(hearing: allButBitLocker)
+        root.enterDemoMode()
+        XCTAssertEqual(root.mode, .demo)
+        XCTAssertEqual(root.readPermissions, .missing([.bitLockerKeys]), "what the live session heard")
+        XCTAssertNil(root.missingReadAreas, "not in the demo")
+    }
+
+    /// While the person's own organization still reads through the original registration,
+    /// the banner is the update's, not this one.
+    func testNoneWhileReadsGoThroughTheOriginalRegistration() async {
+        makeRoot()
+        await signIn.hearing(granted: allButBitLocker)
+        await signIn.ownOrganizationWaiting()
+        await restored()
+        XCTAssertEqual(root.updateWaiting, .ownOrganization)
+        XCTAssertEqual(root.readPermissions, .missing([.bitLockerKeys]), "known, and not shown")
+        XCTAssertNil(root.missingReadAreas)
+    }
+
+    /// Customer organizations are out of scope: none while working in one, and back at home.
+    func testNoneInACustomerOrganization() async {
+        makeRoot()
+        await signIn.hearing(granted: allButBitLocker)
+        await restored()
+        XCTAssertEqual(root.missingReadAreas, [.bitLockerKeys], "at home")
+        let away = await root.switchTenant(to: customerA)
+        XCTAssertEqual(away, .switched)
+        XCTAssertTrue(root.isOperatingAwayFromHome)
+        XCTAssertNil(root.missingReadAreas, "not in a customer")
+        let back = await root.switchTenant(to: nil)
+        XCTAssertEqual(back, .switched)
+        XCTAssertEqual(root.missingReadAreas, [.bitLockerKeys], "at home again")
+    }
+
+    /// The session check reads it: a restore that heard nothing, then a check that hears
+    /// BitLocker is missing.
+    func testASessionCheckReadsIt() async throws {
+        makeRoot()
+        await restored()
+        XCTAssertNil(root.missingReadAreas, "nothing heard yet")
+        await signIn.hearing(granted: allButBitLocker)
+        await signIn.answering(.current)
+        await root.runSessionCheckForTests()
+        try await waitForAnswer()
+        XCTAssertEqual(root.missingReadAreas, [.bitLockerKeys])
+    }
+
+    /// An administrator approves: the next session check hears everything and the banner goes.
+    func testALaterSessionCheckWithEverythingRemovesIt() async throws {
+        await signedIn(hearing: allButBitLocker)
+        XCTAssertEqual(root.missingReadAreas, [.bitLockerKeys])
+        await signIn.hearing(granted: everything)
+        await signIn.answering(.current)
+        await root.runSessionCheckForTests()
+        try await waitForAnswer()
+        XCTAssertNil(root.missingReadAreas, "gone after the check")
+        XCTAssertEqual(root.readPermissions, .allGranted)
+    }
+
+    /// Dismissed, it stays hidden for the launch, a later check that still finds BitLocker
+    /// missing included, and nothing is stored: a new root, as at the next launch, starts
+    /// with it shown again.
+    func testDismissHidesItForTheLaunch() async throws {
+        await signedIn(hearing: allButBitLocker)
+        root.dismissReadApproval()
+        XCTAssertNil(root.missingReadAreas, "hidden")
+        XCTAssertEqual(root.readPermissions, .missing([.bitLockerKeys]), "still known")
+
+        await root.runSessionCheckForTests()
+        try await waitForAnswer()
+        XCTAssertEqual(root.readPermissions, .missing([.bitLockerKeys]), "the check found the same")
+        XCTAssertNil(root.missingReadAreas, "still hidden after it")
+
+        await signedIn(hearing: allButBitLocker)
+        XCTAssertEqual(root.missingReadAreas, [.bitLockerKeys], "back at the next launch")
+    }
+
+    /// A sign-in an administrator declined on Microsoft's page says so; a plain cancel says
+    /// nothing, as before.
+    func testADeclineAtSignInSetsTheDeclinedBannerAndACancelSetsNothing() async {
+        let declines: [(AuthError, AuthFailureDetail)] = [
+            (.userCancelled, AuthFailureDetail(step: .signIn, msalErrorCode: -50005, aadErrorCode: "AADSTS65004", oauthError: "access_denied")),
+            (.underlying("MSAL error -50000"), AuthFailureDetail(step: .signIn, msalErrorCode: -50000, aadErrorCode: "AADSTS65004")),
+            (.underlying("MSAL error -50000"), AuthFailureDetail(step: .signIn, msalErrorCode: -50000, oauthError: "access_denied")),
+        ]
+        for (error, detail) in declines {
+            makeRoot(registeredBy: nil)
+            await signIn.failingSignIn(with: error, detail: detail)
+            await root.signIn()
+            XCTAssertEqual(root.mode, .signedOut)
+            XCTAssertEqual(root.consentState, .declined, "\(error)")
+            XCTAssertNil(root.signInError, "the consent banner says it: \(error)")
+        }
+
+        let cancels: [AuthFailureDetail?] = [
+            nil,
+            AuthFailureDetail(step: .signIn, msalErrorCode: -50005),
+            // Cancel on Microsoft's sign-in or MFA page can carry a bare access_denied: it
+            // names no decline, so it is a cancel.
+            AuthFailureDetail(step: .signIn, msalErrorCode: -50005, oauthError: "access_denied"),
+            // An earlier request's decline is not this sign-in's.
+            AuthFailureDetail(step: .tokenSilent, oauthError: "access_denied"),
+        ]
+        for detail in cancels {
+            makeRoot(registeredBy: nil)
+            await signIn.failingSignIn(with: .userCancelled, detail: detail)
+            await root.signIn()
+            XCTAssertEqual(root.mode, .signedOut)
+            XCTAssertNil(root.consentState, "a cancel is not a decline: \(String(describing: detail))")
+            XCTAssertNil(root.signInError, "a cancel is not an error")
         }
     }
 }

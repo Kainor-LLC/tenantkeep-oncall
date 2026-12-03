@@ -338,6 +338,11 @@ struct ModuleShell: View {
     /// True while this install waits for its organization to approve the read-only app.
     /// The module list says so, with the way to Settings.
     private let updateWaiting: ReadUpdate?
+    /// What the person's own organization has not approved for the read registration, from
+    /// the root; nil when nothing is known to be missing. Never given in demo.
+    private let readApproval: ReadApprovalNotice?
+    /// The sheet the read approval banner opens, while it is open.
+    @State private var openReadApproval: ReadApprovalNotice?
     @State private var selectedModule: AppModule?
     @State private var selectedDeviceId: String?
     /// The device as it was when opened. A pull to refresh starts the list again from its
@@ -413,9 +418,11 @@ struct ModuleShell: View {
         savedSearches: SavedSearchLibrary?,
         crossTenant: CrossTenantSearchSetup? = nil,
         pendingSearch: Binding<SavedSearch?> = .constant(nil),
-        updateWaiting: ReadUpdate? = nil
+        updateWaiting: ReadUpdate? = nil,
+        readApproval: ReadApprovalNotice? = nil
     ) {
         self.updateWaiting = updateWaiting
+        self.readApproval = readApproval
         _openRoute = openRoute
         self.savedSearches = savedSearches
         self.crossTenant = crossTenant
@@ -770,6 +777,10 @@ struct ModuleShell: View {
             case "email":
                 selectedModule = .security
                 securityTab = .email
+            case "read-approval-sheet":
+                // The banner is shown for both read approval shots (`shownReadApproval`);
+                // this one opens its sheet too.
+                openReadApproval = .screenshotSample
             case "settings", "settings-actions", "settings-help":
                 // `SettingsView` pushes Actions and Permissions for the second, and scrolls
                 // to Help for the third.
@@ -781,6 +792,8 @@ struct ModuleShell: View {
             if sizeClass == .compact {
                 let detail = ["device", "reveal", "mac", "person", "confirm", "confirm-typed", "policy", "incident", "digest-item", "group", "group-add"].contains(shot)
                 if detail { compactColumn = .detail }
+                // The read approval banner is above the module list, the stack's first column.
+                if shot.hasPrefix("read-approval") { compactColumn = .sidebar }
             }
         }
     }
@@ -990,11 +1003,35 @@ struct ModuleShell: View {
             }
         }
         .safeAreaInset(edge: .top) {
-            if isDemo {
-                DemoBanner()
-            } else {
-                updateBanner
+            VStack(spacing: 0) {
+                if isDemo {
+                    DemoBanner()
+                } else {
+                    updateBanner
+                }
+                readApprovalBanner
             }
+        }
+        .sheet(item: $openReadApproval) { notice in
+            ReadApprovalSheet(notice: notice)
+        }
+    }
+
+    /// The read approval banner's notice, as shown: the root's, never in demo. A Debug build
+    /// asked for its screenshot in demo data shows a sample instead.
+    private var shownReadApproval: ReadApprovalNotice? {
+        #if DEBUG
+        if isDemo, let shot = ScreenshotRoute.requested, shot.hasPrefix("read-approval") {
+            return .screenshotSample
+        }
+        #endif
+        return isDemo ? nil : readApproval
+    }
+
+    @ViewBuilder
+    private var readApprovalBanner: some View {
+        if let notice = shownReadApproval {
+            ReadApprovalBanner(notice: notice) { openReadApproval = notice }
         }
     }
 

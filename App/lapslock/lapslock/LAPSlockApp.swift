@@ -492,6 +492,41 @@ final class AppRootModel {
     /// The organization being worked in still reads through the earlier sign-in.
     var readsThroughOriginalRegistration: Bool { updateWaiting != nil }
 
+    /// What the read registration's granted permissions said about On-Call's share of it, in
+    /// the person's own organization, as the last sign-in, restore or session check through
+    /// it heard (`AppSignIn.grantedReadScopes`, V2.1-ITEM9-PLANS.md, part 9b). Held in memory
+    /// only, and unknown again when the session ends.
+    private(set) var readPermissions: ReadPermissionCheck = .unknown
+    /// The person closed the banner that says what is missing. In memory only, so it is back
+    /// at the next launch, or the next session, if anything is still missing.
+    private(set) var readApprovalDismissed = false
+
+    /// The areas the person's own organization has not approved for the read registration,
+    /// for the banner above the module list. Nil when nothing is known to be missing, and
+    /// always nil out of a live session, in a customer organization, while reads still go
+    /// through the original registration, or once the banner was dismissed.
+    var missingReadAreas: [ReadPermissionArea]? {
+        guard case .live = mode, !readApprovalDismissed, !readsThroughOriginalRegistration,
+              !isOperatingAwayFromHome,
+              case .missing(let areas) = readPermissions, !areas.isEmpty else { return nil }
+        return areas
+    }
+
+    /// The banner's close button: hidden until the next launch or session.
+    func dismissReadApproval() {
+        readApprovalDismissed = true
+    }
+
+    /// Reads what the read registration holds, kept by the sign-in manager for the session
+    /// going on, and checks it, while `account` is still the one this window shows. A list
+    /// the manager does not have, as when the session lives on the original registration,
+    /// is unknown, which shows nothing. No request is made here.
+    private func refreshReadPermissions(for account: AdminAccount, from auth: any AppSignIn) async {
+        let granted = await auth.grantedReadScopes
+        guard isSignedIn(as: account) else { return }
+        readPermissions = granted.map { ReadPermissionCheck.check(granted: $0) } ?? .unknown
+    }
+
     /// Read again whenever it can have changed: a restore, a switch, a finished update.
     /// Written only when the manager acts as someone after the reads, in the same session it
     /// acted in before them, by the ledger's count that a window goes live on: a sign-out, or
@@ -901,6 +936,9 @@ final class AppRootModel {
             await actOnRecordedEnd(for: nil)
             return
         }
+        // The restore asked Microsoft through the session check, which read what the read
+        // registration holds.
+        await refreshReadPermissions(for: account, from: auth)
         AlertsRunner.unpauseAll()
         recomputeEntitlement()
         Task { await settleAllWriteRoutes() }
@@ -966,6 +1004,7 @@ final class AppRootModel {
                 await signInOvertaken(since: began)
                 return
             }
+            await refreshReadPermissions(for: account, from: auth)
             AlertsRunner.unpauseAll()
             recomputeEntitlement()
             Task { await settleAllWriteRoutes() }
@@ -979,6 +1018,11 @@ final class AppRootModel {
             if let state = ConsentDiagnostics.state(from: error) {
                 consentState = state
                 await recordSignInFailure(.consentRequired)  // mapped by ConsentDiagnostics
+            } else if await wasDeclined(error, by: auth) {
+                // An administrator declined on Microsoft's approval page. Said, with the
+                // approval link, rather than returned from as a cancel.
+                consentState = .declined
+                await recordSignInFailure(.consentRequired)
             } else if case .userCancelled = error {
                 await recordSignInFailure(.userCancelled)
                 return                      // user chose not to continue; not an error
@@ -998,6 +1042,30 @@ final class AppRootModel {
         } catch {
             signInError = "Sign-in didn't complete. Check your connection and try again."
             await recordSignInFailure(.unknown)
+        }
+    }
+
+    /// Whether a failed sign-in ended on Microsoft's approval page declined, read from the
+    /// allowlisted detail the sign-in manager kept for this sign-in
+    /// (`ConsentDiagnostics.state(from:)`). Only for a cancel or an MSAL failure, the two
+    /// shapes a decline can arrive in: the other errors are the app's own, and the detail
+    /// kept then can be an earlier request's.
+    ///
+    /// A cancel counts only when the detail names AADSTS65004. MSAL turns `access_denied`
+    /// with the subcode `cancel` into its user-cancel error, and Entra may send that pair for
+    /// Cancel on any of its pages, so a bare `access_denied` on a cancel can be a person
+    /// leaving the sign-in or MFA page, not a decline: that returns silently, as a cancel
+    /// always has. An MSAL failure keeps `ConsentDiagnostics`' rule, bare `access_denied`
+    /// included, because a page Cancel never arrives in that shape.
+    private func wasDeclined(_ error: AuthError, by auth: any AppSignIn) async -> Bool {
+        guard let detail = await auth.lastAuthFailure, detail.step == .signIn else { return false }
+        switch error {
+        case .userCancelled:
+            return detail.aadErrorCode == "AADSTS65004"
+        case .underlying:
+            return ConsentDiagnostics.state(from: detail) == .declined
+        default:
+            return false
         }
     }
 
@@ -1093,6 +1161,8 @@ final class AppRootModel {
         pendingSearch = nil
         mode = .signedOut
         consentState = nil
+        readPermissions = .unknown
+        readApprovalDismissed = false
         recomputeEntitlement()
     }
 
@@ -1263,6 +1333,15 @@ final class AppRootModel {
                            newestOpenSignIn: ledger.newestOpenSignIn, gap: gap, now: now)
     }
 
+    #if DEBUG
+    /// The session check as the ten-minute loop asks it, now, for the app's own tests: the
+    /// window's last check is forgotten first, so it is due. Not in a release build.
+    func runSessionCheckForTests() async {
+        lastSessionCheck = nil
+        await checkSession(unlessWithin: 0)
+    }
+    #endif
+
     private func checkSession(unlessWithin gap: TimeInterval) async {
         #if DEBUG
         // For the measurement in CAE-PLAN.md, step 0: Microsoft Graph's own answer is timed.
@@ -1278,6 +1357,10 @@ final class AppRootModel {
         // The person may have signed out, or someone else signed in, while it was out.
         guard isSignedIn(as: account) else { return }
         await act(on: standing, for: account)
+        // A session that still stands: what the check heard the read registration holds,
+        // so an approval made since takes the banner away within one check.
+        guard isSignedIn(as: account) else { return }
+        await refreshReadPermissions(for: account, from: auth)
     }
 
     /// What the app does with Microsoft's answer (CAE-PLAN.md, decision 2). A revoke or a
@@ -2605,7 +2688,11 @@ struct AppRootView: View {
                     // MSP: the switcher's plan, and Pro for the saved searches it runs.
                     crossTenant: root.isPro && root.canSwitchTenants ? root.crossTenantSetup(session: session) : nil,
                     pendingSearch: $root.pendingSearch,
-                    updateWaiting: root.updateWaiting
+                    updateWaiting: root.updateWaiting,
+                    readApproval: root.missingReadAreas.map { areas in
+                        ReadApprovalNotice(areas: areas, consentURL: root.consentURL,
+                                           dismiss: { root.dismissReadApproval() })
+                    }
                 )
                 .environment(\.awayTenant, root.isOperatingAwayFromHome ? root.operatingTenantLabel : nil)
                 // After a module's read met Microsoft's end of the session: what the session

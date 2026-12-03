@@ -134,3 +134,124 @@ struct ReadUpgradeBanner: View {
             .accessibilityAddTraits(.isStaticText)
     }
 }
+
+/// What the read registration lacks in the person's own organization, for the banner above
+/// the module list and the sheet it opens (V2.1-ITEM9-PLANS.md, part 9b). Built by the root
+/// from `AppRootModel.missingReadAreas`; nil hides both. It says what is missing, never who
+/// approved anything.
+struct ReadApprovalNotice: Identifiable {
+    let areas: [ReadPermissionArea]
+    /// The read registration's approval link for the person's own organization, every
+    /// permission On-Call asks it for (`AdminConsentLink.url(registration: .read, tenant:)`).
+    let consentURL: URL?
+    /// Hides the banner until the next launch or session.
+    let dismiss: () -> Void
+
+    var id: String { areas.map(\.rawValue).joined(separator: ",") }
+
+    /// The banner's sentence: "Your organization hasn't approved BitLocker recovery keys for
+    /// TenantKeep."
+    var sentence: String { ReadPermissionCheck.sentence(for: areas) ?? "" }
+
+    /// An area as a line of the sheet's list, its first letter capitalized: "Devices",
+    /// "BitLocker recovery keys".
+    static func listName(_ area: ReadPermissionArea) -> String {
+        area.name.prefix(1).uppercased() + area.name.dropFirst()
+    }
+
+    #if DEBUG
+    /// For `-LAPSlockShot read-approval` and `read-approval-sheet`, in demo data only: one
+    /// area, as on the device check, and a link for no organization in particular.
+    static let screenshotSample = ReadApprovalNotice(
+        areas: [.bitLockerKeys],
+        consentURL: AdminConsentLink.url(registration: .read, tenant: nil),
+        dismiss: {})
+    #endif
+}
+
+/// One line across the top of the module list while the person's own organization has not
+/// approved part of what TenantKeep reads. Tapping it opens `ReadApprovalSheet`; the cross
+/// hides it for this launch.
+struct ReadApprovalBanner: View {
+    let notice: ReadApprovalNotice
+    let open: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Button(action: open) {
+                Label(notice.sentence, systemImage: "exclamationmark.shield")
+                    .font(.footnote)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(notice.sentence)
+            .accessibilityHint("Shows what is missing and how an administrator approves it")
+            Button(action: notice.dismiss) {
+                Image(systemName: "xmark")
+                    .font(.footnote.weight(.semibold))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("Dismiss")
+            .accessibilityHint("Hides this message until TenantKeep is opened again")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        // Opaque, as `ReadUpgradeBanner` is, so rows do not show through.
+        .background(Color(.secondarySystemBackground))
+    }
+}
+
+/// What the banner opens: the areas the organization has not approved, and the two ways to
+/// the approval, Microsoft's page for an administrator holding this phone and the link to
+/// send to one.
+struct ReadApprovalSheet: View {
+    let notice: ReadApprovalNotice
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text("Your organization hasn't approved these for TenantKeep, so it can't show them:")
+                        .font(.body)
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(notice.areas, id: \.rawValue) { area in
+                            Label(ReadApprovalNotice.listName(area), systemImage: "xmark.circle")
+                                .font(.body.weight(.semibold))
+                        }
+                    }
+                    Text("An Entra administrator approves them once for everyone in your organization. After that, the message at the top of the list goes away by itself.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if let url = notice.consentURL {
+                        // The control the tour and the sign-in screen use: Microsoft's page,
+                        // opened through the system.
+                        OrganizationApprovalButton(url: url)
+                            .font(.body.weight(.semibold))
+                        ShareLink(item: url, message: Text(AdminConsentLink.requestMessage(consentURL: url))) {
+                            Label("Share with an administrator", systemImage: "square.and.arrow.up")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityHint("Sends the approval link and what it approves")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(24)
+            }
+            .navigationTitle("Approval Needed")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
