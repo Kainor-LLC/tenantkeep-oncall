@@ -403,14 +403,14 @@ struct SettingsActionsPage: View {
                     .foregroundStyle(isDemo ? .secondary : Color.red)
             }
         } header: {
-            Text("macOS, Experimental")
+            Text("macOS")
         } footer: {
             Text("""
                 Off by default. Turning this on lets a Mac's screen reveal the local admin password Intune creates when the Mac enrolls through Automated Device Enrollment, and the FileVault recovery key Intune escrows when its FileVault policy turns encryption on.
 
                 Microsoft puts reading a Mac's admin password and its FileVault key under the same permission as remote actions, so turning this on asks for that permission, and your administrator may need to approve it. TenantKeep uses it here only to read the password and the key. Device actions stay off until you allow them above, and every one but sync still asks before it is sent. Sync goes on one tap, unless your organization's confirmation.level is strict.
 
-                Experimental. Neither reveal has yet been confirmed in TenantKeep on a Mac enrolled through Automated Device Enrollment, so they may not work for you. Both use Microsoft beta APIs, which can change. Your account also needs an Intune role that can view macOS admin passwords or FileVault keys. Each reveal is confirmed, draws on the same free reveals as on Windows, and hides after 60 seconds.
+                Both reveals have been confirmed in TenantKeep on a Mac enrolled through Automated Device Enrollment. Both use Microsoft beta APIs, which can change. Your account also needs an Intune role that can view macOS admin passwords or FileVault keys. Each reveal is confirmed, draws on the same free reveals as on Windows, and hides after 60 seconds.
                 """)
         }
     }

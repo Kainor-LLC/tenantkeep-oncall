@@ -95,7 +95,7 @@ public enum AppRegistration: String, CaseIterable, Sendable {
         case .roleActivation:
             return "Activates the roles and group memberships you are eligible for, and approves or denies requests."
         case .deviceActions:
-            return "Syncs, restarts, locks, locates, retires and wipes devices, rotates keys and passwords, and reads a Mac's admin password."
+            return "Syncs, restarts, locks, locates, retires and wipes devices, rotates keys and passwords, and reads a Mac's admin password and FileVault recovery key."
         case .userActions:
             return "Revokes sessions, blocks or unblocks sign-in, and confirms or dismisses a user's risk."
         case .accountRecovery:

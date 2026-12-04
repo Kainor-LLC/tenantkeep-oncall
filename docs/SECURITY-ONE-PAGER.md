@@ -6,10 +6,11 @@ connor@kainor.com**
 
 ## What it is
 
-An iOS app that lets an administrator retrieve Windows LAPS local administrator passwords
-and BitLocker recovery keys from your Microsoft Entra ID / Intune tenant, using their own
-Microsoft sign-in. It is a client for Microsoft Graph. There is no Kainor account, no Kainor
-database of your devices, and no Kainor server between the administrator and the credential.
+An iOS app that lets an administrator retrieve Windows LAPS local administrator passwords,
+BitLocker recovery keys and Mac FileVault recovery keys from your Microsoft Entra ID / Intune
+tenant, using their own Microsoft sign-in. It is a client for Microsoft Graph. There is no
+Kainor account, no Kainor database of your devices, and no Kainor server between the
+administrator and the credential.
 
 ## Authorization is Microsoft's, not ours
 

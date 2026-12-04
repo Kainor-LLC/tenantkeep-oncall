@@ -80,7 +80,7 @@
       "name": "TenantKeep Device Actions",
       "clientId": "308de19e-a4d9-41b1-98c4-e9e136f74718",
       "readOnly": false,
-      "summary": "Syncs, restarts, locks, locates, retires and wipes devices, rotates keys and passwords, and reads a Mac's admin password.",
+      "summary": "Syncs, restarts, locks, locates, retires and wipes devices, rotates keys and passwords, and reads a Mac's admin password and FileVault recovery key.",
       "scopes": [
         "DeviceManagementManagedDevices.PrivilegedOperations.All",
         "DeviceManagementManagedDevices.ReadWrite.All"

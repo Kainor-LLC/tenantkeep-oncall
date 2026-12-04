@@ -200,7 +200,7 @@
       <tbody>
         <tr><td><strong>TenantKeep (read-only)</strong><br><code>e5b148e7-9689-40b2-9b09-9d0bef133049</code></td><td>Reads devices, sign-ins, policies, service health and security incidents, and reveals Windows LAPS passwords and BitLocker recovery keys. It cannot change anything.</td></tr>
         <tr><td><strong>TenantKeep Role Activation</strong><br><code>315a1b17-88ea-4255-9b1f-b945cf84750b</code></td><td>Activates the roles and group memberships you are eligible for, and approves or denies requests.</td></tr>
-        <tr><td><strong>TenantKeep Device Actions</strong><br><code>308de19e-a4d9-41b1-98c4-e9e136f74718</code></td><td>Syncs, restarts, locks, locates, retires and wipes devices, rotates keys and passwords, and reads a Mac&#39;s admin password.</td></tr>
+        <tr><td><strong>TenantKeep Device Actions</strong><br><code>308de19e-a4d9-41b1-98c4-e9e136f74718</code></td><td>Syncs, restarts, locks, locates, retires and wipes devices, rotates keys and passwords, and reads a Mac&#39;s admin password and FileVault recovery key.</td></tr>
         <tr><td><strong>TenantKeep User Actions</strong><br><code>8b0d25f4-ce24-42e8-b179-ff3f8f824b6c</code></td><td>Revokes sessions, blocks or unblocks sign-in, and confirms or dismisses a user&#39;s risk.</td></tr>
         <tr><td><strong>TenantKeep Account Recovery</strong><br><code>0bd2d07f-98fd-45c3-8b88-62752bc1dd6b</code></td><td>Removes a person&#39;s sign-in methods and issues a Temporary Access Pass.</td></tr>
         <tr><td><strong>TenantKeep Group Membership</strong><br><code>8642d2ad-9722-42c5-959c-3058a3cc1f60</code></td><td>Adds and removes group members, people and devices.</td></tr>
@@ -295,13 +295,14 @@
         </tr>
         <tr>
           <td><code>DeviceManagementManagedDevices.PrivilegedOperations.All</code></td>
-          <td>Only if you allow Mac password reveal</td>
+          <td>Only if you allow Mac password and FileVault key reveal</td>
           <td>Through TenantKeep Device Actions, because Microsoft requires this permission, the
-          remote-actions one, to read a Mac's admin password, through a beta function. TenantKeep On-Call
-          uses it there only to read the password; device actions stay off until you allow them, and each
+          remote-actions one, to read a Mac's admin password and its FileVault recovery key, each through a
+          beta function. TenantKeep On-Call uses it there only to read the password and the key, behind the
+          same switch, Face ID and the free reveals; device actions stay off until you allow them, and each
           one but sync still asks before it is sent. Sync goes on one tap, unless your organization's
-          <code>confirmation.level</code> is <code>strict</code>. <strong>Experimental:</strong> built from Microsoft's documentation
-          and not yet confirmed on a Mac enrolled through Automated Device Enrollment.</td>
+          <code>confirmation.level</code> is <code>strict</code>. Both reveals have been confirmed on a Mac
+          enrolled through Automated Device Enrollment; both use Microsoft beta functions, which can change.</td>
         </tr>
         <tr>
           <td><code>User.ReadBasic.All</code></td>
@@ -561,13 +562,15 @@
       reads Entra-backed LAPS. Entra-joined and hybrid-joined devices are both fine <em>provided the
       policy backs up to Entra ID</em>, but a device whose policy targets Windows Server Active
       Directory instead cannot be read, because Microsoft exposes no API for it.</li>
-      <li><strong>Mac admin passwords are experimental, and need Automated Device Enrollment and a beta
-      API.</strong> The feature is built from Microsoft's documentation and has not yet been confirmed on
-      an enrolled Mac, so it may not work for you. Intune
+      <li><strong>Mac admin passwords need Automated Device Enrollment and a beta API.</strong> Intune
       creates the password only for a Mac enrolled through Automated Device Enrollment with a local admin
       account in its enrollment profile, and Microsoft returns it only through a beta function. Reveal is
       off until you allow it in Settings, and viewing one needs an Intune role with View macOS admin
-      password. Any other Mac gets its rotation status and a link to the admin center.</li>
+      password. Any other Mac gets its rotation status and a link to the admin center. The same switch
+      also reveals a Mac's FileVault recovery key, the one Intune escrows when its FileVault policy turns
+      encryption on, through another beta function. Both reveals have been confirmed on a Mac enrolled
+      through Automated Device Enrollment, and Microsoft can change a beta function. Each Mac reveal runs
+      Face ID first and draws on the same free reveals as on Windows.</li>
       <li><strong>It cannot grant you access you do not have.</strong> No permission TenantKeep On-Call requests
       escalates your privileges. If your account cannot read a password, the answer is a role
       assignment in your tenant, not a setting in the app.</li>
@@ -576,9 +579,10 @@
     </ul>
 
     <h2 class="sec">Free use and subscriptions</h2>
-    <p>TenantKeep On-Call is free to download and free to use, with a limit on how many credentials you can
-    reveal in a rolling thirty-day period. Everything else, searching, BitLocker keys, password
-    history, copying, PIM activation, app lock, works on the free tier without restriction.</p>
+    <p>TenantKeep On-Call is free to download and free to use, with a limit of five reveals in a rolling
+    thirty-day period. Every reveal counts toward it: a Windows or Mac password, a BitLocker recovery key
+    or a FileVault recovery key. Everything else, searching, password history, copying, PIM activation,
+    app lock, works on the free tier without a limit.</p>
     <p>Subscriptions that remove the reveal limit are available inside the app, on the Settings screen.
     Organizations that would rather license the whole tenant can email us.</p>
 
@@ -593,7 +597,7 @@
 <footer>
   <div class="wrap">
     <div class="foot-inner">
-      <span>© 2026 Kainor LLC · Spring Hill, Kansas · TenantKeep&trade; and LAPSlock&trade; are trademarks of Kainor LLC.</span>
+      <span>© 2026 Kainor LLC · Spring Hill, Kansas · TenantKeep&trade; and LAPSlock&trade; are trademarks of Kainor LLC. Apple, Mac and FileVault are trademarks of Apple Inc., registered in the U.S. and other countries.</span>
       <span class="foot-links">
         <a href="/">Home</a><a href="/how-it-works/">How it works</a><a href="/blog/">Blog</a><a href="/privacy/">Privacy</a><a href="/terms/">Terms</a><a href="mailto:connor@kainor.com">Contact</a>
       </span>

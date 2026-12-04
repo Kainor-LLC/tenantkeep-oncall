@@ -1,9 +1,9 @@
 # TenantKeep On-Call
 
 TenantKeep On-Call is an iPhone and iPad app for Microsoft Entra ID and Intune administrators
-who are on call. It reveals Windows LAPS passwords and BitLocker recovery keys, activates PIM
-roles, and shows why a sign-in failed, what changed and what is broken, as the person who is
-signed in and with the permissions their account already holds.
+who are on call. It reveals Windows LAPS passwords, BitLocker recovery keys and Mac FileVault
+recovery keys, activates PIM roles, and shows why a sign-in failed, what changed and what is
+broken, as the person who is signed in and with the permissions their account already holds.
 
 [How it works](https://kainor.com/how-it-works/) ·
 [Pricing](https://kainor.com/pricing/) ·
@@ -79,7 +79,8 @@ to report it.
 ## What it does
 
 - **LAPSlock:** search every managed device; reveal the Windows LAPS password, the earlier ones
-  Graph returns with it, and BitLocker recovery keys.
+  Graph returns with it, and BitLocker recovery keys; on a Mac, the FileVault recovery key and the
+  admin password.
 - **Privileged Access:** activate an eligible Entra role or PIM for Groups membership under the
   tenant's own policy; approve or deny requests.
 - **People:** account state, why a sign-in failed and the policy that blocked it; user actions
@@ -98,15 +99,18 @@ to report it.
 |---|---|---|
 | Windows LAPS | Yes, Graph v1.0 | Yes, Graph v1.0 |
 | BitLocker | Yes | Yes |
-| macOS LAPS | Rotation date, Graph beta | Experimental: Graph beta, off until turned on in Settings, not yet confirmed on an enrolled Mac |
+| macOS LAPS | Rotation date, Graph beta | Yes: Graph beta, off until turned on in Settings, confirmed on a Mac enrolled through Automated Device Enrollment |
+| FileVault | No | Yes: Graph beta, behind the same Settings switch as macOS LAPS, confirmed on a Mac enrolled through Automated Device Enrollment |
 
 A Mac's admin password comes from the beta function
 `retrieveMacOSManagedDeviceLocalAdminAccountDetail`, for Macs enrolled through Automated Device
 Enrollment with a local admin account in the enrollment profile. Microsoft accepts only
 `DeviceManagementManagedDevices.PrivilegedOperations.All` for it, the remote-actions permission,
 so the switch asks for it and says why. The history is in the header of
-`LAPSlockKit/Sources/CredentialKit/MacOSLapsProvider.swift`. LAPS backed up to on-premises
-Active Directory is out of scope; Entra-backed LAPS only.
+`LAPSlockKit/Sources/CredentialKit/MacOSLapsProvider.swift`. A Mac's FileVault recovery key comes
+from the beta function `getFileVaultKey`, under the same permission and the same switch, with Face
+ID first and the same free reveals (`LAPSlockKit/Sources/CredentialKit/FileVaultKeyService.swift`).
+LAPS backed up to on-premises Active Directory is out of scope; Entra-backed LAPS only.
 
 ## Architecture
 
@@ -115,7 +119,7 @@ App/lapslock              the app, its notification extension, watch app and Mac
 LAPSlockKit/Sources
   AuthKit                 auth protocol and models, the Graph client, no third-party code
   AuthKitMSAL             the only module that links MSAL
-  CredentialKit           LAPS and BitLocker providers   (isolated)
+  CredentialKit           LAPS, BitLocker and FileVault  (isolated)
   InventoryKit            device list, search, paging
   PrivilegedAccessKit     PIM activation            ApprovalsKit           PIM approvals
   SignInTriageKit         people and sign-ins       ConditionalAccessKit   policies, read-only

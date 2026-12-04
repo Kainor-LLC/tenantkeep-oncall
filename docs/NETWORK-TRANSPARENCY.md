@@ -47,11 +47,11 @@ every URL about to be sent.
 
 ## 2. What never leaves the phone to anyone but Microsoft
 
-- Passwords and BitLocker recovery keys. They travel from Microsoft Graph to the app over
-  TLS, are held in memory, and are destroyed on hide, timeout, backgrounding or screen
-  capture. No Kainor server is in that path, and no Kainor server *could* be: the module
-  that handles credentials links no networking to anything but Graph, no logging, and no
-  analytics, and the build fails if that changes (`scripts/isolation-check.sh`).
+- Passwords, BitLocker recovery keys and Mac FileVault recovery keys. They travel from
+  Microsoft Graph to the app over TLS, are held in memory, and are destroyed on hide,
+  timeout, backgrounding or screen capture. No Kainor server is in that path, and no Kainor
+  server *could* be: the module that handles credentials links no networking to anything but
+  Graph, no logging, and no analytics, and the build fails if that changes (`scripts/isolation-check.sh`).
 - Your Microsoft tokens. They go to Microsoft and are used against Graph. The Kainor
   endpoint never receives one, which is why it cannot act in your tenant.
 - Device names, identifiers, models, compliance states, user names, search terms.

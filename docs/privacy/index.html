@@ -87,7 +87,7 @@
     <div class="head-main">
       <span class="eyebrow">TenantKeep On-Call</span>
       <h1 class="display">Privacy Policy</h1>
-      <p class="updated">Effective 24 November 2026</p>
+      <p class="updated">Effective 3 December 2026</p>
     </div>
   </div>
 </header>
@@ -115,8 +115,10 @@
     <a href="mailto:connor@kainor.com">connor@kainor.com</a>.</p>
 
     <h2 class="sec">What TenantKeep On-Call does with your organization's data</h2>
-    <p>TenantKeep On-Call reads device inventory, local administrator passwords, and BitLocker recovery keys from
-    Microsoft Entra ID and Microsoft Intune. If you turn on <em>Show user names</em> in Settings, it
+    <p>TenantKeep On-Call reads device inventory, local administrator passwords, BitLocker recovery keys and,
+    if you allow Mac reveal in Settings, Mac FileVault recovery keys from Microsoft Entra ID and Microsoft
+    Intune. A FileVault recovery key is handled as a BitLocker key is: held in memory for the reveal
+    only, never stored, and never sent anywhere except between your device and Microsoft. If you turn on <em>Show user names</em> in Settings, it
     also reads the display names of devices' primary users; that option is off by default, adds one
     read-only permission when enabled, and the names it retrieves are held in memory for the session
     and never stored. All of that is your organization's data, held in your organization's Microsoft
@@ -365,7 +367,7 @@
     Defender XDR; and, when a phone registers, your organization's name, the registering administrator's
     active roles, and the directory entries of the break-glass accounts named, to find their object IDs.
     It cannot change anything in your organization. It cannot read local administrator
-    passwords, BitLocker recovery keys, mail, files or messages: those permissions are never requested.
+    passwords, BitLocker or FileVault recovery keys, mail, files or messages: those permissions are never requested.
     The full permission list is in the
     <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/INSTANT-ALERTS.md">Instant alerts contract</a>.</p>
     <p><strong>What our service keeps.</strong> For your organization: your tenant ID and name, whether the
@@ -432,7 +434,7 @@
     <h2 class="sec">Not affiliated with Microsoft</h2>
     <p>TenantKeep On-Call is an independent product. Kainor LLC is not affiliated with, endorsed by, or sponsored
     by Microsoft Corporation. Microsoft, Microsoft Entra, Microsoft Intune, Windows, and BitLocker are
-    trademarks of Microsoft Corporation.</p>
+    trademarks of Microsoft Corporation. Apple, Mac and FileVault are trademarks of Apple Inc., registered in the U.S. and other countries.</p>
 
   </div>
 </main>
