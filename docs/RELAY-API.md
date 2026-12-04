@@ -354,11 +354,13 @@ registration for each phone; the privacy policy says what it holds, and the labe
   only its reference. It is the sixth item under the rule, decided 2026-10-27.
 - **Notification Service Extension.** Every relayed push carries `mutable-content` and a
   neutral placeholder, "TenantKeep alert". The extension verifies and decrypts with the
-  Enclave key and the pinned sender key, checks the plaintext's `v`, drops it as a
-  duplicate if its `id` was seen in the last 24 hours, and rewrites the notification with
-  `title`, `body` and the tenant's name if the phone knows it.
+  Enclave key and the pinned sender key, checks the plaintext's `v`, and rewrites the
+  notification with `title`, `body` and the tenant's name if the phone knows it.
+- **A duplicate.** An alert whose `id` was seen in the last 24 hours is shown as
+  "TenantKeep: An alert arrived twice. It is shown once.", with no content, no sound and
+  the passive level.
 - **Anything that fails** (wrong sender, wrong phone, tampering, a ciphertext from before
-  the key was rotated, a duplicate) is shown as "TenantKeep: an alert could not be verified
+  the key was rotated) is shown as "TenantKeep: an alert could not be verified
   and was discarded", with no content. The extension cannot silence a notification without
   an entitlement Apple grants on request, which Kainor applies for.
 - **A kind turned off.** While Notify me is on for the organization, an alert of a kind
