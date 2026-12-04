@@ -58,7 +58,8 @@ says exactly what, and what changes once a policy applies.
    it keeps then is in [INSTANT-ALERTS.md](docs/INSTANT-ALERTS.md): the phone's push token,
    public key and last check-in under the organization's tenant ID, the named break-glass
    accounts, and the time, identifiers and severity of the last events seen. Alerts are
-   encrypted for one phone before they reach the relay, which keeps none of them.
+   encrypted for one phone before they reach the relay, which keeps none of them, and the
+   phone quiets the kinds turned off under Notify me without telling the service which.
    (Microsoft's Intune App SDK sends Microsoft an identifier it makes up for the install; its
    usage reporting is turned off.)
 5. **Credential handling is isolated by construction.** The module that touches passwords,

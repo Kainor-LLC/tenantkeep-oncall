@@ -360,6 +360,14 @@ registration for each phone; the privacy policy says what it holds, and the labe
   the key was rotated, a duplicate) is shown as "TenantKeep: an alert could not be verified
   and was discarded", with no content. The extension cannot silence a notification without
   an entitlement Apple grants on request, which Kainor applies for.
+- **A kind turned off.** While Notify me is on for the organization, an alert of a kind
+  turned off there is quieted after it is opened and before anything from it is written:
+  it is shown as "TenantKeep: An Instant alert arrived for a kind you turned off.", with no
+  content, no sound and the passive level, on its own thread, which the app clears when it
+  comes to the front. A break-glass sign-in is never quieted while the organization names
+  its break-glass accounts through Intune. Which kinds to quiet, per organization, is kept
+  in the relay's Keychain item beside the key reference, and is never sent anywhere. Once
+  Apple grants the entitlement above, a quieted kind is dropped instead of shown.
 - **Nothing decrypted is written down** except the `id` list for de-duplication, in the
   app group container, holding ids only, at most a day old.
 - **The kill switch.** Turning the relay off deletes the Enclave key and the sender pins.
