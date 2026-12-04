@@ -168,7 +168,8 @@ public struct RelayAlert: Codable, Sendable, Equatable {
 // MARK: - the phone's state: key, token, pins
 
 /// The sixth Keychain item: the Enclave key's reference (useless off this device), the
-/// device token it was paired with, and the pinned sender per tenant.
+/// device token it was paired with, the pinned sender per tenant, and the kinds of alert
+/// this phone quiets per tenant.
 public struct RelayState: Codable, Sendable, Equatable {
     public var keyReference: Data
     /// True for a real Secure Enclave key; false only in the simulator, which has none.
@@ -176,13 +177,19 @@ public struct RelayState: Codable, Sendable, Equatable {
     public var deviceToken: String?
     public var environment: String
     public var pins: [String: String]
+    /// Organization ID to the alert kinds the notification extension quiets for it
+    /// (V2.1-ITEM11-PLAN.md). Optional so that the synthesized decoder reads it with
+    /// `decodeIfPresent`: state saved before it existed has none, which shows everything.
+    /// Kind names and organization IDs only, nothing about an account.
+    public var quiet: [String: [String]]?
 
-    public init(keyReference: Data, enclave: Bool, deviceToken: String?, environment: String, pins: [String: String] = [:]) {
+    public init(keyReference: Data, enclave: Bool, deviceToken: String?, environment: String, pins: [String: String] = [:], quiet: [String: [String]]? = nil) {
         self.keyReference = keyReference
         self.enclave = enclave
         self.deviceToken = deviceToken
         self.environment = environment
         self.pins = pins
+        self.quiet = quiet
     }
 }
 
@@ -328,6 +335,30 @@ public struct RelayPhone: Sendable {
 
     public func pinnedTenants() -> [String] {
         ((try? store.load())?.pins.keys).map { Array($0).sorted() } ?? []
+    }
+
+    /// Records the kinds of alert to quiet for one organization, as `QuietKinds.toQuiet`
+    /// gives them. An empty list removes the organization's entry, and with no entry left
+    /// the field goes too, so the item reads as it did before this existed. Nothing is
+    /// written when nothing changes. The kill switch removes it with the rest of the state,
+    /// and `turnOn` starts a fresh state without it, so the app writes the kinds again after
+    /// turning on.
+    public func setQuietKinds(_ kinds: [String], for tenant: String) throws {
+        guard var state = try store.load() else { throw RelayError.notPaired }
+        let key = tenant.lowercased()
+        let cleaned = Array(Set(kinds)).sorted()
+        var quiet = state.quiet ?? [:]
+        if cleaned.isEmpty { quiet[key] = nil } else { quiet[key] = cleaned }
+        let next = quiet.isEmpty ? nil : quiet
+        guard next != state.quiet else { return }
+        state.quiet = next
+        try store.save(state)
+    }
+
+    /// Every organization's quieted kinds, for the notification extension. Empty when the
+    /// relay is off, nothing is quieted, or the item cannot be read.
+    public func quietKinds() -> [String: [String]] {
+        (try? store.load())?.quiet ?? [:]
     }
 
     func publicKey(_ state: RelayState) throws -> Data {
