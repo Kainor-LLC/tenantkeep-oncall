@@ -125,6 +125,19 @@ and the watch.
   itself as an iPad (model iPad8,6). Under app protection, use it on iPhone or iPad. If your
   organization does not use app protection for TenantKeep, it works on a Mac as it does on
   an iPad. Tested in Kainor's tenant on 3 December 2026.
+- **Keeping phones protected and allowing company Macs.** Add an assignment filter to the
+  app protection policy's assignment, for managed apps on iOS, with the rule
+  `(app.deviceModel -eq "iPad8,6")`, set to Exclude. The policy then stays off Macs and on
+  phones. This also excludes real iPad Pro 12.9-inch (3rd generation) iPads, which use the
+  same identifier, so those iPads do not get the policy. With Conditional Access, a policy
+  that requires a compliant device or an app protection policy works alongside it: a Mac
+  enrolled in Intune and marked compliant satisfies "Require device to be marked as
+  compliant" for TenantKeep, because the Mac's platform single sign-on passes its device
+  state. Target the services the app signs in to (Microsoft Graph, which Conditional Access
+  does not let you target on its own, so All resources or the set you already use), not
+  TenantKeep itself. Until Microsoft lists TenantKeep, "Require app protection policy" does
+  not pass for it, so phones need to be enrolled and compliant to pass such a policy. Tested
+  in Kainor's tenant on 3 and 4 December 2026.
 - **A person can decline.** Without Conditional Access, someone who never signs in to
   TenantKeep App Protection is not protected. Approving the registration for the whole
   organization makes the app do it without asking.
