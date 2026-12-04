@@ -117,8 +117,14 @@ and the watch.
 - **Conditional Access cannot require it yet.** The grant "Require app protection policy"
   works for apps Microsoft has listed, and TenantKeep On-Call is not listed yet. You can
   apply a policy; you cannot yet make sign-in depend on one.
-- **The Mac.** The Mac menu bar app has no SDK and no app protection. The iPhone app
-  running on a Mac has not been tested under a policy.
+- **The Mac.** The Mac menu bar app has no SDK and no app protection. TenantKeep On-Call
+  also runs on Apple silicon Macs as an iPhone and iPad app. If your organization applies an
+  Intune app protection policy to it, Microsoft's Intune App SDK blocks it on a Mac ("requires
+  this app to run on an iOS model allowed by your organization's support team"); allowing
+  the Mac's model in the policy does not change that, because on a Mac the app reports
+  itself as an iPad (model iPad8,6). Under app protection, use it on iPhone or iPad. If your
+  organization does not use app protection for TenantKeep, it works on a Mac as it does on
+  an iPad. Tested in Kainor's tenant on 3 December 2026.
 - **A person can decline.** Without Conditional Access, someone who never signs in to
   TenantKeep App Protection is not protected. Approving the registration for the whole
   organization makes the app do it without asking.
