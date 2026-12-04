@@ -44,9 +44,11 @@ public struct MacOSLapsProvider: LocalAdminCredentialProviding {
                 unavailabilityReason: Self.revealOffReason)
     }
 
-    /// User-facing copy for the switch being off: what happened and the next step.
+    /// User-facing copy for the switch being off: what happened and the next step. The same
+    /// switch covers FileVault recovery keys (2.1), and a Mac's page shows no FileVault
+    /// section while it is off, so the line names both.
     static let revealOffReason =
-        "Revealing Mac passwords is off. Turn it on in Settings, Actions and Permissions. "
+        "Revealing Mac passwords and FileVault keys is off. Turn it on in Settings, Actions and Permissions. "
         + "You can also open this device in Intune to view the password there."
 
     public let metadataScopes = [LapsCredentialScopes.intuneDevices]

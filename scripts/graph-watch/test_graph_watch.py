@@ -81,6 +81,14 @@ class SmokeGuardTests(unittest.TestCase):
         self.assertIsNotNone(smoke.refuse({"method": "POST", "path": "", "smoke": "/me"}))
         self.assertIsNone(smoke.refuse({"method": "GET", "path": "", "smoke": "/directory/deviceLocalCredentials?$top=1"}))
 
+    def test_a_vpp_token_is_read_only_without_its_token(self):
+        refused = lambda path: smoke.refuse({"method": "GET", "path": "", "smoke": path})
+        self.assertIsNotNone(refused("/deviceAppManagement/vppTokens"))
+        self.assertIsNotNone(refused("/deviceAppManagement/vppTokens?$top=1"))
+        self.assertIsNotNone(refused("/deviceAppManagement/vppTokens?$select=id,token"))
+        self.assertIsNotNone(refused("/deviceAppManagement/vppTokens/x"))
+        self.assertIsNone(refused("/deviceAppManagement/vppTokens?$select=id,organizationName,appleId,state,expirationDateTime"))
+
     def test_the_manifest_smoke_reads_pass_the_guard(self):
         manifest = json.loads((Path(__file__).parent / "manifest.json").read_text())
         refused = [c["id"] for c in manifest["calls"] if c.get("smoke") and smoke.refuse(c)]
@@ -107,6 +115,49 @@ class SmokeLicensingTests(unittest.TestCase):
                  mock.patch.object(smoke, "message_center", return_value=[]):
                 self.assertEqual(smoke.main(["smoke.py", str(path)]), 0)
         self.assertEqual(sent, ["a", "b"])
+
+    def test_a_call_marked_not_live_is_skipped_not_sent(self):
+        import io
+        import os
+        from contextlib import redirect_stdout
+        from unittest import mock
+        sent = []
+        manifest = {"calls": [
+            {"id": "a", "kit": "K", "method": "GET", "version": "v1.0", "path": "/x", "smoke": "/x"},
+            {"id": "n", "kit": "K", "method": "GET", "version": "v1.0", "path": "/y", "smoke": "/y", "notLive": "needs a write scope"},
+        ]}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "m.json"
+            path.write_text(json.dumps(manifest))
+            env = {"GW_TENANT_ID": "t", "GW_CLIENT_ID": "c", "GW_REFRESH_TOKEN": "r"}
+            printed = io.StringIO()
+            with mock.patch.dict(os.environ, env), redirect_stdout(printed), \
+                 mock.patch.object(smoke, "token", return_value=("access", None)), \
+                 mock.patch.object(smoke, "check", side_effect=lambda a, call, ctx=None: sent.append(call["id"]) or []), \
+                 mock.patch.object(smoke, "message_center", return_value=[]):
+                self.assertEqual(smoke.main(["smoke.py", str(path)]), 0)
+        self.assertEqual(sent, ["a"])
+        self.assertIn("Not read live: n (", printed.getvalue())
+
+    def test_the_approvals_reads_are_not_live_but_still_watched(self):
+        """LAPSlock-internal issue #3: these reads need the write registration's ReadWrite
+        scopes, which the watch account never holds. They leave the live check with a reason,
+        not through smokeAllow, and stay in the manifest for the schema and changelog checks."""
+        manifest = json.loads((Path(__file__).parent / "manifest.json").read_text())
+        calls = {c["id"]: c for c in manifest["calls"]}
+        for cid in ("approvals.rolesPending", "approvals.groupsPending"):
+            self.assertTrue(calls[cid].get("notLive"), cid)
+            self.assertNotIn(403, calls[cid].get("smokeAllow", []), cid)
+            self.assertTrue(calls[cid]["path"] and calls[cid]["select"], cid)
+        self.assertEqual([c["id"] for c in manifest["calls"] if 403 in c.get("smokeAllow", [])], [])
+
+    def test_the_watchers_reads_are_named_and_read_live(self):
+        manifest = json.loads((Path(__file__).parent / "manifest.json").read_text())
+        watcher = [c for c in manifest["calls"] if c["kit"] == "Watcher"]
+        self.assertEqual({c["path"] for c in watcher}, {
+            "/organization", "/users/{id}", "/users/{id}/transitiveMemberOf/microsoft.graph.directoryRole",
+            "/auditLogs/signIns", "/auditLogs/directoryAudits", "/security/incidents"})
+        self.assertEqual([c["id"] for c in watcher if not c.get("smoke") or c.get("notLive") or smoke.refuse(c)], [])
 
     def test_a_placeholder_nobody_can_fill_is_skipped(self):
         import os

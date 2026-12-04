@@ -57,7 +57,10 @@ final class ProviderCapabilityTests: XCTestCase {
     func test_macOS_switchOff_declaresRevealUnsupported_withReason() {
         let p = MacOSLapsProvider(auth: FakeAuth())
         XCTAssertFalse(p.capabilities.supportsReveal, "Off unless the switch is on: the API is beta.")
-        XCTAssertNotNil(p.capabilities.unavailabilityReason)
+        XCTAssertEqual(p.capabilities.unavailabilityReason,
+                       "Revealing Mac passwords and FileVault keys is off. Turn it on in Settings, Actions and Permissions. "
+                       + "You can also open this device in Intune to view the password there.",
+                       "The one switch covers both, and the page shows no FileVault section while it is off.")
         XCTAssertTrue(p.capabilities.offersPortalHandoff, "Admins must still have a route to the password.")
         XCTAssertTrue(p.capabilities.usesBetaAPI)
     }

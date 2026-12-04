@@ -77,7 +77,7 @@ def main(argv):
         lines += [
             "## What to do",
             "",
-            "Find the call by its id in `scripts/graph-watch/manifest.json` in the app repo; the kit named next to it makes the call. Fix it there, run the gates, and ship as an expedited App Store review if customers are affected.",
+            "Find the call by its id in `scripts/graph-watch/manifest.json` in the app repo; the kit named next to it makes the call, and Watcher means the Instant alerts watcher (watch/function). Fix it there, run the gates, and ship as an expedited App Store review if customers are affected, or for the watcher, publish the alert service again.",
             "",
             "Each item is reported once. Closing this issue does not bring it back.",
         ]

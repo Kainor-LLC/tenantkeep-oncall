@@ -8,10 +8,12 @@ reads the tenant's Message Center for posts that name an API the app uses.
 
 A read whose manifest entry requires a plan the tenant lacks (P1, P2, Intune, Defender)
 is skipped, not failed: GW_TENANT_FEATURES lists what the tenant has, comma separated.
-A licensing refusal on a read that was expected to work is reported as such.
+A licensing refusal on a read that was expected to work is reported as such. A call
+whose entry has notLive (a read the watch account's read-only sign-in can never make,
+with the reason) is skipped and listed, never sent.
 
 Reads only. A call that is not a GET, or a path that could return a password, a recovery
-key or a pass, is refused before any request is made. Nothing from a response is printed
+key, a pass or an Apple VPP token, is refused before any request is made. Nothing from a response is printed
 except Graph's own error code and message; tokens are never printed.
 
     GW_TENANT_ID=... GW_CLIENT_ID=... GW_REFRESH_TOKEN=... GW_TENANT_FEATURES=P1,Intune \\
@@ -39,12 +41,22 @@ LICENSE_CODES = re.compile(r"NonPremiumTenant|PremiumLicense|LicenseRequired|not
 BREAK_WORDS = re.compile(r"\b(retir\w*|deprecat\w*|remov\w*|no longer|breaking|end of support)\b", re.I)
 
 
+# Objects whose whole body carries a secret: a VPP token's "token" property is the Apple
+# Volume Purchase token itself. The live check reads one only with a $select that leaves it out.
+SECRET_BODIES = ("/vppTokens",)
+
+
 def refuse(call):
     smoke = call.get("smoke") or ""
     if call["method"] != "GET":
         return "not a GET"
     if FORBIDDEN.search(smoke):
         return "could return a secret"
+    where, _, query = smoke.partition("?")
+    if any(body in where for body in SECRET_BODIES):
+        selected = query.split("$select=")[1].split("&")[0].split(",") if "$select=" in query else []
+        if not selected or "token" in [s.strip().lower() for s in selected]:
+            return "could return a secret: read it only with a $select that leaves the secret out"
     return None
 
 
@@ -228,6 +240,9 @@ def main(argv):
     skipped = []
     for call in manifest["calls"]:
         if not call.get("smoke"):
+            continue
+        if call.get("notLive"):
+            skipped.append(call["id"] + " (not read live, notLive in the manifest says why)")
             continue
         if any(r.lower() not in features for r in call.get("requires", [])):
             skipped.append(call["id"])

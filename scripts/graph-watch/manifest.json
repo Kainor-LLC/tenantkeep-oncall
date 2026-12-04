@@ -1,5 +1,5 @@
 {
- "about": "Every Microsoft Graph call TenantKeep On-Call makes, for the daily Graph change watch. A test fails when a Kit adds a Graph path that is not listed here. smoke is the read the live check makes against the Kainor tenant; null means schema check only. requires names the tenant-wide plan a live read needs (P1, P2, Intune, Defender); the live check skips it when GW_TENANT_FEATURES does not list it, and the schema and changelog checks still cover it. Nothing here ever reads a password, a recovery key or a pass. {deviceUserId} in a smoke read is the primary user of a managed device and {anyGroupId} a real group, both found at run time: Intune and PIM answer 404 for things that do not exist. hunting lists the advanced hunting tables and columns the Email tab's fixed queries use (SecurityKit/EmailHunting.swift); the live check compiles a zero-row projection of each, so a renamed column fails without reading any mail.",
+ "about": "Every Microsoft Graph call TenantKeep On-Call makes, and every read its Instant alerts watcher makes, for the daily Graph change watch. A test (GraphManifestTests) fails when a Kit, an app target or the watcher adds a Graph path that is not listed here. smoke is the read the live check makes against the Kainor tenant; null means schema check only. requires names the tenant-wide plan a live read needs (P1, P2, Intune, Defender); the live check skips it when GW_TENANT_FEATURES does not list it, and the schema and changelog checks still cover it. Nothing here ever reads a password, a recovery key, a pass or an Apple token: the VPP token read selects the fields the app uses, leaving out the token. {deviceUserId} in a smoke read is the primary user of a managed device and {anyGroupId} a real group, both found at run time: Intune and PIM answer 404 for things that do not exist. hunting lists the advanced hunting tables and columns the Email tab's fixed queries use (SecurityKit/EmailHunting.swift); the live check compiles a zero-row projection of each, so a renamed column fails without reading any mail. kit names who makes the call: a Kit in the app, or Watcher for the Instant alerts watcher (watch/function), which reads with the TenantKeep Watch app's application permissions; the test fails when the watcher adds a Graph path without a Watcher entry. The watch account's delegated sign-in holds the same read scopes, so the live check makes the watcher's reads too. notLive gives the reason a call keeps its smoke read written down but the live check does not make it; the schema and changelog checks still cover it.",
  "calls": [
   {
    "id": "inventory.devices",
@@ -379,6 +379,24 @@
    "smokeAllow": [
     404
    ]
+  },
+  {
+   "id": "pulse.vppTokens",
+   "requires": [
+    "Intune"
+   ],
+   "kit": "TenantPulseKit",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/deviceAppManagement/vppTokens",
+   "select": [
+    "id",
+    "organizationName",
+    "appleId",
+    "state",
+    "expirationDateTime"
+   ],
+   "smoke": "/deviceAppManagement/vppTokens?$select=id,organizationName,appleId,state,expirationDateTime"
   },
   {
    "id": "pulse.secureScore",
@@ -1108,7 +1126,8 @@
     "ticketInfo",
     "roleDefinition"
    ],
-   "smoke": "/roleManagement/directory/roleAssignmentScheduleRequests/filterByCurrentUser(on='approver')?$filter=status eq 'PendingApproval'&$expand=principal,roleDefinition"
+   "smoke": "/roleManagement/directory/roleAssignmentScheduleRequests/filterByCurrentUser(on='approver')?$filter=status eq 'PendingApproval'&$expand=principal,roleDefinition",
+   "notLive": "Graph answers this read only with RoleAssignmentSchedule.ReadWrite.Directory, which the app holds through the write registration once activation is turned on. The watch account signs in read-only and never holds it, so the live read answered 403 PermissionScopeNotGranted every day (LAPSlock-internal issue #3)."
   },
   {
    "id": "approvals.groupsPending",
@@ -1131,7 +1150,8 @@
     "accessId",
     "group"
    ],
-   "smoke": "/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/filterByCurrentUser(on='approver')?$filter=status eq 'PendingApproval'&$expand=principal,group"
+   "smoke": "/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/filterByCurrentUser(on='approver')?$filter=status eq 'PendingApproval'&$expand=principal,group",
+   "notLive": "Graph answers this read only with PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup, which the app holds through the write registration once activation is turned on. The watch account signs in read-only and never holds it, so the live read answered 403 PermissionScopeNotGranted every day (LAPSlock-internal issue #3)."
   },
   {
    "id": "approvals.groupStages",
@@ -1206,6 +1226,99 @@
     "scope"
    ],
    "smoke": null
+  },
+  {
+   "id": "watcher.organizationName",
+   "kit": "Watcher",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/organization",
+   "select": [
+    "displayName"
+   ],
+   "smoke": "/organization?$select=displayName"
+  },
+  {
+   "id": "watcher.breakGlassAccount",
+   "kit": "Watcher",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/users/{id}",
+   "select": [
+    "id"
+   ],
+   "smoke": "/me?$select=id"
+  },
+  {
+   "id": "watcher.callerRoles",
+   "kit": "Watcher",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/users/{id}/transitiveMemberOf/microsoft.graph.directoryRole",
+   "select": [
+    "roleTemplateId"
+   ],
+   "smoke": "/me/transitiveMemberOf/microsoft.graph.directoryRole?$select=roleTemplateId"
+  },
+  {
+   "id": "watcher.breakGlassSignIns",
+   "requires": [
+    "P1"
+   ],
+   "kit": "Watcher",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/auditLogs/signIns",
+   "select": [
+    "id",
+    "createdDateTime"
+   ],
+   "smoke": "/auditLogs/signIns?$select=id,createdDateTime&$top=1"
+  },
+  {
+   "id": "watcher.breakGlassNonInteractive",
+   "requires": [
+    "P1"
+   ],
+   "kit": "Watcher",
+   "method": "GET",
+   "version": "beta",
+   "path": "/auditLogs/signIns",
+   "select": [
+    "id",
+    "createdDateTime",
+    "userId"
+   ],
+   "smoke": "/auditLogs/signIns?$select=id,createdDateTime,userId&$top=1&$filter=createdDateTime ge 2026-01-01T00:00:00Z and signInEventTypes/any(t: t eq 'nonInteractiveUser')"
+  },
+  {
+   "id": "watcher.policyChanges",
+   "kit": "Watcher",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/auditLogs/directoryAudits",
+   "select": [
+    "id",
+    "activityDateTime"
+   ],
+   "smoke": "/auditLogs/directoryAudits?$select=id,activityDateTime&$top=1&$filter=loggedByService eq 'Conditional Access'"
+  },
+  {
+   "id": "watcher.incidents",
+   "requires": [
+    "Defender"
+   ],
+   "kit": "Watcher",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/security/incidents",
+   "select": [
+    "id",
+    "severity",
+    "status",
+    "lastUpdateDateTime"
+   ],
+   "smoke": "/security/incidents?$select=id,severity,status,lastUpdateDateTime&$top=1&$filter=lastUpdateDateTime ge 2026-01-01T00:00:00Z"
   }
  ],
  "feeds": [
