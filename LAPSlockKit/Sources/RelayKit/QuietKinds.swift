@@ -21,28 +21,29 @@ public enum QuietKinds {
 
     /// The kinds to quiet for one organization.
     ///
-    /// - `notifyMe`: the organization's Notify me switch. With it off, nothing is quieted:
-    ///   the person turned the phone's own checks off, not Instant alerts.
-    /// - `kindsOn`: the kinds switched on for the organization, by raw value.
+    /// - `notifyMe`: the organization's Notify me switch, the one switch per organization
+    ///   (decided by Connor 2026-12-04). With it off, every kind is quieted: nothing from
+    ///   that organization notifies this phone, Instant alerts included.
+    /// - `kindsOn`: the kinds switched on for the organization, by raw value. They apply
+    ///   only while Notify me is on.
     /// - `breakGlassNamedThroughIntune`: the organization names break-glass accounts through
     ///   managed configuration (`breakGlass.upns`) for this organization. Then a break-glass
-    ///   sign-in is never quieted, whatever the switch says.
+    ///   sign-in is never quieted, whatever either switch says.
     ///
-    /// A kind is quieted only while Notify me is on and the kind is off. Sorted, so the same
+    /// A kind is quieted when Notify me is off, or when the kind is off. Sorted, so the same
     /// choice is written the same way every time.
     public static func toQuiet(notifyMe: Bool, kindsOn: Set<String>, breakGlassNamedThroughIntune: Bool) -> [String] {
-        guard notifyMe else { return [] }
-        return relayed
-            .subtracting(kindsOn)
+        relayed
+            .subtracting(notifyMe ? kindsOn : [])
             .filter { !(breakGlassNamedThroughIntune && $0 == breakGlass) }
             .sorted()
     }
 
     /// The lowest severity of security incident to show for one organization
     /// (V2.1-PLAN.md, item 16). `highOnly` is the organization's choice under the incidents
-    /// switch. Like the kinds, it applies only while Notify me is on: with it off, nil, and
-    /// every severity shows, as it did before the choice. High and medium is nil too: the
-    /// service sends no lower severity, so no floor is needed.
+    /// switch. Like the kinds, it applies only while Notify me is on: with it off, nil, since
+    /// `toQuiet` then quiets every security incident whatever its severity. High and medium
+    /// is nil too: the service sends no lower severity, so no floor is needed.
     public static func incidentFloor(notifyMe: Bool, highOnly: Bool) -> RelayIncidentSeverity? {
         notifyMe && highOnly ? .high : nil
     }

@@ -89,9 +89,31 @@ final class QuietKindsTests: XCTestCase {
                        ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"])
     }
 
-    func testWithNotifyMeOffNothingIsQuieted() {
-        XCTAssertEqual(QuietKinds.toQuiet(notifyMe: false, kindsOn: [], breakGlassNamedThroughIntune: false), [])
-        XCTAssertEqual(QuietKinds.toQuiet(notifyMe: false, kindsOn: ["securityIncident"], breakGlassNamedThroughIntune: true), [])
+    /// Notify me is the one switch per organization (decided by Connor 2026-12-04): with it
+    /// off every kind is quieted, whatever the kind switches say.
+    func testWithNotifyMeOffEveryKindIsQuieted() {
+        let every = ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]
+        XCTAssertEqual(QuietKinds.toQuiet(notifyMe: false, kindsOn: [], breakGlassNamedThroughIntune: false), every)
+        XCTAssertEqual(QuietKinds.toQuiet(notifyMe: false, kindsOn: Set(every), breakGlassNamedThroughIntune: false), every,
+                       "kinds left on do not show with Notify me off")
+        XCTAssertEqual(QuietKinds.toQuiet(notifyMe: false, kindsOn: ["serviceIncident"], breakGlassNamedThroughIntune: false), every)
+        // And the extension quiets each of them for that organization, and only that one.
+        let stored = [tenant: QuietKinds.toQuiet(notifyMe: false, kindsOn: Set(every), breakGlassNamedThroughIntune: false)]
+        for kind in every {
+            XCTAssertEqual(RelayDisplay.decide(kind: kind, tenant: tenant, severity: .high, quiet: stored), .quiet, kind)
+            XCTAssertEqual(RelayDisplay.decide(kind: kind, tenant: otherTenant, severity: .high, quiet: stored), .show, kind)
+        }
+    }
+
+    /// The one exception: a break-glass sign-in the organization names through Intune shows
+    /// with Notify me off too.
+    func testWithNotifyMeOffBreakGlassNamedThroughIntuneStillShows() {
+        XCTAssertEqual(QuietKinds.toQuiet(notifyMe: false, kindsOn: [], breakGlassNamedThroughIntune: true),
+                       ["conditionalAccessChange", "securityIncident"])
+        XCTAssertEqual(QuietKinds.toQuiet(notifyMe: false, kindsOn: ["securityIncident"], breakGlassNamedThroughIntune: true),
+                       ["conditionalAccessChange", "securityIncident"])
+        let stored = [tenant: QuietKinds.toQuiet(notifyMe: false, kindsOn: [], breakGlassNamedThroughIntune: true)]
+        XCTAssertEqual(RelayDisplay.decide(kind: "breakGlassSignIn", tenant: tenant, quiet: stored), .show)
     }
 
     func testBreakGlassIsNeverQuietedWhenTheOrganizationNamesItsAccountsThroughIntune() {
@@ -179,7 +201,7 @@ final class QuietKindsTests: XCTestCase {
     func testTheFloorRule() {
         XCTAssertEqual(QuietKinds.incidentFloor(notifyMe: true, highOnly: true), .high)
         XCTAssertNil(QuietKinds.incidentFloor(notifyMe: true, highOnly: false), "high and medium: no floor")
-        XCTAssertNil(QuietKinds.incidentFloor(notifyMe: false, highOnly: true), "Notify me off: every severity shows")
+        XCTAssertNil(QuietKinds.incidentFloor(notifyMe: false, highOnly: true), "Notify me off: no floor, since every incident is quieted")
         XCTAssertNil(QuietKinds.incidentFloor(notifyMe: false, highOnly: false))
     }
 

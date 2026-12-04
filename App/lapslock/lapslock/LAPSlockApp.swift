@@ -690,7 +690,8 @@ final class AppRootModel {
     }
 
     /// Every Notify me turned off with the plan, and the kinds this phone quiets written
-    /// again, so they follow: with Notify me off, nothing is quieted (loop 3 review, R1-2).
+    /// again, so they follow: with Notify me off, every kind is quieted (decided by Connor
+    /// 2026-12-04), apart from a break-glass sign-in named through Intune.
     func notificationsEndWithThePlan() {
         AlertsRunner.disableAll()
         relay.writeQuietKinds()

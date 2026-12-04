@@ -9,9 +9,12 @@ import RelayKit
 // break-glass accounts from Notifications, whose list shows only with "Notify me" on, so:
 // 1. their switch is offered only while "Notify me" is on for the organization they act on,
 //    the person's own (D1), and a line says so in its place until then;
-// 2. turning "Notify me" off there while they are on asks whether to turn them off too, and
-//    turning them off goes through their own turn-off;
-// 3. a phone an earlier build left with them on and "Notify me" off is left as it is.
+// 2. turning "Notify me" off there while they are on quiets them; when that leaves them
+//    nothing to show on this phone it asks first, "Turn off" or "Cancel" (decided by Connor
+//    2026-12-04, replacing the 2026-12-02 "Keep Instant alerts"), and turning them off goes
+//    through their own turn-off (InstantAlertsQuietKindsTests runs the cases that ask nothing);
+// 3. a phone an earlier build left with them on and "Notify me" off is left on, and says
+//    nothing shows.
 // The page is laid out as Settings builds it, on a stand-in coordinator that never calls
 // Kainor's alert service or touches the simulator's Keychain, and "Notify me" is tapped as
 // VoiceOver would. What these do not reach: the system alert's buttons being tapped, which
@@ -281,6 +284,7 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
 
     /// Instant alerts on and "Notify me" off, as an earlier build allowed: shown On, with
     /// their switch to turn them off and Update, the line beside them, and nothing turned off.
+    /// The line under the switch says nothing shows, and why, not which kinds show.
     func testInstantAlertsOnWithNotifyMeOffAreLeftOnAndShown() async throws {
         try await withAccessibility {
             let alerts = relay(on: true)
@@ -296,6 +300,9 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
             XCTAssertTrue(alerts.phone.isOn, "the alert key is kept")
             XCTAssertEqual(service.removals, 0, "the service is told nothing")
             XCTAssertFalse(notifyMe(store), "and Notify me is not turned on for them")
+            XCTAssertTrue(shows(RelaySettingsSection.notifyMeOff, in: window), "the warning says Notify me: \(labels(window))")
+            XCTAssertFalse(shows("Shown here", in: window), "no kind is said to show")
+            XCTAssertFalse(shows(RelaySettingsSection.everyKindOff, in: window))
             try capture("notifications-earlier-build", store: store, relay: alerts)
         }
     }
@@ -342,22 +349,7 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
         XCTAssertEqual(service.removals, 0)
     }
 
-    /// Asked, then kept: "Notify me" goes off and Instant alerts stay as they were.
-    func testKeepingInstantAlertsTurnsOnlyNotifyMeOff() async {
-        let alerts = relay(on: true)
-        let store = preferences(enabled: [Self.home])
-        let model = model(store, relay: alerts)
-        await model.setEnabled(false, for: Self.home)
-        let asked = try? XCTUnwrap(model.confirmingInstantAlertsOff)
-        await model.turnOffNotifications(for: asked ?? Self.home, instantAlertsToo: false)
-        XCTAssertNil(model.confirmingInstantAlertsOff)
-        XCTAssertFalse(notifyMe(store), "Notify me is off")
-        XCTAssertEqual(alerts.status, Self.on, "Instant alerts stay on")
-        XCTAssertTrue(alerts.phone.isOn, "with their key")
-        XCTAssertEqual(service.removals, 0, "and the service is told nothing")
-    }
-
-    /// Asked, then both: "Notify me" goes off, and Instant alerts go through their own
+    /// Asked, then Turn off: "Notify me" goes off, and Instant alerts go through their own
     /// turn-off: the service is told with the session's token, the key is deleted and the
     /// switch reads Off.
     func testTurningBothOffGoesThroughInstantAlertsOwnTurnOff() async {
@@ -366,7 +358,7 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
         let model = model(store, relay: alerts)
         await model.setEnabled(false, for: Self.home)
         let asked = try? XCTUnwrap(model.confirmingInstantAlertsOff)
-        await model.turnOffNotifications(for: asked ?? Self.home, instantAlertsToo: true)
+        await model.turnOffNotifications(for: asked ?? Self.home)
         XCTAssertFalse(notifyMe(store), "Notify me is off")
         XCTAssertEqual(alerts.status, .off, "Instant alerts are off")
         XCTAssertFalse(alerts.phone.isOn, "the alert key is deleted")
@@ -415,12 +407,12 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
         await model.setEnabled(false, for: Self.home)
         XCTAssertNil(model.confirmingInstantAlertsOff, "nothing is asked while the organization's turn-off is under way")
         XCTAssertFalse(notifyMe(store), "Notify me goes off as it does with Instant alerts off")
-        await model.turnOffNotifications(for: Self.home, instantAlertsToo: true)
+        await model.turnOffNotifications(for: Self.home)
         XCTAssertTrue(alerts.phone.isOn, "the alert key is kept until the service is told")
         XCTAssertEqual(service.removals, 0)
     }
 
-    /// The question is up when the organization turns Notifications off: "Turn off both"
+    /// The question is up when the organization turns Notifications off: "Turn off"
     /// turns "Notify me" off and leaves Instant alerts to the organization's turn-off,
     /// which keeps the key until the service is told.
     func testTurningBothOffAfterTheOrganizationTurnedThemOffKeepsTheKey() async {
@@ -432,7 +424,7 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
         XCTAssertEqual(model.confirmingInstantAlertsOff, Self.home, "the question is asked")
         service.fails = true
         organizationOff.value = true
-        await model.turnOffNotifications(for: Self.home, instantAlertsToo: true)
+        await model.turnOffNotifications(for: Self.home)
         XCTAssertFalse(notifyMe(store), "Notify me is off")
         XCTAssertTrue(alerts.phone.isOn, "the alert key is not deleted with the service untold")
         XCTAssertEqual(alerts.status, Self.on, "the person's turn-off did not run")
@@ -482,7 +474,9 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
     func testTheQuestionCarriesTheTurnOffWords() {
         let words = NotificationsSettingsSection.instantAlertsQuestion(Self.home)
         XCTAssertTrue(words.contains("Contoso"))
-        XCTAssertTrue(words.contains(String(RelaySettingsSection.turnOffQuestion.dropFirst())), words)
+        XCTAssertTrue(words.contains(RelaySettingsSection.turnOffQuestion), words)
+        XCTAssertTrue(words.contains("nothing to show on this phone"), words)
+        XCTAssertFalse(words.contains("keep them without"), "no choice to keep Instant alerts without Notify me: " + words)
         XCTAssertFalse(words.contains("\u{2014}"), "no em dash")
         XCTAssertFalse(RelaySettingsSection.notificationsFirst("Contoso").contains("\u{2014}"))
     }
@@ -504,7 +498,7 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
     }
 
     /// While a turn-on or Update is working, their own switch cannot be changed, and
-    /// "Notify me" for that organization waits too: nothing is asked, "Turn off both"
+    /// "Notify me" for that organization waits too: nothing is asked, "Turn off"
     /// changes nothing, and when the turn-on ends the alert key is still there.
     func testNotifyMeWaitsWhileInstantAlertsAreWorking() async {
         let alerts = relay(on: true)
@@ -516,8 +510,8 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
         await model.setEnabled(false, for: Self.home)
         XCTAssertNil(model.confirmingInstantAlertsOff, "nothing is asked while they work")
         XCTAssertTrue(notifyMe(store), "Notify me stays on")
-        await model.turnOffNotifications(for: Self.home, instantAlertsToo: true)
-        XCTAssertTrue(notifyMe(store), "Turn off both changes nothing while they work")
+        await model.turnOffNotifications(for: Self.home)
+        XCTAssertTrue(notifyMe(store), "Turn off changes nothing while they work")
         XCTAssertEqual(service.removals, 0, "their turn-off did not run")
         XCTAssertTrue(alerts.phone.isOn)
         alerts.registrationFailed("stand-in")
@@ -528,7 +522,7 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
         XCTAssertEqual(model.confirmingInstantAlertsOff, Self.home, "once they finish, the question is asked again")
     }
 
-    /// The question is up when a turn-on or Update begins: "Turn off both" changes nothing
+    /// The question is up when a turn-on or Update begins: "Turn off" changes nothing
     /// until it ends, so their turn-off never runs while their own switch could not.
     func testTurningBothOffOnceInstantAlertsAreWorkingChangesNothing() async {
         let alerts = relay(on: true)
@@ -537,7 +531,7 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
         await model.setEnabled(false, for: Self.home)
         XCTAssertEqual(model.confirmingInstantAlertsOff, Self.home, "the question is asked")
         let turningOn = await startTurningOn(alerts)
-        await model.turnOffNotifications(for: Self.home, instantAlertsToo: true)
+        await model.turnOffNotifications(for: Self.home)
         XCTAssertNil(model.confirmingInstantAlertsOff)
         XCTAssertTrue(notifyMe(store), "Notify me stays on")
         XCTAssertEqual(service.removals, 0, "their turn-off did not run")

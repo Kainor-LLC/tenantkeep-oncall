@@ -9,8 +9,8 @@ import RelayKit
 
 // Instant alerts follow the kinds turned off (V2.1-ITEM11-PLAN.md, loop 3). The app writes
 // each organization's quieted kinds into the relay's item, computed by QuietKinds.toQuiet
-// from Notify me, the kinds on and whether the organization names break-glass accounts
-// through Intune: after a kind switch or Notify me changes, after turning on and after a pin,
+// from Notify me (off quiets every kind, decided by Connor 2026-12-04), the kinds on and
+// whether the organization names break-glass accounts through Intune: after a kind switch or Notify me changes, after turning on and after a pin,
 // at launch once the managed configuration is read and again when it changes, and an empty
 // list for an organization removed from the phone. Settings says what this phone shows. A
 // quiet stub that arrives while the app is in front is not shown as a banner.
@@ -176,21 +176,138 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
         XCTAssertEqual(quiet, [:])
     }
 
-    /// Notify me turned on with no kinds on quiets every kind; turned off (keeping Instant
-    /// alerts), nothing is quieted, since with it off every kind shows.
-    func testNotifyMeOnQuietsTheKindsOffAndOffQuietsNothing() async {
-        let prefs = store(Self.prefs(enabled: false, kinds: []))
+    /// Notify me on quiets only the kinds turned off; off, every kind for that organization,
+    /// whatever its kind switches say (decided by Connor 2026-12-04). A pinned customer with
+    /// Notify me on keeps Instant alerts able to show something, so nothing is asked, and the
+    /// customer's entry is untouched.
+    func testNotifyMeOffQuietsEveryKindForThatOrganization() async {
+        knobs.customers = ["t-customer"]
+        let prefs = store(Self.prefs(enabled: true, kinds: [.breakGlassSignIn, .securityIncident]),
+                          Self.prefs(Self.customer, enabled: true, kinds: Self.allRelayed))
+        let alerts = relay(pins: ["t-home": "pinned", "t-customer": "pinned"], preferences: prefs)
+        let model = model(prefs, relay: alerts)
+        XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange"]])
+
+        await model.setEnabled(false, for: Self.home)
+        XCTAssertNil(model.confirmingInstantAlertsOff, "Instant alerts can still show the customer's: nothing asked")
+        XCTAssertEqual(try? prefs.load().tenant("t-home")?.enabled, false, "Notify me is off")
+        XCTAssertTrue(alerts.isOn, "Instant alerts stay on")
+        XCTAssertEqual(quiet, ["t-home": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]],
+                       "Notify me off: every kind quieted, the kinds left on included")
+        for kind in QuietKinds.relayed {
+            XCTAssertEqual(RelayDisplay.decide(kind: kind, tenant: "t-home", severity: .high, quiet: quiet), .quiet, kind)
+            XCTAssertEqual(RelayDisplay.decide(kind: kind, tenant: "t-customer", severity: .high, quiet: quiet), .show, kind)
+        }
+
+        await model.setEnabled(true, for: Self.home)
+        XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange"]], "on again: the kind switches decide")
+    }
+
+    /// The organization names break-glass accounts through Intune: Notify me off quiets every
+    /// other kind and asks nothing, since a break-glass sign-in still shows.
+    func testNotifyMeOffKeepsBreakGlassNamedThroughIntune() async {
+        knobs.managed = Self.namedThroughIntune()
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed))
         let alerts = relay(preferences: prefs)
         let model = model(prefs, relay: alerts)
 
-        await model.setEnabled(true, for: Self.home)
-        XCTAssertEqual(quiet, ["t-home": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]])
+        await model.setEnabled(false, for: Self.home)
+        XCTAssertNil(model.confirmingInstantAlertsOff, "break-glass sign-ins still show: nothing asked")
+        XCTAssertEqual(try? prefs.load().tenant("t-home")?.enabled, false)
+        XCTAssertTrue(alerts.isOn)
+        XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange", "securityIncident"]])
+        XCTAssertEqual(RelayDisplay.decide(kind: "breakGlassSignIn", tenant: "t-home", quiet: quiet), .show)
+    }
+
+    /// Notify me off for the only organization Instant alerts can show: asked first, and
+    /// nothing changes before the answer. Cancel keeps Notify me on and the kinds as they
+    /// were; Turn off leaves the service and deletes the item, quieted kinds and all.
+    func testTheLastOrganizationOffAsksAndTurnOffLeavesTheService() async {
+        let prefs = store(Self.prefs(enabled: true, kinds: [.breakGlassSignIn]))
+        let alerts = relay(preferences: prefs)
+        let model = model(prefs, relay: alerts)
+        let before = quiet
+        XCTAssertEqual(before, ["t-home": ["conditionalAccessChange", "securityIncident"]])
 
         await model.setEnabled(false, for: Self.home)
-        XCTAssertEqual(model.confirmingInstantAlertsOff, Self.home, "asked first, as before")
-        await model.turnOffNotifications(for: Self.home, instantAlertsToo: false)
-        XCTAssertTrue(alerts.isOn, "Instant alerts kept")
-        XCTAssertEqual(quiet, [:], "Notify me off: nothing quieted")
+        XCTAssertEqual(model.confirmingInstantAlertsOff, Self.home, "asked")
+        XCTAssertEqual(try? prefs.load().tenant("t-home")?.enabled, true, "nothing changes before the answer")
+        XCTAssertEqual(quiet, before)
+
+        model.cancelInstantAlertsQuestion()
+        XCTAssertNil(model.confirmingInstantAlertsOff)
+        XCTAssertEqual(try? prefs.load().tenant("t-home")?.enabled, true, "Cancel: Notify me stays on")
+        XCTAssertTrue(alerts.isOn)
+        XCTAssertEqual(quiet, before, "and the kinds as they were")
+
+        await model.setEnabled(false, for: Self.home)
+        XCTAssertEqual(model.confirmingInstantAlertsOff, Self.home, "asked again")
+        await model.turnOffNotifications(for: Self.home)
+        XCTAssertEqual(try? prefs.load().tenant("t-home")?.enabled, false, "Turn off: Notify me is off")
+        XCTAssertFalse(alerts.isOn, "and Instant alerts are off")
+        XCTAssertFalse(alerts.phone.isOn, "with the item deleted")
+        XCTAssertEqual(quiet, [:])
+    }
+
+    /// A customer pinned by an earlier build with Notify me off counts for nothing: the
+    /// person's own organization off still leaves nothing to show, so it asks.
+    func testAPinnedCustomerWithNotifyMeOffDoesNotStopTheQuestion() async {
+        knobs.customers = ["t-customer"]
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed),
+                          Self.prefs(Self.customer, enabled: false, kinds: Self.allRelayed))
+        let alerts = relay(pins: ["t-home": "pinned", "t-customer": "pinned"], preferences: prefs)
+        let model = model(prefs, relay: alerts)
+        XCTAssertEqual(quiet, ["t-customer": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]])
+
+        await model.setEnabled(false, for: Self.home)
+        XCTAssertEqual(model.confirmingInstantAlertsOff, Self.home)
+    }
+
+    /// The order of two taps does not decide the question (R1-1): the person's own
+    /// organization off first, with a pinned customer still on, asks nothing; the customer
+    /// off next leaves nothing to show, so it asks, and nothing changes before the answer.
+    /// Cancel keeps the customer's Notify me on; Turn off leaves the service.
+    func testTheLastOrganizationOffAsksWhicheverIsTappedLast() async {
+        knobs.customers = ["t-customer"]
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed),
+                          Self.prefs(Self.customer, enabled: true, kinds: Self.allRelayed))
+        let alerts = relay(pins: ["t-home": "pinned", "t-customer": "pinned"], preferences: prefs)
+        let model = model(prefs, relay: alerts)
+
+        await model.setEnabled(false, for: Self.home)
+        XCTAssertNil(model.confirmingInstantAlertsOff, "the customer can still show: nothing asked")
+        XCTAssertEqual(try? prefs.load().tenant("t-home")?.enabled, false)
+        let before = quiet
+
+        await model.setEnabled(false, for: Self.customer)
+        XCTAssertEqual(model.confirmingInstantAlertsOff, Self.customer, "nothing left to show: asked")
+        XCTAssertEqual(try? prefs.load().tenant("t-customer")?.enabled, true, "nothing changes before the answer")
+        XCTAssertEqual(quiet, before)
+
+        model.cancelInstantAlertsQuestion()
+        XCTAssertEqual(try? prefs.load().tenant("t-customer")?.enabled, true, "Cancel: Notify me stays on")
+        XCTAssertTrue(alerts.isOn)
+
+        await model.setEnabled(false, for: Self.customer)
+        XCTAssertEqual(model.confirmingInstantAlertsOff, Self.customer, "asked again")
+        await model.turnOffNotifications(for: Self.customer)
+        XCTAssertEqual(try? prefs.load().tenant("t-customer")?.enabled, false, "Turn off: Notify me is off")
+        XCTAssertFalse(alerts.isOn, "and Instant alerts are off")
+        XCTAssertFalse(alerts.phone.isOn, "with the item deleted")
+    }
+
+    /// The ordinary 2.1 provider: a saved customer with Notify me on that is not pinned gets
+    /// no Instant alerts on this phone, so the person's own organization off still asks.
+    func testAnUnpinnedCustomerWithNotifyMeOnDoesNotStopTheQuestion() async {
+        knobs.customers = ["t-customer"]
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed),
+                          Self.prefs(Self.customer, enabled: true, kinds: Self.allRelayed))
+        let alerts = relay(pins: ["t-home": "pinned"], preferences: prefs)
+        let model = model(prefs, relay: alerts)
+
+        await model.setEnabled(false, for: Self.home)
+        XCTAssertEqual(model.confirmingInstantAlertsOff, Self.home)
+        XCTAssertEqual(try? prefs.load().tenant("t-home")?.enabled, true, "nothing changes before the answer")
     }
 
     /// In demo the model has no Instant alerts, so a switch writes nothing to the relay.
@@ -318,8 +435,8 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
     }
 
     /// Notify me turned off for every organization because the plan lapsed, through the root
-    /// (loop 3 review, R1-2): nothing is quieted any more.
-    func testNotifyMeTurnedOffWithThePlanQuietsNothing() throws {
+    /// (loop 3 review, R1-2): every kind is quieted, as Notify me off does (2026-12-04).
+    func testNotifyMeTurnedOffWithThePlanQuietsEveryKind() throws {
         let prefs = store(Self.prefs(enabled: true, kinds: [.breakGlassSignIn, .securityIncident]))
         let alerts = relay(preferences: prefs)
         XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange"]])
@@ -331,7 +448,8 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
 
         root.notificationsEndWithThePlan()
         XCTAssertEqual(try prefs.load().tenant("t-home")?.enabled, false, "Notify me turned off")
-        XCTAssertEqual(quiet, [:], "and nothing quieted")
+        XCTAssertEqual(quiet, ["t-home": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]],
+                       "and every kind quieted")
     }
 
     /// An entry left for an organization no longer pinned or saved goes at the next write.
@@ -406,14 +524,21 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
         XCTAssertTrue(line(Self.prefs(enabled: true, kinds: Self.allRelayed))
                       == ("Shown here: Break-glass sign-ins, Conditional Access changes, High-severity security incidents", false))
         XCTAssertTrue(line(Self.prefs(enabled: false, kinds: []))
-                      == ("Shown here: Break-glass sign-ins, Conditional Access changes, High and medium-severity security incidents", false),
-                      "Notify me off: every kind shows, and every severity (item 16)")
+                      == ("Notify me is off for this organization, so Instant alerts arrive silently.", true),
+                      "Notify me off: nothing shows, and the warning says why")
+        XCTAssertTrue(line(Self.prefs(enabled: false, kinds: Self.allRelayed))
+                      == ("Notify me is off for this organization, so Instant alerts arrive silently.", true),
+                      "Notify me off with every kind on: still nothing shows")
+        XCTAssertTrue(alerts.shownHere(for: "t-home", in: NotificationPreferences()) == ("Notify me is off for this organization, so Instant alerts arrive silently.", true),
+                      "no preferences for the organization is Notify me off")
         XCTAssertTrue(line(Self.prefs(enabled: true, kinds: [.serviceIncident]))
                       == ("Every kind is turned off, so Instant alerts arrive silently.", true))
 
         knobs.managed = Self.namedThroughIntune()
         XCTAssertTrue(line(Self.prefs(enabled: true, kinds: [])) == ("Shown here: Break-glass sign-ins", false),
                       "break-glass named through Intune always shows")
+        XCTAssertTrue(line(Self.prefs(enabled: false, kinds: Self.allRelayed)) == ("Shown here: Break-glass sign-ins", false),
+                      "with Notify me off too")
     }
 
     /// The line under each kind's switch, while Instant alerts are on for the organization.
@@ -533,19 +658,37 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
         XCTAssertEqual(try prefs.load().tenant("t-home")?.incidentSeverity, .highOnly)
     }
 
-    /// Notify me off: no floor, as nothing is quieted then; on again, the choice's floor.
+    /// Notify me off: no floor, as every incident is quieted then; on again, the choice's floor.
     func testNotifyMeOffWritesNoFloor() async {
+        knobs.managed = Self.namedThroughIntune()
         let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed))
         let alerts = relay(preferences: prefs)
         let model = model(prefs, relay: alerts)
         XCTAssertEqual(floors, ["t-home": .high])
 
         await model.setEnabled(false, for: Self.home)
-        await model.turnOffNotifications(for: Self.home, instantAlertsToo: false)
+        XCTAssertNil(model.confirmingInstantAlertsOff)
         XCTAssertEqual(floors, [:])
+        XCTAssertEqual(quiet["t-home"], ["conditionalAccessChange", "securityIncident"], "every incident quieted instead")
 
         await model.setEnabled(true, for: Self.home)
         XCTAssertEqual(floors, ["t-home": .high])
+    }
+
+    /// A phone whose item an earlier rule wrote, with nothing quieted for an organization
+    /// whose Notify me is off: until the next write its alerts show in full; the launch's
+    /// write (the session, then the saved customers) quiets every kind.
+    func testAnEarlierRulesStateQuietsAtTheNextWrite() {
+        let prefs = store(Self.prefs(enabled: false, kinds: Self.allRelayed))
+        let alerts = relay(preferences: prefs, session: false)
+        XCTAssertEqual(quiet, [:], "as the earlier rule left it")
+        XCTAssertEqual(RelayDisplay.decide(kind: "conditionalAccessChange", tenant: "t-home", quiet: quiet), .show,
+                       "before the write, the extension shows it")
+
+        alerts.setup = setup()
+        alerts.customersLoaded()
+        XCTAssertEqual(quiet, ["t-home": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]])
+        XCTAssertEqual(RelayDisplay.decide(kind: "conditionalAccessChange", tenant: "t-home", quiet: quiet), .quiet)
     }
 
     /// State written before the choice has no floor, so a medium incident shows there until

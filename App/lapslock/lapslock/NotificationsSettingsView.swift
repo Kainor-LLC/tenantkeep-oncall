@@ -31,9 +31,11 @@ final class NotificationsSettingsModel {
         let tenant: NotificationTenant
     }
     var confirmingClear: ListClearing?
-    /// "Notify me" being turned off for the organization Instant alerts are on for, waiting
-    /// for the administrator's answer: turn them off too, or keep them (2.0 (16), decided by
-    /// Connor 2026-12-02).
+    /// "Notify me" being turned off for the organization Instant alerts are on for, when that
+    /// would leave them nothing they could show on this phone, waiting for the
+    /// administrator's answer: turn them off too, or cancel and keep "Notify me" on. Notify
+    /// me off quiets the organization's Instant alerts (decided by Connor 2026-12-04, which
+    /// replaced the 2026-12-02 choice to keep them showing).
     var confirmingInstantAlertsOff: NotificationTenant?
 
     let tenants: [NotificationTenant]
@@ -86,7 +88,7 @@ final class NotificationsSettingsModel {
     /// own switch cannot be changed then, so "Notify me" for that organization waits too:
     /// nothing here asks or runs their turn-off until they finish (R2-1).
     func waitsForInstantAlerts(_ tenant: NotificationTenant) -> Bool {
-        guard let instantAlerts, instantAlerts.areOn(actingOn: tenant.id) else { return false }
+        guard let instantAlerts, instantAlerts.areOn(arrivingFor: tenant.id) else { return false }
         if case .working = instantAlerts.status { return true }
         return false
     }
@@ -96,11 +98,18 @@ final class NotificationsSettingsModel {
 
     func setEnabled(_ on: Bool, for tenant: NotificationTenant) async {
         if waitsForInstantAlerts(tenant) { return }
-        if !on, instantAlerts?.areOn(actingOn: tenant.id) == true {
-            // Asked first, and nothing changes until the answer: Instant alerts can stay on
-            // without these notifications, or go with them.
-            confirmingInstantAlertsOff = tenant
-            return
+        if !on, let instantAlerts, instantAlerts.areOn(arrivingFor: tenant.id) {
+            // Notify me off quiets this organization's Instant alerts, at the save below. When
+            // that leaves them nothing to show on this phone, a registration that can show
+            // nothing should not keep running: asked first, and nothing changes until the
+            // answer, turn them off too or cancel. Decided from the state after the change,
+            // whichever organization alerts arrive for was tapped, so the order of two taps
+            // does not decide whether the person is asked (R1-1).
+            _ = current(tenant)
+            if !instantAlerts.showsAnythingWithNotifyMeOff(for: tenant.id, in: preferences) {
+                confirmingInstantAlertsOff = tenant
+                return
+            }
         }
         if on {
             guard await askToNotify() else {
@@ -116,14 +125,14 @@ final class NotificationsSettingsModel {
         save(value)
     }
 
-    /// Answered: "Notify me" goes off for `tenant`, and with `instantAlertsToo` Instant
-    /// alerts are turned off by their own turn-off, the one their switch uses, saying and
-    /// doing what it does there. Kept, they stay as they are.
-    func turnOffNotifications(for tenant: NotificationTenant, instantAlertsToo: Bool) async {
+    /// The question's "Turn off": "Notify me" goes off for `tenant`, and Instant alerts are
+    /// turned off by their own turn-off, the one their switch uses, saying and doing what it
+    /// does there.
+    func turnOffNotifications(for tenant: NotificationTenant) async {
         confirmingInstantAlertsOff = nil
         // A turn-on or Update began while the question was up: nothing changes, as their
         // switch's Turn Off cannot be reached then either. "Notify me" stays on.
-        if instantAlertsToo, waitsForInstantAlerts(tenant) { return }
+        if waitsForInstantAlerts(tenant) { return }
         var value = current(tenant)
         value.enabled = false
         value.label = tenant.label
@@ -132,7 +141,7 @@ final class NotificationsSettingsModel {
         // Asked again at the answer: the organization may have turned Notifications off
         // while the question was up, and its own turn-off then keeps the key until the
         // service is told.
-        if instantAlertsToo, let instantAlerts, instantAlerts.areOn(actingOn: tenant.id) {
+        if let instantAlerts, instantAlerts.areOn(arrivingFor: tenant.id) {
             await instantAlerts.turnOff()
         }
     }
@@ -307,11 +316,8 @@ struct NotificationsSettingsSection: View {
             .alert("Turn Off Instant Alerts Too?", isPresented: Binding(
                 get: { model.confirmingInstantAlertsOff?.id == tenant.id },
                 set: { if !$0 { model.cancelInstantAlertsQuestion() } }), presenting: model.confirmingInstantAlertsOff) { asked in
-                Button("Turn off both", role: .destructive) {
-                    Task { await model.turnOffNotifications(for: asked, instantAlertsToo: true) }
-                }
-                Button("Keep Instant alerts") {
-                    Task { await model.turnOffNotifications(for: asked, instantAlertsToo: false) }
+                Button("Turn off", role: .destructive) {
+                    Task { await model.turnOffNotifications(for: asked) }
                 }
                 Button("Cancel", role: .cancel) { model.cancelInstantAlertsQuestion() }
             } message: { asked in
@@ -374,12 +380,12 @@ struct NotificationsSettingsSection: View {
     }
 
     /// What the question before "Notify me" goes off says, while Instant alerts are on for
-    /// that organization. What turning them off does is said in the words their own Turn Off
-    /// question uses.
+    /// that organization and would have nothing left to show. What turning them off does is
+    /// said in the words their own Turn Off question uses.
     static func instantAlertsQuestion(_ tenant: NotificationTenant) -> String {
         let off = RelaySettingsSection.turnOffQuestion
-        return "Instant alerts are on for " + tenant.label + ". You can keep them without these notifications, or turn them off too. If you turn them off, "
-            + off.prefix(1).lowercased() + off.dropFirst()
+        return "With Notify me off for " + tenant.label + ", Instant alerts have nothing to show on this phone, so turning off Notify me turns them off too. Cancel keeps both on. "
+            + off
     }
 
     /// When the background check last read everything due for this organization. iOS

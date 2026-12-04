@@ -300,6 +300,17 @@ final class RelayCoordinator {
         isOn && !turnedOffByOrganization && actingOnTenant != nil && actingOnTenant == tenantId.lowercased()
     }
 
+    /// Whether Instant alerts are on, as `areOn(actingOn:)` means it, and alerts arrive on
+    /// this phone for `tenantId`: the organization they act on, or a customer pinned by an
+    /// earlier build. Turning "Notify me" off for any of them can leave Instant alerts
+    /// nothing to show, so Notifications decides its question by this, whichever
+    /// organization's switch was tapped (loop review, R1-1).
+    func areOn(arrivingFor tenantId: String) -> Bool {
+        guard isOn, !turnedOffByOrganization, let actingOnTenant else { return false }
+        let tenant = tenantId.lowercased()
+        return actingOnTenant == tenant || phone.pinnedTenants().contains { $0.lowercased() == tenant }
+    }
+
     /// At every launch, as Apple asks: a token can change, and a registration that failed
     /// or whose callback was missed otherwise never happens again.
     func registerIfOn() {
@@ -1080,12 +1091,32 @@ final class RelayCoordinator {
         return managedTenant.lowercased() == tenantId.lowercased()
     }
 
-    /// The kinds to quiet for `tenantId` with these preferences. None without preferences
-    /// for it, which is Notify me off.
+    /// The kinds to quiet for `tenantId` with these preferences. Without preferences for it,
+    /// which is Notify me off as Notifications shows it, every kind (decided by Connor
+    /// 2026-12-04), apart from the break-glass exception `QuietKinds.toQuiet` keeps.
     func kindsToQuiet(for tenantId: String, in preferences: NotificationPreferences) -> [String] {
-        guard let prefs = preferences.tenant(tenantId) else { return [] }
-        return QuietKinds.toQuiet(notifyMe: prefs.enabled, kindsOn: Set(prefs.kinds.map(\.rawValue)),
+        let prefs = preferences.tenant(tenantId)
+        return QuietKinds.toQuiet(notifyMe: prefs?.enabled ?? false, kindsOn: Set((prefs?.kinds ?? []).map(\.rawValue)),
                                   breakGlassNamedThroughIntune: breakGlassNamedThroughIntune(tenantId))
+    }
+
+    /// Whether Instant alerts could still show anything on this phone if `tenantId` had Notify
+    /// me off: some organization alerts arrive for (the one they act on and every pinned one)
+    /// other than `tenantId` has Notify me on, or a break-glass sign-in there is never quieted
+    /// because the organization names its accounts through Intune. When nothing could show,
+    /// Notifications asks before Notify me goes off (decided by Connor 2026-12-04), for any
+    /// organization alerts arrive for (`areOn(arrivingFor:)`). A customer pinned by an earlier
+    /// build counts while its Notify me is on, though the service may have ended that
+    /// registration after 30 days without a check-in: pins are never removed, so this errs
+    /// toward not asking, and Settings then says Notify me is off and alerts arrive silently.
+    func showsAnythingWithNotifyMeOff(for tenantId: String, in preferences: NotificationPreferences) -> Bool {
+        let off = tenantId.lowercased()
+        var arriving = Set(phone.pinnedTenants().map { $0.lowercased() })
+        if let actingOnTenant { arriving.insert(actingOnTenant) }
+        return arriving.contains { tenant in
+            if tenant != off, preferences.tenant(tenant)?.enabled == true { return true }
+            return breakGlassNamedThroughIntune(tenant)
+        }
     }
 
     /// The lowest severity of security incident shown for `tenantId` with these preferences
@@ -1140,12 +1171,13 @@ final class RelayCoordinator {
 
     /// What this phone shows as Instant alerts for `tenantId`, said under their switch: the
     /// kinds not quieted, security incidents named by the severities shown, or a warning
-    /// when Notify me is on and every kind is.
+    /// when every kind is quieted, said by why: Notify me off, or every kind turned off.
     func shownHere(for tenantId: String, in preferences: NotificationPreferences) -> (text: String, warning: Bool) {
         let quiet = Set(kindsToQuiet(for: tenantId, in: preferences))
         return RelaySettingsSection.shownHere(
             shown: AlertKind.allCases.filter { QuietKinds.relayed.contains($0.rawValue) && !quiet.contains($0.rawValue) },
-            incidents: incidentFloor(for: tenantId, in: preferences) == .high ? .highOnly : .highAndMedium)
+            incidents: incidentFloor(for: tenantId, in: preferences) == .high ? .highOnly : .highAndMedium,
+            notifyMe: preferences.tenant(tenantId)?.enabled ?? false)
     }
 
     /// A relayed alert that arrived before the phone was unlocked after a restart, opened on
@@ -1262,10 +1294,14 @@ struct RelaySettingsSection: View {
     }
     /// Said when Notify me is on and every kind Instant alerts carry is turned off.
     static let everyKindOff = "Every kind is turned off, so Instant alerts arrive silently."
-    /// What the line under the switch says, given the kinds shown on this phone. None shown
-    /// happens only with Notify me on, since with it off nothing is quieted.
-    static func shownHere(shown: [AlertKind], incidents: IncidentSeverityChoice) -> (text: String, warning: Bool) {
-        if shown.isEmpty { return (everyKindOff, true) }
+    /// Said when Notify me is off for the organization, which quiets every kind (decided by
+    /// Connor 2026-12-04).
+    static let notifyMeOff = "Notify me is off for this organization, so Instant alerts arrive silently."
+    /// What the line under the switch says, given the kinds shown on this phone. With Notify
+    /// me off, the only kind that can show is a break-glass sign-in the organization names
+    /// through Intune; otherwise none shows, and the warning says it is Notify me.
+    static func shownHere(shown: [AlertKind], incidents: IncidentSeverityChoice, notifyMe: Bool = true) -> (text: String, warning: Bool) {
+        if shown.isEmpty { return (notifyMe ? everyKindOff : notifyMeOff, true) }
         return ("Shown here: " + shown.map { $0.title(incidents: incidents) }.joined(separator: ", "), false)
     }
     /// What this phone shows as Instant alerts for the organization they act on. Nil hides it.
