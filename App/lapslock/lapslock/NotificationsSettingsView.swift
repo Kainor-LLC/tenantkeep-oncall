@@ -1,5 +1,6 @@
 import SwiftUI
 import NotificationsKit
+import RelayKit
 
 // Settings, Notifications. Spec section 3.11.
 //
@@ -212,7 +213,26 @@ final class NotificationsSettingsModel {
         preferences.upsert(value)
         try? store.save(preferences)
         AlertsRunner.scheduleIfNeeded()
+        // Instant alerts of a kind turned off arrive quieted, so the kinds quieted follow
+        // Notify me and every kind switch (V2.1-ITEM11-PLAN.md). On the main actor, as
+        // every write of the relay's item is.
+        instantAlerts?.writeQuietKinds(preferences)
     }
+
+    /// Said under a kind's switch while Instant alerts are on for the organization and carry
+    /// that kind. Nil for every other kind and organization.
+    func instantAlertsLine(for kind: AlertKind, tenant: NotificationTenant) -> String? {
+        guard let instantAlerts, QuietKinds.relayed.contains(kind.rawValue),
+              instantAlerts.areOn(actingOn: tenant.id) else { return nil }
+        if kind == .breakGlassSignIn, instantAlerts.breakGlassNamedThroughIntune(tenant.id) {
+            return Self.breakGlassStillShown
+        }
+        return Self.alsoQuietsLine
+    }
+
+    static let alsoQuietsLine = "Turning this off also quiets Instant alerts of this kind."
+    static let breakGlassStillShown = "Instant alerts still show break-glass sign-ins, because your organization names break-glass accounts through Intune."
+
 }
 
 struct NotificationsSettingsSection: View {
@@ -303,6 +323,9 @@ struct NotificationsSettingsSection: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(kind.title)
                             Text(kind.detail).font(.caption).foregroundStyle(.secondary)
+                            if let line = model.instantAlertsLine(for: kind, tenant: tenant) {
+                                Text(line).font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }

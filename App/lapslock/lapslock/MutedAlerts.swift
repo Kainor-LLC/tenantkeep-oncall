@@ -35,6 +35,13 @@ enum MutedAlerts {
         guard !quieted.isEmpty else { return }
         center.removeDelivered(withIdentifiers: quieted)
     }
+
+    /// How a notification on `thread` is presented while the app is in front: not at all for
+    /// a quiet stub, which would otherwise slide down as a banner (loop 2 review, R1-1), and
+    /// as a banner and in the list for everything else, as before.
+    static func presentation(forThread thread: String) -> UNNotificationPresentationOptions {
+        thread == Self.thread ? [] : [.banner, .list]
+    }
 }
 
 /// Clears the quiet stubs each time the scene becomes active, the launch included. Its own

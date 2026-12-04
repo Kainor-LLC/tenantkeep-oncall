@@ -614,7 +614,15 @@ final class AppWiringTests: XCTestCase {
 
     func testNothingIsSwitchedOffBeforeTheAppStoreHasAnswered() throws {
         let app = try appSource("LAPSlockApp.swift")
-        XCTAssertTrue(app.contains("if case .live = mode, !merged.isPro, subscriptions.hasAnswered { AlertsRunner.disableAll() }"))
+        // Since loop 3's R1-2 the switching off goes through `notificationsEndWithThePlan`, which
+        // also writes the quieted kinds again. The guard is the same; the one call to it is
+        // that guarded line, and the one switching off is inside it.
+        XCTAssertTrue(app.contains("if case .live = mode, !merged.isPro, subscriptions.hasAnswered { notificationsEndWithThePlan() }"))
+        XCTAssertEqual(app.components(separatedBy: "notificationsEndWithThePlan()").count - 1, 2,
+                       "called only from the guarded line (and declared once)")
+        XCTAssertTrue(body(of: "func notificationsEndWithThePlan() {", in: app).contains("AlertsRunner.disableAll()"))
+        XCTAssertEqual(app.components(separatedBy: "AlertsRunner.disableAll()").count - 1, 1,
+                       "nothing else in the root switches notifications off")
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let store = try String(contentsOf: root.appendingPathComponent("Sources/SubscriptionKit/SubscriptionStore.swift"), encoding: .utf8)

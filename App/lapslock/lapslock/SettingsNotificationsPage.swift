@@ -57,7 +57,7 @@ struct SettingsNotificationsPage: View {
             }
             DigestAlertsSection(isPro: isPro, isDemo: isDemo)
             RelaySettingsSection(isPro: isPro, isDemo: isDemo, notificationsOn: notificationsOn,
-                                 organizationLabel: actingOn?.label, relay: relay)
+                                 organizationLabel: actingOn?.label, shownHere: shownHere, relay: relay)
         }
         .navigationTitle("Notifications")
         .onChange(of: notificationTenants) {
@@ -76,5 +76,11 @@ struct SettingsNotificationsPage: View {
     private var notificationsOn: Bool {
         guard let model, let actingOn else { return false }
         return model.prefs(for: actingOn).enabled
+    }
+
+    /// What this phone shows as Instant alerts there, from the choices above. Never in demo.
+    private var shownHere: (text: String, warning: Bool)? {
+        guard !isDemo, let model, let actingOn else { return nil }
+        return relay.shownHere(for: actingOn.id, in: model.preferences)
     }
 }

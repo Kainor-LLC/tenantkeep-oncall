@@ -684,13 +684,24 @@ final class AppRootModel {
         // Notifications are Pro. A lapsed subscription turns the switches off rather than
         // leaving a background check running that the admin is no longer paying for. Only
         // once the App Store has answered: before that "none" means not yet asked (R2-8).
-        if case .live = mode, !merged.isPro, subscriptions.hasAnswered { AlertsRunner.disableAll() }
+        if case .live = mode, !merged.isPro, subscriptions.hasAnswered { notificationsEndWithThePlan() }
         // Instant alerts are Pro too. The phone is what checks, so it is told every time.
         relay.planChanged(allows: merged.isPro)
     }
 
-    /// Customer organizations, most recently used first.
-    private(set) var savedTenants: [TenantReference] = []
+    /// Every Notify me turned off with the plan, and the kinds this phone quiets written
+    /// again, so they follow: with Notify me off, nothing is quieted (loop 3 review, R1-2).
+    func notificationsEndWithThePlan() {
+        AlertsRunner.disableAll()
+        relay.writeQuietKinds()
+    }
+
+    /// Customer organizations, most recently used first. Instant alerts are told each time it
+    /// is read or changed, so an organization not on it is taken as removed only once it has
+    /// been read (loop 3 review, R1-1).
+    private(set) var savedTenants: [TenantReference] = [] {
+        didSet { relay.customersLoaded() }
+    }
 
     /// The organizations Notifications offers a switch for: the admin's own, then every
     /// customer organization an MSP has saved.
@@ -741,6 +752,8 @@ final class AppRootModel {
         try? TenantStores.live.save(updated)
         savedTenants = TenantList.sorted(updated)
         WriteRoutes.forget(tenantId)
+        // Nothing is quieted for it any more (loop 1 review, R2-1).
+        relay.forgetQuietKinds(for: tenantId)
         // Its place on the list of customers still on the earlier sign-in goes with it.
         if let auth {
             Task {

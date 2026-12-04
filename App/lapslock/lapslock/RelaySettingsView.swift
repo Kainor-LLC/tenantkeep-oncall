@@ -102,6 +102,10 @@ struct RelayDependencies {
     /// Whether the organization turned Notifications off in TenantKeep (`modules.disabled`),
     /// read each time it is asked. The app's reads its managed configuration.
     var turnedOffByOrganization: @MainActor () -> Bool = { ManagedConfigStore.read().isDisabled("notifications") }
+    /// The organization's settings as they stand, read each time they are asked: which
+    /// break-glass accounts it names through Intune, and for which tenant. The app's reads
+    /// its managed configuration.
+    var managedConfiguration: @MainActor () -> ManagedConfiguration = { ManagedConfigStore.read() }
     /// Tells the notification extension whether to withhold what an alert says (true) while
     /// the organization has Notifications off, through the `NotificationDetail` the app
     /// already writes for it, combined with what the Intune policy allows.
@@ -179,6 +183,9 @@ final class RelayCoordinator {
             workingInTenant = setup?.workingInTenant
             // A turn-off the organization asked for before there was a session goes now.
             followOrganization()
+            // The launch's write of the kinds this phone quiets, now that the person's own
+            // organization is known, and with the managed configuration read as it stands.
+            writeQuietKinds()
         }
     }
     /// The customer the app is working in, by tenant ID, while it is in one: the screen says
@@ -386,6 +393,13 @@ final class RelayCoordinator {
     /// kept its key because the service was not yet told asks for its push address and
     /// checks in as before.
     func organizationSettingsChanged() {
+        // Break-glass accounts named through Intune can arrive after launch, through the app
+        // channel: the kinds quieted are written again when they or the pinned tenant change.
+        let named = Self.namedBreakGlass(dependencies.managedConfiguration())
+        if named != lastSeenNamedBreakGlass {
+            lastSeenNamedBreakGlass = named
+            writeQuietKinds()
+        }
         let off = turnedOffByOrganization
         guard off != lastSeenTurnedOff else { return }
         lastSeenTurnedOff = off
@@ -460,6 +474,12 @@ final class RelayCoordinator {
         let off = turnedOffByOrganization
         lastSeenTurnedOff = off
         dependencies.withholdAlertContent(off)
+        // The launch's write of the kinds this phone quiets, after the managed configuration
+        // is read here and never before it: written without it, a break-glass sign-in the
+        // organization names through Intune would be quieted (loop 1 review, R2-2). Writes
+        // nothing until there is a session (`setup`), which writes it again.
+        lastSeenNamedBreakGlass = Self.namedBreakGlass(dependencies.managedConfiguration())
+        writeQuietKinds()
         organizationWatch = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.organizationSettingsChanged() }
@@ -497,6 +517,8 @@ final class RelayCoordinator {
             status = .problem("Couldn't make the alert key on this device.")
             return
         }
+        // A new key starts a fresh state with nothing quieted, so the kinds are written again.
+        writeQuietKinds()
         pushRefusal = nil
         dependencies.push(true)
         guard let code = await pairingCode() else {
@@ -888,6 +910,8 @@ final class RelayCoordinator {
                 status = .problem("Couldn't save the alert service's key on this device.")
                 return
             }
+            // The organization just pinned may be one the last write did not cover.
+            writeQuietKinds()
             let saved = Saved(label: label, accounts: count, canConfigure: canConfigure, tenantId: tenantId)
             defaults.set(try? JSONEncoder().encode(saved), forKey: Self.stateKey)
             defaults.set(Date(), forKey: Self.checkInKey)
@@ -1022,6 +1046,95 @@ final class RelayCoordinator {
         try? dependencies.preferences.save(all)
     }
 
+    // MARK: - the kinds this phone quiets (V2.1-ITEM11-PLAN.md, design step 2)
+    //
+    // Each organization's kinds turned off, as `QuietKinds.toQuiet` gives them, are recorded
+    // in the relay's Keychain item for the notification extension. Every write goes through
+    // here, on the main actor, as `setDeviceToken` (`registered(token:)`) and `pin`
+    // (`register`) do, and none of the three suspends between its load and its save, so
+    // their load, change and save cannot interleave (loop 1 review, R1-2). The extension
+    // only reads the item.
+
+    /// The break-glass accounts the organization names through Intune and the tenant it pins,
+    /// as last seen, so a change that arrives later is written once.
+    @ObservationIgnored private var lastSeenNamedBreakGlass: NamedBreakGlass?
+
+    struct NamedBreakGlass: Equatable {
+        let accounts: [String]
+        let tenantPin: String?
+    }
+
+    static func namedBreakGlass(_ managed: ManagedConfiguration) -> NamedBreakGlass {
+        NamedBreakGlass(accounts: managed.breakGlassUPNs, tenantPin: managed.tenantPin)
+    }
+
+    /// Whether the organization names break-glass accounts through Intune for `tenantId`, as
+    /// `TenantAlertPreferences.watchedUPNs` decides it: the managed list is not empty and the
+    /// managed tenant, the pinned one or else the person's own, is `tenantId`. A break-glass
+    /// sign-in there is never quieted. With a list and no way to tell the tenant (no pin and
+    /// no session), true: the safe side.
+    func breakGlassNamedThroughIntune(_ tenantId: String) -> Bool {
+        let managed = dependencies.managedConfiguration()
+        guard !managed.breakGlassUPNs.isEmpty else { return false }
+        guard let managedTenant = managed.tenantPin ?? setup?.tenantId else { return true }
+        return managedTenant.lowercased() == tenantId.lowercased()
+    }
+
+    /// The kinds to quiet for `tenantId` with these preferences. None without preferences
+    /// for it, which is Notify me off.
+    func kindsToQuiet(for tenantId: String, in preferences: NotificationPreferences) -> [String] {
+        guard let prefs = preferences.tenant(tenantId) else { return [] }
+        return QuietKinds.toQuiet(notifyMe: prefs.enabled, kindsOn: Set(prefs.kinds.map(\.rawValue)),
+                                  breakGlassNamedThroughIntune: breakGlassNamedThroughIntune(tenantId))
+    }
+
+    /// Whether the customers saved on this phone have been read since launch. Until then a
+    /// customer is not named, which is not the same as removed (loop 3 review, R1-1).
+    @ObservationIgnored private(set) var customersKnown = false
+
+    /// The root read or changed the customers saved on this phone: from now on one not named
+    /// is one removed, and each is written as it is now.
+    func customersLoaded() {
+        customersKnown = true
+        writeQuietKinds()
+    }
+
+    /// Writes the kinds quieted for every organization alerts can arrive for or that has an
+    /// entry: the person's own, every pinned one and every one already listed. One no longer
+    /// on this phone, neither the person's own nor a saved customer, is written empty once
+    /// the saved customers are known, so a forgotten organization keeps nothing quieted;
+    /// before that, its entry stays as stored. `preferences`, when given, are the ones just
+    /// saved; otherwise they are read. Nothing is written while Instant alerts are off (there
+    /// is no item), without a session (the person's own organization is not known), or when
+    /// the preferences cannot be read (what is stored stays).
+    func writeQuietKinds(_ preferences: NotificationPreferences? = nil) {
+        guard phone.isOn, let setup else { return }
+        guard let preferences = preferences ?? (try? dependencies.preferences.load()) else { return }
+        let own = setup.tenantId.lowercased()
+        let tenants = Set(phone.pinnedTenants()).union(phone.quietKinds().keys).union([own])
+        for tenant in tenants.sorted() {
+            if tenant == own || setup.customerName(tenant) != nil {
+                try? phone.setQuietKinds(kindsToQuiet(for: tenant, in: preferences), for: tenant)
+            } else if customersKnown {
+                try? phone.setQuietKinds([], for: tenant)
+            }
+        }
+    }
+
+    /// An organization removed from this phone: nothing is quieted for it any more.
+    func forgetQuietKinds(for tenantId: String) {
+        guard phone.isOn else { return }
+        try? phone.setQuietKinds([], for: tenantId)
+    }
+
+    /// What this phone shows as Instant alerts for `tenantId`, said under their switch: the
+    /// kinds not quieted, or a warning when Notify me is on and every kind is.
+    func shownHere(for tenantId: String, in preferences: NotificationPreferences) -> (text: String, warning: Bool) {
+        let quiet = Set(kindsToQuiet(for: tenantId, in: preferences))
+        return RelaySettingsSection.shownHere(
+            shown: AlertKind.allCases.filter { QuietKinds.relayed.contains($0.rawValue) && !quiet.contains($0.rawValue) })
+    }
+
     /// A relayed alert that arrived before the phone was unlocked after a restart, opened on
     /// its tap. Shown again as a local notification with its real content, so it reads like
     /// any other alert, and returned so the tap can be routed. Same key, same pinned senders
@@ -1030,6 +1143,7 @@ final class RelayCoordinator {
         let seenURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.kainor.tenantkeep.oncall")?
             .appendingPathComponent("relay-seen.json")
         guard let alert = try? phone.open(enc: enc, ct: ct, seen: RelaySeenStore(url: seenURL)) else { return nil }
+        // Shown in full whatever its kind, quieted or not: the person tapped to read it (Connor, 2026-12-03).
         // Opened in the app, so the alert is returned for the tap either way. What is shown
         // again as a notification follows the organization's Intune policy.
         let detail = NotificationDetail.current()
@@ -1133,6 +1247,16 @@ struct RelaySettingsSection: View {
     static func notificationsFirst(_ organization: String?) -> String {
         "Turn on notifications for " + (organization ?? "your organization") + " above first. Instant alerts then deliver some of them within a minute."
     }
+    /// Said when Notify me is on and every kind Instant alerts carry is turned off.
+    static let everyKindOff = "Every kind is turned off, so Instant alerts arrive silently."
+    /// What the line under the switch says, given the kinds shown on this phone. None shown
+    /// happens only with Notify me on, since with it off nothing is quieted.
+    static func shownHere(shown: [AlertKind]) -> (text: String, warning: Bool) {
+        if shown.isEmpty { return (everyKindOff, true) }
+        return ("Shown here: " + shown.map(\.title).joined(separator: ", "), false)
+    }
+    /// What this phone shows as Instant alerts for the organization they act on. Nil hides it.
+    let shownHere: (text: String, warning: Bool)?
     let isPro: Bool
     let isDemo: Bool
     /// Whether "Notify me" is on for the organization Instant alerts act on. Turning them on
@@ -1146,12 +1270,14 @@ struct RelaySettingsSection: View {
     @Environment(\.scenePhase) private var scenePhase
 
     /// The app's is `RelayCoordinator.shared`; a test gives its own.
-    init(isPro: Bool, isDemo: Bool, notificationsOn: Bool, organizationLabel: String?, relay: RelayCoordinator? = nil) {
+    init(isPro: Bool, isDemo: Bool, notificationsOn: Bool, organizationLabel: String?,
+         shownHere: (text: String, warning: Bool)? = nil, relay: RelayCoordinator? = nil) {
         self.relay = relay ?? .shared
         self.isPro = isPro
         self.isDemo = isDemo
         self.notificationsOn = notificationsOn
         self.organizationLabel = organizationLabel
+        self.shownHere = shownHere
     }
 
     var body: some View {
@@ -1184,6 +1310,17 @@ struct RelaySettingsSection: View {
                 // them on alone).
                 if notificationsOn || relay.isOn {
                     instantAlertsSwitch
+                }
+                // Only while registered: not while it waits for approval or has a problem,
+                // when nothing arrives yet (loop 3 review, R1-4).
+                if relay.isRegistered, let shownHere {
+                    if shownHere.warning {
+                        Label(shownHere.text, systemImage: "bell.slash")
+                            .font(.footnote).foregroundStyle(.orange)
+                    } else {
+                        Text(shownHere.text)
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
                 if !notificationsOn {
                     Label(Self.notificationsFirst(organizationLabel), systemImage: "bell.badge")

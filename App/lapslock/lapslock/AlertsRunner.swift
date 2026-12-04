@@ -675,7 +675,7 @@ final class AlertsNotificationDelegate: NSObject, UNUserNotificationCenterDelega
     static let shared = AlertsNotificationDelegate()
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        [.banner, .list]
+        MutedAlerts.presentation(forThread: notification.request.content.threadIdentifier)
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
