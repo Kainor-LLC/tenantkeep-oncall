@@ -75,8 +75,54 @@ final class DeviceDetailModel {
         case none
         case lapsPassword
         case bitLockerKey(id: String)
+        case fileVaultKey
     }
-    var revealedItem: RevealedItem = .none
+    var revealedItem: RevealedItem = .none {
+        didSet { if revealedItem != .none { lastWindowItem = revealedItem } }
+    }
+    /// The kind of secret the last reveal window held. `wipeHeldSecrets` puts
+    /// `revealedItem` back to `.none` as the window ends, so this keeps what it was, and
+    /// the line saying why it was hidden shows in that item's section, in its words.
+    private(set) var lastWindowItem: RevealedItem = .none
+
+    /// Why the last window ended, for the section that showed it.
+    struct RevealEndedLine: Equatable {
+        let text: String
+        /// Hidden because the 60 seconds ran out, not for safety.
+        let isExpiry: Bool
+        /// A screenshot: the picture may already hold the secret.
+        let isWarning: Bool
+    }
+
+    /// The line saying why the window ended, only for the item it held. Nil for every
+    /// other section, so a FileVault key hidden after a screenshot is never reported under
+    /// the password, in password words.
+    func endedLine(for item: RevealedItem) -> RevealEndedLine? {
+        guard item != .none, lastWindowItem == item else { return nil }
+        switch revealState {
+        case .expired:
+            return RevealEndedLine(text: "Hidden after 60 seconds", isExpiry: true, isWarning: false)
+        case .revokedForSafety(let reason):
+            return RevealEndedLine(text: Self.revocationMessage(reason, for: item),
+                                   isExpiry: false, isWarning: reason == .screenshotTaken)
+        case .masked, .revealed:
+            return nil
+        }
+    }
+
+    /// A revocation's sentence in the words of the secret that was hidden. Only the
+    /// screenshot line names the secret; the others say "it" for any of them.
+    static func revocationMessage(_ reason: RevealRevocation, for item: RevealedItem) -> String {
+        guard reason == .screenshotTaken else { return reason.message }
+        switch item {
+        case .fileVaultKey:
+            return "A screenshot was taken. That image now contains a FileVault recovery key. Delete it, and consider rotating the key."
+        case .bitLockerKey:
+            return "A screenshot was taken. That image now contains a BitLocker recovery key. Delete it, and consider rotating the key."
+        case .lapsPassword, .none:
+            return reason.message
+        }
+    }
 
     // BitLocker
     var bitLockerKeys: [BitLockerKeyInfo] = []
@@ -108,6 +154,24 @@ final class DeviceDetailModel {
     /// has yet, then signs in, asking for credentials after an ended session. Nil in demo.
     @ObservationIgnored private let signInAfterEnd: (@MainActor () async -> Void)?
     var revealedKeyInfo: BitLockerKeyInfo?
+
+    // FileVault (2.1 item 9a)
+    /// Why the last FileVault key reveal did not show a key, in that section and in FileVault
+    /// words. Apart from `errorMessage`, which the password section shows.
+    var fileVaultError: String?
+    /// Sign in again, for the FileVault key reveal, shown in its own section.
+    let fileVaultSignIn = SignInAgain()
+    static let fileVaultRead = "fileVaultKey"
+    /// The FileVault key service, given only for a Mac. Nil everywhere else.
+    private let fileVault: (any FileVaultKeyProviding)?
+    /// The Settings switch the Mac password reveal reads, read each time it is needed.
+    @ObservationIgnored private let fileVaultRevealEnabled: @Sendable () -> Bool
+    /// Currently revealed FileVault key, if any.
+    private var fileVaultSecret: SensitiveValue?
+    /// The biometric gate for the FileVault reveal: the real one, or a stand-in in the app's
+    /// tests only, as the device actions' is.
+    @ObservationIgnored private let gateAvailability: @Sendable () -> BiometricAvailability
+    @ObservationIgnored private let authenticate: @Sendable (BiometricPurpose) async -> BiometricGateOutcome
 
     let device: ManagedDeviceSummary
     let capabilities: CredentialCapabilities
@@ -172,9 +236,15 @@ final class DeviceDetailModel {
         meter: RevealMeter? = nil,
         isPro: Bool = false,
         bitLockerApprovalLink: (@MainActor () async -> URL?)? = nil,
-        signInAfterEnd: (@MainActor () async -> Void)? = nil
+        signInAfterEnd: (@MainActor () async -> Void)? = nil,
+        fileVault: (any FileVaultKeyProviding)? = nil,
+        fileVaultRevealEnabled: @escaping @Sendable () -> Bool = { false },
+        gateAvailability: (@Sendable () -> BiometricAvailability)? = nil,
+        authenticate: (@Sendable (BiometricPurpose) async -> BiometricGateOutcome)? = nil
     ) {
         self.device = device
+        self.fileVault = fileVault
+        self.fileVaultRevealEnabled = fileVaultRevealEnabled
         self.provider = provider
         self.bitLocker = bitLocker
         self.bitLockerApprovalLink = bitLockerApprovalLink
@@ -182,7 +252,10 @@ final class DeviceDetailModel {
         self.capabilities = provider.capabilities
         self.isDemo = isDemo
         self.actionsEnabled = actionsEnabled
-        self.gate = BiometricGate()
+        let gate = BiometricGate()
+        self.gate = gate
+        self.gateAvailability = gateAvailability ?? { gate.availability() }
+        self.authenticate = authenticate ?? { await gate.authenticate(for: $0) }
         self.session = RevealSession(visibleDuration: visibleDuration)
         let resolvedMeter = meter ?? RevealMeter(store: InMemoryRevealLedgerStore())
         self.meter = resolvedMeter
@@ -217,6 +290,8 @@ final class DeviceDetailModel {
         bitLockerSecret?.wipe()
         bitLockerSecret = nil
         revealedKeyInfo = nil
+        fileVaultSecret?.wipe()
+        fileVaultSecret = nil
         revealedItem = .none
         if let copied = lastCopiedValue {
             SecureClipboard.clearIfHolding(copied)
@@ -266,6 +341,12 @@ final class DeviceDetailModel {
     var revealedBitLockerSecret: SensitiveValue? {
         guard isCountingDown, session.isVisible, case .bitLockerKey = revealedItem else { return nil }
         return bitLockerSecret
+    }
+
+    /// Observes the window first, as `revealedSecret` does.
+    var revealedFileVaultSecret: SensitiveValue? {
+        guard isCountingDown, session.isVisible, revealedItem == .fileVaultKey else { return nil }
+        return fileVaultSecret
     }
 
     /// Clears any currently visible secret before a new reveal begins, so the
@@ -373,8 +454,8 @@ final class DeviceDetailModel {
         }
     }
 
-    /// The screen's three sections that offer Sign in again.
-    private enum SignInSection { case credential, keys, record }
+    /// The screen's sections that offer Sign in again.
+    private enum SignInSection { case credential, keys, record, fileVault }
 
     /// The Management section's model, once the device actions have built it. Weak: the
     /// actions container owns it.
@@ -404,6 +485,7 @@ final class DeviceDetailModel {
 
     func reveal() async {
         errorMessage = nil
+        fileVaultError = nil
         lastFailureWasMissingRole = false
         statusNote = nil
 
@@ -670,6 +752,139 @@ final class DeviceDetailModel {
             lastCopiedValue = value
         }
         statusNote = SecureClipboard.copyConfirmation()
+    }
+
+    // MARK: - FileVault
+
+    /// Whether this screen offers the FileVault recovery key: a Mac, with the key service
+    /// given and the Mac reveal switch on. Shown on every such Mac (V2.1-ITEM9-PLANS.md, 9a):
+    /// nothing is read to decide, and a Mac with no key says so when asked. The demo service
+    /// does not check the platform, so this does.
+    var offersFileVaultKey: Bool {
+        device.platform == .macOS && fileVault != nil && fileVaultRevealEnabled()
+    }
+
+    /// Reveals the Mac's FileVault recovery key, in the order every reveal keeps: capture
+    /// check, the switch, the meter BEFORE Face ID, Face ID BEFORE the Graph call, and the
+    /// charge only AFTER a key comes back. The same allowance as passwords and BitLocker.
+    func revealFileVaultKey() async {
+        errorMessage = nil
+        fileVaultError = nil
+        lastFailureWasMissingRole = false
+        statusNote = nil
+
+        guard device.platform == .macOS, let fileVault else { return }
+
+        if isCaptured {
+            fileVaultError = RevealRevocation.screenRecording.message
+            return
+        }
+        guard fileVaultRevealEnabled() else {
+            fileVaultError = Self.fileVaultSwitchOff
+            return
+        }
+
+        // Meter before the gate, as for passwords and BitLocker keys, on the one allowance.
+        if case .exhausted(let nextAvailable) = meter.check(deviceIdentifier: device.id, isPro: isPro) {
+            fileVaultError = Self.meterExhaustedMessage(nextAvailable: nextAvailable)
+            return
+        }
+
+        guard gateAvailability().canAuthenticate else {
+            fileVaultError = BiometricPolicy.noAuthConfiguredMessage
+            return
+        }
+
+        clearForNewReveal()
+        confirming = .fileVaultKey
+        defer { confirming = .none }
+
+        switch await authenticate(.revealFileVaultKey(device: device.deviceName)) {
+        case .authenticated: break
+        case .cancelledByUser, .fallbackDismissed: return
+        case .failed:
+            fileVaultError = "That didn't match. Try again."
+            return
+        case .unavailable(let reason):
+            fileVaultError = reason
+            return
+        }
+
+        let started = Date()
+        do {
+            let key = try await fileVault.reveal(for: device.credentialTarget)
+            fileVaultSecret = key
+            revealedItem = .fileVaultKey
+            beginVisibleWindow()
+            fileVaultSignIn.readAnswered(read: Self.fileVaultRead)
+            remainingReveals = meter.recordReveal(deviceIdentifier: device.id, isPro: isPro)
+            NotificationCenter.default.post(name: .revealMeterDidChange, object: nil)
+            await Self.record(.credentialReveal, .success,
+                              endpoint: DiagnosticEndpoint.macFileVaultKey,
+                              platform: device.platform, since: started)
+        } catch {
+            // No charge for any failure. Sign in again makes the whole reveal again, meter
+            // and gate first.
+            let challenged = fileVaultSignIn.readFailed(error, read: Self.fileVaultRead) { [weak self] in
+                await self?.revealFileVaultKey()
+                await self?.readWaitingAgain(except: .fileVault)
+            } != nil
+            if !challenged { fileVaultError = Self.describeFileVaultReveal(error) }
+            await Self.record(.credentialReveal, Self.outcome(for: error),
+                              endpoint: DiagnosticEndpoint.macFileVaultKey,
+                              platform: device.platform, since: started)
+        }
+    }
+
+    func copyFileVaultKey() {
+        guard let fileVaultSecret, session.isVisible, revealedItem == .fileVaultKey else { return }
+        fileVaultSecret.withValue { value in
+            SecureClipboard.copyCredential(value)
+            lastCopiedValue = value
+        }
+        statusNote = SecureClipboard.copyConfirmation()
+    }
+
+    static let fileVaultSwitchOff = "Revealing FileVault recovery keys is off. Turn it on in Settings, under Actions and Permissions."
+
+    /// A 404 or an empty answer: Intune holds no key for this Mac.
+    static let fileVaultNoKey = "Intune holds no FileVault key for this Mac. It escrows one when an Intune FileVault policy turned encryption on."
+
+    /// A 401 or 403 without a claims challenge. Microsoft names no Intune role for this
+    /// function, so the words name none.
+    static let fileVaultNotAuthorized = "You're signed in, but your Intune role can't view FileVault recovery keys. An Intune administrator can give you a role that can."
+
+    /// A failed FileVault key reveal's line, about a FileVault key, never a password.
+    static func describeFileVaultReveal(_ error: Error) -> String {
+        if let auth = error as? AuthError { return describeKeyRevealSignIn(auth) }
+        guard let e = error as? CredentialError else {
+            return "Something went wrong retrieving the FileVault key. Try again."
+        }
+        switch e {
+        case .consentRequired:
+            return graphRefusedTheSignIn
+        case .signInRenewal:
+            return SignInRenewal.needsRenewingLine
+        case .notAuthorized:
+            return fileVaultNotAuthorized
+        case .notLapsEnabled, .emptyCredentialSet:
+            return fileVaultNoKey
+        case .throttled(let retryAfter):
+            if let retryAfter {
+                return "Microsoft Graph is rate limiting this tenant. Try again in about \(Int(retryAfter)) seconds."
+            }
+            return "Microsoft Graph is rate limiting this tenant. Wait a moment and try again."
+        case .serviceUnavailable:
+            return "Microsoft isn't responding right now. This is on their side. Try again shortly."
+        case .transport(let status):
+            return "The request failed (HTTP \(status)). Check your connection and try again."
+        case .decodeFailure:
+            return "Microsoft returned the FileVault key in a shape TenantKeep couldn't read. The API is in beta; please report this."
+        case .missingIdentifier(let detail):
+            return detail
+        case .unsupportedOnPlatform(_, let reason):
+            return reason
+        }
     }
 
     /// Error copy for the key LIST, which is a softer failure than a failed reveal, 
@@ -1092,6 +1307,7 @@ struct DeviceDetailView: View {
         let _ = PerfProbe.body("DeviceDetailView")
         List {
             credentialSection
+            fileVaultSection
             bitLockerSection
             detailsSection
             if let makeActionsModel {
@@ -1123,7 +1339,8 @@ struct DeviceDetailView: View {
             let id = model.device.id
             Task { await PendingActions.shared.cancel(id) }
         }
-        .privacyCover(isProtected: model.revealedSecret != nil || model.revealedBitLockerSecret != nil)
+        .privacyCover(isProtected: model.revealedSecret != nil || model.revealedBitLockerSecret != nil
+                       || model.revealedFileVaultSecret != nil)
         // Drives the countdown, at a half-second cadence so the label never appears to
         // stall, and only while something is visible (OPTIMIZATION-PLAN.md, step H). The
         // window's end is fixed when it opens; this only notices it has passed. A task
@@ -1159,6 +1376,7 @@ struct DeviceDetailView: View {
             // ID is still asked for. Demo data only: read through `requested`, a live
             // session started a reveal by itself too (second review, can wait for 2.1).
             if ScreenshotRoute.requestedInDemo == "reveal" { await model.reveal() }
+            if ScreenshotRoute.requestedInDemo == "filevault" { await model.revealFileVaultKey() }
             #endif
         }
         .onChange(of: privacy.isCaptured) { _, captured in
@@ -1300,17 +1518,9 @@ struct DeviceDetailView: View {
     private var maskedCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             // Explain the state that follows a hidden password, so it doesn't look lost.
-            switch model.revealState {
-            case .expired:
-                Label("Hidden after 60 seconds", systemImage: "clock.badge.checkmark")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            case .revokedForSafety(let reason):
-                Label(reason.message, systemImage: "eye.slash.fill")
-                    .font(.footnote)
-                    .foregroundStyle(reason == .screenshotTaken ? .orange : .secondary)
-            case .masked, .revealed:
-                EmptyView()
+            // Only when the window held the password: a key's line shows in its own section.
+            if let line = model.endedLine(for: .lapsPassword) {
+                revealEndedLabel(line)
             }
 
             if let blocked = model.device.revealBlockedReason {
@@ -1372,6 +1582,98 @@ struct DeviceDetailView: View {
             if let portal = model.portalURL, !model.capabilities.supportsReveal {
                 Link("Open this device in Intune", destination: portal)
                     .font(.footnote.weight(.semibold))
+            }
+        }
+    }
+
+    /// Why a window ended, drawn in the section of the item it held.
+    @ViewBuilder
+    private func revealEndedLabel(_ line: DeviceDetailModel.RevealEndedLine) -> some View {
+        if line.isExpiry {
+            Label(line.text, systemImage: "clock.badge.checkmark")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        } else {
+            Label(line.text, systemImage: "eye.slash.fill")
+                .font(.footnote)
+                .foregroundStyle(line.isWarning ? .orange : .secondary)
+        }
+    }
+
+    // MARK: - FileVault
+
+    /// A Mac's FileVault recovery key, while the Mac reveal switch is on. One row, and the
+    /// same card as a BitLocker key once revealed.
+    @ViewBuilder
+    private var fileVaultSection: some View {
+        if model.offersFileVaultKey {
+            Section {
+                if let secret = model.revealedFileVaultSecret {
+                    RevealedRecoveryKeyCard(
+                        secret: secret,
+                        caption: "FileVault personal recovery key",
+                        spokenLabel: "FileVault recovery key",
+                        secondsRemaining: model.secondsRemaining,
+                        progress: model.progress,
+                        onCopy: { model.copyFileVaultKey() },
+                        onHide: { model.hideNow() }
+                    )
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                } else if model.isCaptured, model.endedLine(for: .fileVaultKey)?.text != RevealRevocation.screenRecording.message {
+                    explanation(RevealRevocation.screenRecording.message, icon: "record.circle")
+                } else if model.isCaptured {
+                    EmptyView()
+                } else {
+                    Button {
+                        Task { await model.revealFileVaultKey() }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "lock.laptopcomputer")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24)
+                            Text(model.confirming == .fileVaultKey ? "Confirming…" : "Reveal FileVault key")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Brand.accent)
+                            Spacer(minLength: 0)
+                            if model.confirming == .fileVaultKey {
+                                ProgressView()
+                                    .accessibilityLabel("Confirming")
+                            } else {
+                                Image(systemName: confirm.symbol).foregroundStyle(Brand.accent)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isWorking)
+                    .accessibilityLabel("Reveal the FileVault recovery key")
+                    .accessibilityHint("\(confirm.title) confirms it's you first.")
+                }
+
+                if let ended = model.endedLine(for: .fileVaultKey) {
+                    revealEndedLabel(ended)
+                }
+                if let line = model.fileVaultSignIn.offer.line {
+                    Text(line)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                    SignInAgainButton(signIn: model.fileVaultSignIn)
+                }
+                if let error = model.fileVaultError {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            } header: {
+                Text("FileVault Recovery Key")
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("\(confirm.title) confirms it's you before the key is retrieved. It hides again after 60 seconds.")
+                    Text("Experimental: this reads the key Intune escrowed for this Mac through a Microsoft beta API, and has not been confirmed on a Mac yet.")
+                    if let note = model.remainingRevealsNote {
+                        Text(note)
+                    }
+                }
             }
         }
     }
@@ -1523,6 +1825,9 @@ struct DeviceDetailView: View {
             }
             .buttonStyle(.plain)   // stops the tint bleeding onto the metadata line
             .disabled(model.isWorking || model.isCaptured)
+            if let ended = model.endedLine(for: .bitLockerKey(id: key.id)) {
+                revealEndedLabel(ended)
+            }
         }
     }
 
@@ -1758,11 +2063,35 @@ struct RevealedRecoveryKeyCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var typeSize
     let secret: SensitiveValue
-    let info: BitLockerKeyInfo
+    /// The line under RECOVERY KEY: a BitLocker key's volume and ID, or what a FileVault key is.
+    let caption: String
+    /// What VoiceOver calls the key.
+    let spokenLabel: String
     let secondsRemaining: Int
     let progress: Double
     let onCopy: () -> Void
     let onHide: () -> Void
+
+    /// A BitLocker key.
+    init(secret: SensitiveValue, info: BitLockerKeyInfo, secondsRemaining: Int, progress: Double,
+         onCopy: @escaping () -> Void, onHide: @escaping () -> Void) {
+        self.init(secret: secret,
+                  caption: "\(info.volumeType.displayName) · ID \(info.shortIdentifier)",
+                  spokenLabel: "BitLocker recovery key",
+                  secondsRemaining: secondsRemaining, progress: progress, onCopy: onCopy, onHide: onHide)
+    }
+
+    /// Any other recovery key, a Mac's FileVault key.
+    init(secret: SensitiveValue, caption: String, spokenLabel: String, secondsRemaining: Int, progress: Double,
+         onCopy: @escaping () -> Void, onHide: @escaping () -> Void) {
+        self.secret = secret
+        self.caption = caption
+        self.spokenLabel = spokenLabel
+        self.secondsRemaining = secondsRemaining
+        self.progress = progress
+        self.onCopy = onCopy
+        self.onHide = onHide
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -1771,7 +2100,7 @@ struct RevealedRecoveryKeyCard: View {
                     Text("RECOVERY KEY")
                         .font(Brand.fieldLabel)
                         .foregroundStyle(Brand.mist)
-                    Text("\(info.volumeType.displayName) · ID \(info.shortIdentifier)")
+                    Text(caption)
                         .font(.caption)
                         .foregroundStyle(Brand.mist)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1799,7 +2128,7 @@ struct RevealedRecoveryKeyCard: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityLabel("BitLocker recovery key")
+                    .accessibilityLabel(spokenLabel)
                 }
             }
 

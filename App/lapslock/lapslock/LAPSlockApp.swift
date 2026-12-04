@@ -402,6 +402,7 @@ final class AppRootModel {
         private let windowsLaps: WindowsLapsProvider
         private let macLaps: MacOSLapsProvider
         private let bitLockerKeys: BitLockerService
+        private let fileVaultKeys: FileVaultKeyService
 
         init(auth: any AppSignIn, tenantId: String, home: AdminAccount) {
             self.auth = auth
@@ -443,6 +444,8 @@ final class AppRootModel {
             self.windowsLaps = WindowsLapsProvider(auth: pinned)
             self.macLaps = MacOSLapsProvider(auth: pinned, revealEnabled: { AppSettings.macOSRevealIsOn() })
             self.bitLockerKeys = BitLockerService(auth: pinned)
+            // The Mac password reveal's switch: one switch for both Mac secrets.
+            self.fileVaultKeys = FileVaultKeyService(auth: pinned, revealEnabled: { AppSettings.macOSRevealIsOn() })
         }
 
         /// The session's credential provider for one platform.
@@ -462,6 +465,12 @@ final class AppRootModel {
         /// The session's BitLocker service.
         func bitLocker() -> any BitLockerKeyProviding {
             bitLockerKeys
+        }
+
+        /// The session's FileVault key service, for a Mac only. Nil for every other platform,
+        /// so nothing else is offered one.
+        func fileVault(for platform: DevicePlatform) -> (any FileVaultKeyProviding)? {
+            platform == .macOS ? fileVaultKeys : nil
         }
     }
 
@@ -2415,7 +2424,12 @@ struct AppRootView: View {
                                 bitLocker: DemoBitLockerService(),
                                 isDemo: true,
                                 actionsEnabled: AppSettings.shared.deviceActionsEffective,
-                                meter: RevealMeters.demo
+                                meter: RevealMeters.demo,
+                                // A Mac only: the demo service does not check the platform.
+                                fileVault: device.platform == .macOS
+                                    ? DemoFileVaultKeyService(revealEnabled: { AppSettings.macOSRevealIsOn() })
+                                    : nil,
+                                fileVaultRevealEnabled: { AppSettings.macOSRevealIsOn() }
                             ),
                             makeActionsModel: AppSettings.shared.deviceActionsEffective
                                 ? { DeviceActionsModel(target: DeviceActionTarget(summary: device), provider: demoDeviceActions) }
@@ -2566,7 +2580,9 @@ struct AppRootView: View {
                                     // After Microsoft ended the session: what the session
                                     // check gives, never a sign-in over a live session
                                     // (fix 5b; fix 8, from fix 5b's review, R2-4).
-                                    signInAfterEnd: { await root.signInAfterSessionEnded() }
+                                    signInAfterEnd: { await root.signInAfterSessionEnded() },
+                                    fileVault: session.fileVault(for: device.platform),
+                                    fileVaultRevealEnabled: { AppSettings.macOSRevealIsOn() }
                                 ),
                                 // Not offered when the organization turned Privileged Access off,
                                 // which also takes "Activate your role" off the device screen.

@@ -371,13 +371,13 @@ struct SettingsActionsPage: View {
 
     // MARK: - macOS
 
-    /// Mac admin password reveal, off by default: the function is a Microsoft beta, and the
-    /// permission Microsoft requires for it is the remote-actions one. The footer says so
-    /// before the switch is touched, and the prompt comes at the toggle, as for role
-    /// activation.
+    /// Mac admin password and FileVault recovery key reveal, one switch, off by default: both
+    /// functions are Microsoft betas, and Microsoft requires the remote-actions permission for
+    /// both. The footer says so before the switch is touched, and the prompt comes at the
+    /// toggle, as for role activation.
     private var macOSSection: some View {
         Section {
-            Toggle("Allow Mac password reveal", isOn: Binding(
+            Toggle("Allow Mac password and FileVault key reveal", isOn: Binding(
                 get: { settings.macOSRevealEnabled },
                 set: { newValue in
                     if newValue {
@@ -406,11 +406,11 @@ struct SettingsActionsPage: View {
             Text("macOS, Experimental")
         } footer: {
             Text("""
-                Off by default. Turning this on lets a Mac's screen reveal the local admin password Intune creates when the Mac enrolls through Automated Device Enrollment.
+                Off by default. Turning this on lets a Mac's screen reveal the local admin password Intune creates when the Mac enrolls through Automated Device Enrollment, and the FileVault recovery key Intune escrows when its FileVault policy turns encryption on.
 
-                Microsoft puts reading a Mac's admin password under the same permission as remote actions, so turning this on asks for that permission, and your administrator may need to approve it. TenantKeep uses it here only to read the password. Device actions stay off until you allow them above, and every one but sync still asks before it is sent. Sync goes on one tap, unless your organization's confirmation.level is strict.
+                Microsoft puts reading a Mac's admin password and its FileVault key under the same permission as remote actions, so turning this on asks for that permission, and your administrator may need to approve it. TenantKeep uses it here only to read the password and the key. Device actions stay off until you allow them above, and every one but sync still asks before it is sent. Sync goes on one tap, unless your organization's confirmation.level is strict.
 
-                Experimental. This is built from Microsoft's documentation and has not yet been confirmed on a Mac enrolled through Automated Device Enrollment, so it may not work for you. It uses a Microsoft beta API, which can change. Your account also needs an Intune role that can view macOS admin passwords. Each reveal is confirmed and hides after 60 seconds, as on Windows.
+                Experimental. Neither reveal has yet been confirmed in TenantKeep on a Mac enrolled through Automated Device Enrollment, so they may not work for you. Both use Microsoft beta APIs, which can change. Your account also needs an Intune role that can view macOS admin passwords or FileVault keys. Each reveal is confirmed, draws on the same free reveals as on Windows, and hides after 60 seconds.
                 """)
         }
     }

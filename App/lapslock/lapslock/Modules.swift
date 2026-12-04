@@ -729,7 +729,9 @@ struct ModuleShell: View {
             case "device", "reveal":
                 selectedModule = .credentials
                 selectedDeviceId = await ScreenshotRoute.first { listModel.visibleDevices.first { $0.platform == .windows }?.id }
-            case "mac":
+            case "mac", "filevault":
+                // For the second, `DeviceDetailView` then reveals the demo FileVault key,
+                // asking for Face ID as a tap would.
                 selectedModule = .credentials
                 selectedDeviceId = await ScreenshotRoute.first { listModel.visibleDevices.first { $0.platform == .macOS }?.id }
             case "privileged", "privileged-active":

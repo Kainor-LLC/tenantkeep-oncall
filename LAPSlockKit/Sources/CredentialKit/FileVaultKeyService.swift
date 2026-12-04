@@ -131,16 +131,22 @@ public struct DemoFileVaultKeyService: FileVaultKeyProviding {
     public let isDemo = true
 
     private let latency: Duration
-    private let revealEnabled: Bool
+    private let revealEnabled: @Sendable () -> Bool
 
     /// `revealEnabled` is the Settings switch, as `DemoLapsProvider`'s Mac reveal takes it.
     public init(latency: Duration = .milliseconds(500), revealEnabled: Bool = false) {
+        self.init(latency: latency, revealEnabled: { revealEnabled })
+    }
+
+    /// The Settings switch read at each reveal, as the live service reads it, so a switch
+    /// turned on or off after the device page was built is the one that counts.
+    public init(latency: Duration = .milliseconds(500), revealEnabled: @escaping @Sendable () -> Bool) {
         self.latency = latency
         self.revealEnabled = revealEnabled
     }
 
     public func reveal(for target: DeviceCredentialTarget) async throws -> SensitiveValue {
-        guard revealEnabled else {
+        guard revealEnabled() else {
             throw CredentialError.unsupportedOnPlatform(platform: .macOS, reason: FileVaultKeyService.revealOffReason)
         }
         try await Task.sleep(for: latency)

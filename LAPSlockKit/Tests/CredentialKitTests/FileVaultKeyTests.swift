@@ -295,4 +295,44 @@ final class DemoFileVaultKeyTests: XCTestCase {
         XCTAssertEqual(first, DemoFileVaultKeyService.demoKey(for: "m1"))
         XCTAssertNotEqual(first, other)
     }
+
+    /// The switch is read at each reveal, as the live service reads it: a service built
+    /// while it was off reveals once it is turned on, and stops once it is turned off.
+    func test_theSwitchIsReadAtEachReveal() async throws {
+        let switchOn = LockedFlag()
+        let demo = DemoFileVaultKeyService(latency: .milliseconds(1), revealEnabled: { switchOn.value })
+
+        do {
+            _ = try await demo.reveal(for: target("m1"))
+            XCTFail("expected unsupportedOnPlatform while the switch is off")
+        } catch {
+            guard case .unsupportedOnPlatform? = error as? CredentialError else {
+                return XCTFail("expected unsupportedOnPlatform, got \(error)")
+            }
+        }
+
+        switchOn.value = true
+        let revealed = read(try await demo.reveal(for: target("m1")))
+        XCTAssertEqual(revealed, DemoFileVaultKeyService.demoKey(for: "m1"))
+
+        switchOn.value = false
+        do {
+            _ = try await demo.reveal(for: target("m1"))
+            XCTFail("expected unsupportedOnPlatform once the switch is off again")
+        } catch {
+            guard case .unsupportedOnPlatform? = error as? CredentialError else {
+                return XCTFail("expected unsupportedOnPlatform, got \(error)")
+            }
+        }
+    }
+}
+
+/// A switch a `@Sendable` closure can read while the test turns it.
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = false
+    var value: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
 }
