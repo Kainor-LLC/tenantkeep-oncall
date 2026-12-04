@@ -1837,6 +1837,65 @@ public class WatchTests
         Assert.Equal("incident-1:low,incident-2:high", Assert.Single(tenants.Held.OfType<TenantRecord>()).SeenIncidents);
     }
 
+    // V2.1-PLAN.md, item 16: a security incident alert carries the highest severity among
+    // the incidents it announces as a field, so the phone can choose by it; other kinds
+    // carry no such field.
+
+    /// <summary>The one alert a slow run over these open incidents sends, opened as the phone opens it.</summary>
+    static async Task<JsonElement> IncidentAlertAsync(params (string Id, string Severity)[] incidents)
+    {
+        var opened = new List<JsonElement>();
+        await RunAsync(new Lines(), [Org], path => Is(path, "incidents") ? IncidentsPage(incidents) : Relaying(path), slow: true, opened: opened);
+        return Assert.Single(opened);
+    }
+
+    [Fact]
+    public async Task AnIncidentAlertCarriesTheHighestSeverityItAnnounces()
+    {
+        var high = await IncidentAlertAsync(("incident-1", "high"));
+        Assert.Equal("securityIncident", high.GetProperty("kind").GetString());
+        Assert.Equal("high", high.GetProperty("severity").GetString());
+
+        var medium = await IncidentAlertAsync(("incident-1", "Medium"));
+        Assert.Equal("medium", medium.GetProperty("severity").GetString());
+        Assert.Equal("Organization: new medium severity incident", medium.GetProperty("body").GetString());
+
+        // A mix: the highest of those announced. The low one is not announced, as before.
+        var mixed = await IncidentAlertAsync(("incident-1", "medium"), ("incident-2", "high"), ("incident-3", "medium"), ("incident-4", "low"));
+        Assert.Equal("high", mixed.GetProperty("severity").GetString());
+        Assert.Equal("Organization: 3 incidents, 1 high severity", mixed.GetProperty("body").GetString());
+
+        var mediums = await IncidentAlertAsync(("incident-1", "medium"), ("incident-2", "low"), ("incident-3", "medium"));
+        Assert.Equal("medium", mediums.GetProperty("severity").GetString());
+
+        Assert.Equal("high", TenantWatch.IncidentSeverity(["medium", "high"]));
+        Assert.Equal("medium", TenantWatch.IncidentSeverity(["medium"]));
+    }
+
+    [Fact]
+    public async Task OnlyAnIncidentAlertCarriesASeverityField()
+    {
+        var log = new SignInLog();
+        log.Entries.Add(("sign-in-named", Named, false, DateTimeOffset.UtcNow));
+        log.Entries.Add(("sign-in-named-2", Named, true, DateTimeOffset.UtcNow));
+        var opened = new List<JsonElement>();
+        await RunAsync(new Lines(), [Org], path =>
+            Is(path, "directoryAudits") ? Reply(200, $$"""{"value":[{"id":"audit-1","activityDateTime":"{{DateTimeOffset.UtcNow:O}}"}]}""")
+            : Is(path, "incidents") ? IncidentsPage(("incident-1", "high"))
+            : Relaying(path), slow: true, signIns: log, opened: opened);
+
+        Assert.Equal(["breakGlassSignIn", "breakGlassSignIn", "conditionalAccessChange", "securityIncident"],
+            opened.Select(a => a.GetProperty("kind").GetString() ?? "").ToArray());
+        foreach (var alert in opened.Where(a => a.GetProperty("kind").GetString() != "securityIncident"))
+        {
+            Assert.False(alert.TryGetProperty("severity", out _));
+            // The fields every alert had are all still there.
+            Assert.Equal(["v", "id", "at", "tenant", "kind", "title", "body", "link"], alert.EnumerateObject().Select(p => p.Name).ToArray());
+        }
+        Assert.Equal(["v", "id", "at", "tenant", "kind", "title", "body", "link", "severity"],
+            opened.Single(a => a.GetProperty("kind").GetString() == "securityIncident").EnumerateObject().Select(p => p.Name).ToArray());
+    }
+
     [Fact]
     public async Task AnIncidentsReadStopsAtItsPageLimitAndTheRunLineSaysSo()
     {

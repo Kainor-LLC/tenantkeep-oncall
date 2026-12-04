@@ -80,8 +80,9 @@ public sealed class AlertSender(WatchOptions options, TokenCredential credential
 
     /// <summary>Sends the alert; returns the relay's HTTP status and, when it did not go, its word for why.</summary>
     /// <param name="mayTryAgain">Asked before a second try; the run's budget of them, so one bad minute cannot hold the run.</param>
+    /// <param name="severity">A security incident alert's highest severity, "high" or "medium"; null for every other kind, which then carries no such field.</param>
     public async Task<Sent> SendAsync(string tenantId, DeviceRecord device, string kind, string title, string body, string? link, bool timeSensitive, CancellationToken ct,
-                                      Func<bool>? mayTryAgain = null)
+                                      Func<bool>? mayTryAgain = null, string? severity = null)
     {
         var alert = new
         {
@@ -95,7 +96,11 @@ public sealed class AlertSender(WatchOptions options, TokenCredential credential
             // A tenantkeep:// link opens the module; the phone drops any other scheme.
             link,
         };
-        var plaintext = JsonSerializer.SerializeToUtf8Bytes(alert);
+        // An optional field, written only when there is one, so other kinds look as they did
+        // and an older phone, which ignores a field it does not know, reads it as before.
+        var fields = JsonSerializer.SerializeToNode(alert)!.AsObject();
+        if (severity is not null) fields["severity"] = severity;
+        var plaintext = JsonSerializer.SerializeToUtf8Bytes(fields);
         var context = Hpke.SetupAuthSender(Base64Url.Decode(device.PublicKey), await KeyAsync(ct), Info, 2, null);
         var ciphertext = context.Seal(Encoding.ASCII.GetBytes(device.DeviceToken), plaintext);
         var urgency = timeSensitive ? "time-sensitive" : "normal";

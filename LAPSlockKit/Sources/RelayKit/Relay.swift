@@ -131,6 +131,19 @@ public struct SenderPin: Codable, Sendable, Equatable {
 
 // MARK: - the alert inside
 
+/// A security incident alert's `severity` field, from 2.1: the highest severity among the
+/// incidents it announces (RELAY-API.md, section 5.3; V2.1-PLAN.md, item 16). The service
+/// sends "high" or "medium"; any other value, or one that is not text, reads as `unknown`
+/// rather than refusing the alert.
+public enum RelayIncidentSeverity: String, Codable, Sendable, Equatable {
+    case high, medium, unknown
+
+    public init(from decoder: Decoder) throws {
+        let text = try? decoder.singleValueContainer().decode(String.self)
+        self = text.flatMap { RelayIncidentSeverity(rawValue: $0.lowercased()) } ?? .unknown
+    }
+}
+
 public struct RelayAlert: Codable, Sendable, Equatable {
     public var v: Int
     public var id: String
@@ -140,8 +153,12 @@ public struct RelayAlert: Codable, Sendable, Equatable {
     public var title: String
     public var body: String
     public var link: String?
+    /// Only on a `securityIncident` alert from a service that sends it. Optional, so the
+    /// synthesized decoder reads it with `decodeIfPresent`: an alert without it reads as before.
+    public var severity: RelayIncidentSeverity?
 
-    public init(v: Int, id: String, at: Int, tenant: String, kind: String, title: String, body: String, link: String?) {
+    public init(v: Int, id: String, at: Int, tenant: String, kind: String, title: String, body: String, link: String?,
+                severity: RelayIncidentSeverity? = nil) {
         self.v = v
         self.id = id
         self.at = at
@@ -150,6 +167,7 @@ public struct RelayAlert: Codable, Sendable, Equatable {
         self.title = title
         self.body = body
         self.link = link
+        self.severity = severity
     }
 
     /// Checks the contract's rules. A link that is not `tenantkeep://` is dropped, not refused.

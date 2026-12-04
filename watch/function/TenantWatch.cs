@@ -306,7 +306,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
         whatFailed.At = Store;
         var devices = await store.DevicesAsync(tenant.TenantId, DeviceFunctions.MaxPhonesPerOrganization, ct);
         if (devices.Count == 0) return (false, 0, 0);
-        var pending = new List<(string Kind, string Title, string Body, string Link, bool Urgent)>();
+        var pending = new List<(string Kind, string Title, string Body, string Link, bool Urgent, string? Severity)>();
         bool failed = false, notInTenant = false, ran = false;
         // The non-interactive alert's place in pending, and the hold entries its read would
         // start: written to the row only once a phone has taken that alert.
@@ -362,13 +362,13 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                 if (await NewPolicyChangesAsync(tenant, ct) is > 0 and var p)
                     pending.Add(("conditionalAccessChange", "Conditional Access change",
                         p == 1 ? $"{tenant.Label}: a Conditional Access policy changed" : $"{tenant.Label}: {p} Conditional Access changes",
-                        "tenantkeep://conditionalAccess", false));
+                        "tenantkeep://conditionalAccess", false, null));
             });
             await Check(Incidents, async () =>
             {
                 if (await NewIncidentsAsync(tenant, whatSkipped, ct) is { Count: > 0 } incidents)
                     pending.Add(("securityIncident", "Security incident",
-                        IncidentBody(tenant.Label, incidents), "tenantkeep://security", incidents.Contains("high")));
+                        IncidentBody(tenant.Label, incidents), "tenantkeep://security", incidents.Contains("high"), IncidentSeverity(incidents)));
             });
         }
         Settle(tenant, ran, notInTenant, failed, DateTimeOffset.UtcNow);
@@ -392,7 +392,7 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
                 // Each phone on its own too: one that cannot be sent to does not cost the others their alert.
                 try
                 {
-                    var (status, reason) = await sender.SendAsync(tenant.TenantId, device, alert.Kind, alert.Title, alert.Body, alert.Link, alert.Urgent, ct, secondTries.Take);
+                    var (status, reason) = await sender.SendAsync(tenant.TenantId, device, alert.Kind, alert.Title, alert.Body, alert.Link, alert.Urgent, ct, secondTries.Take, alert.Severity);
                     outcomes.Add(status, reason, device.Environment, device.LastSeen);
                     if (status == 202)
                     {
@@ -555,16 +555,23 @@ public sealed class TenantWatch(WatchStore store, GraphReader graph, AlertSender
     }
 
     /// <summary>
+    /// The severity field of a security incident alert: the highest among the incidents it
+    /// announces. Only medium and high are announced, so it is one of those two
+    /// (RELAY-API.md, section 5.3; V2.1-PLAN.md, item 16).
+    /// </summary>
+    internal static string IncidentSeverity(List<string> severities) => severities.Contains("high") ? "high" : "medium";
+
+    /// <summary>
     /// A break-glass alert, saying which kind of sign-in it was. The relay's kind is
     /// breakGlassSignIn for both, the one the phone knows; the title and body say the rest,
     /// and the phone shows them as given (RELAY-API.md, section 5.3).
     /// </summary>
-    internal static (string Kind, string Title, string Body, string Link, bool Urgent) BreakGlassAlert(string label, int count, bool nonInteractive)
+    internal static (string Kind, string Title, string Body, string Link, bool Urgent, string? Severity) BreakGlassAlert(string label, int count, bool nonInteractive)
     {
         var how = nonInteractive ? "non-interactive" : "interactive";
         return ("breakGlassSignIn", nonInteractive ? "Non-interactive break-glass sign-in" : "Break-glass sign-in",
             count == 1 ? $"{label}: {how} break-glass sign-in" : $"{label}: {count} {how} break-glass sign-ins",
-            "tenantkeep://people", true);
+            "tenantkeep://people", true, null);
     }
 
     /// <summary>

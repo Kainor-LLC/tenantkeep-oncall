@@ -214,6 +214,7 @@ UTF-8 JSON, at most 2,700 bytes:
 | `kind` | One of the alert kinds the phone knows; an unknown kind is shown as a generic Watch alert. |
 | `title`, `body` | At most 80 and 400 characters. Shown as given. |
 | `link` | Optional. A `tenantkeep://` link into On-Call. Any other scheme is dropped. |
+| `severity` | Optional, from 2.1, and only on a `securityIncident` alert: the highest severity among the incidents it announces, `"high"` or `"medium"`. Other kinds carry no such field. A phone reads any other value as unknown, and an alert without it as before. |
 
 ---
 
@@ -543,3 +544,8 @@ the app from the App Store receives what it sends.
   tokens whose `aud` is that ID (section 4, step 4); tokens for `com.kainor.lapslock` are
   refused. No phone on the old ID uses Instant alerts outside Kainor's own test build, so the
   version is unchanged.
+- 2026-12-04, from 2.1, not yet published: an optional plaintext field, `severity`, on
+  `securityIncident` alerts only (section 5.3), so the phone can choose by it. A new
+  plaintext field, which an older phone ignores, so no version change (section 13). The
+  envelope, the request and what the relay sees or keeps are unchanged: the field is inside
+  the ciphertext.

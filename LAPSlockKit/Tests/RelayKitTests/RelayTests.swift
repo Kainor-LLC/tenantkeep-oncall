@@ -41,6 +41,54 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(try phone.open(enc: env.enc, ct: env.ct), sent)
     }
 
+    // V2.1-PLAN.md, item 16: a security incident alert carries its highest severity as a
+    // field. Sealed as raw JSON, the way the alert service writes it, and opened as the
+    // extension opens it.
+
+    private func openRaw(_ fields: [String: Any]) throws -> RelayAlert {
+        let (phone, code, sender) = try pairedPhone()
+        var json: [String: Any] = ["v": 1, "id": UUID().uuidString, "at": 1_800_000_000, "tenant": tenant,
+                                   "kind": "securityIncident", "title": "Security incident",
+                                   "body": "Contoso: new high severity incident", "link": "tenantkeep://security"]
+        json.merge(fields) { _, new in new }
+        let plaintext = try JSONSerialization.data(withJSONObject: json)
+        let recipient = try P256.KeyAgreement.PublicKey(x963Representation: Base64URL.decode(code.publicKey)!)
+        var s = try HPKE.Sender(recipientKey: recipient, ciphersuite: RelayContract.suite, info: RelayContract.info, authenticatedBy: sender)
+        let ct = try s.seal(plaintext, authenticating: Data(code.deviceToken.lowercased().utf8))
+        return try phone.open(enc: Base64URL.encode(s.encapsulatedKey), ct: Base64URL.encode(ct))
+    }
+
+    func testAnIncidentAlertsSeverityParsesAsATypedValue() throws {
+        XCTAssertEqual(try openRaw(["severity": "high"]).severity, .high)
+        XCTAssertEqual(try openRaw(["severity": "medium"]).severity, .medium)
+        XCTAssertEqual(try openRaw(["severity": "Medium"]).severity, .medium)
+        // A value this build does not know, or one that is not text, still opens the alert.
+        XCTAssertEqual(try openRaw(["severity": "critical"]).severity, .unknown)
+        XCTAssertEqual(try openRaw(["severity": 3]).severity, .unknown)
+        XCTAssertNil(try openRaw(["severity": NSNull()]).severity)
+    }
+
+    func testAnAlertWithoutASeverityOpensAsBefore() throws {
+        let opened = try openRaw([:])
+        XCTAssertNil(opened.severity)
+        XCTAssertEqual(opened.kind, "securityIncident")
+        XCTAssertEqual(opened.body, "Contoso: new high severity incident")
+        XCTAssertEqual(opened.link, "tenantkeep://security")
+        // And one written without it is written without it, so a sealed alert is unchanged.
+        let written = try JSONSerialization.jsonObject(with: JSONEncoder().encode(alert(tenant))) as? [String: Any]
+        XCTAssertNil(written?["severity"])
+        XCTAssertEqual(try JSONDecoder().decode(RelayAlert.self, from: JSONEncoder().encode(alert(tenant))).severity, nil)
+    }
+
+    /// An older phone has no severity in its model. The synthesized decoder skips a key the
+    /// model does not name, so a field added later does not refuse the alert: shown here with
+    /// a key this build does not know either.
+    func testAFieldThePhoneDoesNotKnowIsIgnored() throws {
+        let opened = try openRaw(["severity": "high", "addedLater": ["any": "shape"]])
+        XCTAssertEqual(opened.severity, .high)
+        XCTAssertEqual(opened.title, "Security incident")
+    }
+
     func testANewDeviceTokenIsReportedAsAChangeOnlyWhenOneWasThere() throws {
         let phone = RelayPhone(store: MemoryRelayStateStore())
         try phone.turnOn(environment: "sandbox")
