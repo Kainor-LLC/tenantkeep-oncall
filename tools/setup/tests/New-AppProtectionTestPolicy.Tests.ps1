@@ -42,7 +42,7 @@ BeforeAll {
             return $null
         }
         if ($Uri -like '*/licenseDetails') {
-            return ConvertTo-FakeObject @{ value = @(@{ servicePlans = @(@{ servicePlanName = 'INTUNE_A'; provisioningStatus = 'Success' }) }) }
+            return ConvertTo-FakeObject @{ value = @(@{ servicePlans = @($state.Plans) }) }
         }
         if ($Uri -like '/v1.0/users/*') { return ConvertTo-FakeObject @{ id = 'person-1'; userPrincipalName = 'someone@example.invalid'; displayName = 'Someone' } }
         if ($Uri -like '/v1.0/groups/group-1/members*') { return ConvertTo-FakeObject @{ value = @(@{ id = 'person-1' }) } }
@@ -78,6 +78,7 @@ Describe 'New-AppProtectionTestPolicy.ps1' {
         $global:FakeIntune = @{
             Sent     = [System.Collections.Generic.List[object]]::new()
             Targeted = @()
+            Plans    = @(@{ servicePlanName = 'INTUNE_A'; provisioningStatus = 'Success' })
         }
     }
 
@@ -98,5 +99,24 @@ Describe 'New-AppProtectionTestPolicy.ps1' {
         Invoke-Policy -Apply -BundleId 'com.kainor.lapslock' | Out-Null
         $target = @($global:FakeIntune.Sent | Where-Object { $_.Uri -like '*/targetApps' })
         @($target[0].Body.apps | ForEach-Object { $_.mobileAppIdentifier.bundleId }) | Should -Be @('com.kainor.lapslock')
+    }
+
+    It 'sees Intune in Microsoft 365 Business Premium, whose Intune plan is INTUNE_SMBIZ' {
+        $global:FakeIntune.Plans = @(
+            @{ servicePlanName = 'INTUNE_A'; provisioningStatus = 'Disabled' },
+            @{ servicePlanName = 'INTUNE_SMBIZ'; provisioningStatus = 'Success' },
+            @{ servicePlanName = 'INTUNE_O365'; provisioningStatus = 'PendingActivation' })
+        $out = Invoke-Policy
+        $out | Should -Match 'They have an Intune licence'
+        $out | Should -Not -Match 'has no Intune licence'
+    }
+
+    It 'still warns when no Intune plan is provisioned' {
+        $global:FakeIntune.Plans = @(
+            @{ servicePlanName = 'INTUNE_SMBIZ'; provisioningStatus = 'Disabled' },
+            @{ servicePlanName = 'INTUNE_O365'; provisioningStatus = 'Success' })
+        $out = Invoke-Policy
+        $out | Should -Match 'has no Intune licence'
+        $out | Should -Not -Match 'They have an Intune licence'
     }
 }

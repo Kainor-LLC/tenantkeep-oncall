@@ -79,6 +79,30 @@ private final class HeldDeviceRun: DeviceActionsProviding, @unchecked Sendable {
     func checkRoles(_ kind: DeviceActionKind, on target: DeviceActionTarget) async -> ActionOutcome? { nil }
 }
 
+/// A device action answered with a sign-in step at once, whose shift log read is held
+/// until released: the moment the action has answered and the model is still finishing it.
+private final class HeldDeviceLogRead: DeviceActionsProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var held = true
+    private var reads = 0
+    private var resumed = 0
+    var logReads: Int { lock.withLock { reads } }
+    var resumes: Int { lock.withLock { resumed } }
+    func release() { lock.withLock { held = false } }
+    func record(managedDeviceId: String) async throws -> DeviceRecord { throw DeviceActionsError.cancelled }
+    func run(_ kind: DeviceActionKind, on target: DeviceActionTarget) async -> ActionOutcome { .challenged(claims) }
+    func resume(_ kind: DeviceActionKind, on target: DeviceActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
+        lock.withLock { resumed += 1 }
+        return .requested(requestId: "r")
+    }
+    func lastLogEntry(managedDeviceId: String) async -> ShiftLogEntry? {
+        lock.withLock { reads += 1 }
+        while lock.withLock({ held }) { try? await Task.sleep(for: .milliseconds(2)) }
+        return nil
+    }
+    func checkRoles(_ kind: DeviceActionKind, on target: DeviceActionTarget) async -> ActionOutcome? { nil }
+}
+
 @MainActor
 final class ChallengeWhileWorkingTests: XCTestCase {
 
@@ -167,5 +191,48 @@ final class ChallengeWhileWorkingTests: XCTestCase {
         await settle { model.working == nil }
         XCTAssertNil(model.pendingChallenge, "dropped as one already waiting would have been")
         XCTAssertEqual(model.errorMessage, DeviceActionsModel.notSentLine)
+    }
+
+    // MARK: - a device action's Continue sign-in, only when a tap can act
+
+    private func challengedDeviceActionInItsLogRead() async -> (DeviceActionsModel, HeldDeviceLogRead) {
+        let device = HeldDeviceLogRead()
+        let target = DeviceActionTarget(managedDeviceId: "md-1", deviceName: "LT-FIELD-207", platform: .windows,
+                                        ownerType: "company", hasEntraIdentity: true)
+        let model = DeviceActionsModel(target: target, provider: device, authenticate: { _ in .authenticated })
+        model.confirmed(.restart)
+        await settle { device.logReads > 0 }
+        return (model, device)
+    }
+
+    /// The action has answered with a sign-in step and its log read is held. Continue
+    /// sign-in is not offered while a tap on it would be refused; once offered, the first
+    /// tap sends the resume.
+    func testADeviceActionOffersContinueSignInOnlyWhenATapActs() async {
+        let (model, device) = await challengedDeviceActionInItsLogRead()
+        XCTAssertEqual(model.working, .restart, "the action is still finishing")
+        XCTAssertNil(model.pendingChallenge, "no Continue sign-in while a tap would do nothing")
+
+        device.release()
+        await settle { model.pendingChallenge != nil }
+        XCTAssertNil(model.working, "offered only once the action has finished")
+        XCTAssertEqual(model.errorMessage, "Your organization requires another sign-in step for this action.")
+
+        await model.continueSignIn()
+        XCTAssertEqual(device.resumes, 1, "the first tap on Continue sign-in sends")
+        XCTAssertNil(model.pendingChallenge)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    /// Leaving the app during the log read still drops the sign-in step.
+    func testLeavingTheAppDuringADeviceActionsLogReadDropsItsSignInStep() async {
+        let (model, device) = await challengedDeviceActionInItsLogRead()
+        model.abandonChallenge()
+        device.release()
+        await settle { model.working == nil }
+        XCTAssertNil(model.pendingChallenge)
+        XCTAssertEqual(model.errorMessage, DeviceActionsModel.notSentLine)
+        await model.continueSignIn()
+        XCTAssertEqual(device.resumes, 0)
     }
 }

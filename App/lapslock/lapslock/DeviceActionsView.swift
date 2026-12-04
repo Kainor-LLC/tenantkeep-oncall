@@ -282,18 +282,24 @@ final class DeviceActionsModel {
             errorMessage = eligible.isEmpty
                 ? "Your account can't do this. It needs a role such as Intune Administrator."
                 : "Your account can't do this yet. Activate an eligible role, then try again."
-        case .challenged(let challenge):
+        case .challenged:
+            break
+        case .failed(let failure):
+            errorMessage = failure.description
+        }
+        if !outcome.isRequested {
+            lastEntry = await provider.lastLogEntry(managedDeviceId: target.managedDeviceId)
+        }
+        // Last, after the log read, so Continue sign-in shows only once `working` is about
+        // to clear and a tap on it can act. Leaving the app at any point while the action
+        // was out, the log read included, drops it.
+        if case .challenged(let challenge) = outcome {
             if abandonedWhileWorking {
                 errorMessage = Self.notSentLine
             } else {
                 pendingChallenge = (kind, challenge, confirmedAt)
                 errorMessage = "Your organization requires another sign-in step for this action."
             }
-        case .failed(let failure):
-            errorMessage = failure.description
-        }
-        if !outcome.isRequested {
-            lastEntry = await provider.lastLogEntry(managedDeviceId: target.managedDeviceId)
         }
     }
 

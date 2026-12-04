@@ -20,9 +20,10 @@ import AuthKit
 // permission is asked for. `revealEnabled` is read every time capabilities are, so the
 // switch takes effect on the next device opened without rebuilding the session.
 //
-// (verify) on a real ADE-enrolled Mac, tools/Verify-MacOSLapsGraph.ps1 probe D: the
-// response shape, and whether Graph also requires the custom Intune role (Enrollment
-// programs, View macOS admin password) that the admin center does.
+// Answered on 2026-12-03 on an ADE-enrolled MacBook Pro: the response shape is as
+// documented (`value.adminAccountPassword`, `passwordLastRotatedDateTime`), and the
+// admin's role was enough, with no extra permission prompt and no custom Intune role
+// (Enrollment programs, View macOS admin password) such as the admin center asks for.
 
 public struct MacOSLapsProvider: LocalAdminCredentialProviding {
     public let platform: DevicePlatform = .macOS

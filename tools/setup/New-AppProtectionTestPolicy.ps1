@@ -182,7 +182,11 @@ Write-Information "Signed in as $($context.Account) in tenant $($context.TenantI
 $person = Get-Graph "/users/$([uri]::EscapeDataString($User))?`$select=id,userPrincipalName,displayName"
 Write-Information "     $($person.displayName) is $($person.id)." -InformationAction Continue
 $licences = @((Get-Graph "/users/$($person.id)/licenseDetails").value)
-$intune = @($licences | ForEach-Object { $_.servicePlans } | Where-Object { $_.servicePlanName -like 'INTUNE_A*' -and $_.provisioningStatus -eq 'Success' })
+# INTUNE_A* is Intune Plan 1 on its own and in E3 and E5. Microsoft 365 Business Premium (SPB)
+# lists INTUNE_SMBIZ beside INTUNE_A, per Microsoft's licensing service plan reference
+# (checked 2026-12-04). Business Premium was reported on 2026-12-03 as not recognized by
+# INTUNE_A* alone, so INTUNE_SMBIZ counts too.
+$intune = @($licences | ForEach-Object { $_.servicePlans } | Where-Object { ($_.servicePlanName -like 'INTUNE_A*' -or $_.servicePlanName -eq 'INTUNE_SMBIZ') -and $_.provisioningStatus -eq 'Success' })
 if ($intune.Count -gt 0) {
     Write-Information '     They have an Intune licence.' -InformationAction Continue
 } else {
