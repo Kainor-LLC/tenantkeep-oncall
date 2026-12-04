@@ -369,6 +369,12 @@ registration for each phone; the privacy policy says what it holds, and the labe
   its break-glass accounts through Intune. Which kinds to quiet, per organization, is kept
   in the relay's Keychain item beside the key reference, and is never sent anywhere. Once
   Apple grants the entitlement above, a quieted kind is dropped instead of shown.
+- **An incident below the severity chosen.** While Notify me is on for the organization and
+  its administrator chose high-severity security incidents only, a `securityIncident`
+  alert whose `severity` is `"medium"` is quieted the same way, shown as "TenantKeep: An
+  Instant alert arrived for a security incident below the severity you chose.". One with
+  no `severity`, or one the phone reads as unknown, is shown. The lowest severity to show,
+  per organization, is kept beside the kinds to quiet; with none kept, every severity shows.
 - **Nothing decrypted is written down** except the `id` list for de-duplication, in the
   app group container, holding ids only, at most a day old.
 - **The kill switch.** Turning the relay off deletes the Enclave key and the sender pins.

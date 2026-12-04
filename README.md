@@ -59,7 +59,9 @@ says exactly what, and what changes once a policy applies.
    public key and last check-in under the organization's tenant ID, the named break-glass
    accounts, and the time, identifiers and severity of the last events seen. Alerts are
    encrypted for one phone before they reach the relay, which keeps none of them, and the
-   phone quiets the kinds turned off under Notify me without telling the service which.
+   phone quiets the kinds turned off under Notify me, and, while Notify me is on,
+   medium-severity incidents unless high and medium is chosen, without telling the service
+   which.
    (Microsoft's Intune App SDK sends Microsoft an identifier it makes up for the install; its
    usage reporting is turned off.)
 5. **Credential handling is isolated by construction.** The module that touches passwords,

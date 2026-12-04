@@ -17,6 +17,7 @@ public enum QuietKinds {
     public static let relayed: Set<String> = ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]
 
     public static let breakGlass = "breakGlassSignIn"
+    public static let securityIncident = "securityIncident"
 
     /// The kinds to quiet for one organization.
     ///
@@ -36,13 +37,23 @@ public enum QuietKinds {
             .filter { !(breakGlassNamedThroughIntune && $0 == breakGlass) }
             .sorted()
     }
+
+    /// The lowest severity of security incident to show for one organization
+    /// (V2.1-PLAN.md, item 16). `highOnly` is the organization's choice under the incidents
+    /// switch. Like the kinds, it applies only while Notify me is on: with it off, nil, and
+    /// every severity shows, as it did before the choice. High and medium is nil too: the
+    /// service sends no lower severity, so no floor is needed.
+    public static func incidentFloor(notifyMe: Bool, highOnly: Bool) -> RelayIncidentSeverity? {
+        notifyMe && highOnly ? .high : nil
+    }
 }
 
 /// What the notification extension does with an alert it has opened.
 public enum RelayDisplay: Sendable, Equatable {
     /// Shown as it is today.
     case show
-    /// Replaced by `RelayStub.quiet`: no sound, passive, nothing from the alert.
+    /// Replaced by `RelayStub.quiet` or `RelayStub.belowSeverity`: no sound, passive, nothing
+    /// from the alert.
     case quiet
     /// Not shown at all. Only once Apple grants the filtering entitlement.
     case drop
@@ -51,13 +62,36 @@ public enum RelayDisplay: Sendable, Equatable {
     /// the extension drop a notification. Not granted yet, so off.
     public static let filteringEntitled = false
 
-    /// The choice for an alert of `kind` from `tenant`, given the stored quiet kinds. An
-    /// organization with no entry, or a kind it has not quieted, or a kind the service is not
-    /// known to send, shows. A quieted kind is dropped only when `canFilter` is true.
-    public static func decide(kind: String, tenant: String, quiet: [String: [String]]?, canFilter: Bool = filteringEntitled) -> RelayDisplay {
-        guard QuietKinds.relayed.contains(kind),
-              let kinds = quiet?[tenant.lowercased()], kinds.contains(kind) else { return .show }
+    /// Why an alert is quieted.
+    public enum Reason: Sendable, Equatable {
+        /// Its kind is turned off for the organization.
+        case kindOff
+        /// A security incident below the severity the organization chose (V2.1-PLAN.md, item 16).
+        case belowSeverity
+    }
+
+    /// The choice for an alert of `kind` from `tenant`, given the stored quiet kinds and
+    /// incident severity floors. An organization with no entry, or a kind it has not
+    /// quieted, or a kind the service is not known to send, shows. A security incident whose
+    /// `severity` is below the organization's floor is quieted too; one with no severity, or
+    /// one that cannot be read, shows. A quieted alert is dropped only when `canFilter` is true.
+    public static func decide(kind: String, tenant: String, severity: RelayIncidentSeverity? = nil,
+                              quiet: [String: [String]]?, incidentFloor: [String: RelayIncidentSeverity]? = nil,
+                              canFilter: Bool = filteringEntitled) -> RelayDisplay {
+        guard reason(kind: kind, tenant: tenant, severity: severity, quiet: quiet, incidentFloor: incidentFloor) != nil else { return .show }
         return canFilter ? .drop : .quiet
+    }
+
+    /// Why `decide` quiets the alert, or nil when it shows.
+    public static func reason(kind: String, tenant: String, severity: RelayIncidentSeverity?,
+                              quiet: [String: [String]]?, incidentFloor: [String: RelayIncidentSeverity]?) -> Reason? {
+        guard QuietKinds.relayed.contains(kind) else { return nil }
+        let key = tenant.lowercased()
+        if let kinds = quiet?[key], kinds.contains(kind) { return .kindOff }
+        if kind == QuietKinds.securityIncident, let floor = incidentFloor?[key], let severity, severity.isBelow(floor) {
+            return .belowSeverity
+        }
+        return nil
     }
 }
 
@@ -78,6 +112,16 @@ public struct RelayStub: Sendable, Equatable {
     public static let quiet = RelayStub(
         title: "TenantKeep",
         body: "An Instant alert arrived for a kind you turned off.",
+        threadIdentifier: "relay-muted",
+        userInfo: [:],
+        passive: true,
+        sound: false)
+
+    /// A security incident below the severity the person chose for the organization, styled
+    /// and grouped as `quiet`. It does not say the severity or anything else from the alert.
+    public static let belowSeverity = RelayStub(
+        title: "TenantKeep",
+        body: "An Instant alert arrived for a security incident below the severity you chose.",
         threadIdentifier: "relay-muted",
         userInfo: [:],
         passive: true,
@@ -107,16 +151,22 @@ public enum RelayPresenter {
     ///
     /// - `.show`: the alert as allowed by `detail`, exactly as the extension showed every
     ///   alert before kinds could be quieted.
-    /// - `.quiet`: `RelayStub.quiet`, with no subtitle, no sound and the passive level.
+    /// - `.quiet`: `RelayStub.quiet` for a kind turned off, or `RelayStub.belowSeverity` for
+    ///   a security incident below the organization's floor, with no subtitle, no sound and
+    ///   the passive level.
     /// - `.drop`: everything cleared; the extension hands iOS empty content, which is how an
     ///   extension holding the filtering entitlement drops a notification. Only reachable
     ///   when `canFilter` is true, which this build never is.
     @discardableResult
     public static func present(_ alert: RelayAlert, on content: some RelayNotificationContent,
                                detail: NotificationDetail, quiet: [String: [String]]?,
+                               incidentFloor: [String: RelayIncidentSeverity]?,
                                canFilter: Bool = RelayDisplay.filteringEntitled,
                                now: Date = Date()) -> RelayDisplay {
-        let display = RelayDisplay.decide(kind: alert.kind, tenant: alert.tenant, quiet: quiet, canFilter: canFilter)
+        let reason = RelayDisplay.reason(kind: alert.kind, tenant: alert.tenant, severity: alert.severity,
+                                         quiet: quiet, incidentFloor: incidentFloor)
+        let display = RelayDisplay.decide(kind: alert.kind, tenant: alert.tenant, severity: alert.severity,
+                                          quiet: quiet, incidentFloor: incidentFloor, canFilter: canFilter)
         switch display {
         case .show:
             let shown = detail.shown(title: alert.title, body: alert.body)
@@ -129,7 +179,7 @@ public enum RelayPresenter {
             if let link = alert.link { info["link"] = link }
             content.userInfo = info
         case .quiet:
-            let stub = RelayStub.quiet
+            let stub = reason == .belowSeverity ? RelayStub.belowSeverity : RelayStub.quiet
             content.title = stub.title
             content.subtitle = ""
             content.body = stub.body

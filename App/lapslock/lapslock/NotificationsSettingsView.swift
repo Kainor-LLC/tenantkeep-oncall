@@ -148,6 +148,18 @@ final class NotificationsSettingsModel {
         save(value)
     }
 
+    /// Which security incidents `tenant` is told about (V2.1-PLAN.md, item 16). Saved like a
+    /// kind switch, so the background check reads it and Instant alerts' floor follows it.
+    func setIncidentSeverity(_ choice: IncidentSeverityChoice, for tenant: NotificationTenant) {
+        var value = current(tenant)
+        guard value.incidentSeverity != choice else { return }
+        value.incidentSeverity = choice
+        save(value)
+    }
+
+    /// The label of the choice under the security incidents switch.
+    static let incidentSeverityLabel = "Severity"
+
     func addUPN(for tenant: NotificationTenant) {
         let typed = newUPN[tenant.id] ?? ""
         var value = current(tenant)
@@ -321,10 +333,19 @@ struct NotificationsSettingsSection: View {
                         get: { prefs.kinds.contains(kind) },
                         set: { model.setKind(kind, on: $0, for: tenant) })) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(kind.title)
-                            Text(kind.detail).font(.caption).foregroundStyle(.secondary)
+                            Text(kind.title(incidents: prefs.incidentSeverity))
+                            Text(kind.detail(incidents: prefs.incidentSeverity)).font(.caption).foregroundStyle(.secondary)
                             if let line = model.instantAlertsLine(for: kind, tenant: tenant) {
                                 Text(line).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if kind == .securityIncident, prefs.kinds.contains(.securityIncident) {
+                        Picker(NotificationsSettingsModel.incidentSeverityLabel, selection: Binding(
+                            get: { prefs.incidentSeverity },
+                            set: { model.setIncidentSeverity($0, for: tenant) })) {
+                            ForEach(IncidentSeverityChoice.allCases) { choice in
+                                Text(choice.label).tag(choice)
                             }
                         }
                     }

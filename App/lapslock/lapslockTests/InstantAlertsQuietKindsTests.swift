@@ -406,8 +406,8 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
         XCTAssertTrue(line(Self.prefs(enabled: true, kinds: Self.allRelayed))
                       == ("Shown here: Break-glass sign-ins, Conditional Access changes, High-severity security incidents", false))
         XCTAssertTrue(line(Self.prefs(enabled: false, kinds: []))
-                      == ("Shown here: Break-glass sign-ins, Conditional Access changes, High-severity security incidents", false),
-                      "Notify me off: every kind shows")
+                      == ("Shown here: Break-glass sign-ins, Conditional Access changes, High and medium-severity security incidents", false),
+                      "Notify me off: every kind shows, and every severity (item 16)")
         XCTAssertTrue(line(Self.prefs(enabled: true, kinds: [.serviceIncident]))
                       == ("Every kind is turned off, so Instant alerts arrive silently.", true))
 
@@ -502,6 +502,153 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
     func testTheRelayedKindsAreAlertKinds() {
         XCTAssertTrue(QuietKinds.relayed.isSubset(of: Set(AlertKind.allCases.map(\.rawValue))))
         XCTAssertTrue(QuietKinds.relayed.contains(QuietKinds.breakGlass))
+    }
+
+    // MARK: - the incident severity choice (V2.1-PLAN.md, item 16)
+
+    private var floors: [String: RelayIncidentSeverity] { RelayPhone(store: relayStore).incidentFloors() }
+
+    private static func prefs(_ tenant: NotificationTenant? = nil, enabled: Bool, kinds: Set<AlertKind>,
+                              incidents: IncidentSeverityChoice) -> TenantAlertPreferences {
+        var value = prefs(tenant, enabled: enabled, kinds: kinds)
+        value.incidentSeverity = incidents
+        return value
+    }
+
+    /// The choice on the Notifications page writes the floor: high for high only, none for
+    /// high and medium, and it is kept in the notification preferences.
+    func testTheChoiceWritesTheFloor() throws {
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed))
+        let alerts = relay(preferences: prefs)
+        let model = model(prefs, relay: alerts)
+        XCTAssertEqual(floors, ["t-home": .high], "high only, the default, is written at the session's write")
+
+        model.setIncidentSeverity(.highAndMedium, for: Self.home)
+        XCTAssertEqual(floors, [:])
+        XCTAssertEqual(try prefs.load().tenant("t-home")?.incidentSeverity, .highAndMedium)
+        XCTAssertEqual(quiet, [:], "the kinds are not touched")
+
+        model.setIncidentSeverity(.highOnly, for: Self.home)
+        XCTAssertEqual(floors, ["t-home": .high])
+        XCTAssertEqual(try prefs.load().tenant("t-home")?.incidentSeverity, .highOnly)
+    }
+
+    /// Notify me off: no floor, as nothing is quieted then; on again, the choice's floor.
+    func testNotifyMeOffWritesNoFloor() async {
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed))
+        let alerts = relay(preferences: prefs)
+        let model = model(prefs, relay: alerts)
+        XCTAssertEqual(floors, ["t-home": .high])
+
+        await model.setEnabled(false, for: Self.home)
+        await model.turnOffNotifications(for: Self.home, instantAlertsToo: false)
+        XCTAssertEqual(floors, [:])
+
+        await model.setEnabled(true, for: Self.home)
+        XCTAssertEqual(floors, ["t-home": .high])
+    }
+
+    /// State written before the choice has no floor, so a medium incident shows there until
+    /// the app writes; the first write is the person's choice.
+    func testStateWithoutAFloorShowsMediumUntilTheAppWrites() {
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed))
+        let alerts = relay(preferences: prefs, session: false)
+        XCTAssertEqual(floors, [:])
+        XCTAssertEqual(RelayDisplay.decide(kind: "securityIncident", tenant: "t-home", severity: .medium,
+                                           quiet: quiet, incidentFloor: floors), .show)
+
+        alerts.setup = setup()
+        alerts.customersLoaded()
+        XCTAssertEqual(floors, ["t-home": .high])
+        XCTAssertEqual(RelayDisplay.decide(kind: "securityIncident", tenant: "t-home", severity: .medium,
+                                           quiet: quiet, incidentFloor: floors), .quiet)
+    }
+
+    /// Turning on and the registration's pin write the floor, as they write the kinds.
+    func testTurningOnAndThePinWriteTheFloor() async throws {
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed, incidents: .highOnly))
+        let alerts = relay(on: false, preferences: prefs)
+
+        await alerts.turnOn()
+        XCTAssertTrue(alerts.isRegistered)
+        XCTAssertEqual(floors, ["t-home": .high], "the fresh state has none; the write after turning on gives it")
+
+        // Chosen elsewhere, without a write.
+        try prefs.save(NotificationPreferences(tenants: [Self.prefs(enabled: true, kinds: Self.allRelayed, incidents: .highAndMedium)]))
+        let code = try alerts.phone.pairingCode()
+        await alerts.register(code, setup: setup(), interactive: false)
+        XCTAssertEqual(floors, [:], "the pin writes the choice now: high and medium, no floor")
+    }
+
+    /// An organization removed from the phone loses its floor, by `forgetQuietKinds` and by
+    /// a later write once it is no longer saved, even with no kind quieted beside it.
+    func testARemovedOrganizationLosesItsFloor() {
+        knobs.customers = ["t-customer"]
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed),
+                          Self.prefs(Self.customer, enabled: true, kinds: Self.allRelayed))
+        let alerts = relay(pins: ["t-home": "pinned", "t-customer": "pinned"], preferences: prefs)
+        XCTAssertEqual(floors, ["t-home": .high, "t-customer": .high])
+        XCTAssertEqual(quiet, [:])
+
+        alerts.forgetQuietKinds(for: "t-customer")
+        XCTAssertEqual(floors, ["t-home": .high])
+
+        knobs.customers = []
+        try? RelayPhone(store: relayStore).setQuietKinds([], incidentFloor: .high, for: "t-gone")
+        alerts.writeQuietKinds()
+        XCTAssertEqual(floors, ["t-home": .high],
+                       "the customer no longer saved is not written back, and an organization gone, with only a floor stored, is cleared")
+    }
+
+    /// In demo the model has no Instant alerts, so the choice writes nothing to the relay.
+    func testTheChoiceInDemoWritesNothing() throws {
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed, incidents: .highAndMedium))
+        _ = relay(preferences: prefs, session: false)
+        let model = NotificationsSettingsModel(tenants: [Self.home], store: prefs, askToNotify: { true })
+        model.loadIfNeeded()
+
+        model.setIncidentSeverity(.highOnly, for: Self.home)
+        XCTAssertEqual(floors, [:])
+        XCTAssertEqual(try prefs.load().tenant("t-home")?.incidentSeverity, .highOnly, "the choice is still kept")
+    }
+
+    /// The line under the Instant alerts switch names the severities shown.
+    func testShownHereNamesTheSeverities() {
+        let alerts = relay(preferences: store())
+        func line(_ prefs: TenantAlertPreferences) -> String {
+            alerts.shownHere(for: "t-home", in: NotificationPreferences(tenants: [prefs])).text
+        }
+        XCTAssertEqual(line(Self.prefs(enabled: true, kinds: [.securityIncident], incidents: .highOnly)),
+                       "Shown here: High-severity security incidents")
+        XCTAssertEqual(line(Self.prefs(enabled: true, kinds: [.securityIncident], incidents: .highAndMedium)),
+                       "Shown here: High and medium-severity security incidents")
+        XCTAssertEqual(line(Self.prefs(enabled: true, kinds: [.breakGlassSignIn], incidents: .highAndMedium)),
+                       "Shown here: Break-glass sign-ins", "incidents turned off are not shown, whatever the severity")
+    }
+
+    /// The page shows the choice under the incidents switch only while that switch is on,
+    /// and the switch's title follows it.
+    func testThePageShowsTheChoiceAndTheTitleFollowsIt() async throws {
+        let prefs = store(Self.prefs(enabled: true, kinds: [.securityIncident], incidents: .highAndMedium))
+        let alerts = relay(preferences: prefs)
+        try await withAccessibility {
+            let window = try host(store: prefs, relay: alerts)
+            let said = labels(window)
+            XCTAssertTrue(said.contains { $0.hasPrefix("High and medium-severity security incidents") }, "\(said)")
+            XCTAssertTrue(said.contains { $0.contains("An open incident of high or medium severity appears.") }, "\(said)")
+            XCTAssertFalse(said.contains { $0.hasPrefix("High-severity security incidents") }, "\(said)")
+            XCTAssertTrue(said.contains { $0.contains("Severity") && !$0.contains("severity security") }, "the choice: \(said)")
+            XCTAssertTrue(said.contains { $0.contains("Shown here: High and medium-severity security incidents") }, "\(said)")
+        }
+
+        let off = store(Self.prefs(enabled: true, kinds: [.breakGlassSignIn]))
+        let offAlerts = relay(preferences: off)
+        try await withAccessibility {
+            let window = try host(store: off, relay: offAlerts)
+            let said = labels(window)
+            XCTAssertTrue(said.contains { $0.hasPrefix("High-severity security incidents") }, "\(said)")
+            XCTAssertFalse(said.contains { $0 == "Severity" || $0.hasPrefix("Severity") }, "no choice with the switch off: \(said)")
+        }
     }
 
     // MARK: - the page, laid out

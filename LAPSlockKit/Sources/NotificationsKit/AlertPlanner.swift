@@ -33,6 +33,7 @@ public struct AlertPlanner: Sendable {
         tenantId: String,
         label: String,
         observations: [AlertObservation],
+        incidents: IncidentSeverityChoice = .highOnly,
         lastSeen: (AlertKind) -> Set<String>?
     ) -> Result {
         var alerts: [PlannedAlert] = []
@@ -41,7 +42,8 @@ public struct AlertPlanner: Sendable {
             let previous = lastSeen(observation.kind)
             let fresh = previous.map { observation.keys.subtracting($0) } ?? []
             if !fresh.isEmpty {
-                alerts.append(AlertCopy.alert(tenantId: tenantId, label: label, kind: observation.kind, count: fresh.count))
+                alerts.append(AlertCopy.alert(tenantId: tenantId, label: label, kind: observation.kind, count: fresh.count,
+                                             incidents: incidents))
             }
             let merged = (previous ?? []).union(observation.keys)
             remembered[observation.kind] = Self.capped(merged, keeping: observation.keys)

@@ -26,10 +26,13 @@ public struct TenantAlertPreferences: Codable, Sendable, Equatable, Identifiable
     /// registration sends an empty list, and this is cleared once the service has taken it.
     /// Kept here, in the item that holds the accounts, so it lasts across launches.
     public var breakGlassClearPending: Bool
+    /// Which security incidents to be told about: high only, or high and medium
+    /// (V2.1-PLAN.md, item 16). Both the background check and Instant alerts follow it.
+    public var incidentSeverity: IncidentSeverityChoice
 
     public var id: String { tenantId }
 
-    public init(tenantId: String, label: String, enabled: Bool = false, kinds: Set<AlertKind> = [], breakGlassUPNs: [String] = [], paused: Bool = false, breakGlassClearPending: Bool = false) {
+    public init(tenantId: String, label: String, enabled: Bool = false, kinds: Set<AlertKind> = [], breakGlassUPNs: [String] = [], paused: Bool = false, breakGlassClearPending: Bool = false, incidentSeverity: IncidentSeverityChoice = .highOnly) {
         self.tenantId = tenantId.lowercased()
         self.label = label
         self.enabled = enabled
@@ -37,15 +40,18 @@ public struct TenantAlertPreferences: Codable, Sendable, Equatable, Identifiable
         self.breakGlassUPNs = breakGlassUPNs
         self.paused = paused
         self.breakGlassClearPending = breakGlassClearPending
+        self.incidentSeverity = incidentSeverity
     }
 
     private enum CodingKeys: String, CodingKey {
-        case tenantId, label, enabled, kinds, breakGlassUPNs, paused, breakGlassClearPending
+        case tenantId, label, enabled, kinds, breakGlassUPNs, paused, breakGlassClearPending, incidentSeverity
     }
 
     /// As synthesized, except that an item saved before `breakGlassClearPending` existed
-    /// reads as having none pending. Without this it would not decode, and `load()` would
-    /// hand back empty preferences in its place.
+    /// reads as having none pending, and one saved before `incidentSeverity` existed, or with
+    /// a value this build does not know, reads as high only, which is what the phone did
+    /// before the choice. Without this it would not decode, and `load()` would hand back
+    /// empty preferences in its place.
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         tenantId = try values.decode(String.self, forKey: .tenantId)
@@ -55,6 +61,7 @@ public struct TenantAlertPreferences: Codable, Sendable, Equatable, Identifiable
         breakGlassUPNs = try values.decode([String].self, forKey: .breakGlassUPNs)
         paused = try values.decode(Bool.self, forKey: .paused)
         breakGlassClearPending = try values.decodeIfPresent(Bool.self, forKey: .breakGlassClearPending) ?? false
+        incidentSeverity = (try? values.decodeIfPresent(IncidentSeverityChoice.self, forKey: .incidentSeverity)) ?? .highOnly
     }
 
     /// What Instant alerts send the alert service as the organization's break-glass accounts.

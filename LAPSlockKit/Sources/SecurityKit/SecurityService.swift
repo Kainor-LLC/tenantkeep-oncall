@@ -70,12 +70,28 @@ public actor SecurityService: SecurityProviding {
     /// asks Graph for high severity alone. Falls back to `incidents()` when Graph refuses
     /// the narrower request.
     public func incidentStatuses(highOnly: Bool) async throws -> [SecurityIncident] {
+        try await incidentStatuses(severity: highOnly ? .highOnly : .all)
+    }
+
+    /// The same read, asking Graph for the given severities only, so the 200 rows it reads
+    /// are all ones the caller keeps: an organization with many low incidents does not push
+    /// an open high one past the last page. Falls back to `incidents()`, filtered here,
+    /// when Graph refuses the narrower request.
+    public func incidentStatuses(severity floor: SecurityFilter.SeverityFloor) async throws -> [SecurityIncident] {
         let since = now().addingTimeInterval(-TimeInterval(Self.windowDays) * 86_400)
         var filter = "lastUpdateDateTime ge " + Self.stamp(since)
-        if highOnly { filter += " and severity eq 'high'" }
+        if let clause = Self.serverClause(for: SecurityFilter(openOnly: false, severity: floor)) {
+            filter += " and " + clause
+        }
+        let template: String
+        switch floor {
+        case .all:         template = "?statuses"
+        case .mediumAndUp: template = "?statuses&mediumAndUp"
+        case .highOnly:    template = "?statuses&high"
+        }
         let request = GraphRequest(
             path: Self.incidentsPath,
-            template: Self.incidentsPath + (highOnly ? "?statuses&high" : "?statuses"),
+            template: Self.incidentsPath + template,
             query: [
                 URLQueryItem(name: "$filter", value: filter),
                 URLQueryItem(name: "$select", value: "id,status,severity,lastUpdateDateTime"),
@@ -87,7 +103,7 @@ public actor SecurityService: SecurityProviding {
             return try await graph.collection(SecurityIncident.self, from: request, maxPages: 4).items
         } catch GraphError.badRequest {
             let all = try await incidents()
-            return highOnly ? all.filter { $0.severity == .high } : all
+            return all.filter { $0.severity >= floor.minimum }
         } catch let error as GraphError {
             throw SecurityError(error)
         }

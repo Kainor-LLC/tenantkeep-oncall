@@ -39,9 +39,12 @@ final class NotificationService: UNNotificationServiceExtension {
             // A kind the person turned off for the organization is quieted before anything
             // from the alert is written (V2.1-ITEM11-PLAN.md): a stub with no sound, passive,
             // on the relay-muted thread the app clears when it comes to the front. Dropped
-            // only once Apple grants the filtering entitlement, never in this build.
+            // only once Apple grants the filtering entitlement, never in this build. So is a
+            // security incident below the severity chosen for the organization (V2.1-PLAN.md,
+            // item 16), with its own stub on the same thread.
             let detail = NotificationDetail.current()
-            let display = RelayPresenter.present(alert, on: content, detail: detail, quiet: phone.quietKinds())
+            let display = RelayPresenter.present(alert, on: content, detail: detail, quiet: phone.quietKinds(),
+                                                 incidentFloor: phone.incidentFloors())
             if display == .drop {
                 contentHandler(UNNotificationContent())
                 return

@@ -280,6 +280,27 @@ extension SecurityServiceTests {
         XCTAssertEqual(incidents.filter { $0.isOpen && $0.severity == .high }.map(\.id), ["200"])
         XCTAssertTrue(incidents.allSatisfy { $0.severity == .high })
     }
+
+    func test_incidentStatusesAskForHighAndMediumTogetherWhenTold() async throws {
+        StubProtocol.replies = ["security/incidents": [.init(status: 200, body: #"{"value":[{"id":"200","severity":"high","status":"active","lastUpdateDateTime":"2026-10-20T10:00:00Z"},{"id":"201","severity":"medium","status":"active","lastUpdateDateTime":"2026-10-20T10:00:00Z"}]}"#)]]
+        let incidents = try await service.incidentStatuses(severity: .mediumAndUp)
+        XCTAssertEqual(incidents.map(\.id), ["200", "201"])
+        let url = StubProtocol.requests.first?.url.removingPercentEncoding ?? ""
+        XCTAssertFalse(url.contains("$expand"), "no alerts and no evidence")
+        XCTAssertTrue(url.contains("lastUpdateDateTime ge 2026-12-16T"), url)
+        XCTAssertTrue(url.contains(" and (severity eq 'medium' or severity eq 'high')"), url)
+    }
+
+    func test_aRefusedHighAndMediumReadFallsBackToTheFullListKeepingTheTwo() async throws {
+        let body = #"{"value":[{"id":"1","displayName":"a","severity":"high","status":"active"},{"id":"2","displayName":"b","severity":"medium","status":"active"},{"id":"3","displayName":"c","severity":"low","status":"active"},{"id":"4","displayName":"d","severity":"informational","status":"active"}]}"#
+        StubProtocol.replies = ["security/incidents": [
+            .init(status: 400, body: #"{"error":{"code":"BadRequest"}}"#),
+            .init(status: 200, body: body),
+        ]]
+        let incidents = try await service.incidentStatuses(severity: .mediumAndUp)
+        XCTAssertEqual(Set(incidents.map(\.id)), ["1", "2"])
+        XCTAssertEqual(StubProtocol.requests.count, 2)
+    }
 }
 
 // MARK: - the lean first list (OPTIMIZATION-PLAN.md, step G)

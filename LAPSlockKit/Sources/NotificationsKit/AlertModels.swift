@@ -99,6 +99,60 @@ public enum AlertKind: String, Codable, Sendable, CaseIterable, Identifiable, Co
     /// A break-glass sign-in is the one kind that wakes somebody. Everything else arrives
     /// quietly; the admin with notification fatigue reads them when they next look.
     public var isTimeSensitive: Bool { self == .breakGlassSignIn }
+
+    // The words for security incidents follow the organization's severity choice
+    // (V2.1-PLAN.md, item 16). Every other kind, and incidents at high only, read as above.
+
+    /// The switch in Settings, for the severity chosen.
+    public func title(incidents: IncidentSeverityChoice) -> String {
+        guard self == .securityIncident, incidents == .highAndMedium else { return title }
+        return "High and medium-severity security incidents"
+    }
+
+    /// The line under the switch, for the severity chosen.
+    public func detail(incidents: IncidentSeverityChoice) -> String {
+        guard self == .securityIncident, incidents == .highAndMedium else { return detail }
+        return "An open incident of high or medium severity appears."
+    }
+
+    /// For the notification body, for the severity chosen.
+    public func singular(incidents: IncidentSeverityChoice) -> String {
+        guard self == .securityIncident, incidents == .highAndMedium else { return singular }
+        return "high or medium-severity incident"
+    }
+
+    public func plural(incidents: IncidentSeverityChoice) -> String {
+        guard self == .securityIncident, incidents == .highAndMedium else { return plural }
+        return "high or medium-severity incidents"
+    }
+}
+
+/// Which security incidents an organization is told about (V2.1-PLAN.md, item 16, decided by
+/// Connor on 2026-12-04). High only is the default and what the phone did before the choice.
+/// There is no low.
+public enum IncidentSeverityChoice: String, Codable, Sendable, CaseIterable, Identifiable {
+    case highOnly
+    case highAndMedium
+
+    public var id: String { rawValue }
+
+    /// The choice in Settings.
+    public var label: String {
+        switch self {
+        case .highOnly:      return "High only"
+        case .highAndMedium: return "High and medium"
+        }
+    }
+
+    /// Whether an incident of this severity, by Graph's name for it ("high", "medium",
+    /// "low", "informational", "unknownFutureValue"), is one to be told about.
+    public func includes(severity: String) -> Bool {
+        switch severity.lowercased() {
+        case "high":   return true
+        case "medium": return self == .highAndMedium
+        default:       return false
+        }
+    }
 }
 
 /// What the background run saw for one kind in one tenant: opaque keys, nothing else.
@@ -150,14 +204,17 @@ public enum AlertCopy {
 
     /// "Contoso: 2 service incidents". The label is the one the admin typed or the
     /// organization's domain; it is the only thing about the tenant on the lock screen.
-    public static func alert(tenantId: String, label: String, kind: AlertKind, count: Int) -> PlannedAlert {
-        let what = count == 1 ? "1 new " + kind.singular : "\(count) new " + kind.plural
+    /// `incidents` is the organization's severity choice, which only a security incident's
+    /// words follow.
+    public static func alert(tenantId: String, label: String, kind: AlertKind, count: Int,
+                             incidents: IncidentSeverityChoice = .highOnly) -> PlannedAlert {
+        let what = count == 1 ? "1 new " + kind.singular(incidents: incidents) : "\(count) new " + kind.plural(incidents: incidents)
         return PlannedAlert(
             tenantId: tenantId,
             tenantLabel: label,
             kind: kind,
             count: count,
-            title: kind.title,
+            title: kind.title(incidents: incidents),
             body: label + ": " + what,
             moduleId: kind.moduleId,
             timeSensitive: kind.isTimeSensitive,

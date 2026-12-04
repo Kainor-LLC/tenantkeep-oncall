@@ -112,4 +112,82 @@ final class NotificationPreferencesTests: XCTestCase {
         prefs.breakGlassClearSent(tenantId: "t-none")
         XCTAssertEqual(prefs.tenants.count, 2, "an organization with no preferences is not added")
     }
+
+    // MARK: - the incident severity choice (V2.1-PLAN.md, item 16)
+
+    func test_theIncidentSeverityDefaultsToHighOnlyAndRoundTrips() throws {
+        XCTAssertEqual(TenantAlertPreferences(tenantId: "t1", label: "a").incidentSeverity, .highOnly)
+        let tenant = TenantAlertPreferences(tenantId: "t1", label: "a", enabled: true, kinds: [.securityIncident],
+                                            incidentSeverity: .highAndMedium)
+        let prefs = NotificationPreferences(tenants: [tenant])
+        let read = try JSONDecoder().decode(NotificationPreferences.self, from: JSONEncoder().encode(prefs))
+        XCTAssertEqual(read, prefs)
+        XCTAssertEqual(read.tenant("t1")?.incidentSeverity, .highAndMedium)
+    }
+
+    /// An item saved before the choice existed reads as high only, with everything else kept.
+    func test_preferencesSavedBeforeTheChoiceReadAsHighOnly() throws {
+        let old = #"{"tenants":[{"tenantId":"t1","label":"Contoso","enabled":true,"kinds":["securityIncident"],"breakGlassUPNs":[],"paused":false,"breakGlassClearPending":false}]}"#
+        let tenant = try XCTUnwrap(JSONDecoder().decode(NotificationPreferences.self, from: Data(old.utf8)).tenant("t1"))
+        XCTAssertEqual(tenant.incidentSeverity, .highOnly)
+        XCTAssertEqual(tenant.kinds, [.securityIncident])
+        XCTAssertTrue(tenant.enabled)
+    }
+
+    /// A value this build does not know reads as high only rather than losing the item.
+    func test_anUnknownChoiceReadsAsHighOnly() throws {
+        let later = #"{"tenants":[{"tenantId":"t1","label":"Contoso","enabled":true,"kinds":["securityIncident"],"breakGlassUPNs":["bg@contoso.com"],"paused":false,"incidentSeverity":"everything"}]}"#
+        let tenant = try XCTUnwrap(JSONDecoder().decode(NotificationPreferences.self, from: Data(later.utf8)).tenant("t1"))
+        XCTAssertEqual(tenant.incidentSeverity, .highOnly)
+        XCTAssertEqual(tenant.breakGlassUPNs, ["bg@contoso.com"])
+    }
+
+    func test_whichSeveritiesEachChoiceIncludes() {
+        XCTAssertTrue(IncidentSeverityChoice.highOnly.includes(severity: "high"))
+        XCTAssertFalse(IncidentSeverityChoice.highOnly.includes(severity: "medium"))
+        XCTAssertTrue(IncidentSeverityChoice.highAndMedium.includes(severity: "high"))
+        XCTAssertTrue(IncidentSeverityChoice.highAndMedium.includes(severity: "Medium"))
+        for choice in IncidentSeverityChoice.allCases {
+            for other in ["low", "informational", "unknown", "unknownFutureValue", ""] {
+                XCTAssertFalse(choice.includes(severity: other), "\(choice) \(other)")
+            }
+        }
+    }
+
+    func test_theChoiceAndTheIncidentWords() {
+        XCTAssertEqual(IncidentSeverityChoice.highOnly.label, "High only")
+        XCTAssertEqual(IncidentSeverityChoice.highAndMedium.label, "High and medium")
+        let kind = AlertKind.securityIncident
+        XCTAssertEqual(kind.title(incidents: .highOnly), "High-severity security incidents")
+        XCTAssertEqual(kind.detail(incidents: .highOnly), "An open high-severity incident appears.")
+        XCTAssertEqual(kind.title(incidents: .highAndMedium), "High and medium-severity security incidents")
+        XCTAssertEqual(kind.detail(incidents: .highAndMedium), "An open incident of high or medium severity appears.")
+        for other in AlertKind.allCases where other != .securityIncident {
+            XCTAssertEqual(other.title(incidents: .highAndMedium), other.title)
+            XCTAssertEqual(other.detail(incidents: .highAndMedium), other.detail)
+            XCTAssertEqual(other.singular(incidents: .highAndMedium), other.singular)
+            XCTAssertEqual(other.plural(incidents: .highAndMedium), other.plural)
+        }
+        for choice in IncidentSeverityChoice.allCases {
+            for text in [kind.title(incidents: choice), kind.detail(incidents: choice), choice.label] {
+                XCTAssertFalse(text.contains("\u{2014}"), text)
+            }
+        }
+    }
+
+    /// The notification follows the choice: at high and medium it does not call every
+    /// incident high-severity.
+    func test_theNotificationFollowsTheChoice() {
+        let high = AlertCopy.alert(tenantId: "t1", label: "Contoso", kind: .securityIncident, count: 2)
+        XCTAssertEqual(high.title, "High-severity security incidents")
+        XCTAssertEqual(high.body, "Contoso: 2 new high-severity incidents")
+        let both = AlertCopy.alert(tenantId: "t1", label: "Contoso", kind: .securityIncident, count: 1, incidents: .highAndMedium)
+        XCTAssertEqual(both.title, "High and medium-severity security incidents")
+        XCTAssertEqual(both.body, "Contoso: 1 new high or medium-severity incident")
+
+        let planned = AlertPlanner().plan(tenantId: "t1", label: "Contoso",
+                                          observations: [AlertObservation(kind: .securityIncident, keys: ["a", "b"])],
+                                          incidents: .highAndMedium, lastSeen: { _ in [] })
+        XCTAssertEqual(planned.alerts.map(\.body), ["Contoso: 2 new high or medium-severity incidents"])
+    }
 }

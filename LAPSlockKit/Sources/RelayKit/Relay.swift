@@ -142,6 +142,22 @@ public enum RelayIncidentSeverity: String, Codable, Sendable, Equatable {
         let text = try? decoder.singleValueContainer().decode(String.self)
         self = text.flatMap { RelayIncidentSeverity(rawValue: $0.lowercased()) } ?? .unknown
     }
+
+    /// Whether an incident of this severity is below `floor`. Unknown is never below
+    /// anything, and nothing is below an unknown floor: an alert whose severity cannot be
+    /// read shows, the safe side.
+    public func isBelow(_ floor: RelayIncidentSeverity) -> Bool {
+        guard let rank, let floorRank = floor.rank else { return false }
+        return rank < floorRank
+    }
+
+    private var rank: Int? {
+        switch self {
+        case .medium:  return 1
+        case .high:    return 2
+        case .unknown: return nil
+        }
+    }
 }
 
 public struct RelayAlert: Codable, Sendable, Equatable {
@@ -200,14 +216,23 @@ public struct RelayState: Codable, Sendable, Equatable {
     /// `decodeIfPresent`: state saved before it existed has none, which shows everything.
     /// Kind names and organization IDs only, nothing about an account.
     public var quiet: [String: [String]]?
+    /// Organization ID to the lowest severity of security incident the notification extension
+    /// shows for it; one below is quieted as a kind turned off is (V2.1-PLAN.md, item 16).
+    /// Written beside `quiet`, by the same writes. Optional for the same reason: state saved
+    /// before it existed, or an organization with no entry, has no floor, so every severity
+    /// shows, as the phone showed every incident the service sent before the choice. The app
+    /// writes "high" for an organization that chose high only.
+    public var incidentFloor: [String: RelayIncidentSeverity]?
 
-    public init(keyReference: Data, enclave: Bool, deviceToken: String?, environment: String, pins: [String: String] = [:], quiet: [String: [String]]? = nil) {
+    public init(keyReference: Data, enclave: Bool, deviceToken: String?, environment: String, pins: [String: String] = [:], quiet: [String: [String]]? = nil,
+                incidentFloor: [String: RelayIncidentSeverity]? = nil) {
         self.keyReference = keyReference
         self.enclave = enclave
         self.deviceToken = deviceToken
         self.environment = environment
         self.pins = pins
         self.quiet = quiet
+        self.incidentFloor = incidentFloor
     }
 }
 
@@ -356,20 +381,26 @@ public struct RelayPhone: Sendable {
     }
 
     /// Records the kinds of alert to quiet for one organization, as `QuietKinds.toQuiet`
-    /// gives them. An empty list removes the organization's entry, and with no entry left
-    /// the field goes too, so the item reads as it did before this existed. Nothing is
-    /// written when nothing changes. The kill switch removes it with the rest of the state,
-    /// and `turnOn` starts a fresh state without it, so the app writes the kinds again after
+    /// gives them, and the lowest severity of security incident to show there, as
+    /// `QuietKinds.incidentFloor` gives it (nil: no floor, every severity shows). An empty
+    /// list or a nil floor removes that part of the organization's entry, and with no entry
+    /// left a field goes too, so the item reads as it did before it existed. Nothing is
+    /// written when nothing changes. The kill switch removes both with the rest of the state,
+    /// and `turnOn` starts a fresh state without them, so the app writes them again after
     /// turning on.
-    public func setQuietKinds(_ kinds: [String], for tenant: String) throws {
+    public func setQuietKinds(_ kinds: [String], incidentFloor: RelayIncidentSeverity? = nil, for tenant: String) throws {
         guard var state = try store.load() else { throw RelayError.notPaired }
         let key = tenant.lowercased()
         let cleaned = Array(Set(kinds)).sorted()
         var quiet = state.quiet ?? [:]
         if cleaned.isEmpty { quiet[key] = nil } else { quiet[key] = cleaned }
         let next = quiet.isEmpty ? nil : quiet
-        guard next != state.quiet else { return }
+        var floors = state.incidentFloor ?? [:]
+        floors[key] = incidentFloor
+        let nextFloors = floors.isEmpty ? nil : floors
+        guard next != state.quiet || nextFloors != state.incidentFloor else { return }
         state.quiet = next
+        state.incidentFloor = nextFloors
         try store.save(state)
     }
 
@@ -377,6 +408,13 @@ public struct RelayPhone: Sendable {
     /// relay is off, nothing is quieted, or the item cannot be read.
     public func quietKinds() -> [String: [String]] {
         (try? store.load())?.quiet ?? [:]
+    }
+
+    /// Every organization's incident severity floor, for the notification extension. Empty
+    /// when the relay is off, no floor is written, or the item cannot be read: then every
+    /// severity shows.
+    public func incidentFloors() -> [String: RelayIncidentSeverity] {
+        (try? store.load())?.incidentFloor ?? [:]
     }
 
     func publicKey(_ state: RelayState) throws -> Data {

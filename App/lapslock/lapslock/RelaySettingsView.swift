@@ -1088,6 +1088,14 @@ final class RelayCoordinator {
                                   breakGlassNamedThroughIntune: breakGlassNamedThroughIntune(tenantId))
     }
 
+    /// The lowest severity of security incident shown for `tenantId` with these preferences
+    /// (V2.1-PLAN.md, item 16): high for an organization that chose high only with Notify me
+    /// on, otherwise none. None without preferences for it, which is Notify me off.
+    func incidentFloor(for tenantId: String, in preferences: NotificationPreferences) -> RelayIncidentSeverity? {
+        guard let prefs = preferences.tenant(tenantId) else { return nil }
+        return QuietKinds.incidentFloor(notifyMe: prefs.enabled, highOnly: prefs.incidentSeverity == .highOnly)
+    }
+
     /// Whether the customers saved on this phone have been read since launch. Until then a
     /// customer is not named, which is not the same as removed (loop 3 review, R1-1).
     @ObservationIgnored private(set) var customersKnown = false
@@ -1099,8 +1107,9 @@ final class RelayCoordinator {
         writeQuietKinds()
     }
 
-    /// Writes the kinds quieted for every organization alerts can arrive for or that has an
-    /// entry: the person's own, every pinned one and every one already listed. One no longer
+    /// Writes the kinds quieted, and the incident severity floor, for every organization
+    /// alerts can arrive for or that has an entry: the person's own, every pinned one and
+    /// every one already listed. One no longer
     /// on this phone, neither the person's own nor a saved customer, is written empty once
     /// the saved customers are known, so a forgotten organization keeps nothing quieted;
     /// before that, its entry stays as stored. `preferences`, when given, are the ones just
@@ -1111,28 +1120,32 @@ final class RelayCoordinator {
         guard phone.isOn, let setup else { return }
         guard let preferences = preferences ?? (try? dependencies.preferences.load()) else { return }
         let own = setup.tenantId.lowercased()
-        let tenants = Set(phone.pinnedTenants()).union(phone.quietKinds().keys).union([own])
+        let tenants = Set(phone.pinnedTenants()).union(phone.quietKinds().keys).union(phone.incidentFloors().keys).union([own])
         for tenant in tenants.sorted() {
             if tenant == own || setup.customerName(tenant) != nil {
-                try? phone.setQuietKinds(kindsToQuiet(for: tenant, in: preferences), for: tenant)
+                try? phone.setQuietKinds(kindsToQuiet(for: tenant, in: preferences),
+                                         incidentFloor: incidentFloor(for: tenant, in: preferences), for: tenant)
             } else if customersKnown {
                 try? phone.setQuietKinds([], for: tenant)
             }
         }
     }
 
-    /// An organization removed from this phone: nothing is quieted for it any more.
+    /// An organization removed from this phone: nothing is quieted for it any more, and it
+    /// has no incident severity floor.
     func forgetQuietKinds(for tenantId: String) {
         guard phone.isOn else { return }
         try? phone.setQuietKinds([], for: tenantId)
     }
 
     /// What this phone shows as Instant alerts for `tenantId`, said under their switch: the
-    /// kinds not quieted, or a warning when Notify me is on and every kind is.
+    /// kinds not quieted, security incidents named by the severities shown, or a warning
+    /// when Notify me is on and every kind is.
     func shownHere(for tenantId: String, in preferences: NotificationPreferences) -> (text: String, warning: Bool) {
         let quiet = Set(kindsToQuiet(for: tenantId, in: preferences))
         return RelaySettingsSection.shownHere(
-            shown: AlertKind.allCases.filter { QuietKinds.relayed.contains($0.rawValue) && !quiet.contains($0.rawValue) })
+            shown: AlertKind.allCases.filter { QuietKinds.relayed.contains($0.rawValue) && !quiet.contains($0.rawValue) },
+            incidents: incidentFloor(for: tenantId, in: preferences) == .high ? .highOnly : .highAndMedium)
     }
 
     /// A relayed alert that arrived before the phone was unlocked after a restart, opened on
@@ -1251,9 +1264,9 @@ struct RelaySettingsSection: View {
     static let everyKindOff = "Every kind is turned off, so Instant alerts arrive silently."
     /// What the line under the switch says, given the kinds shown on this phone. None shown
     /// happens only with Notify me on, since with it off nothing is quieted.
-    static func shownHere(shown: [AlertKind]) -> (text: String, warning: Bool) {
+    static func shownHere(shown: [AlertKind], incidents: IncidentSeverityChoice) -> (text: String, warning: Bool) {
         if shown.isEmpty { return (everyKindOff, true) }
-        return ("Shown here: " + shown.map(\.title).joined(separator: ", "), false)
+        return ("Shown here: " + shown.map { $0.title(incidents: incidents) }.joined(separator: ", "), false)
     }
     /// What this phone shows as Instant alerts for the organization they act on. Nil hides it.
     let shownHere: (text: String, warning: Bool)?

@@ -134,6 +134,129 @@ final class QuietKindsTests: XCTestCase {
         XCTAssertEqual(RelayDisplay.decide(kind: "breakGlassSignIn", tenant: tenant, quiet: stored, canFilter: true), .show)
     }
 
+    // MARK: - the incident severity floor (V2.1-PLAN.md, item 16)
+
+    func testDecideWithTheFloor() {
+        let high: [String: RelayIncidentSeverity] = [tenant: .high]
+        func decide(_ severity: RelayIncidentSeverity?, floor: [String: RelayIncidentSeverity]?, kind: String = "securityIncident",
+                    for organization: String? = nil) -> RelayDisplay {
+            RelayDisplay.decide(kind: kind, tenant: organization ?? tenant, severity: severity, quiet: nil, incidentFloor: floor)
+        }
+        XCTAssertEqual(decide(.high, floor: high), .show, "high shows at high only")
+        XCTAssertEqual(decide(.high, floor: nil), .show, "high shows at high and medium")
+        XCTAssertEqual(decide(.medium, floor: high), .quiet, "medium is quiet at high only")
+        XCTAssertEqual(decide(.medium, floor: nil), .show, "medium shows at high and medium")
+        XCTAssertEqual(decide(.medium, floor: [:]), .show)
+        XCTAssertEqual(decide(nil, floor: high), .show, "no severity shows, the safe side")
+        XCTAssertEqual(decide(.unknown, floor: high), .show, "a severity that cannot be read shows")
+        XCTAssertEqual(decide(.medium, floor: high, for: tenant.uppercased()), .quiet, "organization IDs in any case")
+        XCTAssertEqual(decide(.medium, floor: high, for: otherTenant), .show, "the floor is per organization")
+        XCTAssertEqual(decide(.medium, floor: high, kind: "conditionalAccessChange"), .show, "other kinds ignore the floor")
+        XCTAssertEqual(decide(.medium, floor: [tenant: .unknown]), .show, "nothing is below an unknown floor")
+        XCTAssertEqual(RelayDisplay.decide(kind: "securityIncident", tenant: tenant, severity: .medium, quiet: nil,
+                                           incidentFloor: high, canFilter: true), .drop, "dropped only with filtering")
+    }
+
+    func testWhyAnAlertIsQuieted() {
+        let high: [String: RelayIncidentSeverity] = [tenant: .high]
+        XCTAssertEqual(RelayDisplay.reason(kind: "securityIncident", tenant: tenant, severity: .medium, quiet: nil, incidentFloor: high),
+                       .belowSeverity)
+        XCTAssertEqual(RelayDisplay.reason(kind: "securityIncident", tenant: tenant, severity: .medium,
+                                           quiet: [tenant: ["securityIncident"]], incidentFloor: high), .kindOff,
+                       "a kind turned off is said as that, whatever the severity")
+        XCTAssertNil(RelayDisplay.reason(kind: "securityIncident", tenant: tenant, severity: .high, quiet: nil, incidentFloor: high))
+    }
+
+    func testSeverityOrder() {
+        XCTAssertTrue(RelayIncidentSeverity.medium.isBelow(.high))
+        XCTAssertFalse(RelayIncidentSeverity.high.isBelow(.high))
+        XCTAssertFalse(RelayIncidentSeverity.high.isBelow(.medium))
+        XCTAssertFalse(RelayIncidentSeverity.medium.isBelow(.medium))
+        XCTAssertFalse(RelayIncidentSeverity.unknown.isBelow(.high))
+        XCTAssertFalse(RelayIncidentSeverity.medium.isBelow(.unknown))
+    }
+
+    func testTheFloorRule() {
+        XCTAssertEqual(QuietKinds.incidentFloor(notifyMe: true, highOnly: true), .high)
+        XCTAssertNil(QuietKinds.incidentFloor(notifyMe: true, highOnly: false), "high and medium: no floor")
+        XCTAssertNil(QuietKinds.incidentFloor(notifyMe: false, highOnly: true), "Notify me off: every severity shows")
+        XCTAssertNil(QuietKinds.incidentFloor(notifyMe: false, highOnly: false))
+    }
+
+    /// The item as written before the floor existed, with quiet kinds: it decodes, keeps the
+    /// kinds, has no floor, and a medium incident shows.
+    func testStateSavedBeforeTheFloorDecodesAndShowsMedium() throws {
+        let json = """
+        {"keyReference":"AAEC","enclave":false,"deviceToken":"abcd","environment":"production","pins":{"\(tenant)":"key"},"quiet":{"\(tenant)":["conditionalAccessChange"]}}
+        """
+        let state = try JSONDecoder().decode(RelayState.self, from: Data(json.utf8))
+        XCTAssertNil(state.incidentFloor)
+        XCTAssertEqual(state.quiet, [tenant: ["conditionalAccessChange"]])
+        XCTAssertEqual(RelayDisplay.decide(kind: "securityIncident", tenant: tenant, severity: .medium,
+                                           quiet: state.quiet, incidentFloor: state.incidentFloor), .show)
+        XCTAssertEqual(RelayPhone(store: MemoryRelayStateStore(state)).incidentFloors(), [:])
+    }
+
+    func testTheFloorRoundTripsAndNoneIsLeftOutOfTheItem() throws {
+        var state = RelayState(keyReference: Data([1, 2]), enclave: false, deviceToken: nil, environment: "sandbox")
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(state), as: UTF8.self).contains("incidentFloor"))
+        state.incidentFloor = [tenant: .high]
+        let encoded = try JSONEncoder().encode(state)
+        XCTAssertTrue(String(decoding: encoded, as: UTF8.self).contains("\"high\""))
+        XCTAssertEqual(try JSONDecoder().decode(RelayState.self, from: encoded), state)
+    }
+
+    func testTheFloorIsWrittenBesideTheKindsAndClearedWithThem() throws {
+        let store = MemoryRelayStateStore()
+        let phone = try pairedPhone(store)
+        try phone.setQuietKinds([], incidentFloor: .high, for: tenant.uppercased())
+        XCTAssertEqual(phone.incidentFloors(), [tenant: .high])
+        XCTAssertEqual(phone.quietKinds(), [:], "a floor alone writes no kinds")
+
+        try phone.setQuietKinds(["conditionalAccessChange"], incidentFloor: .high, for: otherTenant)
+        XCTAssertEqual(phone.incidentFloors(), [tenant: .high, otherTenant: .high])
+        XCTAssertEqual(phone.quietKinds(), [otherTenant: ["conditionalAccessChange"]])
+
+        try phone.setQuietKinds(["conditionalAccessChange"], for: otherTenant)
+        XCTAssertEqual(phone.incidentFloors(), [tenant: .high], "no floor given: none kept")
+        XCTAssertEqual(phone.quietKinds(), [otherTenant: ["conditionalAccessChange"]], "the kinds stay")
+
+        try phone.setQuietKinds([], for: tenant)
+        XCTAssertNil(try store.load()?.incidentFloor, "with no floor left the field goes, as before it existed")
+
+        try phone.turnOff()
+        XCTAssertEqual(phone.incidentFloors(), [:])
+    }
+
+    /// Nothing is written when neither the kinds nor the floor change.
+    func testAnUnchangedFloorWritesNothing() throws {
+        final class CountingStore: RelayStateStoring, @unchecked Sendable {
+            var state: RelayState?
+            var saves = 0
+            func load() throws -> RelayState? { state }
+            func save(_ state: RelayState) throws { self.state = state; saves += 1 }
+            func delete() throws { state = nil }
+        }
+        let store = CountingStore()
+        store.state = RelayState(keyReference: Data([1]), enclave: false, deviceToken: "ab", environment: "sandbox")
+        let phone = RelayPhone(store: store)
+        try phone.setQuietKinds([], incidentFloor: .high, for: tenant)
+        try phone.setQuietKinds([], incidentFloor: .high, for: tenant)
+        XCTAssertEqual(store.saves, 1)
+        try phone.setQuietKinds([], incidentFloor: nil, for: tenant)
+        XCTAssertEqual(store.saves, 2, "a floor removed is a change")
+    }
+
+    func testTheBelowSeverityStubSaysNothingFromTheAlert() {
+        let stub = RelayStub.belowSeverity
+        XCTAssertEqual(stub.title, "TenantKeep")
+        XCTAssertEqual(stub.body, "An Instant alert arrived for a security incident below the severity you chose.")
+        XCTAssertEqual(stub.threadIdentifier, RelayStub.quiet.threadIdentifier, "the thread the app clears")
+        XCTAssertTrue(stub.userInfo.isEmpty)
+        XCTAssertTrue(stub.passive)
+        XCTAssertFalse(stub.sound)
+    }
+
     func testTheQuietStubSaysNothingFromTheAlert() {
         let stub = RelayStub.quiet
         XCTAssertEqual(stub.title, "TenantKeep")

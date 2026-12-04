@@ -106,7 +106,7 @@ enum AlertsRunner {
         func sources(for tenant: TenantAlertPreferences) -> AlertSources {
             let scoped = TenantScopedAuth(base: auth, tenantId: tenant.tenantId)
             return AlertSources(graph: GraphClient(auth: scoped, session: urlSession, retryPolicy: .none),
-                                breakGlassUPNs: tenant.breakGlassUPNs)
+                                breakGlassUPNs: tenant.breakGlassUPNs, incidentSeverity: tenant.incidentSeverity)
         }
 
         var posted = 0
@@ -342,6 +342,7 @@ enum AlertsRunner {
             tenantId: tenant.tenantId,
             label: tenant.label,
             observations: observations,
+            incidents: tenant.incidentSeverity,
             lastSeen: { lastSeen.keys(tenantId: tenant.tenantId, kind: $0) })
         for (kind, keys) in result.remembered {
             lastSeen.setKeys(keys, tenantId: tenant.tenantId, kind: kind)
@@ -434,6 +435,9 @@ enum AlertsRunner {
 struct AlertSources {
     let graph: GraphClient
     let breakGlassUPNs: [String]
+    /// The organization's choice of security incidents: high only, or high and medium
+    /// (V2.1-PLAN.md, item 16).
+    var incidentSeverity: IncidentSeverityChoice = .highOnly
     var now: Date = Date()
 
     func keys(for kind: AlertKind) async -> Set<String>? {
@@ -469,8 +473,11 @@ struct AlertSources {
             case .pimApproval:
                 return try await ApprovalsService(readingWith: graph).pendingIds()
             case .securityIncident:
-                let incidents = try await SecurityService(graph: graph).incidentStatuses(highOnly: true)
-                return Set(incidents.filter { $0.isOpen && $0.severity == .high }.map(\.id))
+                // Graph is asked for the chosen severities alone: high only, as before, or
+                // high and medium, so low and informational incidents never fill the pages.
+                let floor: SecurityFilter.SeverityFloor = incidentSeverity == .highOnly ? .highOnly : .mediumAndUp
+                let incidents = try await SecurityService(graph: graph).incidentStatuses(severity: floor)
+                return Set(incidents.filter { $0.isOpen && incidentSeverity.includes(severity: $0.severity.rawValue) }.map(\.id))
             case .breakGlassSignIn:
                 // Every account at once rather than one after another; any failure is the
                 // kind failing, as before.

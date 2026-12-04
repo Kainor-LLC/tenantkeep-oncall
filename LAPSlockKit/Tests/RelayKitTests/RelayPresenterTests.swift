@@ -21,9 +21,10 @@ final class RelayPresenterTests: XCTestCase {
     private let tenant = "c0ffee00-1111-2222-3333-444455556666"
     private let raised = 1_800_000_000
 
-    private func alert(kind: String = "conditionalAccessChange", link: String? = "tenantkeep://ca/1") -> RelayAlert {
+    private func alert(kind: String = "conditionalAccessChange", link: String? = "tenantkeep://ca/1",
+                       severity: RelayIncidentSeverity? = nil) -> RelayAlert {
         RelayAlert(v: 1, id: "11111111-2222-3333-4444-555555555555", at: raised, tenant: tenant, kind: kind,
-                   title: "Policy changed", body: "Block legacy auth was edited by someone", link: link)
+                   title: "Policy changed", body: "Block legacy auth was edited by someone", link: link, severity: severity)
     }
 
     /// Late enough that a shown alert carries the lateness subtitle.
@@ -32,7 +33,7 @@ final class RelayPresenterTests: XCTestCase {
     func testAKindNotQuietedShowsAsBefore() {
         let content = Content()
         let display = RelayPresenter.present(alert(), on: content, detail: .full,
-                                             quiet: [tenant: ["securityIncident"]], now: late)
+                                             quiet: [tenant: ["securityIncident"]], incidentFloor: nil, now: late)
         XCTAssertEqual(display, .show)
         XCTAssertEqual(content.title, "Policy changed")
         XCTAssertEqual(content.body, "Block legacy auth was edited by someone")
@@ -48,13 +49,13 @@ final class RelayPresenterTests: XCTestCase {
 
     func testAShownAlertFollowsTheIntunePolicy() {
         let withheld = Content()
-        RelayPresenter.present(alert(), on: withheld, detail: .withoutDetails, quiet: nil, now: late)
+        RelayPresenter.present(alert(), on: withheld, detail: .withoutDetails, quiet: nil, incidentFloor: nil, now: late)
         XCTAssertEqual(withheld.title, NotificationDetail.withheldTitle)
         XCTAssertEqual(withheld.body, NotificationDetail.withheldBody)
         XCTAssertEqual(withheld.subtitle, "placeholder subtitle", "no lateness without full detail, as before")
 
         let none = Content()
-        RelayPresenter.present(alert(), on: none, detail: .none, quiet: nil, now: late)
+        RelayPresenter.present(alert(), on: none, detail: .none, quiet: nil, incidentFloor: nil, now: late)
         XCTAssertEqual(none.title, NotificationDetail.withheldTitle)
         XCTAssertEqual(none.body, NotificationDetail.withheldBody)
     }
@@ -64,7 +65,7 @@ final class RelayPresenterTests: XCTestCase {
     func testAQuietedKindCarriesOnlyTheStub() {
         let content = Content()
         let display = RelayPresenter.present(alert(), on: content, detail: .full,
-                                             quiet: [tenant: ["conditionalAccessChange"]], now: late)
+                                             quiet: [tenant: ["conditionalAccessChange"]], incidentFloor: nil, now: late)
         XCTAssertEqual(display, .quiet)
         XCTAssertEqual(content.title, RelayStub.quiet.title)
         XCTAssertEqual(content.body, RelayStub.quiet.body)
@@ -83,12 +84,43 @@ final class RelayPresenterTests: XCTestCase {
     func testTheQuietListIsPerOrganizationAndAnUnknownKindShows() {
         let other = Content()
         XCTAssertEqual(RelayPresenter.present(alert(), on: other, detail: .full,
-                                              quiet: ["c0ffee00-9999-2222-3333-444455556666": ["conditionalAccessChange"]]), .show)
+                                              quiet: ["c0ffee00-9999-2222-3333-444455556666": ["conditionalAccessChange"]], incidentFloor: nil), .show)
         XCTAssertEqual(other.title, "Policy changed")
 
         let unknown = Content()
         XCTAssertEqual(RelayPresenter.present(alert(kind: "somethingNew"), on: unknown, detail: .full,
-                                              quiet: [tenant: ["somethingNew"]]), .show, "an unknown kind always shows")
+                                              quiet: [tenant: ["somethingNew"]], incidentFloor: nil), .show, "an unknown kind always shows")
+    }
+
+    /// A security incident below the organization's floor carries only its own stub; one at
+    /// the floor, or with no severity, shows (V2.1-PLAN.md, item 16).
+    func testAnIncidentBelowTheFloorCarriesOnlyItsStub() {
+        let floor: [String: RelayIncidentSeverity] = [tenant: .high]
+        let medium = Content()
+        let display = RelayPresenter.present(alert(kind: "securityIncident", severity: .medium), on: medium, detail: .full,
+                                             quiet: nil, incidentFloor: floor, now: late)
+        XCTAssertEqual(display, .quiet)
+        XCTAssertEqual(medium.title, RelayStub.belowSeverity.title)
+        XCTAssertEqual(medium.body, RelayStub.belowSeverity.body)
+        XCTAssertEqual(medium.subtitle, "")
+        XCTAssertEqual(medium.threadIdentifier, "relay-muted")
+        XCTAssertTrue(medium.userInfo.isEmpty)
+        XCTAssertTrue(medium.silenced)
+        XCTAssertTrue(medium.passive)
+
+        let high = Content()
+        XCTAssertEqual(RelayPresenter.present(alert(kind: "securityIncident", severity: .high), on: high, detail: .full,
+                                              quiet: nil, incidentFloor: floor, now: late), .show)
+        XCTAssertEqual(high.title, "Policy changed")
+
+        let unread = Content()
+        XCTAssertEqual(RelayPresenter.present(alert(kind: "securityIncident"), on: unread, detail: .full,
+                                              quiet: nil, incidentFloor: floor, now: late), .show, "no severity shows")
+
+        let kindOff = Content()
+        XCTAssertEqual(RelayPresenter.present(alert(kind: "securityIncident", severity: .medium), on: kindOff, detail: .full,
+                                              quiet: [tenant: ["securityIncident"]], incidentFloor: floor, now: late), .quiet)
+        XCTAssertEqual(kindOff.body, RelayStub.quiet.body, "a kind turned off says so")
     }
 
     /// Only once Apple grants filtering: this build never passes true.
@@ -96,7 +128,7 @@ final class RelayPresenterTests: XCTestCase {
         XCTAssertFalse(RelayDisplay.filteringEntitled)
         let content = Content()
         let display = RelayPresenter.present(alert(), on: content, detail: .full,
-                                             quiet: [tenant: ["conditionalAccessChange"]], canFilter: true, now: late)
+                                             quiet: [tenant: ["conditionalAccessChange"]], incidentFloor: nil, canFilter: true, now: late)
         XCTAssertEqual(display, .drop)
         XCTAssertEqual(content.title, "")
         XCTAssertEqual(content.subtitle, "")
