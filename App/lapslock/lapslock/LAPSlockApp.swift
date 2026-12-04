@@ -2356,6 +2356,7 @@ struct AppRootView: View {
             .onChange(of: settings.privilegedActivationEnabled) { _, _ in configureWatch() }
             .modifier(SceneChanges(appLock: appLock, root: root, settings: settings))
             .modifier(ConfirmMethodProvider())
+            .modifier(MutedAlertsClearing())
     }
 
     /// The Apple Watch follows the phone's mode: demo, the signed-in tenant, or nothing.

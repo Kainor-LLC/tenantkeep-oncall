@@ -83,3 +83,66 @@ public struct RelayStub: Sendable, Equatable {
         passive: true,
         sound: false)
 }
+
+/// The parts of a notification the extension writes after opening an alert. The extension's
+/// `UNMutableNotificationContent` conforms; RelayKit links Foundation, CryptoKit and Security
+/// only, so it names the fields here instead of importing UserNotifications, and a test can
+/// run the steps on a plain object.
+public protocol RelayNotificationContent: AnyObject {
+    var title: String { get set }
+    var subtitle: String { get set }
+    var body: String { get set }
+    var threadIdentifier: String { get set }
+    var userInfo: [AnyHashable: Any] { get set }
+    /// No sound.
+    func silence()
+    /// The passive interruption level: into the list without lighting the screen.
+    func makePassive()
+}
+
+public enum RelayPresenter {
+    /// Writes an opened alert onto the notification and returns what the extension does with
+    /// it. The quiet choice comes first, before anything from the alert is written, so a
+    /// quieted alert carries none of its words, its lateness or its link.
+    ///
+    /// - `.show`: the alert as allowed by `detail`, exactly as the extension showed every
+    ///   alert before kinds could be quieted.
+    /// - `.quiet`: `RelayStub.quiet`, with no subtitle, no sound and the passive level.
+    /// - `.drop`: everything cleared; the extension hands iOS empty content, which is how an
+    ///   extension holding the filtering entitlement drops a notification. Only reachable
+    ///   when `canFilter` is true, which this build never is.
+    @discardableResult
+    public static func present(_ alert: RelayAlert, on content: some RelayNotificationContent,
+                               detail: NotificationDetail, quiet: [String: [String]]?,
+                               canFilter: Bool = RelayDisplay.filteringEntitled,
+                               now: Date = Date()) -> RelayDisplay {
+        let display = RelayDisplay.decide(kind: alert.kind, tenant: alert.tenant, quiet: quiet, canFilter: canFilter)
+        switch display {
+        case .show:
+            let shown = detail.shown(title: alert.title, body: alert.body)
+                ?? (NotificationDetail.withheldTitle, NotificationDetail.withheldBody)
+            content.title = shown.0
+            content.body = shown.1
+            if detail == .full, let late = alert.lateness(now: now) { content.subtitle = late }
+            content.threadIdentifier = "relay-" + alert.tenant
+            var info: [AnyHashable: Any] = ["tenantId": alert.tenant, "relayKind": alert.kind]
+            if let link = alert.link { info["link"] = link }
+            content.userInfo = info
+        case .quiet:
+            let stub = RelayStub.quiet
+            content.title = stub.title
+            content.subtitle = ""
+            content.body = stub.body
+            content.threadIdentifier = stub.threadIdentifier
+            content.userInfo = stub.userInfo
+            if !stub.sound { content.silence() }
+            if stub.passive { content.makePassive() }
+        case .drop:
+            content.title = ""
+            content.subtitle = ""
+            content.body = ""
+            content.userInfo = [:]
+        }
+        return display
+    }
+}

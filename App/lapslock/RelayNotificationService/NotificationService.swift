@@ -35,16 +35,17 @@ final class NotificationService: UNNotificationServiceExtension {
             // the policy allows none, the app unregisters this phone instead and one that
             // was already on its way shows no details. While the organization has turned
             // Notifications off in TenantKeep, the app writes no details here too (Q10).
+            //
+            // A kind the person turned off for the organization is quieted before anything
+            // from the alert is written (V2.1-ITEM11-PLAN.md): a stub with no sound, passive,
+            // on the relay-muted thread the app clears when it comes to the front. Dropped
+            // only once Apple grants the filtering entitlement, never in this build.
             let detail = NotificationDetail.current()
-            let shown = detail.shown(title: alert.title, body: alert.body)
-                ?? (NotificationDetail.withheldTitle, NotificationDetail.withheldBody)
-            content.title = shown.0
-            content.body = shown.1
-            if detail == .full, let late = alert.lateness() { content.subtitle = late }
-            content.threadIdentifier = "relay-" + alert.tenant
-            var info: [String: Any] = ["tenantId": alert.tenant, "relayKind": alert.kind]
-            if let link = alert.link { info["link"] = link }
-            content.userInfo = info
+            let display = RelayPresenter.present(alert, on: content, detail: detail, quiet: phone.quietKinds())
+            if display == .drop {
+                contentHandler(UNNotificationContent())
+                return
+            }
         } catch RelayError.keychain(errSecInteractionNotAllowed) {
             // The phone has not been unlocked since it restarted, so the relay key cannot be
             // read yet. Not a forgery: keep the envelope, and the app opens it on a tap.
@@ -85,4 +86,11 @@ final class NotificationService: UNNotificationServiceExtension {
         content.body = "An alert could not be verified and was discarded."
         content.userInfo = [:]
     }
+}
+
+// The fields RelayKit's `RelayPresenter` writes. UNMutableNotificationContent already has
+// the five properties; the two calls set what RelayKit cannot name without UserNotifications.
+extension UNMutableNotificationContent: @retroactive RelayNotificationContent {
+    public func silence() { sound = nil }
+    public func makePassive() { interruptionLevel = .passive }
 }
