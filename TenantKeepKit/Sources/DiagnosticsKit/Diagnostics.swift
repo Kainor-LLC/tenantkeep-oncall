@@ -352,16 +352,210 @@ public actor DiagnosticsRecorder {
         lines.append("")
         lines.append("This report contains no passwords, recovery keys, usernames, device names, or response data. It lists operation outcomes and Microsoft Graph request identifiers only.")
         lines.append("")
-        let events = recentEvents()
-        lines.append("Recent events (newest last; \(failures.count) failures of max \(failureCapacity), \(successes.count) successes of max \(successCapacity)):")
-        if events.isEmpty {
-            lines.append("  (none recorded this session)")
-        } else {
-            for event in events {
-                lines.append("  " + event.reportLine)
+        // The failure summary comes before any event line. A mail app that clips the body
+        // keeps the top, and the failures are what support needs.
+        let newestFailuresFirst = failures.reversed().map(\.event)
+        let newestSuccessesFirst = successes.reversed().map(\.event)
+        lines.append(contentsOf: DiagnosticReportText.failureSummary(newestFirst: newestFailuresFirst))
+        lines.append("")
+        lines.append("\(DiagnosticReportText.heading) Recent events: \(failures.count) failures of max \(failureCapacity), \(successes.count) successes of max \(successCapacity) \(DiagnosticReportText.heading)")
+        if failures.isEmpty && successes.isEmpty {
+            lines.append(DiagnosticReportText.noneRecorded)
+        }
+        if !newestFailuresFirst.isEmpty {
+            lines.append(DiagnosticReportText.failuresHeading)
+            for (index, event) in newestFailuresFirst.enumerated() {
+                lines.append("[F\(index + 1)] " + event.reportLine)
+            }
+        }
+        if !newestSuccessesFirst.isEmpty {
+            lines.append(DiagnosticReportText.successesHeading)
+            for (index, event) in newestSuccessesFirst.enumerated() {
+                lines.append("[S\(index + 1)] " + event.reportLine)
             }
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - report text
+
+/// The shape of the report's text, and the two things done to it on the way to an email.
+///
+/// MARKERS. Every summary and event line starts with a bracketed marker: `[G1]` for a
+/// failure group, `[F1]` for a failure, `[S1]` for a success, and headings sit between
+/// `==`. A mail app that drops the line breaks runs the lines together, and the markers
+/// still show where each entry starts and whether it is a failure or a success. Square
+/// brackets and `==` never occur in a typed field (endpoint templates use braces, codes are
+/// letters, digits and underscores), so a marker cannot be mistaken for part of a value.
+/// The number also says how far down the list an entry was.
+///
+/// Every line here is built from typed fields and fixed words, like the rest of the report.
+public enum DiagnosticReportText {
+
+    /// Wraps a heading on both sides.
+    public static let heading = "=="
+    public static let failuresHeading = "== Failures, newest first =="
+    public static let successesHeading = "== Successes, newest first =="
+    public static let noneRecorded = "(none recorded this session)"
+
+    /// How many failure groups the summary names before it says how many more there are.
+    public static let summaryGroupLimit = 5
+
+    /// The line the emailed body starts with, for the sender to answer.
+    public static let emailQuestion = "What were you doing when it went wrong? Write it here:"
+
+    /// What identifies a kind of failure. The outcome is part of it as well as the fields
+    /// support reads, because two failures with the same status can be different problems
+    /// (a claims challenge and a refusal are both a 401).
+    struct FailureKey: Hashable {
+        let operation: DiagnosticOperation
+        let outcome: DiagnosticOutcome
+        let httpStatus: Int?
+        let endpointTemplate: String?
+        let graphErrorCode: String?
+        let aadErrorCode: String?
+        let msalErrorCode: Int?
+        let oauthError: String?
+
+        init(_ event: DiagnosticEvent) {
+            operation = event.operation
+            outcome = event.outcome
+            httpStatus = event.httpStatus
+            endpointTemplate = event.endpointTemplate
+            graphErrorCode = event.graphErrorCode
+            aadErrorCode = event.aadErrorCode
+            msalErrorCode = event.msalErrorCode
+            oauthError = event.oauthError
+        }
+
+        var description: String {
+            var parts = [operation.rawValue, outcome.rawValue]
+            if let httpStatus { parts.append("http=\(httpStatus)") }
+            if let endpointTemplate { parts.append("endpoint=\(endpointTemplate)") }
+            if let graphErrorCode { parts.append("graph-error=\(graphErrorCode)") }
+            if let aadErrorCode { parts.append("aad=\(aadErrorCode)") }
+            if let msalErrorCode { parts.append("msal=\(msalErrorCode)") }
+            if let oauthError { parts.append("oauth=\(oauthError)") }
+            return parts.joined(separator: "  ")
+        }
+    }
+
+    /// The failure summary: a heading with the count, then one line for each kind of
+    /// failure with its count and the time of its newest occurrence, most frequent first.
+    /// `newestFirst` is the failures with the most recent first.
+    static func failureSummary(newestFirst failures: [DiagnosticEvent]) -> [String] {
+        guard !failures.isEmpty else {
+            return ["\(heading) Failure summary: no failures recorded this session \(heading)"]
+        }
+        // Grouped in the order of each kind's newest occurrence, so a tie in count puts the
+        // more recent kind first.
+        var order: [FailureKey] = []
+        var counts: [FailureKey: Int] = [:]
+        var newest: [FailureKey: Date] = [:]
+        for event in failures {
+            let key = FailureKey(event)
+            if counts[key] == nil {
+                order.append(key)
+                newest[key] = event.timestamp
+            }
+            counts[key, default: 0] += 1
+        }
+        let ranked = order.enumerated()
+            .sorted { lhs, rhs in
+                let l = counts[lhs.element] ?? 0
+                let r = counts[rhs.element] ?? 0
+                return l != r ? l > r : lhs.offset < rhs.offset
+            }
+            .map(\.element)
+
+        let failureWord = failures.count == 1 ? "failure" : "failures"
+        let groupWord = ranked.count == 1 ? "kind" : "kinds"
+        var lines = ["\(heading) Failure summary: \(failures.count) \(failureWord) of \(ranked.count) \(groupWord), most frequent first \(heading)"]
+        let formatter = ISO8601DateFormatter()
+        for (index, key) in ranked.prefix(summaryGroupLimit).enumerated() {
+            let count = counts[key] ?? 0
+            let time = newest[key].map { formatter.string(from: $0) } ?? "unknown"
+            lines.append("[G\(index + 1)] \(count)x  \(key.description)  newest=\(time)")
+        }
+        let rest = ranked.dropFirst(summaryGroupLimit)
+        if !rest.isEmpty {
+            let restCount = rest.reduce(0) { $0 + (counts[$1] ?? 0) }
+            let restWord = restCount == 1 ? "failure" : "failures"
+            lines.append("[G+] and \(rest.count) more \(rest.count == 1 ? "kind" : "kinds") (\(restCount) \(restWord))")
+        }
+        return lines
+    }
+
+    /// A `mailto:` link with the subject and body percent-encoded. `URLComponents` leaves
+    /// `?` and `+` raw in a query value, and RFC 6068 does not allow either raw in a mailto
+    /// body: a raw `?` (the question the email starts with, or an endpoint template with a
+    /// query) can end the body early in a mail app that splits on it, and some apps read a
+    /// raw `+` as a space. So everything but RFC 3986's unreserved characters is encoded.
+    public static func mailtoURL(address: String, subject: String, body: String) -> URL? {
+        var allowed = CharacterSet()
+        allowed.insert(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        guard let encodedSubject = subject.addingPercentEncoding(withAllowedCharacters: allowed),
+              let encodedBody = body.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            return nil
+        }
+        var comps = URLComponents()
+        comps.scheme = "mailto"
+        comps.path = address
+        comps.percentEncodedQuery = "subject=" + encodedSubject + "&body=" + encodedBody
+        return comps.url
+    }
+
+    /// The body for the email path: the question for the sender, a blank line, then the
+    /// report trimmed to fit a mailto link.
+    public static func emailBody(fromFullReport full: String, eventLimit: Int) -> String {
+        emailQuestion + "\n\n" + trimmedForEmail(full, eventLimit: eventLimit)
+    }
+
+    /// Trims a report to `eventLimit` events, failures before successes and each newest
+    /// first, and says plainly what it left out, so nobody reading it assumes they have the
+    /// whole picture. The header, the summary and anything after the events (the app adds
+    /// the last sign-in failure and configuration clashes there) are kept whole.
+    public static func trimmedForEmail(_ full: String, eventLimit: Int) -> String {
+        let lines = full.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let eventsHeaderIndex = lines.firstIndex(where: { $0.hasPrefix("\(heading) Recent events") }) else {
+            return full
+        }
+        var failureLines: [String] = []
+        var successLines: [String] = []
+        var tailStart = lines.count
+        for index in (eventsHeaderIndex + 1)..<lines.count {
+            let line = lines[index]
+            if line.hasPrefix("[F") {
+                failureLines.append(line)
+            } else if line.hasPrefix("[S") {
+                successLines.append(line)
+            } else if line == failuresHeading || line == successesHeading || line == noneRecorded {
+                continue
+            } else {
+                tailStart = index
+                break
+            }
+        }
+        let total = failureLines.count + successLines.count
+        let limit = max(0, eventLimit)
+        guard total > limit else { return full }
+
+        let keptFailures = failureLines.prefix(limit)
+        let keptSuccesses = successLines.prefix(limit - keptFailures.count)
+
+        var out = Array(lines[...eventsHeaderIndex])
+        out.append("[!] Trimmed for email: showing \(keptFailures.count) of \(failureLines.count) failures and \(keptSuccesses.count) of \(successLines.count) successes, newest first. Use Share full report for the complete list.")
+        if !keptFailures.isEmpty {
+            out.append(failuresHeading)
+            out.append(contentsOf: keptFailures)
+        }
+        if !keptSuccesses.isEmpty {
+            out.append(successesHeading)
+            out.append(contentsOf: keptSuccesses)
+        }
+        out.append(contentsOf: lines[tailStart...])
+        return out.joined(separator: "\n")
     }
 }
 

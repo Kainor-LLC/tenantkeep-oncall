@@ -109,7 +109,7 @@ struct SettingsDiagnosticsPage: View {
         mailError = nil
         guard let url = DiagnosticsExport.mailtoURL(
             subject: DiagnosticsExport.subject(appVersion: SettingsView.versionString),
-            body: DiagnosticsExport.trimmedForEmail(report)
+            body: DiagnosticsExport.emailBody(report)
         ) else {
             mailError = "Couldn't build the email. Use Share full report instead."
             return

@@ -9,8 +9,12 @@ import DiagnosticsKit
 //   1. Email (mailto:), what you asked for. Opens the default mail app with the address,
 //      subject, and body prefilled. The catch is that mailto URLs have practical length
 //      limits (a couple of thousand characters before iOS or the mail client truncates),
-//      and a full 200-event report blows straight past that. So the emailed body carries
-//      the environment plus the most recent events only, and says so.
+//      and a full 200-event report blows straight past that. So the emailed body starts
+//      with a question for the sender, then carries the environment, the failure summary
+//      and the most recent events, failures first, and says what it left out. A tester's
+//      mail app once clipped the body after two events and dropped its line breaks, which
+//      is why the summary sits above every event line and each line starts with a marker
+//      (DiagnosticReportText in DiagnosticsKit says which).
 //
 //   2. Share sheet, carries the COMPLETE report with no length limit, and lets someone
 //      put it in Slack, Teams, Files, or a ticket instead of email.
@@ -67,39 +71,24 @@ enum DiagnosticsExport {
 
     /// Builds a `mailto:` URL with the report prefilled.
     /// Returns nil if the URL can't be formed, so the caller can fall back to sharing.
+    /// The encoding lives in DiagnosticsKit, where a test checks it by value.
     static func mailtoURL(subject: String, body: String) -> URL? {
-        var comps = URLComponents()
-        comps.scheme = "mailto"
-        comps.path = supportAddress
-        comps.queryItems = [
-            URLQueryItem(name: "subject", value: subject),
-            URLQueryItem(name: "body", value: body)
-        ]
-        return comps.url
+        DiagnosticReportText.mailtoURL(address: supportAddress, subject: subject, body: body)
     }
 
     static func subject(appVersion: String) -> String {
         "TenantKeep On-Call diagnostic report (\(appVersion))"
     }
 
-    /// Trims a report to the most recent events and states plainly that it was trimmed,
-    /// so nobody reading it assumes they have the whole picture.
+    /// The body for the email path: the question for the sender, a blank line, then the
+    /// report trimmed for a mailto link. The shared and previewed report is not changed.
+    static func emailBody(_ full: String, limit: Int = emailedEventLimit) -> String {
+        DiagnosticReportText.emailBody(fromFullReport: full, eventLimit: limit)
+    }
+
+    /// Trims a report to `limit` events, failures before successes, and states plainly
+    /// what was left out, so nobody reading it assumes they have the whole picture.
     static func trimmedForEmail(_ full: String, limit: Int = emailedEventLimit) -> String {
-        let lines = full.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        // Header runs up to and including the "Recent events" line.
-        guard let eventsHeaderIndex = lines.firstIndex(where: { $0.hasPrefix("Recent events") }) else {
-            return full
-        }
-        let header = lines[...eventsHeaderIndex]
-        let events = lines[(eventsHeaderIndex + 1)...].filter { !$0.isEmpty }
-
-        guard events.count > limit else { return full }
-
-        let kept = events.suffix(limit)
-        var out = Array(header)
-        out.append("  (trimmed for email: showing the most recent \(limit) of \(events.count) events;")
-        out.append("   use Share full report for the complete list)")
-        out.append(contentsOf: kept)
-        return out.joined(separator: "\n")
+        DiagnosticReportText.trimmedForEmail(full, eventLimit: limit)
     }
 }
