@@ -105,6 +105,8 @@
       <p>We collect no analytics, no telemetry, no crash reports, and no usage statistics. There is no
       account to create with us. Diagnostic information is gathered only when you tap a button, stays
       on your device until you choose to send it, and cannot contain a password or a recovery key.</p>
+      <p>This policy also covers <a href="#menu-bar">TenantKeep Menu Bar</a>, the Mac app, which
+      sends Kainor LLC nothing at all.</p>
       <p>The sections below say the same thing in more detail, because "trust us" isn't good enough for
       an app that handles administrator credentials.</p>
     </div>
@@ -409,6 +411,19 @@
     <p><strong>Agreement.</strong> For an organization that uses Instant alerts, Kainor LLC processes the data
     above on the organization's behalf, as its processor or service provider. A data processing agreement
     (Common Paper's standard) is available on request at connor@kainor.com.</p>
+
+    <h2 class="sec" id="menu-bar">TenantKeep Menu Bar, the Mac app</h2>
+    <p>TenantKeep Menu Bar is a separate, free app for the Mac. It signs in the same way, with your own
+    Microsoft account through Microsoft's sign-in, and its requests go from your Mac directly to Microsoft
+    (Microsoft Entra ID to sign in, Microsoft Graph to read and to activate a role). It reads device
+    inventory (name, serial number, model, operating system, primary user and last check-in), your eligible and active
+    Entra roles, Microsoft 365 service health, secrets and certificates about to expire, and Secure
+    Score. It never reads or shows a password or a recovery key, and it has no Instant alerts.</p>
+    <p>On the Mac it keeps Microsoft's sign-in cache in its own Keychain group and a few settings of its
+    own, and nothing it read is written to disk. Signing out removes the sign-in; if Microsoft says the
+    account was disabled or deleted, the app also removes its settings. It contacts no server of ours,
+    and collects no analytics, telemetry, crash reports or usage statistics. Your organization can turn
+    it off or pin it to your tenant with a configuration profile.</p>
 
     <h2 class="sec">Children</h2>
     <p>TenantKeep On-Call is a tool for IT administrators. It is not directed at children, and we do not knowingly
