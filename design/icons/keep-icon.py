@@ -11,6 +11,11 @@ shape is drawn supersampled and downsampled, so it regenerates clean at any size
 Layers, back to front: field, shield, keep (with the keyhole cut out of it so the shield
 shows through), drawbridge.
 
+The same geometry also makes TenantKeep Menu Bar's images, written under <outdir>/mac/:
+the macOS app icon (the artwork on a rounded rectangle inside Apple's macOS icon grid, with
+a transparent margin) and the menu bar glyph, a one-colour template image with a second
+copy that carries the attention dot. Nothing is written outside <outdir>.
+
 Usage:  python3 keep-icon.py [outdir] [--reference FILE.png]
         --reference prints how far the render is from a reference composite, as the
         fraction of pixels that differ by more than a little. Needs numpy.
@@ -148,6 +153,176 @@ def emit_proof_strip(out):
     strip.save(os.path.join(out, "proof-strip-keep.png"))
 
 
+# ---------------------------------------------------------------- TenantKeep Menu Bar, macOS
+
+# Apple's macOS app icon grid, on the same 1024 canvas: the icon body is an 824 square,
+# centred, so 100 of transparent margin on each side, with a corner radius of 185.4. The
+# artwork goes inside the body exactly as it sits on the iOS field, scaled by 824/1024.
+MAC_BODY = 824
+MAC_MARGIN = (1024 - MAC_BODY) / 2
+MAC_CORNER = 185.4
+MAC_ICON_SIZES = [16, 32, 128, 256, 512]
+
+
+def _place(points, k, ox, oy):
+    return [(ox + x * k, oy + y * k) for x, y in points]
+
+
+def _rect(box, k, ox, oy):
+    x0, y0, x1, y1 = box
+    return [ox + x0 * k, oy + y0 * k, ox + x1 * k, oy + y1 * k]
+
+
+def _circle(c, k, ox, oy):
+    cx, cy, r = c
+    return [ox + (cx - r) * k, oy + (cy - r) * k, ox + (cx + r) * k, oy + (cy + r) * k]
+
+
+def _keep(d, k, ox, oy, fill):
+    for m in MERLONS:
+        d.rectangle(_rect(m, k, ox, oy), fill=fill)
+    d.rectangle(_rect(BODY, k, ox, oy), fill=fill)
+    d.polygon(_place(BASE, k, ox, oy), fill=fill)
+
+
+def _keyhole(d, k, ox, oy, fill):
+    d.ellipse(_circle(KEYHOLE_CIRCLE, k, ox, oy), fill=fill)
+    d.polygon(_place(KEYHOLE_SLOT, k, ox, oy), fill=fill)
+
+
+def mac_app_icon(size):
+    """The macOS app icon at `size` pixels: the four flat colours on a rounded rectangle,
+    transparent outside it, as macOS icons are drawn. RGBA: a Mac icon keeps its alpha."""
+    ss = max(SS, 2048 // size)          # small sizes get more supersampling
+    S = size * ss
+    u = S / 1024                        # pixels per unit of the 1024 grid
+    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    m = MAC_MARGIN * u
+    d.rounded_rectangle([m, m, S - m, S - m], radius=MAC_CORNER * u, fill=NAVY + (255,))
+    k = u * MAC_BODY / 1024             # the 1024 artwork, scaled into the body
+    d.polygon(_place(SHIELD, k, m, m), fill=STEEL_LIFTED + (255,))
+    _keep(d, k, m, m, CAP + (255,))
+    # The keyhole is a hole in the keep, so the shield shows through it.
+    _keyhole(d, k, m, m, STEEL_LIFTED + (255,))
+    d.polygon(_place(DRAWBRIDGE, k, m, m), fill=NAVY + (255,))
+    return img.resize((size, size), Image.LANCZOS)
+
+
+# The menu bar glyph, drawn on an 18 pt square. The shield is solid, the keep is cut out of
+# it, the keyhole is solid inside the cut, and the drawbridge is cut out below the keep.
+GLYPH_PT = 18
+GLYPH_SHIELD_PT = 16                    # the shield's height in points
+SHIELD_X = (162, 861)
+SHIELD_Y = (114, 912)
+# The attention dot: solid, top right, with a transparent ring between it and the shield.
+GLYPH_DOT_CENTRE_PT = (14.75, 3.25)
+GLYPH_DOT_RADIUS_PT = 3.0
+GLYPH_DOT_RING_PT = 1.25
+
+
+def menu_bar_glyph(scale, attention=False):
+    """The glyph's coverage as an L image, GLYPH_PT * scale pixels square."""
+    ss = 16
+    S = GLYPH_PT * scale * ss
+    pt = S / GLYPH_PT                   # pixels per point at the supersampled size
+    k = GLYPH_SHIELD_PT * pt / (SHIELD_Y[1] - SHIELD_Y[0])
+    ox = S / 2 - (SHIELD_X[0] + SHIELD_X[1]) / 2 * k
+    oy = (GLYPH_PT - GLYPH_SHIELD_PT) / 2 * pt - SHIELD_Y[0] * k
+    m = Image.new("L", (S, S), 0)
+    d = ImageDraw.Draw(m)
+    d.polygon(_place(SHIELD, k, ox, oy), fill=255)
+    _keep(d, k, ox, oy, 0)
+    _keyhole(d, k, ox, oy, 255)
+    d.polygon(_place(DRAWBRIDGE, k, ox, oy), fill=0)
+    if attention:
+        cx, cy = GLYPH_DOT_CENTRE_PT[0] * pt, GLYPH_DOT_CENTRE_PT[1] * pt
+        ring = (GLYPH_DOT_RADIUS_PT + GLYPH_DOT_RING_PT) * pt
+        dot = GLYPH_DOT_RADIUS_PT * pt
+        d.ellipse([cx - ring, cy - ring, cx + ring, cy + ring], fill=0)
+        d.ellipse([cx - dot, cy - dot, cx + dot, cy + dot], fill=255)
+    # BOX averages the supersampled pixels, so the alpha is exact coverage with no ringing.
+    return m.resize((GLYPH_PT * scale, GLYPH_PT * scale), Image.BOX)
+
+
+def glyph_image(scale, attention=False):
+    """Black with alpha, as a template image is: macOS uses only the alpha."""
+    cover = menu_bar_glyph(scale, attention)
+    img = Image.new("RGBA", cover.size, (0, 0, 0, 0))
+    img.putalpha(cover)
+    return img
+
+
+def _mac_icon_filename(size, scale):
+    return "AppIcon-Mac-%d%s.png" % (size, "@2x" if scale == 2 else "")
+
+
+def emit_mac_appiconset(out):
+    d = os.path.join(out, "mac", "AppIcon.appiconset")
+    os.makedirs(d, exist_ok=True)
+    images = []
+    for size in MAC_ICON_SIZES:
+        for scale in (1, 2):
+            name = _mac_icon_filename(size, scale)
+            mac_app_icon(size * scale).save(os.path.join(d, name))
+            images.append({"filename": name, "idiom": "mac", "scale": "%dx" % scale,
+                           "size": "%dx%d" % (size, size)})
+    with open(os.path.join(d, "Contents.json"), "w") as f:
+        f.write(json.dumps({"images": images, "info": {"author": "xcode", "version": 1}}, indent=2) + "\n")
+
+
+def emit_menu_bar_glyph(out, attention=False):
+    name = "MenuBarGlyphAttention" if attention else "MenuBarGlyph"
+    d = os.path.join(out, "mac", name + ".imageset")
+    os.makedirs(d, exist_ok=True)
+    images = []
+    for scale in (1, 2):
+        filename = "%s%s.png" % (name, "@2x" if scale == 2 else "")
+        glyph_image(scale, attention).save(os.path.join(d, filename))
+        images.append({"filename": filename, "idiom": "universal", "scale": "%dx" % scale})
+    contents = {"images": images, "info": {"author": "xcode", "version": 1},
+                "properties": {"template-rendering-intent": "template"}}
+    with open(os.path.join(d, "Contents.json"), "w") as f:
+        f.write(json.dumps(contents, indent=2) + "\n")
+
+
+def emit_mac_proof(out):
+    """Not shipped. The app icon at 16, 32 and 128 px on light and dark, and the glyph and
+    its attention copy at 18 px on a dark and a light menu bar, each shown actual size and
+    enlarged four times so the pixels can be judged."""
+    rows = []
+    for bg in ((0xF5, 0xF5, 0xF7), (0x1E, 0x1E, 0x22)):
+        row = Image.new("RGB", (16 + 32 + 128 + 16 * 4 + 32 * 4 + 6 * 24, 160), bg)
+        x = 24
+        for s in (16, 32, 128):
+            row.paste(mac_app_icon(s), (x, (160 - s) // 2), mac_app_icon(s))
+            x += s + 24
+        for s in (16, 32):
+            big = mac_app_icon(s).resize((s * 4, s * 4), Image.NEAREST)
+            row.paste(big, (x, (160 - s * 4) // 2), big)
+            x += s * 4 + 24
+        rows.append(row)
+    for bg, fg in (((0x28, 0x28, 0x2E), (255, 255, 255)), ((0xEC, 0xEC, 0xEC), (0, 0, 0))):
+        row = Image.new("RGB", rows[0].size, bg)
+        x = 24
+        for attention in (False, True):
+            for scale in (1, 2):
+                cover = menu_bar_glyph(scale, attention)
+                n = cover.size[0]
+                row.paste(Image.new("RGB", cover.size, fg), (x, (160 - n) // 2), cover)
+                x += n + 16
+            big = menu_bar_glyph(1, attention).resize((18 * 6, 18 * 6), Image.NEAREST)
+            row.paste(Image.new("RGB", big.size, fg), (x, (160 - 108) // 2), big)
+            x += 108 + 32
+        rows.append(row)
+    sheet = Image.new("RGB", (rows[0].width, sum(r.height for r in rows)))
+    y = 0
+    for r in rows:
+        sheet.paste(r, (0, y))
+        y += r.height
+    sheet.save(os.path.join(out, "mac", "proof-mac.png"))
+
+
 def compare(reference):
     import numpy as np
     a = np.asarray(compose(1024)).astype(int)
@@ -171,6 +346,10 @@ def main():
     emit_iconcomposer_layers(out)
     emit_entra_logo(out)
     emit_proof_strip(out)
+    emit_mac_appiconset(out)
+    emit_menu_bar_glyph(out)
+    emit_menu_bar_glyph(out, attention=True)
+    emit_mac_proof(out)
     print("wrote", out)
     if reference:
         print("pixels differing from the reference by more than a little: %.3f%%" % (compare(reference) * 100))

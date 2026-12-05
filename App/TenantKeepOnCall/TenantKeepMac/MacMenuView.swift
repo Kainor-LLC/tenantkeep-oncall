@@ -27,7 +27,7 @@ struct MacMenuView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if model.turnedOffByOrganization {
-                Text("TenantKeep On-Call").font(.headline)
+                Text("TenantKeep Menu Bar").font(.headline)
                 Label("Your organization has turned this app off on its Macs. Nothing is signed in and nothing is read.", systemImage: "lock")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
@@ -78,7 +78,7 @@ struct MacMenuView: View {
     @ViewBuilder
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("TenantKeep On-Call").font(.headline)
+            Text("TenantKeep Menu Bar").font(.headline)
             switch model.mode {
             case .signedOut:
                 if model.restoring {

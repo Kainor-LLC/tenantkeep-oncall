@@ -24,8 +24,11 @@ struct TenantKeepMacApp: App {
         MenuBarExtra {
             MacMenuView(model: model)
         } label: {
-            Image(systemName: model.attention ? "exclamationmark.shield.fill" : "shield.lefthalf.filled")
-                .accessibilityLabel("TenantKeep")
+            // Template images drawn by design/icons/keep-icon.py: the keep cut out of the
+            // shield, and the same glyph with a dot when something needs attention.
+            Image(model.attention ? "MenuBarGlyphAttention" : "MenuBarGlyph")
+                .renderingMode(.template)
+                .accessibilityLabel(model.attention ? "TenantKeep, something needs attention" : "TenantKeep")
         }
         .menuBarExtraStyle(.window)
     }

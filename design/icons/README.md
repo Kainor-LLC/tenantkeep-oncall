@@ -9,7 +9,7 @@ palette below plus the lifted steel for the shield; no gradients, so Icon Compos
 the glass itself from the layers in `iconcomposer-keep/`.
 
 ```
-python3 design/icons/keep-icon.py <outdir>                        # asset catalog, layers, Entra logo, proof strip
+python3 design/icons/keep-icon.py <outdir>                        # iPhone asset catalog, layers, Entra logo, proof strip, and the Mac images under mac/
 python3 design/icons/keep-icon.py <outdir> --reference cand.png   # how far the render is from a reference composite
 ```
 
@@ -21,6 +21,48 @@ shape every security app uses; the keep inside it is what nobody else has.
 
 Anti-goal check, from the rules below: the tower-and-slot silhouette was reviewed by
 somebody other than the author before it shipped.
+
+### What `keep-icon.py` Writes, and Where Each Output Goes
+
+The script writes only into the folder it is given, never into an asset catalog. Copy each
+output across by hand.
+
+| Output | Destination |
+|---|---|
+| `AppIcon.appiconset/` | `App/TenantKeepOnCall/TenantKeepOnCall/Assets.xcassets/`, the iPhone app |
+| `iconcomposer-keep/` | Icon Composer layers, for the Liquid Glass icon |
+| `entra-logo-215.png` | Entra app registration, Branding & properties |
+| `proof-strip-keep.png` | not shipped, judgment only |
+| `mac/AppIcon.appiconset/` | `App/TenantKeepOnCall/TenantKeepMac/Assets.xcassets/`, TenantKeep Menu Bar |
+| `mac/MenuBarGlyph.imageset/` | the same Mac catalog: the menu bar icon |
+| `mac/MenuBarGlyphAttention.imageset/` | the same Mac catalog: the menu bar icon when something needs attention |
+| `mac/proof-mac.png` | not shipped, judgment only |
+
+The iPhone set and the Mac set are both named `AppIcon.appiconset`, which is why the
+Mac set is written under `mac/`: copy `mac/AppIcon.appiconset/` only into the Mac catalog.
+
+### TenantKeep Menu Bar, the Mac App
+
+**The app icon** is the same artwork in Apple's macOS icon grid: on the 1024 canvas, an 824
+rounded rectangle with a corner radius of 185.4, centred, with a transparent margin of 100
+on each side, and the iOS composition scaled into it. Ten PNGs, 16, 32, 128, 256 and 512 at
+1x and 2x, with the `Contents.json` that names them. A Mac icon keeps its alpha, unlike the
+iPhone one. The corners are circular arcs, not Apple's continuous curve, a difference that
+cannot be seen at the sizes macOS draws. No drop shadow: the four colours stay flat.
+
+**The menu bar icon** is a one-colour template image on an 18 pt square, 1x and 2x: the
+shield solid and 16 pt tall, the keep cut out of it, the keyhole solid inside the cut, and
+the drawbridge cut out below the keep. The attention copy adds a solid dot at the top right
+with a transparent ring between it and the shield. Both image sets say
+`template-rendering-intent: template`, so macOS draws them white on a dark menu bar and
+black on a light one. The alpha is the shape's exact coverage (supersampled 16 times and box
+filtered), so the edges do not ring.
+
+Judge `mac/proof-mac.png` after any change: the app icon at 16, 32 and 128 px on light and
+dark, then the glyph and its attention copy at 18 px on a dark and a light menu bar, each
+also enlarged. At 16 px the app icon is a light shield with a pale tower on navy; the
+battlements are gone, as they are at 29 px on the iPhone. At 18 px the glyph is a shield
+with a light tower cut in it and the keyhole a solid stroke inside.
 
 Everything below this line is the LAPSlock mark that shipped in 1.0, kept because the
 LAPSlock module keeps its name and the wordmark still appears on the site.
