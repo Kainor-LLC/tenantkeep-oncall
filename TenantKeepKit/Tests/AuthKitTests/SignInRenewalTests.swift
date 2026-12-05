@@ -462,16 +462,38 @@ final class SignInRenewalOfferTests: XCTestCase {
     }
 
     /// Loop 22: the line for a sign-in Microsoft wanted and the request could not show said
-    /// "Open TenantKeep On-Call" on the Mac too. Each app now gets its own; the iPhone's words
-    /// are the ones it always had.
+    /// "Open TenantKeep On-Call" on the Mac too. Each app now gets its own. Loop 24: the
+    /// iPhone's line is shown inside TenantKeep On-Call, so it says to sign out and sign in
+    /// again rather than to open the app the person is already in.
     func testTheCannotShowLineNamesTheAppItIsShownIn() {
         let phone = SignInRenewal.describe(signInFailure: AuthError.interactionRequired)
-        XCTAssertEqual(phone, "TenantKeep can't show Microsoft's sign-in here. Open TenantKeep On-Call and sign in again there.")
+        XCTAssertEqual(phone, "TenantKeep couldn't show Microsoft's sign-in for this. Sign out, then sign in again.")
         XCTAssertEqual(SignInRenewal.describe(signInFailure: AuthError.interactionRequired, shownIn: .onCall), phone)
         let mac = SignInRenewal.describe(signInFailure: AuthError.interactionRequired, shownIn: .menuBar)
         XCTAssertEqual(mac, "TenantKeep Menu Bar couldn't show Microsoft's sign-in for this. Choose Sign out in its menu, then sign in again.")
         XCTAssertFalse(mac.contains("On-Call"), mac)
         XCTAssertTrue(mac.contains("TenantKeep Menu Bar"), mac)
+    }
+
+    /// Loop 24: no line the iPhone and iPad app shows under its Sign in again tells the person
+    /// to open TenantKeep On-Call, or to go to any other app: they are in it already.
+    func testNoSignInFailureLineOnTheIPhoneSendsThePersonToTheAppTheyAreIn() throws {
+        let failures: [Error] = [AuthError.userCancelled, AuthError.differentAccount, AuthError.tenantMismatch,
+                                 AuthError.noAccount, AuthError.interactionRequired, AuthError.consentRequired,
+                                 AuthError.sessionEnded(.home), AuthError.sessionEnded(.customer("contoso.com")),
+                                 AuthError.underlying("MSAL error -50000"), GraphError.transport(status: -1)]
+        var lines = failures.map { SignInRenewal.describe(signInFailure: $0, shownIn: .onCall) }
+        var phone = SignInRenewalOffer()
+        _ = phone.readFailed(try challenge(["A"]))
+        _ = try XCTUnwrap(phone.beginSigningIn())
+        lines.append(phone.finishedSigningIn(failure: AuthError.interactionRequired) ?? "")
+        lines += [SignInRenewal.needsRenewingLine, SignInRenewal.stillRefusedLine]
+        for line in lines {
+            XCTAssertFalse(line.isEmpty)
+            XCTAssertFalse(line.contains("On-Call"), line)
+            XCTAssertFalse(line.lowercased().contains("open "), line)
+            XCTAssertFalse(line.lowercased().contains(" there."), line)
+        }
     }
 
     /// No line the Mac can show under its Sign in again names the iPhone app, and every other

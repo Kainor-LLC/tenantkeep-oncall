@@ -132,8 +132,15 @@ public struct SignInRenewal: Sendable, Equatable, CustomStringConvertible, Custo
         }
     }
 
-    /// Microsoft wanted a sign-in the request could not show, on the iPhone or iPad.
-    public static let interactionRequiredOnCallLine = "TenantKeep can't show Microsoft's sign-in here. Open TenantKeep On-Call and sign in again there."
+    /// Microsoft wanted a sign-in the request could not show, on the iPhone or iPad. It is
+    /// shown inside TenantKeep On-Call, so it does not tell the person to open it (loop 24).
+    /// On the phone Sign in again goes through `SessionPinnedAuth` to an interactive request
+    /// with the claims, so this comes back only when Microsoft's sign-in library answers that
+    /// request with interaction required. Sign out is in the app's Settings, and the sign-in
+    /// after it is interactive, so that is what it says to do. It does not name Settings:
+    /// no sign-in failure line may (`testNoSignInFailureLinePointsAtSomethingTheMacDoesNotHave`),
+    /// and `stillRefusedLine` already says "Sign out" the same way.
+    public static let interactionRequiredOnCallLine = "TenantKeep couldn't show Microsoft's sign-in for this. Sign out, then sign in again."
 
     /// The same, on the Mac. Its menu has Sign out, and signing in from there is a full
     /// interactive sign-in, so that is what it says to do.
