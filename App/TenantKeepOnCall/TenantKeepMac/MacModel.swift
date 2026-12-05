@@ -730,7 +730,7 @@ extension MacModel {
             failure = error
         }
         var after = self.offer(read)
-        signInNotes[read] = after.finishedSigningIn(failure: failure)
+        signInNotes[read] = after.finishedSigningIn(failure: failure, shownIn: .menuBar)
         signInOffers[read] = after
         guard failure == nil else { return }
         for each in [read] + waiting {

@@ -396,6 +396,24 @@ final class SignInRenewalOfferTests: XCTestCase {
         XCTAssertNil(offer.line)
     }
 
+    /// The offer words a sign-in that did not finish for the app it is in: the Mac menu bar
+    /// app passes `.menuBar` (`MacModel.signInAgain`), the iPhone app passes nothing.
+    func testASignInThatDidNotFinishIsWordedForTheAppItIsIn() throws {
+        var phone = SignInRenewalOffer()
+        _ = phone.readFailed(try challenge(["A"]))
+        _ = try XCTUnwrap(phone.beginSigningIn())
+        XCTAssertEqual(phone.finishedSigningIn(failure: AuthError.interactionRequired), SignInRenewal.interactionRequiredOnCallLine)
+        XCTAssertTrue(phone.isOffered)
+
+        var mac = SignInRenewalOffer()
+        _ = mac.readFailed(try challenge(["A"]))
+        _ = try XCTUnwrap(mac.beginSigningIn())
+        let line = mac.finishedSigningIn(failure: AuthError.interactionRequired, shownIn: .menuBar)
+        XCTAssertEqual(line, SignInRenewal.interactionRequiredMenuBarLine)
+        XCTAssertFalse(line?.contains("On-Call") ?? true)
+        XCTAssertTrue(mac.isOffered)
+    }
+
     func testItSaysWhichReadsATapWouldAnswer() throws {
         var offer = SignInRenewalOffer()
         _ = offer.readFailed(try challenge(["A"]), read: "metadata")
@@ -435,9 +453,42 @@ final class SignInRenewalOfferTests: XCTestCase {
                                  AuthError.noAccount, AuthError.interactionRequired, AuthError.consentRequired,
                                  AuthError.sessionEnded(.home), AuthError.underlying("MSAL error -50000"), GraphError.transport(status: -1)]
         for failure in failures {
-            let line = SignInRenewal.describe(signInFailure: failure)
-            XCTAssertFalse(line.contains("Settings"), "\(failure): " + line)
-            XCTAssertFalse(line.lowercased().contains("diagnostics"), "\(failure): " + line)
+            for app in [SignInRenewal.ShownIn.onCall, .menuBar] {
+                let line = SignInRenewal.describe(signInFailure: failure, shownIn: app)
+                XCTAssertFalse(line.contains("Settings"), "\(failure) \(app): " + line)
+                XCTAssertFalse(line.lowercased().contains("diagnostics"), "\(failure) \(app): " + line)
+            }
+        }
+    }
+
+    /// Loop 22: the line for a sign-in Microsoft wanted and the request could not show said
+    /// "Open TenantKeep On-Call" on the Mac too. Each app now gets its own; the iPhone's words
+    /// are the ones it always had.
+    func testTheCannotShowLineNamesTheAppItIsShownIn() {
+        let phone = SignInRenewal.describe(signInFailure: AuthError.interactionRequired)
+        XCTAssertEqual(phone, "TenantKeep can't show Microsoft's sign-in here. Open TenantKeep On-Call and sign in again there.")
+        XCTAssertEqual(SignInRenewal.describe(signInFailure: AuthError.interactionRequired, shownIn: .onCall), phone)
+        let mac = SignInRenewal.describe(signInFailure: AuthError.interactionRequired, shownIn: .menuBar)
+        XCTAssertEqual(mac, "TenantKeep Menu Bar couldn't show Microsoft's sign-in for this. Choose Sign out in its menu, then sign in again.")
+        XCTAssertFalse(mac.contains("On-Call"), mac)
+        XCTAssertTrue(mac.contains("TenantKeep Menu Bar"), mac)
+    }
+
+    /// No line the Mac can show under its Sign in again names the iPhone app, and every other
+    /// line is the same in both apps.
+    func testNoSignInFailureLineOnTheMacNamesTheIPhoneApp() {
+        let failures: [Error] = [AuthError.userCancelled, AuthError.differentAccount, AuthError.tenantMismatch,
+                                 AuthError.noAccount, AuthError.interactionRequired, AuthError.consentRequired,
+                                 AuthError.sessionEnded(.home), AuthError.sessionEnded(.customer("contoso.com")),
+                                 AuthError.underlying("MSAL error -50000"), GraphError.transport(status: -1)]
+        for failure in failures {
+            let mac = SignInRenewal.describe(signInFailure: failure, shownIn: .menuBar)
+            XCTAssertFalse(mac.contains("On-Call"), "\(failure): " + mac)
+            if case AuthError.interactionRequired? = failure as? AuthError { continue }
+            XCTAssertEqual(mac, SignInRenewal.describe(signInFailure: failure), "\(failure)")
+        }
+        for line in [SignInRenewal.needsRenewingLine, SignInRenewal.stillRefusedLine] {
+            XCTAssertFalse(line.contains("On-Call"), line)
         }
     }
 
@@ -447,6 +498,7 @@ final class SignInRenewalOfferTests: XCTestCase {
                                  AuthError.sessionEnded(.home), AuthError.underlying("x"), GraphError.transport(status: -1)]
         let lines = [SignInRenewal.needsRenewingLine, SignInRenewal.stillRefusedLine]
             + failures.map { SignInRenewal.describe(signInFailure: $0) }
+            + failures.map { SignInRenewal.describe(signInFailure: $0, shownIn: .menuBar) }
         for line in lines {
             XCTAssertFalse(line.isEmpty)
             XCTAssertFalse(line.contains("\u{2014}"), "no em dashes: " + line)

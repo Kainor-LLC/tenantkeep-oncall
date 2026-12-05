@@ -93,8 +93,20 @@ public struct SignInRenewal: Sendable, Equatable, CustomStringConvertible, Custo
     /// What a screen says when the read met a challenge again after Sign in again.
     public static let stillRefusedLine = "You signed in again and Microsoft still asked for a new sign-in, so TenantKeep stopped asking. Sign out and sign in again, or ask an administrator."
 
-    /// Why Sign in again did not finish. Nothing was read.
-    public static func describe(signInFailure error: Error) -> String {
+    /// The app a line is shown in, for the one line that has to say what to do in that app.
+    /// Both apps show `describe(signInFailure:)` under their own Sign in again: the iPhone
+    /// and iPad app (`SignInAgain`) and the Mac menu bar app (`MacModel.signInAgain`).
+    public enum ShownIn: Sendable, Equatable {
+        /// TenantKeep On-Call, on the iPhone or iPad.
+        case onCall
+        /// TenantKeep Menu Bar, on the Mac.
+        case menuBar
+    }
+
+    /// Why Sign in again did not finish. Nothing was read. `app` is the app the line is shown
+    /// in: only the line for a sign-in Microsoft wanted and the request could not show differs,
+    /// because it says where to sign in again, and "Open TenantKeep On-Call" is wrong on a Mac.
+    public static func describe(signInFailure error: Error, shownIn app: ShownIn = .onCall) -> String {
         switch error as? AuthError {
         case .userCancelled?:
             return "The Microsoft sign-in was closed before it finished, so nothing was loaded."
@@ -105,7 +117,10 @@ public struct SignInRenewal: Sendable, Equatable, CustomStringConvertible, Custo
         case .noAccount?:
             return "You're signed out. Sign in to carry on."
         case .interactionRequired?:
-            return "TenantKeep can't show Microsoft's sign-in here. Open TenantKeep On-Call and sign in again there."
+            switch app {
+            case .onCall: return interactionRequiredOnCallLine
+            case .menuBar: return interactionRequiredMenuBarLine
+            }
         case .consentRequired?:
             return consentRefusedLine
         case .sessionEnded(let heard)?:
@@ -116,6 +131,13 @@ public struct SignInRenewal: Sendable, Equatable, CustomStringConvertible, Custo
             return "Microsoft didn't finish the sign-in, so nothing was loaded. Check your connection and try again."
         }
     }
+
+    /// Microsoft wanted a sign-in the request could not show, on the iPhone or iPad.
+    public static let interactionRequiredOnCallLine = "TenantKeep can't show Microsoft's sign-in here. Open TenantKeep On-Call and sign in again there."
+
+    /// The same, on the Mac. Its menu has Sign out, and signing in from there is a full
+    /// interactive sign-in, so that is what it says to do.
+    public static let interactionRequiredMenuBarLine = "TenantKeep Menu Bar couldn't show Microsoft's sign-in for this. Choose Sign out in its menu, then sign in again."
 
     /// Microsoft ended the sign-in saying a permission is missing.
     public static let consentRefusedLine = "Microsoft stopped the sign-in: it said this organization hasn't given TenantKeep a permission it needs, so nothing was loaded. An administrator can approve it."
@@ -264,12 +286,13 @@ public struct SignInRenewalOffer: Sendable, Equatable {
 
     /// How Sign in again ended: `failure` is why it did not finish, nil when it did. Nil when
     /// it finished, and the screen is to read again: every read waiting on those scopes has
-    /// had its sign-in. Otherwise the line saying why, with Sign in again offered again.
-    public mutating func finishedSigningIn(failure: Error?) -> String? {
+    /// had its sign-in. Otherwise the line saying why, with Sign in again offered again,
+    /// worded for `app`, the app the screen is in.
+    public mutating func finishedSigningIn(failure: Error?, shownIn app: SignInRenewal.ShownIn = .onCall) -> String? {
         guard case .signingIn(let renewal) = state else { return nil }
         if let failure {
             state = .offered(renewal)
-            return SignInRenewal.describe(signInFailure: failure)
+            return SignInRenewal.describe(signInFailure: failure, shownIn: app)
         }
         for read in waiting where read.scopes == renewal.scopes { signedIn.insert(read) }
         waiting.removeAll { $0.scopes == renewal.scopes }
