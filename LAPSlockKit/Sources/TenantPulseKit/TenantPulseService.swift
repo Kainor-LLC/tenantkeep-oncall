@@ -288,8 +288,19 @@ public actor TenantPulseService: TenantPulseProviding {
         let expirationDateTime: Date?
     }
 
+    /// The five fields `VppToken` decodes. Without a select, Graph's answer carries each
+    /// token's `token` property, the Apple Volume Purchase token itself, which the phone
+    /// has no use for and should never hold.
+    static let vppTokenFields = "id,organizationName,appleId,state,expirationDateTime"
+
+    /// Asked for with the select and nothing else. A 400 to it is the read failing, as any
+    /// other failure here is: the card leaves VPP tokens out. There is no plain fallback,
+    /// because the plain read is the one that carries the token.
     private func vppTokens(noting heard: HeardEnd) async -> [ExpiringItem] {
-        let request = GraphRequest(path: Self.vppTokensPath, scopes: [TenantPulseScopes.deviceConfig])
+        let request = GraphRequest(
+            path: Self.vppTokensPath,
+            query: [URLQueryItem(name: "$select", value: Self.vppTokenFields)],
+            scopes: [TenantPulseScopes.deviceConfig])
         let graph = self.graph
         guard let page = try? await heard.noting({ try await graph.collection(VppToken.self, from: request, maxPages: 2) }) else { return [] }
         return page.items.compactMap { token in

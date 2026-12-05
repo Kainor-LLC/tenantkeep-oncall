@@ -181,6 +181,39 @@ final class TenantPulseServiceTests: XCTestCase {
         XCTAssertEqual(items.map(\.kind), [.appSecret, .appCertificate])
     }
 
+    /// The VPP read asks for the five fields it decodes, so Graph's answer never carries a
+    /// token's `token` property, the Apple Volume Purchase token itself.
+    func test_vppTokensAreReadWithTheirFieldsAndNeverTheirToken() async throws {
+        seedExpiring()
+        _ = try await service.expiringItems()
+        let request = try XCTUnwrap(StubProtocol.requests.first { $0.url?.absoluteString.contains("vppTokens") == true })
+        let url = try XCTUnwrap(request.url)
+        XCTAssertTrue(url.path.hasSuffix("/v1.0/deviceAppManagement/vppTokens"), url.absoluteString)
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let selects = items.filter { $0.name.lowercased() == "$select" || $0.name.lowercased() == "select" }
+        XCTAssertEqual(selects.count, 1, url.absoluteString)
+        let fields = (selects.first?.value ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        XCTAssertEqual(fields, ["id", "organizationname", "appleid", "state", "expirationdatetime"])
+        XCTAssertFalse(fields.contains("token"))
+        XCTAssertFalse(fields.contains { $0.contains("*") })
+        XCTAssertFalse(items.contains { $0.name.lowercased().hasSuffix("expand") }, url.absoluteString)
+    }
+
+    /// A 400 to the select is the read failing: the card goes without VPP tokens, and the
+    /// read is never sent again without the select, which is the form that carries the token.
+    func test_aRefusedVppSelectLeavesTheTokensOutAndIsNotSentWithoutIt() async throws {
+        seedExpiring()
+        StubProtocol.replies["vppTokens"] = [
+            .init(status: 400, body: #"{"error":{"code":"BadRequest","message":"x"}}"#),
+            .init(status: 200, body: #"{"value":[{"id":"v1","organizationName":"Contoso","appleId":"apps@contoso.com","state":"valid","expirationDateTime":"2027-02-01T00:00:00Z","token":"secret"}]}"#),
+        ]
+        let items = try await service.expiringItems()
+        XCTAssertEqual(items.map(\.kind), [.appSecret, .applePushCertificate, .samlCertificate, .appCertificate])
+        let urls = StubProtocol.urls(containing: "vppTokens")
+        XCTAssertEqual(urls.count, 1, "no second read after the 400")
+        XCTAssertTrue(urls.allSatisfy { $0.contains("$select=") || $0.contains("%24select=") }, urls.description)
+    }
+
     /// A 401 without a claims challenge is the account since fix 3, `notAuthorized`, whose card
     /// names the roles. It was consent required.
     func test_applicationsFailingFailsTheCard() async {

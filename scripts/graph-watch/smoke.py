@@ -42,8 +42,11 @@ BREAK_WORDS = re.compile(r"\b(retir\w*|deprecat\w*|remov\w*|no longer|breaking|e
 
 
 # Objects whose whole body carries a secret: a VPP token's "token" property is the Apple
-# Volume Purchase token itself. The live check reads one only with a $select that leaves it out.
-SECRET_BODIES = ("/vppTokens",)
+# Volume Purchase token itself. The live check reads one only with a $select that names its
+# fields and leaves the token out: no select, a select with "*" or "token", and any $expand
+# are refused. Paths and option names are compared without case, as Graph reads them, and
+# an option is recognized with or without its "$".
+SECRET_BODIES = ("/vpptokens",)
 
 
 def refuse(call):
@@ -53,9 +56,13 @@ def refuse(call):
     if FORBIDDEN.search(smoke):
         return "could return a secret"
     where, _, query = smoke.partition("?")
-    if any(body in where for body in SECRET_BODIES):
-        selected = query.split("$select=")[1].split("&")[0].split(",") if "$select=" in query else []
-        if not selected or "token" in [s.strip().lower() for s in selected]:
+    if any(body in urllib.parse.unquote(where).lower() for body in SECRET_BODIES):
+        options = [(name.strip().lower().lstrip("$"), value)
+                   for name, value in urllib.parse.parse_qsl(query, keep_blank_values=True)]
+        selects = [value for name, value in options if name == "select"]
+        selected = [s.strip().lower() for value in selects for s in value.split(",")]
+        if (len(selects) != 1 or not all(selected) or "token" in selected
+                or any("*" in s for s in selected) or any(name == "expand" for name, _ in options)):
             return "could return a secret: read it only with a $select that leaves the secret out"
     return None
 
