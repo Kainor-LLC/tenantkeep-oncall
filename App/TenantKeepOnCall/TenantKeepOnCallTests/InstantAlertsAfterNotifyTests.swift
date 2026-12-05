@@ -280,6 +280,39 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
         }
     }
 
+    // MARK: - the plan lapsed (decided by Connor 2026-12-04)
+
+    /// Lapsed with Instant alerts on and Notify me left on: both sections say paused, as part
+    /// of Pro, and nothing says Notify me is off or that every kind is turned off. Renewed,
+    /// the page reads as before: the switch, and what shows here.
+    func testThePageSaysPausedWhileLapsedAndAsBeforeOnceRenewed() async throws {
+        try await withAccessibility {
+            let alerts = relay(on: true)
+            let store = preferences(enabled: [Self.home])
+            alerts.planChanged(allows: false)
+            let lapsed = try host(store: store, relay: alerts, isPro: false)
+            await settle { shows(RelaySettingsSection.pausedWithThePlan, in: lapsed) }
+            let words = labels(lapsed).joined(separator: " | ")
+            XCTAssertTrue(shows(RelaySettingsSection.pausedWithThePlan, in: lapsed), words)
+            XCTAssertTrue(shows(NotificationsSettingsSection.pausedWithThePlan, in: lapsed), words)
+            XCTAssertTrue(shows(NotificationsSettingsSection.partOfPro, in: lapsed), words)
+            XCTAssertFalse(shows(RelaySettingsSection.notifyMeOff, in: lapsed), words)
+            XCTAssertFalse(shows(RelaySettingsSection.everyKindOff, in: lapsed), words)
+            XCTAssertFalse(shows("Instant alerts are part of Pro.", in: lapsed), "the paused line, not the free tier's: " + words)
+            XCTAssertNil(instantAlertsSwitch(lapsed))
+            XCTAssertTrue(notifyMe(store), "Notify me is kept on")
+
+            alerts.planChanged(allows: true)
+            let renewed = try host(store: store, relay: alerts)
+            await settle { instantAlertsSwitch(renewed) != nil }
+            let after = labels(renewed).joined(separator: " | ")
+            XCTAssertNotNil(instantAlertsSwitch(renewed), after)
+            XCTAssertTrue(shows("Shown here: Break-glass sign-ins", in: renewed), after)
+            XCTAssertFalse(shows(RelaySettingsSection.pausedWithThePlan, in: renewed), after)
+            XCTAssertFalse(shows(NotificationsSettingsSection.pausedWithThePlan, in: renewed), after)
+        }
+    }
+
     // MARK: - 3. an earlier build's state
 
     /// Instant alerts on and "Notify me" off, as an earlier build allowed: shown On, with

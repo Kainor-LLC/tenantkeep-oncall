@@ -21,9 +21,10 @@ import RelayKit
 // service that never leaves the process. What they do not reach: the real relay Keychain
 // item and the real customer list's Keychain item (the root's `refreshTenants` and
 // `forgetTenant` run here on a stand-in list; `rememberTenant` does not, it calls
-// `customersLoaded` as they do), its `apply(subscription:)` (it calls
-// `notificationsEndWithThePlan`, run here on a root), and `willPresent` itself, whose
-// UNNotification a test cannot make (it returns `MutedAlerts.presentation`, run here).
+// `customersLoaded` as they do), its `apply(subscription:)` signed in with the App Store's
+// answer (it calls `planChanged(allows:answered:)`, run here on the coordinator; a root
+// signed out runs it here), and `willPresent` itself, whose UNNotification a test cannot
+// make (it returns `MutedAlerts.presentation`, run here).
 
 /// Kainor's alert service: answers every registration for `t-home`, or is unreachable.
 private final class StandInAlertService: @unchecked Sendable {
@@ -120,7 +121,7 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
     /// does after the session is set, unless `customersKnown` is false.
     private func relay(on: Bool = true, pins: [String: String] = ["t-home": "pinned"], quiet: [String: [String]]? = nil,
                        preferences: any NotificationPreferencesStoring, session: Bool = true,
-                       customersKnown: Bool = true) -> RelayCoordinator {
+                       customersKnown: Bool = true, waitsForThePlan: Bool = false) -> RelayCoordinator {
         let suite = "TenantKeepOnCallTests.quietKinds." + UUID().uuidString
         addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
         let defaults = UserDefaults(suiteName: suite)!
@@ -149,6 +150,7 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
         dependencies.notificationSettings = { .authorized }
         dependencies.askToNotify = { true }
         dependencies.managedConfiguration = { knobs.managed }
+        dependencies.waitsForThePlan = waitsForThePlan
         let alerts = RelayCoordinator(dependencies)
         knobs.alerts = alerts
         if session {
@@ -646,22 +648,112 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
                        "customers read: the customer written from its preferences, the gone one cleared")
     }
 
-    /// Notify me turned off for every organization because the plan lapsed, through the root
-    /// (loop 3 review, R1-2): every kind is quieted, as Notify me off does (2026-12-04).
-    func testNotifyMeTurnedOffWithThePlanQuietsEveryKind() throws {
-        let prefs = store(Self.prefs(enabled: true, kinds: [.breakGlassSignIn, .securityIncident]))
-        let alerts = relay(preferences: prefs)
-        XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange"]])
+    // MARK: - the plan (decided by Connor 2026-12-04)
 
-        let saved = (AlertsRunner.preferencesStore, DigestAlerts.isOn)
-        defer { (AlertsRunner.preferencesStore, DigestAlerts.isOn) = saved }
+    /// A lapse quiets every kind for every organization, a break-glass sign-in named through
+    /// Intune included, and changes none of the stored preferences; the plan's return writes
+    /// each organization again from them, exactly as before the lapse.
+    func testALapseQuietsEveryKindAndARenewalGivesTheSwitchesBack() throws {
+        knobs.customers = ["t-customer"]
+        knobs.managed = Self.namedThroughIntune()
+        let prefs = store(Self.prefs(enabled: true, kinds: [.securityIncident]),
+                          Self.prefs(Self.customer, enabled: true, kinds: [.breakGlassSignIn, .conditionalAccessChange]))
+        let alerts = relay(pins: ["t-home": "pinned", "t-customer": "pinned"], preferences: prefs)
+        let before = quiet
+        XCTAssertEqual(before, ["t-home": ["conditionalAccessChange"], "t-customer": ["securityIncident"]],
+                       "the switches' choice, with Intune's break-glass exception for the person's own")
+        let stored = try prefs.load()
+
+        alerts.planChanged(allows: false)
+        XCTAssertTrue(alerts.notificationsPaused)
+        let every = ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]
+        XCTAssertEqual(quiet, ["t-home": every, "t-customer": every], "every kind, break-glass named through Intune included")
+        XCTAssertEqual(try prefs.load(), stored, "no switch changed")
+
+        alerts.planChanged(allows: true)
+        XCTAssertFalse(alerts.notificationsPaused)
+        XCTAssertEqual(quiet, before, "the plan back: written from the switches as they were")
+        XCTAssertEqual(try prefs.load(), stored)
+    }
+
+    /// While the plan is lapsed, a change the person makes is kept and quiets nothing more,
+    /// and the plan's return writes the switches as they are then.
+    func testAChangeWhileLapsedIsWhatTheRenewalWrites() throws {
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed))
+        let alerts = relay(preferences: prefs)
+        let model = model(prefs, relay: alerts)
+        alerts.planChanged(allows: false)
+        model.setKind(.securityIncident, on: false, for: Self.home)
+        XCTAssertEqual(quiet, ["t-home": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]], "still every kind")
+        XCTAssertEqual(try prefs.load().tenant("t-home")?.kinds, [.breakGlassSignIn, .conditionalAccessChange])
+
+        alerts.planChanged(allows: true)
+        XCTAssertEqual(quiet, ["t-home": ["securityIncident"]])
+    }
+
+    /// A plan that is not confirmed, as before the App Store has answered or in a window
+    /// signed out, neither pauses nor resumes; in the app, nothing is written until it is.
+    func testAPlanNotConfirmedChangesNothing() throws {
+        let prefs = store(Self.prefs(enabled: true, kinds: [.breakGlassSignIn]))
+        let alerts = relay(preferences: prefs)
+        XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange", "securityIncident"]])
+
+        alerts.planChanged(allows: false, answered: false)
+        XCTAssertFalse(alerts.notificationsPaused)
+        XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange", "securityIncident"]], "not yet answered: nothing quieted")
+
+        alerts.planChanged(allows: false)
+        alerts.planChanged(allows: true, answered: false)
+        XCTAssertTrue(alerts.notificationsPaused, "a window signed out does not undo the lapse")
+        XCTAssertEqual(quiet["t-home"]?.count, 3)
+
+        // Through a root signed out: the plan is not confirmed there, so nothing changes.
+        let saved = AlertsRunner.preferencesStore
+        defer { AlertsRunner.preferencesStore = saved }
         AlertsRunner.preferencesStore = prefs
         let root = AppRootModel(sessionEnds: SessionEndRecord(defaults: nil), ledger: SharedSessionLedger(), relay: alerts)
+        root.recomputeEntitlement()
+        XCTAssertTrue(alerts.notificationsPaused)
+        XCTAssertEqual(quiet["t-home"]?.count, 3)
+        XCTAssertEqual(try prefs.load().tenant("t-home")?.enabled, true, "and no switch turned off")
+    }
 
-        root.notificationsEndWithThePlan()
-        XCTAssertEqual(try prefs.load().tenant("t-home")?.enabled, false, "Notify me turned off")
-        XCTAssertEqual(quiet, ["t-home": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]],
-                       "and every kind quieted")
+    /// The app's coordinator waits for the plan: what was stored stays, through the launch's
+    /// writes, until the plan is confirmed, so a lapsed phone is not given its switches'
+    /// choice for a moment at launch. Then it writes, by the plan.
+    func testTheAppsCoordinatorWritesNothingUntilThePlanIsConfirmed() throws {
+        let every = ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]
+        let prefs = store(Self.prefs(enabled: true, kinds: [.breakGlassSignIn]))
+        for allows in [false, true] {
+            let alerts = relay(quiet: ["t-home": every], preferences: prefs, session: false, waitsForThePlan: true)
+            alerts.setup = setup()
+            alerts.customersLoaded([])
+            XCTAssertEqual(quiet, ["t-home": every], "launch writes wait for the plan")
+            alerts.planChanged(allows: allows, answered: false)
+            XCTAssertEqual(quiet, ["t-home": every], "not confirmed: still waiting")
+
+            alerts.planChanged(allows: allows)
+            XCTAssertEqual(quiet, allows ? ["t-home": ["conditionalAccessChange", "securityIncident"]] : ["t-home": every],
+                           "allows \(allows)")
+        }
+    }
+
+    /// What Instant alerts say they show, by the plan: paused while lapsed, not "Notify me is
+    /// off" or "every kind is turned off"; the switches' own line once the plan is back.
+    func testShownHereSaysPausedWhileLapsed() throws {
+        let prefs = store(Self.prefs(enabled: true, kinds: [.breakGlassSignIn]))
+        let alerts = relay(preferences: prefs)
+        let preferences = try prefs.load()
+        XCTAssertEqual(alerts.shownHere(for: "t-home", in: preferences).text, "Shown here: Break-glass sign-ins")
+
+        alerts.planChanged(allows: false)
+        let paused = alerts.shownHere(for: "t-home", in: preferences)
+        XCTAssertEqual(paused.text, RelaySettingsSection.pausedWithThePlan)
+        XCTAssertTrue(paused.warning)
+        XCTAssertEqual(RelaySettingsSection.pausedWithThePlan, "Instant alerts are part of Pro, so they are paused. Alerts that arrive show only as a silent notification, with none of their words, and this phone does not check in with Kainor's alert service, which removes a phone 30 days after its last check-in. When Pro is active again, they show as you set them, with nothing to turn back on.")
+
+        alerts.planChanged(allows: true)
+        XCTAssertEqual(alerts.shownHere(for: "t-home", in: preferences).text, "Shown here: Break-glass sign-ins")
     }
 
     /// An entry left for an organization no longer pinned or saved goes at the next write.

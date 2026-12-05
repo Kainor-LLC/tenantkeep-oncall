@@ -498,12 +498,14 @@ private final class RefusingAuth: AuthManaging, @unchecked Sendable {
 /// and says why when the restore found nobody to check as (this fix's first review, R1-4).
 @MainActor
 final class AlertsRunnerProbeTests: XCTestCase {
-    private var saved: (any NotificationPreferencesStoring, any LastSeenStoring, any AlertCheckLogging, SessionEndRecord, Bool)!
+    private var saved: (any NotificationPreferencesStoring, any LastSeenStoring, any AlertCheckLogging, SessionEndRecord, Bool,
+                        @MainActor () async -> AlertsRunner.Plan)!
     private var prefs: InMemoryNotificationPreferencesStore!
     private var kept: SessionEndRecord!
 
     override func setUp() async throws {
-        saved = (AlertsRunner.preferencesStore, AlertsRunner.lastSeen, AlertsRunner.checkLog, AlertsRunner.sessionEnds, DigestAlerts.isOn)
+        saved = (AlertsRunner.preferencesStore, AlertsRunner.lastSeen, AlertsRunner.checkLog, AlertsRunner.sessionEnds, DigestAlerts.isOn,
+                 AlertsRunner.currentPlan)
         let name = "AlertsRunnerProbeTests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: name)!
         addTeardownBlock { defaults.removePersistentDomain(forName: name) }
@@ -517,10 +519,14 @@ final class AlertsRunnerProbeTests: XCTestCase {
         AlertsRunner.checkLog = store
         AlertsRunner.sessionEnds = kept
         DigestAlerts.isOn = false
+        // The plan allows notifications here: these are about the probe, not the plan
+        // (`AlertsRunnerPlanTests` runs the plan).
+        AlertsRunner.currentPlan = { .apple }
     }
 
     override func tearDown() async throws {
-        (AlertsRunner.preferencesStore, AlertsRunner.lastSeen, AlertsRunner.checkLog, AlertsRunner.sessionEnds, DigestAlerts.isOn) = saved
+        (AlertsRunner.preferencesStore, AlertsRunner.lastSeen, AlertsRunner.checkLog, AlertsRunner.sessionEnds, DigestAlerts.isOn,
+         AlertsRunner.currentPlan) = saved
     }
 
     private var paused: Bool { (try? prefs.load().tenant(home)?.paused) == true }

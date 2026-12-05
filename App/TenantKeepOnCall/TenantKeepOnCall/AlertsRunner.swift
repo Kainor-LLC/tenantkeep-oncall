@@ -11,6 +11,8 @@ import ApprovalsKit
 import SecurityKit
 import ManagedConfigKit
 import RelayKit
+import LicensingKit
+import SubscriptionKit
 
 // The background run. Spec section 3.11.
 //
@@ -38,6 +40,55 @@ enum AlertsRunner {
     static var checkLog: any AlertCheckLogging = defaultsStore
     /// Microsoft's end of a session, kept by whichever request heard it (fix 5a).
     static var sessionEnds = SessionEndRecord.standard
+    /// The plan, asked at the start of every run. Notifications are part of Pro, and since
+    /// 2026-12-04 a lapse leaves the switches as the person set them, so the run asks the plan
+    /// itself rather than finding them off. A test says.
+    static var currentPlan: @MainActor () async -> Plan = { await AlertsRunner.livePlan() }
+
+    /// The plan as the root works it out (`AppRootModel.apply(subscription:)`): Apple's
+    /// entitlements merged with the organization licence, the licence checked against the
+    /// organization of the person signed in. A licence for Pro or Enterprise counts only while
+    /// someone from the organization it was activated for is signed in; Apple's and an MSP
+    /// licence count whoever is signed in (LicensingKit, `EntitlementManager.state`). Who is
+    /// signed in is known only once the run has restored a session, so the run asks twice:
+    /// `couldAllow` before anything is restored, and `allows(signedInTenantId:)` with the
+    /// person it checks as before anything is read (review R1-1).
+    struct Plan {
+        /// What Apple vouches for on this phone.
+        var subscription: SubscriptionEntitlement
+        /// The licence's tier for a signed-in organization, nil for nobody.
+        var licenceTier: (String?) -> EntitlementTier
+        /// The organization the licence was activated for, nil without one.
+        var licenceBoundTo: String?
+
+        /// Whether the plan allows notifications for the person signed in to this
+        /// organization, or for nobody signed in when nil, by the root's rule.
+        func allows(signedInTenantId: String?) -> Bool {
+            SubscriptionEntitlement.merge(subscription: subscription, organizationTier: licenceTier(signedInTenantId)).isPro
+        }
+
+        /// Whether it allows them for anyone: Apple's, or a licence for the organization it was
+        /// activated for. Without this the run restores nobody and posts nothing.
+        var couldAllow: Bool { allows(signedInTenantId: licenceBoundTo) }
+    }
+
+    /// From what this phone holds: Apple's entitlements as StoreKit has them on the phone, and
+    /// the organization licence in its Keychain item (after first unlock, as the background
+    /// check needs). Nothing is turned off on its answer: a run it refuses only waits for the
+    /// next.
+    static func livePlan() async -> Plan {
+        let store = SubscriptionStore()
+        await store.refreshEntitlement()
+        return plan(subscription: store.entitlement, licence: Entitlements.live)
+    }
+
+    /// The plan from Apple's answer and a licence, apart from StoreKit and the Keychain so a
+    /// test gives it a licence of its own.
+    static func plan(subscription: SubscriptionEntitlement, licence: EntitlementManager) -> Plan {
+        Plan(subscription: subscription,
+             licenceTier: { licence.state(signedInTenantId: $0).tier },
+             licenceBoundTo: licence.state(signedInTenantId: nil).boundTenantId)
+    }
 
     // MARK: - scheduling
 
@@ -71,8 +122,24 @@ enum AlertsRunner {
         let deadline = Date().addingTimeInterval(AlertSchedule.budget)
         let managed = ManagedConfigStore.read()
         guard !managed.isDisabled("notifications") else { return 0 }
+        // Without a plan for anyone nothing is restored, read or posted, the digest and the
+        // notices included. The next run is still asked for, so a renewal that arrives without
+        // the app being opened is followed at the next run.
+        let entitled = await currentPlan()
+        guard entitled.couldAllow else { return 0 }
+        func digest(signedInTenantId: String?) async -> Int {
+            guard entitled.allows(signedInTenantId: signedInTenantId) else { return 0 }
+            return await DigestAlerts.check()
+        }
         // The digest needs no organization and no sign-in, so it runs when nothing else does.
-        guard var prefs = try? preferencesStore.load(), prefs.anythingToCheck else { return await DigestAlerts.check() }
+        // Only a licence bound to one organization depends on who is signed in, and only then
+        // is a session restored to find out.
+        guard var prefs = try? preferencesStore.load(), prefs.anythingToCheck else {
+            if entitled.allows(signedInTenantId: nil) { return await DigestAlerts.check() }
+            if let suppliedAuth { return await digest(signedInTenantId: await suppliedAuth.currentAccount?.tenantId) }
+            guard case .restored(let restored) = await restore() else { return 0 }
+            return await digest(signedInTenantId: await restored.currentAccount?.tenantId)
+        }
         let auth: any AuthManaging
         if let suppliedAuth {
             auth = suppliedAuth
@@ -81,13 +148,20 @@ enum AlertsRunner {
             case .restored(let restored):
                 auth = restored
             case .nobody(let why):
-                return await nobodyToCheckAs(why, in: prefs, managed: managed) + (await DigestAlerts.check())
+                // Nobody signed in is not a lapse. The plan allows someone (above), and the
+                // notice that a session ended reads nothing and is how that person learns to
+                // sign in again, so it is said as before. The digest follows the plan for
+                // nobody signed in, as the root's does.
+                return await nobodyToCheckAs(why, in: prefs, managed: managed) + (await digest(signedInTenantId: nil))
             }
         }
 
         // The organization's break-glass accounts apply to its own tenant: the pinned one,
         // or the signed-in account's home tenant when nothing is pinned.
         let homeTenant = await auth.currentAccount?.tenantId.lowercased()
+        // The plan for the person this run checks as: a licence for another organization is
+        // no plan here, as the root reads it (review R1-1). Nothing read, paused or posted.
+        guard entitled.allows(signedInTenantId: homeTenant) else { return 0 }
         let managedTenant = managed.tenantPin ?? homeTenant
         if let managedTenant, var own = prefs.tenant(managedTenant) {
             own.breakGlassUPNs = TenantAlertPreferences.watchedUPNs(
@@ -414,20 +488,6 @@ enum AlertsRunner {
         try? preferencesStore.save(prefs)
     }
 
-    /// When Pro lapses, the switches turn off rather than the run silently doing nothing.
-    static func disableAll() {
-        DigestAlerts.isOn = false
-        guard var prefs = try? preferencesStore.load(), prefs.tenants.contains(where: \.enabled) else {
-            scheduleIfNeeded()
-            return
-        }
-        for var tenant in prefs.tenants where tenant.enabled {
-            tenant.enabled = false
-            prefs.upsert(tenant)
-        }
-        try? preferencesStore.save(prefs)
-        scheduleIfNeeded()
-    }
 }
 
 /// Each kind, read with the module that owns it and reduced to keys. Nil when the read

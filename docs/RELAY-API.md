@@ -368,8 +368,10 @@ registration for each phone; the privacy policy says what it holds, and the labe
   It is quieted after it is opened and before anything from it is written:
   it is shown as "TenantKeep: An Instant alert arrived for a kind you turned off.", with no
   content, no sound and the passive level, on its own thread, which the app clears when it
-  comes to the front. A break-glass sign-in is never quieted while the organization names
-  its break-glass accounts through Intune, whether Notify me is on or off. An organization
+  comes to the front. While the plan is active, a break-glass sign-in is never quieted
+  while the organization names its break-glass accounts through Intune, whether Notify me
+  is on or off. While the plan has lapsed, every kind from every organization is quieted
+  the same way, that one included (Pro, below). An organization
   with a sender pinned that is no longer on the phone, neither the signed-in person's own nor
   a saved customer, has every kind quieted, a break-glass sign-in included; its pin is kept,
   so its alerts are still verified and quieted rather than discarded as unverifiable. Which kinds to quiet, per organization, is kept
@@ -388,7 +390,9 @@ registration for each phone; the privacy policy says what it holds, and the labe
   needs pairing again.
 - **Pro.** The switch is disabled on the free tier with the plan named. A phone whose plan
   has lapsed stops checking in with the alert service, which removes a phone 30 days after
-  its last check-in. On `POST /relay` the relay's entitlement check enforces the plan as
+  its last check-in, and until then quiets every alert it receives, as a kind turned off
+  is quieted; nothing the administrator set is changed, so a renewed plan shows alerts as
+  the switches say. On `POST /relay` the relay's entitlement check enforces the plan as
   well; on the alert service's route the plan is checked on the phone, where the App Store
   subscription is known (section 15.5).
 
@@ -529,7 +533,8 @@ organization's alerts.
 
 On the phone, where it is known. The app offers the Instant alerts switch only with Pro or
 an organization license, and stops checking in with the alert service once the plan has
-lapsed, after which the service removes the phone (30 days after its last check-in). The
+lapsed, after which the service removes the phone (30 days after its last check-in). Until
+then the phone quiets every alert it receives, as section 10 describes. The
 relay delivers only to the On-Call app's own push topic, under Kainor's key, so nothing but
 the app from the App Store receives what it sends.
 
@@ -561,3 +566,8 @@ the app from the App Store receives what it sends.
   plaintext field, which an older phone ignores, so no version change (section 13). The
   envelope, the request and what the relay sees or keeps are unchanged: the field is inside
   the ciphertext.
+- 2026-12-04, from 2.1, the phone only: a phone whose plan has lapsed quiets every alert from
+  every organization, a break-glass sign-in named through Intune included, and changes none
+  of its administrator's switches, so a renewed plan shows alerts as those switches say
+  (section 10). Before, a lapse turned Notify me off for every organization. No change to
+  the relay, the envelope or what the relay sees or keeps.

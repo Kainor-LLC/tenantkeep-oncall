@@ -74,6 +74,12 @@ final class NotificationsSettingsModel {
         preferences.tenant(tenant.id) ?? TenantAlertPreferences(tenantId: tenant.id, label: tenant.label)
     }
 
+    /// Whether Notify me is on for any organization listed, as the person left it. Without
+    /// Pro the section says these are paused, since a lapse no longer turns them off.
+    var anyNotifyMeOn: Bool {
+        tenants.contains { prefs(for: $0).enabled }
+    }
+
     /// What is kept for `tenant` now, read again before each change. Since this screen read
     /// the item, Instant alerts can have ended a pending clear of the organization's list
     /// (V2.1-PLAN.md, item 6), and writing back this screen's older copy would send the
@@ -278,9 +284,14 @@ struct NotificationsSettingsSection: View {
     private var content: some View {
         if !isPro && !isDemo {
             Section {
-                Text("Notifications are part of Pro: service health, Message Center deadlines, break-glass sign-ins, expiring credentials, Secure Score, Conditional Access changes and security incidents, per organization.")
+                Text(Self.partOfPro)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                if model.anyNotifyMeOn {
+                    Label(Self.pausedWithThePlan, systemImage: "pause.circle")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
             } header: {
                 Text("Notifications")
             }
@@ -368,6 +379,12 @@ struct NotificationsSettingsSection: View {
             }
         }
     }
+
+    /// What the section says without Pro.
+    static let partOfPro = "Notifications are part of Pro: service health, Message Center deadlines, break-glass sign-ins, expiring credentials, Secure Score, Conditional Access changes and security incidents, per organization."
+    /// Said beneath it while Notify me is on for any organization: a lapse pauses them and
+    /// changes no switch (decided by Connor 2026-12-04).
+    static let pausedWithThePlan = "They are paused until Pro is active again. Your choices are kept, and notifications come back as you left them, with nothing to turn back on."
 
     /// What the question before clearing the organization's list says. It does not promise
     /// the list stays empty: another administrator's phone that still lists accounts sends

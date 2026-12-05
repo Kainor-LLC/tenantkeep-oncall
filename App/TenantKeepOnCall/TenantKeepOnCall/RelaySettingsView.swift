@@ -121,10 +121,16 @@ struct RelayDependencies {
     /// Asks iOS whether this app may show notifications, as turning on asks before anything
     /// else, and says whether it may. The app's asks iOS; a test says.
     var askToNotify: @MainActor () async -> Bool = { await AlertsRunner.requestAuthorization() }
+    /// Whether the kinds this phone quiets wait to be written until the plan has been
+    /// confirmed in this launch (`planChanged(allows:answered:)`). The app's do: what was
+    /// written last stays until then, so a phone whose plan has lapsed is not given its
+    /// switches' choice for a moment at every launch. A test that does not say so writes at
+    /// once, as before the plan was an input.
+    var waitsForThePlan = false
 
     static func live() -> RelayDependencies {
         let prefix = (Bundle.main.object(forInfoDictionaryKey: "TKAppIdentifierPrefix") as? String).flatMap { $0.isEmpty || $0.contains("$(") ? nil : $0 }
-        return RelayDependencies(
+        var live = RelayDependencies(
             phone: RelayPhone(store: KeychainRelayStateStore(teamPrefix: prefix)),
             defaults: .standard,
             preferences: AlertsRunner.preferencesStore,
@@ -133,6 +139,8 @@ struct RelayDependencies {
                 if on { UIApplication.shared.registerForRemoteNotifications() } else { UIApplication.shared.unregisterForRemoteNotifications() }
             },
             reminder: { set in RelayCoordinator.remindBeforeTheServiceForgets(set) })
+        live.waitsForThePlan = true
+        return live
     }
 }
 
@@ -208,6 +216,14 @@ final class RelayCoordinator {
             + ": everything here, the break-glass accounts included, applies to " + own + " and not to " + customer + "."
     }
     @ObservationIgnored private var planAllows = false
+    /// Set once the plan has been confirmed in this launch: the App Store has answered and
+    /// someone is signed in. Until then the kinds this phone quiets are not written, when the
+    /// app's dependencies say so (`RelayDependencies.waitsForThePlan`).
+    @ObservationIgnored private var planKnown = false
+    /// True while the plan, once confirmed, does not allow notifications: every kind is
+    /// quieted for every organization, and the switches are left as the person set them, so
+    /// the plan's return gives their choice back (decided by Connor 2026-12-04).
+    private(set) var notificationsPaused = false
     @ObservationIgnored private var checkingIn = false
     /// True when Apple gave a new push address while a check-in with the old one was out, so
     /// the new one is registered once that check-in ends, unless that check-in was refused:
@@ -789,8 +805,20 @@ final class RelayCoordinator {
     /// and the service removes a phone 30 days after its last check-in. Nothing is turned
     /// off or deleted here, because a plan can read as lapsed for a moment at launch, before
     /// the App Store has answered. When the plan is confirmed, a check-in that was due is made.
-    func planChanged(allows: Bool) {
+    ///
+    /// `answered` is whether the plan is confirmed: the App Store has answered in this launch
+    /// and someone is signed in. Only then does it pause or resume what Instant alerts show:
+    /// without the plan every kind is quieted for every organization, and with it each is
+    /// written again from the switches, which a lapse never changes (decided by Connor
+    /// 2026-12-04). An answer that is not confirmed changes neither, so a window still
+    /// signed out cannot undo another window's.
+    func planChanged(allows: Bool, answered: Bool = true) {
         planAllows = allows
+        if answered, !planKnown || notificationsPaused == allows {
+            planKnown = true
+            notificationsPaused = !allows
+            writeQuietKinds()
+        }
         checkInIfDue()
     }
 
@@ -1093,11 +1121,14 @@ final class RelayCoordinator {
 
     /// The kinds to quiet for `tenantId` with these preferences. Without preferences for it,
     /// which is Notify me off as Notifications shows it, every kind (decided by Connor
-    /// 2026-12-04), apart from the break-glass exception `QuietKinds.toQuiet` keeps.
+    /// 2026-12-04), apart from the break-glass exception `QuietKinds.toQuiet` keeps. While
+    /// the plan does not allow notifications (`notificationsPaused`), every kind, with no
+    /// exception.
     func kindsToQuiet(for tenantId: String, in preferences: NotificationPreferences) -> [String] {
         let prefs = preferences.tenant(tenantId)
         return QuietKinds.toQuiet(notifyMe: prefs?.enabled ?? false, kindsOn: Set((prefs?.kinds ?? []).map(\.rawValue)),
-                                  breakGlassNamedThroughIntune: breakGlassNamedThroughIntune(tenantId))
+                                  breakGlassNamedThroughIntune: breakGlassNamedThroughIntune(tenantId),
+                                  planAllows: !notificationsPaused)
     }
 
     /// Whether Instant alerts could still show anything on this phone if `tenantId` had Notify
@@ -1181,9 +1212,11 @@ final class RelayCoordinator {
     /// `preferences`, when given, are the ones just saved; otherwise they are read. Nothing
     /// is written while Instant alerts are off (there is no item), without a session (the
     /// person's own organization is not known), or when the preferences cannot be read
-    /// (what is stored stays).
+    /// (what is stored stays). Nor, in the app, before the plan is confirmed in this launch
+    /// (`RelayDependencies.waitsForThePlan`): what was written last stays until then.
     func writeQuietKinds(_ preferences: NotificationPreferences? = nil) {
         guard phone.isOn, let setup else { return }
+        guard planKnown || !dependencies.waitsForThePlan else { return }
         guard let preferences = preferences ?? (try? dependencies.preferences.load()) else { return }
         let own = setup.tenantId.lowercased()
         let pinned = Set(phone.pinnedTenants().map { $0.lowercased() })
@@ -1212,8 +1245,9 @@ final class RelayCoordinator {
 
     /// What this phone shows as Instant alerts for `tenantId`, said under their switch: the
     /// kinds not quieted, security incidents named by the severities shown, or a warning
-    /// when every kind is quieted, said by why: Notify me off, or every kind turned off.
+    /// when every kind is quieted, said by why: the plan, Notify me off, or every kind turned off.
     func shownHere(for tenantId: String, in preferences: NotificationPreferences) -> (text: String, warning: Bool) {
+        if notificationsPaused { return (RelaySettingsSection.pausedWithThePlan, true) }
         let quiet = Set(kindsToQuiet(for: tenantId, in: preferences))
         return RelaySettingsSection.shownHere(
             shown: AlertKind.allCases.filter { QuietKinds.relayed.contains($0.rawValue) && !quiet.contains($0.rawValue) },
@@ -1333,6 +1367,9 @@ struct RelaySettingsSection: View {
     static func notificationsFirst(_ organization: String?) -> String {
         "Turn on notifications for " + (organization ?? "your organization") + " above first. Instant alerts then deliver some of them within a minute."
     }
+    /// Said in place of the switch while Instant alerts are on and the plan does not allow
+    /// notifications: they are paused, not off, and nothing has to be turned back on.
+    static let pausedWithThePlan = "Instant alerts are part of Pro, so they are paused. Alerts that arrive show only as a silent notification, with none of their words, and this phone does not check in with Kainor's alert service, which removes a phone 30 days after its last check-in. When Pro is active again, they show as you set them, with nothing to turn back on."
     /// Said when Notify me is on and every kind Instant alerts carry is turned off.
     static let everyKindOff = "Every kind is turned off, so Instant alerts arrive silently."
     /// Said when Notify me is off for the organization, which quiets every kind (decided by
@@ -1388,7 +1425,12 @@ struct RelaySettingsSection: View {
                         .task { relay.followOrganization() }
                 }
             } else if !isPro {
-                Text("Instant alerts are part of Pro.").font(.footnote).foregroundStyle(.secondary)
+                if relay.isOn && relay.notificationsPaused {
+                    Label(Self.pausedWithThePlan, systemImage: "pause.circle")
+                        .font(.footnote).foregroundStyle(.orange)
+                } else {
+                    Text("Instant alerts are part of Pro.").font(.footnote).foregroundStyle(.secondary)
+                }
             } else {
                 if let notice = relay.ownOrganizationNotice {
                     Label(notice, systemImage: "building.2")

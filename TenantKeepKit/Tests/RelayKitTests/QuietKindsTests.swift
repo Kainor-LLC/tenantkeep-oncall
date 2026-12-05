@@ -123,6 +123,37 @@ final class QuietKindsTests: XCTestCase {
                        "without Intune naming accounts, break-glass follows its switch")
     }
 
+    /// While the plan does not allow notifications, every kind is quieted for every choice
+    /// of the switches, a break-glass sign-in named through Intune included (2026-12-04).
+    func testWithoutThePlanEveryKindIsQuietedWhateverTheSwitches() {
+        let every = ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]
+        for notifyMe in [true, false] {
+            for intune in [true, false] {
+                for kinds in [Set<String>(), ["securityIncident"], QuietKinds.relayed] {
+                    XCTAssertEqual(QuietKinds.toQuiet(notifyMe: notifyMe, kindsOn: kinds, breakGlassNamedThroughIntune: intune,
+                                                      planAllows: false), every,
+                                   "notifyMe \(notifyMe), intune \(intune), kinds \(kinds.sorted())")
+                }
+            }
+        }
+        let stored = [tenant: QuietKinds.toQuiet(notifyMe: true, kindsOn: QuietKinds.relayed, breakGlassNamedThroughIntune: true,
+                                                 planAllows: false)]
+        for kind in every {
+            XCTAssertEqual(RelayDisplay.decide(kind: kind, tenant: tenant, quiet: stored), .quiet, kind)
+        }
+    }
+
+    /// The plan back gives the switches' own answer again: the same inputs with the plan give
+    /// exactly what they gave before the plan was an input.
+    func testWithThePlanTheSwitchesDecideAsBefore() {
+        XCTAssertEqual(QuietKinds.toQuiet(notifyMe: true, kindsOn: ["breakGlassSignIn"], breakGlassNamedThroughIntune: false,
+                                          planAllows: true), ["conditionalAccessChange", "securityIncident"])
+        XCTAssertEqual(QuietKinds.toQuiet(notifyMe: true, kindsOn: QuietKinds.relayed, breakGlassNamedThroughIntune: false,
+                                          planAllows: true), [])
+        XCTAssertEqual(QuietKinds.toQuiet(notifyMe: false, kindsOn: [], breakGlassNamedThroughIntune: true,
+                                          planAllows: true), ["conditionalAccessChange", "securityIncident"])
+    }
+
     func testOnlyKindsTheServiceSendsAreEverQuieted() {
         // Kinds the phone checks itself, and ones nobody knows, are never written as quiet.
         let quiet = QuietKinds.toQuiet(notifyMe: true, kindsOn: ["serviceIncident", "someFutureKind"], breakGlassNamedThroughIntune: false)

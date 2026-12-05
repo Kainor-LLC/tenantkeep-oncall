@@ -681,20 +681,20 @@ final class AppRootModel {
         isPro = merged.isPro
         // A pinned tenant means one organization, whatever the subscription allows.
         canSwitchTenants = merged.allowsTenantSwitching && ManagedConfigStore.read().tenantPin == nil
-        // Notifications are Pro. A lapsed subscription turns the switches off rather than
-        // leaving a background check running that the admin is no longer paying for. Only
-        // once the App Store has answered: before that "none" means not yet asked (R2-8).
-        if case .live = mode, !merged.isPro, subscriptions.hasAnswered { notificationsEndWithThePlan() }
-        // Instant alerts are Pro too. The phone is what checks, so it is told every time.
-        relay.planChanged(allows: merged.isPro)
+        // Notifications are Pro, Instant alerts included. A lapse changes none of the
+        // switches (decided by Connor 2026-12-04): the plan is an input instead. Instant
+        // alerts are told every time, and quiet every kind while the plan is confirmed lapsed;
+        // the background check asks the plan itself at every run (`AlertsRunner.currentPlan`).
+        // Confirmed only once the App Store has answered: before that "none" means not yet
+        // asked (R2-8).
+        relay.planChanged(allows: merged.isPro, answered: planIsConfirmed)
     }
 
-    /// Every Notify me turned off with the plan, and the kinds this phone quiets written
-    /// again, so they follow: with Notify me off, every kind is quieted (decided by Connor
-    /// 2026-12-04), apart from a break-glass sign-in named through Intune.
-    func notificationsEndWithThePlan() {
-        AlertsRunner.disableAll()
-        relay.writeQuietKinds()
+    /// Whether the plan worked out here is the plan in force: someone is signed in and the
+    /// App Store has answered in this launch.
+    private var planIsConfirmed: Bool {
+        if case .live = mode { return subscriptions.hasAnswered }
+        return false
     }
 
     /// Customer organizations, most recently used first. Instant alerts are told each time it

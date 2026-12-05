@@ -7,8 +7,10 @@ import os
 // Notifications from the Threat Digest (DIGEST-AND-PEOPLE-PLAN.md, step K): a new exploited
 // vulnerability or CISA alert or advisory in the categories the admin chose. The feeds are
 // public, so this is one check for the device, not one per organization, and it needs no
-// sign-in. Pro, like every notification: when Pro lapses it turns off with the rest. The
-// choices are not secrets and live in the defaults; so do the ids already seen.
+// sign-in. Pro, like every notification: while Pro has lapsed the background check does not
+// run, and the switch is left as the person set it, so it comes back with the plan (decided
+// by Connor 2026-12-04). The choices are not secrets and live in the defaults; so do the ids
+// already seen.
 
 enum DigestAlerts {
     static let enabledKey = "settings.digestAlertsEnabled"
@@ -107,8 +109,12 @@ struct DigestAlertsSection: View {
 
     private var isAvailable: Bool { isPro && !isDemo }
 
-    private var footer: String {
+    private var footer: String { Self.footer(isPro: isPro, isDemo: isDemo, isOn: isOn) }
+
+    /// What the footer says. Without Pro, a switch left on is paused, not off.
+    static func footer(isPro: Bool, isDemo: Bool, isOn: Bool) -> String {
         if isDemo { return "Not in demo mode." }
+        if !isPro && isOn { return "Part of Pro, with the other notifications, so it is paused until Pro is active again. It comes back as you left it, with nothing to turn back on." }
         if !isPro { return "Part of Pro, with the other notifications." }
         return "Checked in the background with the other notifications, when iOS allows. The same public feeds as the digest; nothing about your organization goes with the request. The first check only notes what is there, so it never announces the backlog."
     }

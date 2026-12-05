@@ -30,10 +30,20 @@ public enum QuietKinds {
     ///   managed configuration (`breakGlass.upns`) for this organization. Then a break-glass
     ///   sign-in is never quieted, whatever either switch says.
     ///
-    /// A kind is quieted when Notify me is off, or when the kind is off. Sorted, so the same
-    /// choice is written the same way every time.
-    public static func toQuiet(notifyMe: Bool, kindsOn: Set<String>, breakGlassNamedThroughIntune: Bool) -> [String] {
-        relayed
+    /// - `planAllows`: whether the plan allows notifications (they are part of Pro). While
+    ///   it does not, every kind is quieted, a break-glass sign-in named through Intune
+    ///   included, whatever the switches say, and the switches themselves are left as the
+    ///   person set them, so the same call with the plan back gives their choice again
+    ///   (decided by Connor 2026-12-04). The Intune exception overrides the person's
+    ///   switches, not the plan: the phone's own break-glass check never ran without the
+    ///   plan either, Intune list or not.
+    ///
+    /// A kind is quieted when the plan does not allow notifications, when Notify me is off,
+    /// or when the kind is off. Sorted, so the same choice is written the same way every time.
+    public static func toQuiet(notifyMe: Bool, kindsOn: Set<String>, breakGlassNamedThroughIntune: Bool,
+                               planAllows: Bool = true) -> [String] {
+        guard planAllows else { return relayed.sorted() }
+        return relayed
             .subtracting(notifyMe ? kindsOn : [])
             .filter { !(breakGlassNamedThroughIntune && $0 == breakGlass) }
             .sorted()

@@ -140,12 +140,12 @@ final class AppWiringTests: XCTestCase {
         let checkIn = body(of: "private func checkInIfDue() {", in: relay)
         XCTAssertTrue(checkIn.contains("guard planAllows,"), checkIn)
 
-        let changed = body(of: "func planChanged(allows: Bool) {", in: relay)
+        let changed = body(of: "func planChanged(allows: Bool, answered: Bool = true) {", in: relay)
         XCTAssertFalse(changed.contains("turnOff"), "a plan that reads as lapsed at launch must not delete the alert key")
         XCTAssertTrue(changed.contains("checkInIfDue()"), "a check-in that waited for the plan is made once it is confirmed")
 
         let apply = body(of: "private func apply(subscription: SubscriptionEntitlement) {", in: try appSource("LAPSlockApp.swift"))
-        XCTAssertTrue(apply.contains("relay.planChanged(allows: merged.isPro)"))
+        XCTAssertTrue(apply.contains("relay.planChanged(allows: merged.isPro, answered: planIsConfirmed)"))
 
         // The gated check-in is the only registration nobody asked for.
         XCTAssertEqual(relay.components(separatedBy: "interactive: false").count - 1, 1)
@@ -614,15 +614,15 @@ final class AppWiringTests: XCTestCase {
 
     func testNothingIsSwitchedOffBeforeTheAppStoreHasAnswered() throws {
         let app = try appSource("LAPSlockApp.swift")
-        // Since loop 3's R1-2 the switching off goes through `notificationsEndWithThePlan`, which
-        // also writes the quieted kinds again. The guard is the same; the one call to it is
-        // that guarded line, and the one switching off is inside it.
-        XCTAssertTrue(app.contains("if case .live = mode, !merged.isPro, subscriptions.hasAnswered { notificationsEndWithThePlan() }"))
-        XCTAssertEqual(app.components(separatedBy: "notificationsEndWithThePlan()").count - 1, 2,
-                       "called only from the guarded line (and declared once)")
-        XCTAssertTrue(body(of: "func notificationsEndWithThePlan() {", in: app).contains("AlertsRunner.disableAll()"))
-        XCTAssertEqual(app.components(separatedBy: "AlertsRunner.disableAll()").count - 1, 1,
-                       "nothing else in the root switches notifications off")
+        // Since 2026-12-04 a lapse switches nothing off at all: the plan is an input to what
+        // Instant alerts quiet and to whether the background check runs (the app's
+        // `AlertsRunnerPlanTests` and `InstantAlertsQuietKindsTests` run both). The guard is
+        // the same: the plan is confirmed only signed in and once the App Store has answered.
+        let confirmed = body(of: "private var planIsConfirmed: Bool {", in: app)
+        XCTAssertTrue(confirmed.contains("if case .live = mode { return subscriptions.hasAnswered }"), confirmed)
+        XCTAssertTrue(confirmed.contains("return false"), confirmed)
+        XCTAssertFalse(app.contains("notificationsEndWithThePlan"), "nothing in the root switches notifications off with the plan")
+        XCTAssertFalse(try appSource("AlertsRunner.swift").contains("func disableAll"), "nor in the background check")
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let store = try String(contentsOf: root.appendingPathComponent("Sources/SubscriptionKit/SubscriptionStore.swift"), encoding: .utf8)
