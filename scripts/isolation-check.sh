@@ -46,9 +46,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KIT_DIR="${SCRIPT_DIR}/../LAPSlockKit/Sources"
-PACKAGE="${SCRIPT_DIR}/../LAPSlockKit/Package.swift"
-PBXPROJ="${SCRIPT_DIR}/../App/lapslock/lapslock.xcodeproj/project.pbxproj"
+KIT_DIR="${SCRIPT_DIR}/../TenantKeepKit/Sources"
+PACKAGE="${SCRIPT_DIR}/../TenantKeepKit/Package.swift"
+PBXPROJ="${SCRIPT_DIR}/../App/TenantKeepOnCall/TenantKeepOnCall.xcodeproj/project.pbxproj"
 
 violations=0
 
@@ -404,7 +404,7 @@ echo "🔍 isolation-check: checking where Microsoft's Intune App SDK is…"
 check_target_links "TenantKeepMac" never "IntuneMAMSwift" "IntuneMAMStatic" "IntuneMAMTelemetry"
 
 if grep -qiE 'ms-intune-app-sdk-ios|IntuneMAM' "${KIT_DIR}/../Package.swift"; then
-  echo "❌ LAPSlockKit/Package.swift names Microsoft's Intune App SDK. The package must not depend on it:"
+  echo "❌ TenantKeepKit/Package.swift names Microsoft's Intune App SDK. The package must not depend on it:"
   echo "   that is what keeps every module, CredentialKit first, unable to import it."
   violations=$((violations + 1))
 fi
@@ -416,10 +416,10 @@ if [[ -n "$kit_importers" ]]; then
   violations=$((violations + 1))
 fi
 
-APP_DIR="${SCRIPT_DIR}/../App/lapslock"
+APP_DIR="${SCRIPT_DIR}/../App/TenantKeepOnCall"
 app_importers="$(cd "${APP_DIR}" && grep -rlE '^[[:space:]]*import[[:space:]]+IntuneMAM' --include='*.swift' . 2>/dev/null | sort || true)"
-if [[ "$app_importers" != "./lapslock/AppProtection.swift" ]]; then
-  echo "❌ Microsoft's Intune App SDK may be imported by lapslock/AppProtection.swift and by nothing else. It is imported by:"
+if [[ "$app_importers" != "./TenantKeepOnCall/AppProtection.swift" ]]; then
+  echo "❌ Microsoft's Intune App SDK may be imported by TenantKeepOnCall/AppProtection.swift and by nothing else. It is imported by:"
   printf '   %s\n' ${app_importers:-nothing}
   violations=$((violations + 1))
 fi

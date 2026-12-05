@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds docs/glossary/index.html from the glossary the app ships.
 
-The app bundles LAPSlockKit/Sources/SignInTriageKit/Resources/ErrorGlossary.json so the
+The app bundles TenantKeepKit/Sources/SignInTriageKit/Resources/ErrorGlossary.json so the
 plain-English line for a sign-in error works with no network. This script publishes the
 same file on kainor.com, so the phone and the page never disagree. The page borrows its
 head, header and footer from docs/how-it-works/index.html, so a style change there carries
@@ -15,7 +15,7 @@ import pathlib
 import re
 
 root = pathlib.Path(__file__).resolve().parent.parent
-glossary = json.loads((root / "LAPSlockKit/Sources/SignInTriageKit/Resources/ErrorGlossary.json").read_text())
+glossary = json.loads((root / "TenantKeepKit/Sources/SignInTriageKit/Resources/ErrorGlossary.json").read_text())
 template = (root / "docs/how-it-works/index.html").read_text()
 
 head = template[: template.index("</head>")]

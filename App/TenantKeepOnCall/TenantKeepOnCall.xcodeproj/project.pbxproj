@@ -1,0 +1,1437 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		870E605B30337FDC009F4244 /* DiagnosticsKit in Frameworks */ = {isa = PBXBuildFile; productRef = 870E605A30337FDC009F4244 /* DiagnosticsKit */; };
+		87177D8C302FCD330009BB78 /* InventoryKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87177D8B302FCD330009BB78 /* InventoryKit */; };
+		87177D8E302FCD330009BB78 /* PlatformSecurity in Frameworks */ = {isa = PBXBuildFile; productRef = 87177D8D302FCD330009BB78 /* PlatformSecurity */; };
+		8734CC64302FBA9E0056D699 /* AuthKitMSAL in Frameworks */ = {isa = PBXBuildFile; productRef = 8734CC63302FBA9E0056D699 /* AuthKitMSAL */; };
+		8734CC69302FBB7D0056D699 /* CredentialKit in Frameworks */ = {isa = PBXBuildFile; productRef = 8734CC68302FBB7D0056D699 /* CredentialKit */; };
+		8751889230904259006C9B7C /* OnCallWatch Watch App.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = 8751889130904259006C9B7C /* OnCallWatch Watch App.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		8751893030904643006C9B7C /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8751892F30904643006C9B7C /* WidgetKit.framework */; };
+		8751893230904643006C9B7C /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8751893130904643006C9B7C /* SwiftUI.framework */; };
+		8751893D30904644006C9B7C /* OnCallComplicationsExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 8751892E30904643006C9B7C /* OnCallComplicationsExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		87518AAD30905A1B006C9B7C /* RelayNotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 87518AA630905A1B006C9B7C /* RelayNotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		8769AA963048CB430093ADD6 /* PrivilegedAccessKit in Frameworks */ = {isa = PBXBuildFile; productRef = 8769AA953048CB430093ADD6 /* PrivilegedAccessKit */; };
+		8769AA9A304A023D0093ADD6 /* SubscriptionKit in Frameworks */ = {isa = PBXBuildFile; productRef = 8769AA99304A023D0093ADD6 /* SubscriptionKit */; };
+		87C94BB73042981F009D768F /* LicensingKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87C94BB63042981F009D768F /* LicensingKit */; };
+		87C94BB930429849009D768F /* AuthKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87C94BB830429849009D768F /* AuthKit */; };
+		87CA00013052000100000002 /* ConditionalAccessKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000001 /* ConditionalAccessKit */; };
+		87CA00013052000100000004 /* TenantPulseKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000003 /* TenantPulseKit */; };
+		87CA00013052000100000006 /* SignInTriageKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000005 /* SignInTriageKit */; };
+		87CA00013052000100000008 /* SecurityKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000007 /* SecurityKit */; };
+		87CA0001305200010000000A /* ThreatDigestKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000009 /* ThreatDigestKit */; };
+		87CA0001305200010000000C /* ActionGateKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000000B /* ActionGateKit */; };
+		87CA0001305200010000000E /* DeviceActionsKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000000D /* DeviceActionsKit */; };
+		87CA00013052000100000010 /* NotificationsKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000000F /* NotificationsKit */; };
+		87CA00013052000100000012 /* ManagedConfigKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000011 /* ManagedConfigKit */; };
+		87CA00013052000100000014 /* UserActionsKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000013 /* UserActionsKit */; };
+		87CA00013052000100000016 /* GroupWritesKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000015 /* GroupWritesKit */; };
+		87CA00013052000100000018 /* ApprovalsKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000017 /* ApprovalsKit */; };
+		87CA0001305200010000001A /* WatchBridgeKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000019 /* WatchBridgeKit */; };
+		87CA0001305200010000001C /* WatchBridgeKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000001B /* WatchBridgeKit */; };
+		87CA0001305200010000001E /* WatchBridgeKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000001D /* WatchBridgeKit */; };
+		87CA00013052000100000024 /* AuthKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000001F /* AuthKit */; };
+		87CA00013052000100000025 /* AuthKitMSAL in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000020 /* AuthKitMSAL */; };
+		87CA00013052000100000026 /* InventoryKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000021 /* InventoryKit */; };
+		87CA00013052000100000027 /* PrivilegedAccessKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000022 /* PrivilegedAccessKit */; };
+		87CA00013052000100000028 /* TenantPulseKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000023 /* TenantPulseKit */; };
+		87CA0001305200010000002B /* RelayKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000002A /* RelayKit */; };
+		87CA0001305200010000002D /* RelayKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000002C /* RelayKit */; };
+		87CA0001305200010000002F /* SavedSearchKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000002E /* SavedSearchKit */; };
+		87CA00013052000100000032 /* IntuneMAMSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000031 /* IntuneMAMSwift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		8751889330904259006C9B7C /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8734CC48302FB6650056D699 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 8751889030904259006C9B7C;
+			remoteInfo = "OnCallWatch Watch App";
+		};
+		8751893B30904644006C9B7C /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8734CC48302FB6650056D699 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 8751892D30904643006C9B7C;
+			remoteInfo = OnCallComplicationsExtension;
+		};
+		87518AAB30905A1B006C9B7C /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8734CC48302FB6650056D699 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 87518AA530905A1B006C9B7C;
+			remoteInfo = RelayNotificationService;
+		};
+		876E003230B5EB9700543575 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8734CC48302FB6650056D699 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 8734CC4F302FB6650056D699;
+			remoteInfo = TenantKeepOnCall;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		875188A230904259006C9B7C /* Embed Watch Content */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+			dstSubfolderSpec = 16;
+			files = (
+				8751889230904259006C9B7C /* OnCallWatch Watch App.app in Embed Watch Content */,
+			);
+			name = "Embed Watch Content";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8751894230904644006C9B7C /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				8751893D30904644006C9B7C /* OnCallComplicationsExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		87518AAE30905A1B006C9B7C /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				87518AAD30905A1B006C9B7C /* RelayNotificationService.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		8734CC50302FB6650056D699 /* TenantKeepOnCall.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TenantKeepOnCall.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		8751889130904259006C9B7C /* OnCallWatch Watch App.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "OnCallWatch Watch App.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		8751892E30904643006C9B7C /* OnCallComplicationsExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = OnCallComplicationsExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		8751892F30904643006C9B7C /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
+		8751893130904643006C9B7C /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
+		87518996309052DA006C9B7C /* TenantKeepMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; name = TenantKeepMac.app; path = "TenantKeep Menu Bar.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		87518AA630905A1B006C9B7C /* RelayNotificationService.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = RelayNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		8769AA9B304A08C70093ADD6 /* TenantKeepOnCall.storekit */ = {isa = PBXFileReference; lastKnownFileType = text; path = TenantKeepOnCall.storekit; sourceTree = "<group>"; };
+		876E002B30B5EB9700543575 /* TenantKeepOnCallTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = TenantKeepOnCallTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		8734CC67302FBB300056D699 /* Exceptions for "TenantKeepOnCall" folder in "TenantKeepOnCall" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 8734CC4F302FB6650056D699 /* TenantKeepOnCall */;
+		};
+		8751894130904644006C9B7C /* Exceptions for "OnCallComplications" folder in "OnCallComplicationsExtension" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 8751892D30904643006C9B7C /* OnCallComplicationsExtension */;
+		};
+		87518AB230905A1B006C9B7C /* Exceptions for "RelayNotificationService" folder in "RelayNotificationService" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 87518AA530905A1B006C9B7C /* RelayNotificationService */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		8734CC52302FB6650056D699 /* TenantKeepOnCall */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				8734CC67302FBB300056D699 /* Exceptions for "TenantKeepOnCall" folder in "TenantKeepOnCall" target */,
+			);
+			path = TenantKeepOnCall;
+			sourceTree = "<group>";
+		};
+		8751889530904259006C9B7C /* OnCallWatch Watch App */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = "OnCallWatch Watch App";
+			sourceTree = "<group>";
+		};
+		8751893330904643006C9B7C /* OnCallComplications */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				8751894130904644006C9B7C /* Exceptions for "OnCallComplications" folder in "OnCallComplicationsExtension" target */,
+			);
+			path = OnCallComplications;
+			sourceTree = "<group>";
+		};
+		87518997309052DA006C9B7C /* TenantKeepMac */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = TenantKeepMac;
+			sourceTree = "<group>";
+		};
+		87518AA730905A1B006C9B7C /* RelayNotificationService */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				87518AB230905A1B006C9B7C /* Exceptions for "RelayNotificationService" folder in "RelayNotificationService" target */,
+			);
+			path = RelayNotificationService;
+			sourceTree = "<group>";
+		};
+		876E002C30B5EB9700543575 /* TenantKeepOnCallTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = TenantKeepOnCallTests;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		8734CC4D302FB6650056D699 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				87CA00013052000100000032 /* IntuneMAMSwift in Frameworks */,
+				87CA0001305200010000002D /* RelayKit in Frameworks */,
+				87CA0001305200010000002F /* SavedSearchKit in Frameworks */,
+				8769AA963048CB430093ADD6 /* PrivilegedAccessKit in Frameworks */,
+				87CA00013052000100000002 /* ConditionalAccessKit in Frameworks */,
+				87CA00013052000100000004 /* TenantPulseKit in Frameworks */,
+				87CA00013052000100000006 /* SignInTriageKit in Frameworks */,
+				87CA00013052000100000008 /* SecurityKit in Frameworks */,
+				87CA0001305200010000000A /* ThreatDigestKit in Frameworks */,
+				87CA0001305200010000000C /* ActionGateKit in Frameworks */,
+				87CA0001305200010000000E /* DeviceActionsKit in Frameworks */,
+				87CA00013052000100000010 /* NotificationsKit in Frameworks */,
+				87CA00013052000100000012 /* ManagedConfigKit in Frameworks */,
+				87CA00013052000100000014 /* UserActionsKit in Frameworks */,
+				87CA00013052000100000016 /* GroupWritesKit in Frameworks */,
+				87CA00013052000100000018 /* ApprovalsKit in Frameworks */,
+				87CA0001305200010000001A /* WatchBridgeKit in Frameworks */,
+				87C94BB73042981F009D768F /* LicensingKit in Frameworks */,
+				8769AA9A304A023D0093ADD6 /* SubscriptionKit in Frameworks */,
+				87177D8C302FCD330009BB78 /* InventoryKit in Frameworks */,
+				87177D8E302FCD330009BB78 /* PlatformSecurity in Frameworks */,
+				87C94BB930429849009D768F /* AuthKit in Frameworks */,
+				8734CC69302FBB7D0056D699 /* CredentialKit in Frameworks */,
+				8734CC64302FBA9E0056D699 /* AuthKitMSAL in Frameworks */,
+				870E605B30337FDC009F4244 /* DiagnosticsKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8751888E30904259006C9B7C /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				87CA0001305200010000001C /* WatchBridgeKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8751892B30904643006C9B7C /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				87CA0001305200010000001E /* WatchBridgeKit in Frameworks */,
+				8751893230904643006C9B7C /* SwiftUI.framework in Frameworks */,
+				8751893030904643006C9B7C /* WidgetKit.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		87518993309052DA006C9B7C /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				87CA00013052000100000024 /* AuthKit in Frameworks */,
+				87CA00013052000100000025 /* AuthKitMSAL in Frameworks */,
+				87CA00013052000100000026 /* InventoryKit in Frameworks */,
+				87CA00013052000100000027 /* PrivilegedAccessKit in Frameworks */,
+				87CA00013052000100000028 /* TenantPulseKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		87518AA330905A1B006C9B7C /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				87CA0001305200010000002B /* RelayKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		876E002830B5EB9700543575 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		8734CC47302FB6650056D699 = {
+			isa = PBXGroup;
+			children = (
+				8769AA9B304A08C70093ADD6 /* TenantKeepOnCall.storekit */,
+				8734CC52302FB6650056D699 /* TenantKeepOnCall */,
+				8751889530904259006C9B7C /* OnCallWatch Watch App */,
+				8751893330904643006C9B7C /* OnCallComplications */,
+				87518997309052DA006C9B7C /* TenantKeepMac */,
+				87518AA730905A1B006C9B7C /* RelayNotificationService */,
+				876E002C30B5EB9700543575 /* TenantKeepOnCallTests */,
+				8734CC62302FBA9E0056D699 /* Frameworks */,
+				8734CC51302FB6650056D699 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		8734CC51302FB6650056D699 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				8734CC50302FB6650056D699 /* TenantKeepOnCall.app */,
+				8751889130904259006C9B7C /* OnCallWatch Watch App.app */,
+				8751892E30904643006C9B7C /* OnCallComplicationsExtension.appex */,
+				87518996309052DA006C9B7C /* TenantKeepMac.app */,
+				87518AA630905A1B006C9B7C /* RelayNotificationService.appex */,
+				876E002B30B5EB9700543575 /* TenantKeepOnCallTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		8734CC62302FBA9E0056D699 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				8751892F30904643006C9B7C /* WidgetKit.framework */,
+				8751893130904643006C9B7C /* SwiftUI.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		8734CC4F302FB6650056D699 /* TenantKeepOnCall */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 8734CC5B302FB6660056D699 /* Build configuration list for PBXNativeTarget "TenantKeepOnCall" */;
+			buildPhases = (
+				8734CC4C302FB6650056D699 /* Sources */,
+				8734CC4D302FB6650056D699 /* Frameworks */,
+				8734CC4E302FB6650056D699 /* Resources */,
+				875188A230904259006C9B7C /* Embed Watch Content */,
+				87518AAE30905A1B006C9B7C /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				8751889430904259006C9B7C /* PBXTargetDependency */,
+				87518AAC30905A1B006C9B7C /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				8734CC52302FB6650056D699 /* TenantKeepOnCall */,
+			);
+			name = TenantKeepOnCall;
+			packageProductDependencies = (
+				87CA00013052000100000031 /* IntuneMAMSwift */,
+				87CA0001305200010000002C /* RelayKit */,
+				87CA0001305200010000002E /* SavedSearchKit */,
+				8734CC63302FBA9E0056D699 /* AuthKitMSAL */,
+				8734CC68302FBB7D0056D699 /* CredentialKit */,
+				87177D8B302FCD330009BB78 /* InventoryKit */,
+				87177D8D302FCD330009BB78 /* PlatformSecurity */,
+				870E605A30337FDC009F4244 /* DiagnosticsKit */,
+				87C94BB63042981F009D768F /* LicensingKit */,
+				87C94BB830429849009D768F /* AuthKit */,
+				8769AA953048CB430093ADD6 /* PrivilegedAccessKit */,
+				8769AA99304A023D0093ADD6 /* SubscriptionKit */,
+				87CA00013052000100000001 /* ConditionalAccessKit */,
+				87CA00013052000100000003 /* TenantPulseKit */,
+				87CA00013052000100000005 /* SignInTriageKit */,
+				87CA00013052000100000007 /* SecurityKit */,
+				87CA00013052000100000009 /* ThreatDigestKit */,
+				87CA0001305200010000000B /* ActionGateKit */,
+				87CA0001305200010000000D /* DeviceActionsKit */,
+				87CA0001305200010000000F /* NotificationsKit */,
+				87CA00013052000100000011 /* ManagedConfigKit */,
+				87CA00013052000100000013 /* UserActionsKit */,
+				87CA00013052000100000015 /* GroupWritesKit */,
+				87CA00013052000100000017 /* ApprovalsKit */,
+				87CA00013052000100000019 /* WatchBridgeKit */,
+			);
+			productName = TenantKeepOnCall;
+			productReference = 8734CC50302FB6650056D699 /* TenantKeepOnCall.app */;
+			productType = "com.apple.product-type.application";
+		};
+		8751889030904259006C9B7C /* OnCallWatch Watch App */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 8751889F30904259006C9B7C /* Build configuration list for PBXNativeTarget "OnCallWatch Watch App" */;
+			buildPhases = (
+				8751888D30904259006C9B7C /* Sources */,
+				8751888E30904259006C9B7C /* Frameworks */,
+				8751888F30904259006C9B7C /* Resources */,
+				8751894230904644006C9B7C /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				8751893C30904644006C9B7C /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				8751889530904259006C9B7C /* OnCallWatch Watch App */,
+			);
+			name = "OnCallWatch Watch App";
+			packageProductDependencies = (
+				87CA0001305200010000001B /* WatchBridgeKit */,
+			);
+			productName = "OnCallWatch Watch App";
+			productReference = 8751889130904259006C9B7C /* OnCallWatch Watch App.app */;
+			productType = "com.apple.product-type.application";
+		};
+		8751892D30904643006C9B7C /* OnCallComplicationsExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 8751893E30904644006C9B7C /* Build configuration list for PBXNativeTarget "OnCallComplicationsExtension" */;
+			buildPhases = (
+				8751892A30904643006C9B7C /* Sources */,
+				8751892B30904643006C9B7C /* Frameworks */,
+				8751892C30904643006C9B7C /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				8751893330904643006C9B7C /* OnCallComplications */,
+			);
+			name = OnCallComplicationsExtension;
+			packageProductDependencies = (
+				87CA0001305200010000001D /* WatchBridgeKit */,
+			);
+			productName = OnCallComplicationsExtension;
+			productReference = 8751892E30904643006C9B7C /* OnCallComplicationsExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		87518995309052DA006C9B7C /* TenantKeepMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 875189A0309052DA006C9B7C /* Build configuration list for PBXNativeTarget "TenantKeepMac" */;
+			buildPhases = (
+				87518992309052DA006C9B7C /* Sources */,
+				87518993309052DA006C9B7C /* Frameworks */,
+				87518994309052DA006C9B7C /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				87518997309052DA006C9B7C /* TenantKeepMac */,
+			);
+			name = TenantKeepMac;
+			packageProductDependencies = (
+				87CA0001305200010000001F /* AuthKit */,
+				87CA00013052000100000020 /* AuthKitMSAL */,
+				87CA00013052000100000021 /* InventoryKit */,
+				87CA00013052000100000022 /* PrivilegedAccessKit */,
+				87CA00013052000100000023 /* TenantPulseKit */,
+			);
+			productName = TenantKeepMac;
+			productReference = 87518996309052DA006C9B7C /* TenantKeepMac.app */;
+			productType = "com.apple.product-type.application";
+		};
+		87518AA530905A1B006C9B7C /* RelayNotificationService */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 87518AB130905A1B006C9B7C /* Build configuration list for PBXNativeTarget "RelayNotificationService" */;
+			buildPhases = (
+				87518AA230905A1B006C9B7C /* Sources */,
+				87518AA330905A1B006C9B7C /* Frameworks */,
+				87518AA430905A1B006C9B7C /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				87518AA730905A1B006C9B7C /* RelayNotificationService */,
+			);
+			name = RelayNotificationService;
+			packageProductDependencies = (
+				87CA0001305200010000002A /* RelayKit */,
+			);
+			productName = RelayNotificationService;
+			productReference = 87518AA630905A1B006C9B7C /* RelayNotificationService.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		876E002A30B5EB9700543575 /* TenantKeepOnCallTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 876E002F30B5EB9700543575 /* Build configuration list for PBXNativeTarget "TenantKeepOnCallTests" */;
+			buildPhases = (
+				876E002730B5EB9700543575 /* Sources */,
+				876E002830B5EB9700543575 /* Frameworks */,
+				876E002930B5EB9700543575 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				876E003330B5EB9700543575 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				876E002C30B5EB9700543575 /* TenantKeepOnCallTests */,
+			);
+			name = TenantKeepOnCallTests;
+			packageProductDependencies = (
+			);
+			productName = TenantKeepOnCallTests;
+			productReference = 876E002B30B5EB9700543575 /* TenantKeepOnCallTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		8734CC48302FB6650056D699 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2720;
+				LastUpgradeCheck = 2710;
+				TargetAttributes = {
+					8734CC4F302FB6650056D699 = {
+						CreatedOnToolsVersion = 26.6;
+						LastSwiftMigration = 2660;
+					};
+					8751889030904259006C9B7C = {
+						CreatedOnToolsVersion = 27.1;
+					};
+					8751892D30904643006C9B7C = {
+						CreatedOnToolsVersion = 27.1;
+					};
+					87518995309052DA006C9B7C = {
+						CreatedOnToolsVersion = 27.1;
+					};
+					87518AA530905A1B006C9B7C = {
+						CreatedOnToolsVersion = 27.1;
+					};
+					876E002A30B5EB9700543575 = {
+						CreatedOnToolsVersion = 27.2;
+						TestTargetID = 8734CC4F302FB6650056D699;
+					};
+				};
+			};
+			buildConfigurationList = 8734CC4B302FB6650056D699 /* Build configuration list for PBXProject "TenantKeepOnCall" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 8734CC47302FB6650056D699;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */,
+				87CA00013052000100000030 /* XCRemoteSwiftPackageReference "ms-intune-app-sdk-ios" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 8734CC51302FB6650056D699 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				8734CC4F302FB6650056D699 /* TenantKeepOnCall */,
+				8751889030904259006C9B7C /* OnCallWatch Watch App */,
+				8751892D30904643006C9B7C /* OnCallComplicationsExtension */,
+				87518995309052DA006C9B7C /* TenantKeepMac */,
+				87518AA530905A1B006C9B7C /* RelayNotificationService */,
+				876E002A30B5EB9700543575 /* TenantKeepOnCallTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		8734CC4E302FB6650056D699 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8751888F30904259006C9B7C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8751892C30904643006C9B7C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		87518994309052DA006C9B7C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		87518AA430905A1B006C9B7C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		876E002930B5EB9700543575 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		8734CC4C302FB6650056D699 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8751888D30904259006C9B7C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8751892A30904643006C9B7C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		87518992309052DA006C9B7C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		87518AA230905A1B006C9B7C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		876E002730B5EB9700543575 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		8751889430904259006C9B7C /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 8751889030904259006C9B7C /* OnCallWatch Watch App */;
+			targetProxy = 8751889330904259006C9B7C /* PBXContainerItemProxy */;
+		};
+		8751893C30904644006C9B7C /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 8751892D30904643006C9B7C /* OnCallComplicationsExtension */;
+			targetProxy = 8751893B30904644006C9B7C /* PBXContainerItemProxy */;
+		};
+		87518AAC30905A1B006C9B7C /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 87518AA530905A1B006C9B7C /* RelayNotificationService */;
+			targetProxy = 87518AAB30905A1B006C9B7C /* PBXContainerItemProxy */;
+		};
+		876E003330B5EB9700543575 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 8734CC4F302FB6650056D699 /* TenantKeepOnCall */;
+			targetProxy = 876E003230B5EB9700543575 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		8734CC59302FB6660056D699 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = 72C7PQBP52;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		8734CC5A302FB6660056D699 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = 72C7PQBP52;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		8734CC5C302FB6660056D699 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = TenantKeepOnCall/TenantKeepOnCall.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 16;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = TenantKeepOnCall/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = TenantKeep;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "TenantKeep uses Face ID to confirm your identity before showing a local administrator password or BitLocker recovery key.";
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.oncall;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				STRIP_SWIFT_SYMBOLS = NO;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = YES;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		8734CC5D302FB6660056D699 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = TenantKeepOnCall/TenantKeepOnCall.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 16;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = TenantKeepOnCall/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = TenantKeep;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "TenantKeep uses Face ID to confirm your identity before showing a local administrator password or BitLocker recovery key.";
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.oncall;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				STRIP_SWIFT_SYMBOLS = NO;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = YES;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		875188A030904259006C9B7C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = "OnCallWatch Watch App/OnCallWatch.entitlements";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 16;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = TenantKeep;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown";
+				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = com.kainor.tenantkeep.oncall;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.oncall.watchkitapp;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		875188A130904259006C9B7C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = "OnCallWatch Watch App/OnCallWatch.entitlements";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 16;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = TenantKeep;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown";
+				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = com.kainor.tenantkeep.oncall;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.oncall.watchkitapp;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+		8751893F30904644006C9B7C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
+				CODE_SIGN_ENTITLEMENTS = OnCallComplications/OnCallComplications.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 16;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = OnCallComplications/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = TenantKeep;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MARKETING_VERSION = 2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.oncall.watchkitapp.OnCallComplications;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		8751894030904644006C9B7C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
+				CODE_SIGN_ENTITLEMENTS = OnCallComplications/OnCallComplications.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 16;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = OnCallComplications/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = TenantKeep;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MARKETING_VERSION = 2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.oncall.watchkitapp.OnCallComplications;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+		8751899E309052DA006C9B7C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = "TenantKeepMac-Mac.entitlements";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 72C7PQBP52;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "TenantKeepMac-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "TenantKeep Menu Bar";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.menubar;
+				PRODUCT_NAME = "TenantKeep Menu Bar";
+				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		8751899F309052DA006C9B7C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = "TenantKeepMac-Mac.entitlements";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 72C7PQBP52;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "TenantKeepMac-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "TenantKeep Menu Bar";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.menubar;
+				PRODUCT_NAME = "TenantKeep Menu Bar";
+				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		87518AAF30905A1B006C9B7C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = RelayNotificationService/RelayNotificationService.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 16;
+				DEVELOPMENT_TEAM = 72C7PQBP52;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = RelayNotificationService/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = RelayNotificationService;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.oncall.RelayNotificationService;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		87518AB030905A1B006C9B7C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = RelayNotificationService/RelayNotificationService.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 16;
+				DEVELOPMENT_TEAM = 72C7PQBP52;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = RelayNotificationService/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = RelayNotificationService;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.oncall.RelayNotificationService;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		876E003030B5EB9700543575 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 72C7PQBP52;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.oncallTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/TenantKeepOnCall.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/TenantKeepOnCall";
+			};
+			name = Debug;
+		};
+		876E003130B5EB9700543575 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 72C7PQBP52;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kainor.tenantkeep.oncallTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/TenantKeepOnCall.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/TenantKeepOnCall";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		8734CC4B302FB6650056D699 /* Build configuration list for PBXProject "TenantKeepOnCall" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				8734CC59302FB6660056D699 /* Debug */,
+				8734CC5A302FB6660056D699 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		8734CC5B302FB6660056D699 /* Build configuration list for PBXNativeTarget "TenantKeepOnCall" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				8734CC5C302FB6660056D699 /* Debug */,
+				8734CC5D302FB6660056D699 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		8751889F30904259006C9B7C /* Build configuration list for PBXNativeTarget "OnCallWatch Watch App" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				875188A030904259006C9B7C /* Debug */,
+				875188A130904259006C9B7C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		8751893E30904644006C9B7C /* Build configuration list for PBXNativeTarget "OnCallComplicationsExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				8751893F30904644006C9B7C /* Debug */,
+				8751894030904644006C9B7C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		875189A0309052DA006C9B7C /* Build configuration list for PBXNativeTarget "TenantKeepMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				8751899E309052DA006C9B7C /* Debug */,
+				8751899F309052DA006C9B7C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		87518AB130905A1B006C9B7C /* Build configuration list for PBXNativeTarget "RelayNotificationService" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				87518AAF30905A1B006C9B7C /* Debug */,
+				87518AB030905A1B006C9B7C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		876E002F30B5EB9700543575 /* Build configuration list for PBXNativeTarget "TenantKeepOnCallTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				876E003030B5EB9700543575 /* Debug */,
+				876E003130B5EB9700543575 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../TenantKeepKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		87CA00013052000100000030 /* XCRemoteSwiftPackageReference "ms-intune-app-sdk-ios" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/microsoftconnect/ms-intune-app-sdk-ios";
+			requirement = {
+				kind = exactVersion;
+				version = 22.2.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		870E605A30337FDC009F4244 /* DiagnosticsKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = DiagnosticsKit;
+		};
+		87177D8B302FCD330009BB78 /* InventoryKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = InventoryKit;
+		};
+		87177D8D302FCD330009BB78 /* PlatformSecurity */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = PlatformSecurity;
+		};
+		8734CC63302FBA9E0056D699 /* AuthKitMSAL */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = AuthKitMSAL;
+		};
+		8734CC68302FBB7D0056D699 /* CredentialKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = CredentialKit;
+		};
+		8769AA953048CB430093ADD6 /* PrivilegedAccessKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = PrivilegedAccessKit;
+		};
+		8769AA99304A023D0093ADD6 /* SubscriptionKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = SubscriptionKit;
+		};
+		87C94BB63042981F009D768F /* LicensingKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = LicensingKit;
+		};
+		87C94BB830429849009D768F /* AuthKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = AuthKit;
+		};
+		87CA00013052000100000001 /* ConditionalAccessKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = ConditionalAccessKit;
+		};
+		87CA00013052000100000003 /* TenantPulseKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = TenantPulseKit;
+		};
+		87CA00013052000100000005 /* SignInTriageKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = SignInTriageKit;
+		};
+		87CA00013052000100000007 /* SecurityKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = SecurityKit;
+		};
+		87CA00013052000100000009 /* ThreatDigestKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = ThreatDigestKit;
+		};
+		87CA0001305200010000000B /* ActionGateKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = ActionGateKit;
+		};
+		87CA0001305200010000000D /* DeviceActionsKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = DeviceActionsKit;
+		};
+		87CA0001305200010000000F /* NotificationsKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = NotificationsKit;
+		};
+		87CA00013052000100000011 /* ManagedConfigKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = ManagedConfigKit;
+		};
+		87CA00013052000100000013 /* UserActionsKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = UserActionsKit;
+		};
+		87CA00013052000100000015 /* GroupWritesKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = GroupWritesKit;
+		};
+		87CA00013052000100000017 /* ApprovalsKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = ApprovalsKit;
+		};
+		87CA00013052000100000019 /* WatchBridgeKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = WatchBridgeKit;
+		};
+		87CA0001305200010000001B /* WatchBridgeKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = WatchBridgeKit;
+		};
+		87CA0001305200010000001D /* WatchBridgeKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = WatchBridgeKit;
+		};
+		87CA0001305200010000001F /* AuthKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = AuthKit;
+		};
+		87CA00013052000100000020 /* AuthKitMSAL */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = AuthKitMSAL;
+		};
+		87CA00013052000100000021 /* InventoryKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = InventoryKit;
+		};
+		87CA00013052000100000022 /* PrivilegedAccessKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = PrivilegedAccessKit;
+		};
+		87CA00013052000100000023 /* TenantPulseKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = TenantPulseKit;
+		};
+		87CA0001305200010000002A /* RelayKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = RelayKit;
+		};
+		87CA0001305200010000002C /* RelayKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = RelayKit;
+		};
+		87CA0001305200010000002E /* SavedSearchKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = SavedSearchKit;
+		};
+		87CA00013052000100000031 /* IntuneMAMSwift */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 87CA00013052000100000030 /* XCRemoteSwiftPackageReference "ms-intune-app-sdk-ios" */;
+			productName = IntuneMAMSwift;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 8734CC48302FB6650056D699 /* Project object */;
+}

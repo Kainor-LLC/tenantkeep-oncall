@@ -1,5 +1,5 @@
 #!/bin/zsh
-# The app target's own tests (App/lapslock/lapslockTests), run inside the app on a simulator.
+# The app target's own tests (App/TenantKeepOnCall/TenantKeepOnCallTests), run inside the app on a simulator.
 # The fourth gate beside isolation-check.sh, pre-push-scan.sh and test-check.sh, from 2.1
 # (second review, R2-30): the package tests cannot run the screens' models, and the tests
 # that read the app's source as text passed with its guards broken.
@@ -10,14 +10,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 destination=${APP_TEST_DESTINATION:-"platform=iOS Simulator,name=iPhone 18 Pro"}
 
-# How many tests ran in the lapslockTests bundle and how many of them were skipped, read from
-# the bundle's own result: the line after "Test Suite 'lapslockTests.xctest' passed". Not the
+# How many tests ran in the TenantKeepOnCallTests bundle and how many of them were skipped, read from
+# the bundle's own result: the line after "Test Suite 'TenantKeepOnCallTests.xctest' passed". Not the
 # last "Executed" line in the log, which can be another suite's. Prints the words, or nothing
 # when the log has no such result.
 bundle_count() {
   local counts ran skipped tests skips
   counts=$(awk '
-    /^Test Suite .lapslockTests\.xctest. passed at / { next_line = 1; next }
+    /^Test Suite .TenantKeepOnCallTests\.xctest. passed at / { next_line = 1; next }
     next_line {
       next_line = 0
       if ($0 ~ /^[ \t]+Executed [0-9]+ tests?, with /) {
@@ -40,13 +40,13 @@ bundle_count() {
 }
 
 log=$(mktemp -t app-test-check)
-if xcodebuild test -project App/lapslock/lapslock.xcodeproj -scheme "TenantKeep On-Call" \
-     -destination "$destination" -only-testing:lapslockTests >"$log" 2>&1; then
+if xcodebuild test -project App/TenantKeepOnCall/TenantKeepOnCall.xcodeproj -scheme "TenantKeep On-Call" \
+     -destination "$destination" -only-testing:TenantKeepOnCallTests >"$log" 2>&1; then
   counted=$(bundle_count "$log")
   if [[ -n $counted ]]; then
     echo "✅ app-test-check passed: $counted, on $destination. Log: $log"
   else
-    echo "✅ app-test-check passed on $destination, but its log has no result for the lapslockTests bundle, so how many tests ran is not known. Log: $log"
+    echo "✅ app-test-check passed on $destination, but its log has no result for the TenantKeepOnCallTests bundle, so how many tests ran is not known. Log: $log"
   fi
 else
   grep -E " error: |Test Case .* failed|TEST FAILED" "$log" | head -20
@@ -61,7 +61,7 @@ fi
 # to compile. Its log is its own, so the test run's is kept.
 mac=DerivedData/verify
 mac_log=$(mktemp -t app-test-check-mac)
-if ! xcodebuild -project App/lapslock/lapslock.xcodeproj -scheme TenantKeepMac \
+if ! xcodebuild -project App/TenantKeepOnCall/TenantKeepOnCall.xcodeproj -scheme TenantKeepMac \
      -destination 'generic/platform=macOS' -configuration Debug -derivedDataPath "$mac" \
      CODE_SIGNING_ALLOWED=NO -quiet build >"$mac_log" 2>&1; then
   tail -20 "$mac_log"

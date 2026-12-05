@@ -122,7 +122,7 @@ stores hex.
 
 | File | Destination |
 |---|---|
-| `AppIcon.appiconset/` | `App/lapslock/lapslock/Assets.xcassets/` |
+| `AppIcon.appiconset/` | `App/TenantKeepOnCall/TenantKeepOnCall/Assets.xcassets/` |
 | `entra-logo-215.png` | Entra → App registrations → LAPSlock → Branding & properties |
 | `iconcomposer-tread/` | Icon Composer layers, for the Liquid Glass icon |
 | `wordmark-inline.png`, `wordmark-stacked.png` | site header, README |

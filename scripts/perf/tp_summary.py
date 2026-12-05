@@ -57,7 +57,7 @@ for t, w, fr in rows:
             continue
         seen.add(name)
         incl[name] += w
-        if "lapslock" in binary.lower():
+        if "tenantkeeponcall" in binary.lower() or "lapslock" in binary.lower():
             appincl[name] += w
 print("\nmain thread: %s, %.0f ms sampled" % (main, total))
 print("\napp code, inclusive ms (top 15):")

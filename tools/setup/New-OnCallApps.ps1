@@ -139,7 +139,7 @@ $iosRedirects = @(
 $macRedirect = 'msauth.com.kainor.tenantkeep.menubar://auth'
 
 # The definition. A change here is a change to what an organization is asked to approve:
-# keep it in step with AppRegistration in LAPSlockKit and docs/app-registrations.json.
+# keep it in step with AppRegistration in TenantKeepKit and docs/app-registrations.json.
 $definitions = @(
     @{
         Name      = 'TenantKeep Role Activation'

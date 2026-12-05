@@ -8,9 +8,9 @@
 #
 # Needs a Debug build for the simulator already installed on a booted simulator:
 #
-#     xcodebuild -project App/lapslock/lapslock.xcodeproj -scheme "TenantKeep On-Call" \
+#     xcodebuild -project App/TenantKeepOnCall/TenantKeepOnCall.xcodeproj -scheme "TenantKeep On-Call" \
 #       -destination 'generic/platform=iOS Simulator' -configuration Debug build
-#     xcrun simctl install <udid> <path to lapslock.app>
+#     xcrun simctl install <udid> <path to TenantKeepOnCall.app>
 #
 # Each shot relaunches the app with -LAPSlockDemo and -LAPSlockShot <screen>, which exist
 # only in Debug builds and only open what a person would have tapped. Nothing here signs

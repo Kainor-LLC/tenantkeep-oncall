@@ -117,5 +117,5 @@ organization also controls by which app it approves.
 
 The policy is read from `com.apple.configuration.managed`, the dictionary iOS keeps for
 managed apps. It never leaves the device and is never sent to Kainor. The source that
-parses it is `LAPSlockKit/Sources/ManagedConfigKit/ManagedConfiguration.swift`, with a test
+parses it is `TenantKeepKit/Sources/ManagedConfigKit/ManagedConfiguration.swift`, with a test
 for every key.

@@ -8,14 +8,14 @@
 # nothing is worse than a red. This replaces the bare swift test in the before-commit list.
 #
 #     ./scripts/test-check.sh            from the repository root
-#     ./scripts/test-check.sh --clean    wipes LAPSlockKit/.build first; run after ANY Xcode or Swift update
+#     ./scripts/test-check.sh --clean    wipes TenantKeepKit/.build first; run after ANY Xcode or Swift update
 #
 # Exit codes: 0 every bundle reported and the floor held, 1 otherwise.
 
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KIT_DIR="${SCRIPT_DIR}/../LAPSlockKit"
+KIT_DIR="${SCRIPT_DIR}/../TenantKeepKit"
 FLOOR_FILE="${SCRIPT_DIR}/test-floor"
 
 if [[ "${1:-}" == "--clean" ]]; then

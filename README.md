@@ -11,8 +11,8 @@ broken, as the person who is signed in and with the permissions their account al
 [Approve the app for an organization](https://tenantkeep.app/consent/)
 
 It replaces LAPSlock, our earlier app, and is a separate app with its own bundle ID,
-`com.kainor.tenantkeep.oncall`. The credentials module keeps the LAPSlock name, and so do the
-Xcode project and the Swift package. LAPSlock 1.0's own source is
+`com.kainor.tenantkeep.oncall`. The credentials module keeps the LAPSlock name. LAPSlock 1.0's
+own source is
 [Kainor-LLC/LAPSlock](https://github.com/Kainor-LLC/LAPSlock), tag `v1.0`.
 
 Built by [Kainor LLC](https://kainor.com). Kainor LLC is not affiliated with, endorsed by, or
@@ -110,16 +110,16 @@ A Mac's admin password comes from the beta function
 Enrollment with a local admin account in the enrollment profile. Microsoft accepts only
 `DeviceManagementManagedDevices.PrivilegedOperations.All` for it, the remote-actions permission,
 so the switch asks for it and says why. The history is in the header of
-`LAPSlockKit/Sources/CredentialKit/MacOSLapsProvider.swift`. A Mac's FileVault recovery key comes
+`TenantKeepKit/Sources/CredentialKit/MacOSLapsProvider.swift`. A Mac's FileVault recovery key comes
 from the beta function `getFileVaultKey`, under the same permission and the same switch, with Face
-ID first and the same free reveals (`LAPSlockKit/Sources/CredentialKit/FileVaultKeyService.swift`).
+ID first and the same free reveals (`TenantKeepKit/Sources/CredentialKit/FileVaultKeyService.swift`).
 LAPS backed up to on-premises Active Directory is out of scope; Entra-backed LAPS only.
 
 ## Architecture
 
 ```
-App/lapslock              the app, its notification extension, watch app and Mac menu bar app
-LAPSlockKit/Sources
+App/TenantKeepOnCall      the app, its notification extension, watch app and Mac menu bar app
+TenantKeepKit/Sources
   AuthKit                 auth protocol and models, the Graph client, no third-party code
   AuthKitMSAL             the only module that links MSAL
   CredentialKit           LAPS, BitLocker and FileVault  (isolated)
@@ -147,7 +147,7 @@ Requires Xcode 27 on macOS. The app's minimum is iOS 18.
 ```
 ./scripts/isolation-check.sh
 ./scripts/test-check.sh
-open App/lapslock/lapslock.xcodeproj
+open App/TenantKeepOnCall/TenantKeepOnCall.xcodeproj
 ```
 
 `test-check.sh` runs `swift test` and fails unless every bundle reports. The package tests run
@@ -155,7 +155,7 @@ on macOS without a tenant or a network connection. The MSAL implementation is iO
 building the app target is the check that covers it:
 
 ```
-xcodebuild -project App/lapslock/lapslock.xcodeproj -scheme "TenantKeep On-Call" \
+xcodebuild -project App/TenantKeepOnCall/TenantKeepOnCall.xcodeproj -scheme "TenantKeep On-Call" \
   -destination 'generic/platform=iOS' -configuration Debug CODE_SIGNING_ALLOWED=NO build
 ```
 

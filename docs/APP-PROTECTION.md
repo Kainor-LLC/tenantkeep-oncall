@@ -23,7 +23,7 @@ What holds it in place, and what you can check:
 - The iPhone and iPad app links it. The package that holds every module does not depend on
   it, so no module can import it: not the one that handles passwords, nor any other. The Mac
   menu bar app, the watch app and the notification extension do not link it.
-- One file in the app imports it, `App/lapslock/lapslock/AppProtection.swift`.
+- One file in the app imports it, `App/TenantKeepOnCall/TenantKeepOnCall/AppProtection.swift`.
 - `scripts/isolation-check.sh` fails if any of that stops being true.
 
 What that does not give you. The SDK runs inside the app's process. Once a policy is in
