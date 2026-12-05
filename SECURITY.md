@@ -5,7 +5,7 @@ we want to hear about it.
 
 ## Reporting a vulnerability
 
-Email **connor@kainor.com** with "TenantKeep On-Call security" in the subject.
+Email **support@kainor.com** with "TenantKeep On-Call security" in the subject.
 
 Please include what you did, what happened, and the app version. If you have a proof of
 concept, describe it in words rather than attaching a real credential, we don't want a

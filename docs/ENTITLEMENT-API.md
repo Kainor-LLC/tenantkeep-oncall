@@ -5,7 +5,7 @@ except the additive changes listed under [Versioning](#12-versioning-and-compati
 
 **Date:** 2026-09-01
 **Operator:** Kainor LLC (Kansas, US)
-**Contact:** connor@kainor.com
+**Contact:** support@kainor.com
 
 This document is published; the implementation is not. It exists so that an administrator
 evaluating LAPSlock can read what the app sends to a Kainor server, decide whether they
@@ -713,7 +713,7 @@ Nothing above needs to be taken on faith.
 Steps 3 and 5 are the ones that matter, and they are the reason this document exists: we
 would rather tell you how to check than ask you to believe a policy page.
 
-Report anything that contradicts this document to connor@kainor.com, see `SECURITY.md`.
+Report anything that contradicts this document to support@kainor.com, see `SECURITY.md`.
 
 ---
 

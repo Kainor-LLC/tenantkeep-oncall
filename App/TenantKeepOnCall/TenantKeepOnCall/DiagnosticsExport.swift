@@ -32,7 +32,7 @@ import DiagnosticsKit
 enum DiagnosticsExport {
 
     /// Where reports go. Change this alongside any support address change on the site.
-    static let supportAddress = "connor@kainor.com"
+    static let supportAddress = "support@kainor.com"
 
     /// Events included in the emailed body. Enough to see a failure and what led to it,
     /// small enough to survive a mailto URL.

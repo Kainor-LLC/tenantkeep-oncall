@@ -120,4 +120,17 @@ final class DiagnosticsSendAsTests: XCTestCase {
         XCTAssertFalse(DiagnosticsPrimaryControl.emailToSupport.showsSupportAddress)
         XCTAssertTrue(DiagnosticsPrimaryControl.shareAsFile.showsSupportAddress)
     }
+
+    // MARK: - the address
+
+    // Loop 31: reports go to the support alias, not a personal address. The page's "Send it
+    // to" row and Copy show DiagnosticsExport.supportAddress; "Email to support" opens the
+    // link built here.
+    func test_reportsGoToTheSupportAddress() throws {
+        XCTAssertEqual(DiagnosticsExport.supportAddress, "support@kainor.com")
+        let url = try XCTUnwrap(DiagnosticsExport.mailtoURL(subject: DiagnosticsExport.subject(appVersion: "2.1"),
+                                                             body: "Body"))
+        XCTAssertEqual(url.absoluteString,
+                       "mailto:support@kainor.com?subject=TenantKeep%20On-Call%20diagnostic%20report%20%282.1%29&body=Body")
+    }
 }

@@ -7,7 +7,7 @@ resolved in section 14.
 
 **Date:** 2026-10-27
 **Operator:** Kainor LLC (Kansas, US)
-**Contact:** connor@kainor.com
+**Contact:** support@kainor.com
 
 This document is published so an administrator can read exactly what a Kainor server sees
 when a TenantKeep alert is relayed to a phone, decide whether they believe it, and check it

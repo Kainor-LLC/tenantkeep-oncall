@@ -2,7 +2,7 @@
 
 For the person who has to approve this before anyone installs it. Everything here is
 checkable; the last section says how. **Kainor LLC · Spring Hill, Kansas, USA ·
-connor@kainor.com**
+support@kainor.com**
 
 ## What it is
 

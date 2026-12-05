@@ -182,4 +182,4 @@ be checked.
 
 ## Contact
 
-connor@kainor.com
+support@kainor.com
