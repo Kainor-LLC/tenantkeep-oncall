@@ -1,5 +1,7 @@
 import Foundation
 import UIKit
+import CoreTransferable
+import UniformTypeIdentifiers
 import DiagnosticsKit
 
 // Packaging a diagnostic report for support.
@@ -21,6 +23,11 @@ import DiagnosticsKit
 //
 // Both are offered because the person hitting a bug isn't always the person who emails
 // support, and silently truncating someone's evidence would be the wrong default.
+//
+//   3. File attachment (loop 29), chosen with "Send as" on the page. The share sheet gets
+//      the full report as a .txt held in memory (DiagnosticReportFile), so a mail app has
+//      nothing to clip. The share sheet cannot prefill a recipient in another app, so the
+//      page shows the support address with a Copy control. The choice is not stored.
 
 enum DiagnosticsExport {
 
@@ -90,5 +97,109 @@ enum DiagnosticsExport {
     /// what was left out, so nobody reading it assumes they have the whole picture.
     static func trimmedForEmail(_ full: String, limit: Int = emailedEventLimit) -> String {
         DiagnosticReportText.trimmedForEmail(full, eventLimit: limit)
+    }
+}
+
+// MARK: - send as
+
+/// How the report is sent: today's mailto text, or a file through the share sheet. Kept
+/// in the page's state only, so it is "Email text" every time the page opens. Nothing
+/// stores it.
+nonisolated enum DiagnosticsSendChoice: String, CaseIterable, Identifiable {
+    case emailText
+    case fileAttachment
+
+    /// What the page starts with.
+    static let initial: DiagnosticsSendChoice = .emailText
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .emailText: "Email text"
+        case .fileAttachment: "File attachment"
+        }
+    }
+
+    /// The main control the page offers for this choice.
+    var primaryControl: DiagnosticsPrimaryControl {
+        switch self {
+        case .emailText: .emailToSupport
+        case .fileAttachment: .shareAsFile
+        }
+    }
+}
+
+/// The page's main sending control.
+nonisolated enum DiagnosticsPrimaryControl: Equatable {
+    /// Opens the mail app with the trimmed body in a mailto link.
+    case emailToSupport
+    /// Opens the share sheet with the full report as a .txt file.
+    case shareAsFile
+
+    var title: String {
+        switch self {
+        case .emailToSupport: "Email to support"
+        case .shareAsFile: "Share as a file"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .emailToSupport: "envelope"
+        case .shareAsFile: "doc.text"
+        }
+    }
+
+    /// The share sheet cannot prefill a recipient, so the address is shown to copy.
+    var showsSupportAddress: Bool { self == .shareAsFile }
+}
+
+/// The report as a plain-text file for the share sheet. The bytes are handed over from
+/// memory; the app writes no file. iOS may keep its own copy for the app it is shared to.
+///
+/// The text is the sender's question, a blank line, then the full report exactly as
+/// "Share full report" carries it, in the report's own order: a file has no length limit,
+/// so there is nothing to move up for a clip.
+nonisolated struct DiagnosticReportFile: Transferable, Equatable {
+    let text: String
+    let fileName: String
+
+    /// The name takes its time from the report's own `Generated:` line, so the two always
+    /// agree; `generatedAt` is used only for a report that has no such line.
+    init(report: String, generatedAt: Date) {
+        text = DiagnosticReportText.emailQuestion + "\n\n" + report
+        fileName = Self.fileName(at: Self.generatedTime(in: report) ?? generatedAt)
+    }
+
+    /// The time on the report's `Generated: <ISO 8601>` line, if it has one.
+    static func generatedTime(in report: String) -> Date? {
+        let prefix = "Generated: "
+        guard let line = report.split(separator: "\n").first(where: { $0.hasPrefix(prefix) }) else {
+            return nil
+        }
+        return ISO8601DateFormatter().date(from: String(line.dropFirst(prefix.count)))
+    }
+
+    /// `TenantKeep-diagnostics-20261205T175240Z.txt`: UTC, digits and letters only around
+    /// the hyphens, so no file system rejects it (no colon, slash or space).
+    static func fileName(at date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+        return "TenantKeep-diagnostics-" + formatter.string(from: date) + ".txt"
+    }
+
+    var data: Data { Data(text.utf8) }
+
+    static var transferRepresentation: some TransferRepresentation {
+        // Plain text (extension txt), so a receiving app takes it as a .txt attachment. The
+        // bytes are UTF-8.
+        DataRepresentation(exportedContentType: .plainText) { file in
+            file.data
+        }
+        .suggestedFileName { file in file.fileName }
     }
 }

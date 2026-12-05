@@ -3,7 +3,10 @@ import AuthKit
 import DiagnosticsKit
 import ManagedConfigKit
 
-/// The diagnostics report: gather, read, then email or share.
+/// The diagnostics report: gather, read, then email or share. "Send as" picks the main
+/// control: the mailto text (the default) or the full report as a file through the share
+/// sheet. The choice lives in this page's state only, so it is "Email text" each time the
+/// page opens.
 struct SettingsDiagnosticsPage: View {
     /// Tenant id of the signed-in account, offered as an opt-in field in the report.
     let tenantId: String?
@@ -12,6 +15,9 @@ struct SettingsDiagnosticsPage: View {
 
     @State private var includeTenantId = false
     @State private var report: String?
+    @State private var reportGeneratedAt = Date()
+    @State private var sendChoice = DiagnosticsSendChoice.initial
+    @State private var copiedSupportAddress = false
     @State private var isBuildingReport = false
     @State private var showingReport = false
     @State private var mailError: String?
@@ -50,14 +56,16 @@ struct SettingsDiagnosticsPage: View {
             .disabled(isBuildingReport)
 
             if let report {
-                // Email first, since that's the path most people will take.
-                Button {
-                    emailReport(report)
-                } label: {
-                    Label("Email to support", systemImage: "envelope")
+                Picker("Send as", selection: $sendChoice) {
+                    ForEach(DiagnosticsSendChoice.allCases) { choice in
+                        Text(choice.label).tag(choice)
+                    }
                 }
+                .accessibilityHint("Choose whether the report goes as email text or as a file attachment.")
 
-                if let mailError {
+                primaryControl(sendChoice.primaryControl, report: report)
+
+                if let mailError, sendChoice.primaryControl == .emailToSupport {
                     Text(mailError)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -76,7 +84,53 @@ struct SettingsDiagnosticsPage: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Collects what happened, not what you saw: operation outcomes, HTTP status codes, and Microsoft Graph request IDs. It contains no passwords, recovery keys, usernames, device names, or response data. Those cannot be represented in the report at all.")
                 Text("Kept in memory only and cleared when the app closes, so reproduce the problem first, then gather.")
+                Text("Sent as a file, the report goes from memory straight to the app you choose, and TenantKeep On-Call saves no file of its own. iOS and that app may keep a copy.")
             }
+        }
+    }
+
+    /// The main control for the chosen way of sending. Email first, since that is the path
+    /// most people take; the file goes through the share sheet, which cannot fill in a
+    /// recipient, so the support address is shown under it with a Copy control.
+    @ViewBuilder
+    private func primaryControl(_ control: DiagnosticsPrimaryControl, report: String) -> some View {
+        switch control {
+        case .emailToSupport:
+            Button {
+                emailReport(report)
+            } label: {
+                Label(control.title, systemImage: control.systemImage)
+            }
+        case .shareAsFile:
+            ShareLink(
+                item: DiagnosticReportFile(report: report, generatedAt: reportGeneratedAt),
+                preview: SharePreview("TenantKeep diagnostic report")
+            ) {
+                Label(control.title, systemImage: control.systemImage)
+            }
+        }
+        if control.showsSupportAddress {
+            Button {
+                UIPasteboard.general.string = DiagnosticsExport.supportAddress
+                copiedSupportAddress = true
+            } label: {
+                LabeledContent {
+                    Text(copiedSupportAddress ? "Copied" : "Copy")
+                        .foregroundStyle(.tint)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Send it to")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Text(DiagnosticsExport.supportAddress)
+                    }
+                }
+                // The whole row is the control, including the gap before "Copy".
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Copy support address, \(DiagnosticsExport.supportAddress)")
+            .accessibilityValue(copiedSupportAddress ? "Copied" : "")
         }
     }
 
@@ -141,5 +195,7 @@ struct SettingsDiagnosticsPage: View {
             text += "\n\n" + clashes.joined(separator: "\n")
         }
         report = text
+        reportGeneratedAt = Date()
+        copiedSupportAddress = false
     }
 }

@@ -192,21 +192,70 @@ final class DiagnosticReportShapeTests: XCTestCase {
     }
 
     /// A fixed length, about where the tester's body was cut (the old report's first two
-    /// events ran to roughly 590 characters). What this length guarantees today: the failure
-    /// count and the most frequent kind of failure, with its codes. The second and third
-    /// kinds sit past 600 characters, behind the environment lines and the safety sentence,
-    /// which the task keeps above the summary.
+    /// events ran to roughly 590 characters). In the emailed body the summary follows the
+    /// header lines straight away, the safety sentence sits below it (loop 29), and the
+    /// group lines leave out their newest times (Connor, 2026-12-05), so every kind of
+    /// failure in the tester's shape, 6 failures of 3 kinds, survives whole with every code,
+    /// whether the Tenant line says "not included" or carries the tenant ID.
     func test_anEmailClippedAt600CharactersStillNamesTheFailures() async {
         let r = await testersRecorder()
-        let report = await r.buildReport(environment: environment, includeTenantId: false)
-        let body = DiagnosticReportText.emailBody(fromFullReport: report, eventLimit: 40)
-        let clipped = String(body.replacingOccurrences(of: "\n", with: "").prefix(600))
+        let withTenant = DiagnosticEnvironment(
+            appVersion: "2.0", buildNumber: "16", osVersion: "iPadOS 27.2.1",
+            deviceModel: "iPad16,3", tenantId: "00000000-0000-0000-0000-000000000000")
+        for (env, includeTenant) in [(environment, false), (withTenant, true)] {
+            let report = await r.buildReport(environment: env, includeTenantId: includeTenant)
+            XCTAssertEqual(report.contains("Tenant: 00000000-0000-0000-0000-000000000000"), includeTenant)
+            let body = DiagnosticReportText.emailBody(fromFullReport: report, eventLimit: 40)
+            let clipped = String(body.replacingOccurrences(of: "\n", with: "").prefix(600))
 
-        XCTAssertTrue(clipped.contains("== Failure summary: 6 failures of 3 kinds, most frequent first =="))
-        XCTAssertTrue(clipped.contains(
-            "[G1] 3x  credentialReveal  notAuthorized  http=403  endpoint=/v1.0/directory/deviceLocalCredentials/{entraDeviceId}  graph-error=Authorization_RequestDenied"),
-            clipped)
-        XCTAssertFalse(clipped.contains("[F1]"), "no event line fits in 600 characters, so the summary is all that survives")
+            XCTAssertTrue(clipped.contains("== Failure summary: 6 failures of 3 kinds, most frequent first =="))
+            XCTAssertTrue(clipped.contains(
+                "[G1] 3x  credentialReveal  notAuthorized  http=403  endpoint=/v1.0/directory/deviceLocalCredentials/{entraDeviceId}  graph-error=Authorization_RequestDenied"),
+                clipped)
+            XCTAssertFalse(clipped.contains("[F1]"), "no event line fits in 600 characters, so the summary is all that survives")
+
+            // Every summary group is named: marker, count, operation and outcome.
+            let groups = lines(report).filter { $0.hasPrefix("[G") }
+            XCTAssertEqual(groups.count, 3)
+            for group in groups {
+                let named = group.components(separatedBy: "  ").prefix(3).joined(separator: "  ")
+                XCTAssertTrue(named.hasPrefix("[G") && named.split(separator: " ").count == 4, named)
+                XCTAssertTrue(clipped.contains(named), "\(named) is cut: \(clipped)")
+            }
+
+            // Every group survives whole, every code included. The shared report's group
+            // lines end with their newest time; the emailed ones leave it out.
+            let emailedGroups = lines(body).filter { $0.hasPrefix("[G") }
+            XCTAssertEqual(emailedGroups, [
+                "[G1] 3x  credentialReveal  notAuthorized  http=403  endpoint=/v1.0/directory/deviceLocalCredentials/{entraDeviceId}  graph-error=Authorization_RequestDenied",
+                "[G2] 2x  graphRead  throttled  http=429  endpoint=/v1.0/deviceManagement/managedDevices",
+                "[G3] 1x  tokenSilent  consentRequired  aad=AADSTS65001  msal=-50002  oauth=interaction_required",
+            ])
+            for (group, emailed) in zip(groups, emailedGroups) {
+                XCTAssertTrue(group.contains("  newest="), group)
+                XCTAssertTrue(group.hasPrefix(emailed + "  newest="), group)
+                XCTAssertTrue(clipped.contains(emailed), "\(emailed) is cut: \(clipped)")
+            }
+            for code in ["http=403", "graph-error=Authorization_RequestDenied", "http=429",
+                         "aad=AADSTS65001", "msal=-50002", "oauth=interaction_required"] {
+                XCTAssertTrue(clipped.contains(code), "\(code) is cut: \(clipped)")
+            }
+
+            // In the report's own order, with the safety sentence above the summary, the same
+            // cut loses the second and third kinds: the move is what keeps them.
+            let ownOrder = DiagnosticReportText.emailQuestion + "\n\n" + DiagnosticReportText.trimmedForEmail(report, eventLimit: 40)
+            let ownOrderClipped = String(ownOrder.replacingOccurrences(of: "\n", with: "").prefix(600))
+            XCTAssertFalse(ownOrderClipped.contains(groups[1]), ownOrderClipped)
+            XCTAssertFalse(ownOrderClipped.contains(emailedGroups[1]), ownOrderClipped)
+            XCTAssertFalse(ownOrderClipped.contains("[G3]"), ownOrderClipped)
+
+            // Moved but with the newest times kept, the same cut loses the third kind's codes:
+            // leaving the times out is what keeps them.
+            let withTimes = DiagnosticReportText.emailQuestion + "\n\n"
+                + DiagnosticReportText.summaryBeforeSafetySentence(DiagnosticReportText.trimmedForEmail(report, eventLimit: 40))
+            let withTimesClipped = String(withTimes.replacingOccurrences(of: "\n", with: "").prefix(600))
+            XCTAssertFalse(withTimesClipped.contains(emailedGroups[2]), withTimesClipped)
+        }
     }
 
     // MARK: - mailto link
@@ -301,9 +350,69 @@ final class DiagnosticReportShapeTests: XCTestCase {
         let r = await testersRecorder()
         let report = await r.buildReport(environment: environment, includeTenantId: false)
         let body = DiagnosticReportText.emailBody(fromFullReport: report, eventLimit: 40)
-        XCTAssertEqual(body, "What were you doing when it went wrong? Write it here:\n\n" + report)
+        XCTAssertTrue(body.hasPrefix("What were you doing? Write it here:\n\nTenantKeep On-Call diagnostic report\n"), body)
         XCTAssertFalse(report.contains("What were you doing"), "the shared report does not carry the question")
         XCTAssertFalse(body.contains("\u{2014}"))
+    }
+
+    /// The emailed body only: the header lines, then the summary, then the safety sentence
+    /// word for word, then the events. Every other line is where the shared report has it.
+    func test_emailBodyPutsTheSummaryBeforeTheSafetySentence() async {
+        let r = await testersRecorder()
+        let report = await r.buildReport(environment: environment, includeTenantId: false)
+        let full = lines(report)
+        let body = DiagnosticReportText.emailBody(fromFullReport: report, eventLimit: 40)
+
+        // The shared report keeps its order: header, sentence, summary, events.
+        let sentenceInReport = full.firstIndex(of: DiagnosticReportText.safetySentence)!
+        let summaryInReport = full.firstIndex { $0.hasPrefix("== Failure summary") }!
+        XCTAssertEqual(sentenceInReport, 8)
+        XCTAssertEqual(summaryInReport, sentenceInReport + 2)
+
+        let header = Array(full[..<sentenceInReport])
+        XCTAssertEqual(header.count, 8)
+        XCTAssertEqual(header[0], "TenantKeep On-Call diagnostic report")
+        XCTAssertTrue(header[1].hasPrefix("Generated: "))
+        XCTAssertEqual(Array(header[2...]), ["", "App: 2.0 (16)", "OS: iPadOS 27.2.1", "Device: iPad16,3", "Tenant: not included", ""])
+        let summary = Array(full[summaryInReport...(summaryInReport + 3)])
+        XCTAssertEqual(full[summaryInReport + 4], "")
+        let events = Array(full[(summaryInReport + 5)...])
+        XCTAssertTrue(events[0].hasPrefix("== Recent events"), events[0])
+
+        // The emailed group lines are the shared report's without their newest time.
+        let pattern = "  newest=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        XCTAssertTrue(summary[1...].allSatisfy { $0.range(of: pattern, options: .regularExpression) != nil }, "\(summary)")
+        let emailedSummary = summary.map { $0.replacingOccurrences(of: pattern, with: "", options: .regularExpression) }
+        XCTAssertEqual(emailedSummary[0], summary[0])
+        XCTAssertFalse(emailedSummary.contains { $0.contains("newest=") })
+
+        let expected = ["What were you doing? Write it here:", ""]
+            + header + emailedSummary + [""]
+            + [DiagnosticReportText.safetySentence, ""]
+            + events
+        XCTAssertEqual(lines(body), expected)
+        XCTAssertEqual(DiagnosticReportText.safetySentence,
+                       "This report contains no passwords, recovery keys, usernames, device names, or response data. It lists operation outcomes and Microsoft Graph request identifiers only.")
+    }
+
+    /// A trimmed email moves the summary too, and keeps the trimming note and the tail.
+    func test_aTrimmedEmailBodyAlsoPutsTheSummaryFirst() async {
+        let r = await recorder(failures: 50, successes: 5)
+        let report = await r.buildReport(environment: environment, includeTenantId: false)
+            + "\n\nLast sign-in or token failure\n  auth=silent  msal=-50002"
+        let all = lines(DiagnosticReportText.emailBody(fromFullReport: report, eventLimit: 40))
+        let g1 = all.firstIndex { $0.hasPrefix("[G1] 50x") }!
+        let sentence = all.firstIndex(of: DiagnosticReportText.safetySentence)!
+        let device = all.firstIndex(of: "Tenant: not included")!
+        XCTAssertEqual(all[device + 1], "")
+        XCTAssertEqual(all[device + 2], "== Failure summary: 50 failures of 1 kind, most frequent first ==")
+        XCTAssertEqual(g1, device + 3)
+        XCTAssertEqual(all[g1 + 1], "")
+        XCTAssertEqual(sentence, g1 + 2)
+        XCTAssertEqual(all[sentence + 1], "")
+        XCTAssertTrue(all[sentence + 2].hasPrefix("== Recent events"))
+        XCTAssertTrue(all[sentence + 3].hasPrefix("[!] Trimmed for email"))
+        XCTAssertEqual(Array(all.suffix(3)), ["", "Last sign-in or token failure", "  auth=silent  msal=-50002"])
     }
 
     // MARK: - typed fields only

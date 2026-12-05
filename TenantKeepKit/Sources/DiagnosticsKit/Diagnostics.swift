@@ -350,7 +350,7 @@ public actor DiagnosticsRecorder {
             lines.append("Tenant: not included")
         }
         lines.append("")
-        lines.append("This report contains no passwords, recovery keys, usernames, device names, or response data. It lists operation outcomes and Microsoft Graph request identifiers only.")
+        lines.append(DiagnosticReportText.safetySentence)
         lines.append("")
         // The failure summary comes before any event line. A mail app that clips the body
         // keeps the top, and the failures are what support needs.
@@ -403,7 +403,10 @@ public enum DiagnosticReportText {
     public static let summaryGroupLimit = 5
 
     /// The line the emailed body starts with, for the sender to answer.
-    public static let emailQuestion = "What were you doing when it went wrong? Write it here:"
+    public static let emailQuestion = "What were you doing? Write it here:"
+
+    /// The sentence under the report's header that says what the report cannot contain.
+    public static let safetySentence = "This report contains no passwords, recovery keys, usernames, device names, or response data. It lists operation outcomes and Microsoft Graph request identifiers only."
 
     /// What identifies a kind of failure. The outcome is part of it as well as the fields
     /// support reads, because two failures with the same status can be different problems
@@ -507,9 +510,51 @@ public enum DiagnosticReportText {
     }
 
     /// The body for the email path: the question for the sender, a blank line, then the
-    /// report trimmed to fit a mailto link.
+    /// report trimmed to fit a mailto link, with the failure summary moved above the safety
+    /// sentence and its group lines without their newest times. The shared report, the
+    /// preview and the file keep the report's own order and the times.
     public static func emailBody(fromFullReport full: String, eventLimit: Int) -> String {
-        emailQuestion + "\n\n" + trimmedForEmail(full, eventLimit: eventLimit)
+        emailQuestion + "\n\n" + summaryWithoutNewestTimes(summaryBeforeSafetySentence(trimmedForEmail(full, eventLimit: eventLimit)))
+    }
+
+    /// Drops `  newest=<time>` from each summary group line. A mail app that clips the body
+    /// keeps its start, and the 29 characters each time takes would push the last kind's
+    /// codes past the cut; the event lines below still carry every time. Only lines that
+    /// start with a group marker change.
+    static func summaryWithoutNewestTimes(_ report: String) -> String {
+        report.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line -> String in
+                guard line.hasPrefix("[G"),
+                      let newest = line.range(of: "  newest=", options: .backwards) else {
+                    return String(line)
+                }
+                return String(line[..<newest.lowerBound])
+            }
+            .joined(separator: "\n")
+    }
+
+    /// Swaps the safety sentence and the failure summary, so the summary follows the header
+    /// lines straight away. A mail app that clips the body keeps its start, and the 180 or so
+    /// characters of the sentence would otherwise push the last failure kinds past the cut.
+    /// The sentence is kept word for word, below the summary and above the events. A report
+    /// without either part is returned unchanged.
+    static func summaryBeforeSafetySentence(_ report: String) -> String {
+        let lines = report.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let sentence = lines.firstIndex(of: safetySentence),
+              let summaryStart = lines.firstIndex(where: { $0.hasPrefix("\(heading) Failure summary") }),
+              summaryStart > sentence else {
+            return report
+        }
+        var summaryEnd = summaryStart
+        while summaryEnd + 1 < lines.count, lines[summaryEnd + 1].hasPrefix("[G") {
+            summaryEnd += 1
+        }
+        var out = Array(lines[..<sentence])
+        out.append(contentsOf: lines[summaryStart...summaryEnd])
+        out.append(contentsOf: lines[(sentence + 1)..<summaryStart])
+        out.append(safetySentence)
+        out.append(contentsOf: lines[(summaryEnd + 1)...])
+        return out.joined(separator: "\n")
     }
 
     /// Trims a report to `eventLimit` events, failures before successes and each newest
