@@ -288,4 +288,25 @@ final class QuietKindsTests: XCTestCase {
         XCTAssertTrue(stub.passive)
         XCTAssertFalse(stub.sound)
     }
+
+    // MARK: - an organization removed from the phone
+
+    /// An organization still pinned but no longer on the phone quiets every kind the service
+    /// sends, as Notify me off does, and with no break-glass exception, whatever its kinds or
+    /// its severity.
+    func testARemovedOrganizationQuietsEveryKindWithNoBreakGlassException() {
+        XCTAssertEqual(QuietKinds.forRemovedOrganization, ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"])
+        XCTAssertEqual(QuietKinds.forRemovedOrganization,
+                       QuietKinds.toQuiet(notifyMe: false, kindsOn: QuietKinds.relayed, breakGlassNamedThroughIntune: false))
+        XCTAssertTrue(QuietKinds.forRemovedOrganization.contains(QuietKinds.breakGlass), "no break-glass exception")
+        let stored = [tenant: QuietKinds.forRemovedOrganization]
+        for kind in QuietKinds.relayed {
+            for severity in [RelayIncidentSeverity.high, .medium] {
+                XCTAssertEqual(RelayDisplay.decide(kind: kind, tenant: tenant, severity: severity, quiet: stored), .quiet, kind)
+                XCTAssertEqual(RelayDisplay.reason(kind: kind, tenant: tenant, severity: severity, quiet: stored, incidentFloor: nil),
+                               .kindOff, kind)
+                XCTAssertEqual(RelayDisplay.decide(kind: kind, tenant: otherTenant, severity: severity, quiet: stored), .show, kind)
+            }
+        }
+    }
 }

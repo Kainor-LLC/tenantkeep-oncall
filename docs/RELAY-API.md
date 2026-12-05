@@ -369,7 +369,10 @@ registration for each phone; the privacy policy says what it holds, and the labe
   it is shown as "TenantKeep: An Instant alert arrived for a kind you turned off.", with no
   content, no sound and the passive level, on its own thread, which the app clears when it
   comes to the front. A break-glass sign-in is never quieted while the organization names
-  its break-glass accounts through Intune, whether Notify me is on or off. Which kinds to quiet, per organization, is kept
+  its break-glass accounts through Intune, whether Notify me is on or off. An organization
+  with a sender pinned that is no longer on the phone, neither the signed-in person's own nor
+  a saved customer, has every kind quieted, a break-glass sign-in included; its pin is kept,
+  so its alerts are still verified and quieted rather than discarded as unverifiable. Which kinds to quiet, per organization, is kept
   in the relay's Keychain item beside the key reference, and is never sent anywhere. Once
   Apple grants the entitlement above, a quieted kind is dropped instead of shown.
 - **An incident below the severity chosen.** While Notify me is on for the organization and

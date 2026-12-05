@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 @testable import RelayKit
 
 /// What the notification extension writes on an opened alert (V2.1-ITEM11-PLAN.md, loop 2).
@@ -134,5 +135,41 @@ final class RelayPresenterTests: XCTestCase {
         XCTAssertEqual(content.subtitle, "")
         XCTAssertEqual(content.body, "")
         XCTAssertTrue(content.userInfo.isEmpty)
+    }
+
+    /// The pin of an organization removed from the phone is kept, and that is why it is: an
+    /// alert from it still opens with its pin and is quieted with the stub, with none of its
+    /// words, no sound and passive. Without the pin the same alert cannot be opened, and the
+    /// extension would show its "could not be verified" notice with the alert's sound, which
+    /// says more and is not true.
+    func testAnAlertFromARemovedOrganizationOpensWithItsPinAndIsQuieted() throws {
+        let store = MemoryRelayStateStore()
+        let phone = RelayPhone(store: store)
+        try phone.turnOn(environment: "sandbox")
+        try phone.setDeviceToken(Data((0..<32).map { UInt8($0) }), environment: "sandbox")
+        let sender = P256.KeyAgreement.PrivateKey()
+        try phone.pin(SenderPin(tenant: tenant, senderKey: sender.publicKey.x963Representation))
+        try phone.setQuietKinds(QuietKinds.forRemovedOrganization, for: tenant)
+        let code = try phone.pairingCode()
+        let sent = RelayAlert(v: 1, id: UUID().uuidString, at: Int(Date().timeIntervalSince1970), tenant: tenant,
+                              kind: "breakGlassSignIn", title: "Fabrikam: break-glass sign-in", body: "bg-admin signed in",
+                              link: "tenantkeep://people")
+        let env = try RelayTestSender.seal(sent, to: Base64URL.decode(code.publicKey)!, deviceToken: code.deviceToken, sender: sender)
+
+        let opened = try phone.open(enc: env.enc, ct: env.ct)
+        let content = Content()
+        let display = RelayPresenter.present(opened, on: content, detail: .full, quiet: phone.quietKinds(),
+                                             incidentFloor: phone.incidentFloors())
+        XCTAssertEqual(display, .quiet)
+        XCTAssertEqual(content.title, RelayStub.quiet.title)
+        XCTAssertEqual(content.body, RelayStub.quiet.body)
+        XCTAssertTrue(content.userInfo.isEmpty)
+        XCTAssertTrue(content.silenced)
+        XCTAssertTrue(content.passive)
+
+        var unpinned = try XCTUnwrap(store.load())
+        unpinned.pins = [:]
+        let withoutPin = RelayPhone(store: MemoryRelayStateStore(unpinned))
+        XCTAssertThrowsError(try withoutPin.open(enc: env.enc, ct: env.ct), "without its pin the alert cannot be opened")
     }
 }

@@ -699,9 +699,21 @@ final class AppRootModel {
 
     /// Customer organizations, most recently used first. Instant alerts are told each time it
     /// is read or changed, so an organization not on it is taken as removed only once it has
-    /// been read (loop 3 review, R1-1).
+    /// been read (loop 3 review, R1-1). Only a list read from its Keychain item, or changed
+    /// after such a read, is ever set here: a read that fails (locked, in a background
+    /// launch) leaves it as it was, so it never tells Instant alerts every customer was
+    /// removed (loop 25 review, R1-1).
     private(set) var savedTenants: [TenantReference] = [] {
-        didSet { relay.customersLoaded() }
+        didSet { relay.customersLoaded(savedTenants.map(\.tenantId)) }
+    }
+
+    /// The customer list's Keychain item, or a test's stand-in.
+    private var tenantStore: any TenantStoring {
+        #if DEBUG
+        tenantStoreStandIn ?? TenantStores.live
+        #else
+        TenantStores.live
+        #endif
     }
 
     /// The organizations Notifications offers a switch for: the admin's own, then every
@@ -737,23 +749,34 @@ final class AppRootModel {
         return operating != home
     }
 
+    /// Reads the saved customers again. One that cannot be read keeps the list as it was.
     func refreshTenants() async {
-        savedTenants = TenantList.sorted((try? TenantStores.live.load()) ?? [])
+        if let loaded = try? tenantStore.load() {
+            savedTenants = TenantList.sorted(loaded)
+        }
         operatingTenantId = await liveSession?.auth.operatingTenantId
     }
 
+    /// Saves `tenant`. Nothing changes when the list cannot be read.
     func rememberTenant(_ tenant: TenantReference) {
-        let updated = TenantList.upsert(tenant, into: (try? TenantStores.live.load()) ?? [])
-        try? TenantStores.live.save(updated)
+        guard let loaded = try? tenantStore.load() else { return }
+        let updated = TenantList.upsert(tenant, into: loaded)
+        try? tenantStore.save(updated)
         savedTenants = TenantList.sorted(updated)
     }
 
     func forgetTenant(_ tenantId: String) {
-        let updated = TenantList.removing(tenantId, from: (try? TenantStores.live.load()) ?? [])
-        try? TenantStores.live.save(updated)
-        savedTenants = TenantList.sorted(updated)
+        // The list is changed only when it could be read: a read that failed is not a list
+        // with nothing on it (loop 25 review, R1-1).
+        if let loaded = try? tenantStore.load() {
+            let updated = TenantList.removing(tenantId, from: loaded)
+            try? tenantStore.save(updated)
+            savedTenants = TenantList.sorted(updated)
+        }
         WriteRoutes.forget(tenantId)
-        // Nothing is quieted for it any more (loop 1 review, R2-1).
+        // Written at once, after the didSet above has already written it: every Instant
+        // alert from it quieted while it is still pinned, its entry cleared otherwise
+        // (loop 1 review, R2-1; loop 18 review, R1-2, 2026-12-04).
         relay.forgetQuietKinds(for: tenantId)
         // Its place on the list of customers still on the earlier sign-in goes with it.
         if let auth {
@@ -1231,6 +1254,9 @@ final class AppRootModel {
     /// read". Nil here, the app reads them.
     @ObservationIgnored var approvalsStandIn: (@MainActor () async -> [AppRegistration: Set<String>]?)?
     @ObservationIgnored var activeRolesStandIn: (@MainActor () async -> Set<String>?)?
+    /// The customer list's store: a test stands in, so it never reads or writes the
+    /// simulator's Keychain item. Nil here, the app uses the Keychain.
+    @ObservationIgnored var tenantStoreStandIn: (any TenantStoring)?
     #endif
 
     init(sessionEnds: SessionEndRecord = .standard, ledger: SharedSessionLedger = .process, relay: RelayCoordinator? = nil) {

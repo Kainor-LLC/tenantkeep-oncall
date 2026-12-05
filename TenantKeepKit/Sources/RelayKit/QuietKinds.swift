@@ -39,6 +39,14 @@ public enum QuietKinds {
             .sorted()
     }
 
+    /// The kinds to quiet for an organization removed from this phone: one still pinned, so
+    /// its alerts still arrive and open, that is neither the person's own organization nor a
+    /// saved customer any more. Every kind the service sends, as Notify me off writes them,
+    /// with no break-glass exception: the person removed the organization, and its Intune
+    /// configuration is not this phone's to read. Its pin is kept, so an alert from it still
+    /// opens and is quieted, rather than failing as one that could not be verified.
+    public static var forRemovedOrganization: [String] { relayed.sorted() }
+
     /// The lowest severity of security incident to show for one organization
     /// (V2.1-PLAN.md, item 16). `highOnly` is the organization's choice under the incidents
     /// switch. Like the kinds, it applies only while Notify me is on: with it off, nil, since

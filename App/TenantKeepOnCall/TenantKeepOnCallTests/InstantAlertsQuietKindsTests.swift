@@ -11,18 +11,19 @@ import RelayKit
 // each organization's quieted kinds into the relay's item, computed by QuietKinds.toQuiet
 // from Notify me (off quiets every kind, decided by Connor 2026-12-04), the kinds on and
 // whether the organization names break-glass accounts through Intune: after a kind switch or Notify me changes, after turning on and after a pin,
-// at launch once the managed configuration is read and again when it changes, and an empty
-// list for an organization removed from the phone. Settings says what this phone shows. A
+// at launch once the managed configuration is read and again when it changes, and for an
+// organization removed from the phone, every kind while it is still pinned and nothing once
+// it is not. Settings says what this phone shows. A
 // quiet stub that arrives while the app is in front is not shown as a banner.
 //
 // These run the coordinator and the Notifications model on stand-ins: a relay item in
 // memory, preferences in memory, managed configuration given by the test, and an alert
-// service that never leaves the process. What they do not reach: the real Keychain item, the
-// root's `forgetTenant` (it writes the simulator's saved-customer Keychain item; it calls
-// `forgetQuietKinds`, run here), its `savedTenants` didSet (it calls `customersLoaded`,
-// run here), its `apply(subscription:)` (it calls `notificationsEndWithThePlan`, run here
-// on a root), and `willPresent` itself, whose UNNotification a test cannot make (it returns
-// `MutedAlerts.presentation`, run here).
+// service that never leaves the process. What they do not reach: the real relay Keychain
+// item and the real customer list's Keychain item (the root's `refreshTenants` and
+// `forgetTenant` run here on a stand-in list; `rememberTenant` does not, it calls
+// `customersLoaded` as they do), its `apply(subscription:)` (it calls
+// `notificationsEndWithThePlan`, run here on a root), and `willPresent` itself, whose
+// UNNotification a test cannot make (it returns `MutedAlerts.presentation`, run here).
 
 /// Kainor's alert service: answers every registration for `t-home`, or is unreachable.
 private final class StandInAlertService: @unchecked Sendable {
@@ -43,6 +44,37 @@ private final class StandInAlertService: @unchecked Sendable {
         let status = request.httpMethod == "POST" ? 200 : 204
         return (data, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }
+}
+
+/// Notification preferences that cannot be read while `unreadable` is set, as when their
+/// Keychain item is not there to read.
+private final class UnreadablePreferencesStore: NotificationPreferencesStoring, @unchecked Sendable {
+    let inner: InMemoryNotificationPreferencesStore
+    var unreadable = false
+    init(_ inner: InMemoryNotificationPreferencesStore) { self.inner = inner }
+    func load() throws -> NotificationPreferences {
+        if unreadable { throw CocoaError(.fileReadNoPermission) }
+        return try inner.load()
+    }
+    func save(_ preferences: NotificationPreferences) throws { try inner.save(preferences) }
+    func clear() throws { try inner.clear() }
+}
+
+/// The saved customers' list, which fails to read while `locked` is set, as the Keychain
+/// item, `WhenUnlockedThisDeviceOnly`, does while the phone is locked.
+private final class LockableTenantStore: TenantStoring, @unchecked Sendable {
+    var tenants: [TenantReference]
+    var locked = false
+    init(_ tenants: [TenantReference]) { self.tenants = tenants }
+    func load() throws -> [TenantReference] {
+        if locked { throw TenantStoreError.readFailed(errSecInteractionNotAllowed) }
+        return tenants
+    }
+    func save(_ tenants: [TenantReference]) throws {
+        if locked { throw TenantStoreError.writeFailed(errSecInteractionNotAllowed) }
+        self.tenants = tenants
+    }
+    func clear() throws { tenants = [] }
 }
 
 /// What the test changes after the coordinator is made. Read and written on the main actor only.
@@ -87,7 +119,7 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
     /// With a session, the saved customers are then read, as the root's `refreshTenants`
     /// does after the session is set, unless `customersKnown` is false.
     private func relay(on: Bool = true, pins: [String: String] = ["t-home": "pinned"], quiet: [String: [String]]? = nil,
-                       preferences: InMemoryNotificationPreferencesStore, session: Bool = true,
+                       preferences: any NotificationPreferencesStoring, session: Bool = true,
                        customersKnown: Bool = true) -> RelayCoordinator {
         let suite = "TenantKeepOnCallTests.quietKinds." + UUID().uuidString
         addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
@@ -121,9 +153,16 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
         knobs.alerts = alerts
         if session {
             alerts.setup = setup()
-            if customersKnown { alerts.customersLoaded() }
+            if customersKnown { alerts.customersLoaded(Array(knobs.customers)) }
         }
         return alerts
+    }
+
+    /// The saved customers are now `tenants`, as the root tells Instant alerts when it reads
+    /// or changes them: the setup names them, and the coordinator writes.
+    private func saved(_ tenants: Set<String>, _ alerts: RelayCoordinator) {
+        knobs.customers = tenants
+        alerts.customersLoaded(Array(tenants))
     }
 
     private func setup() -> InstantAlertsSetup {
@@ -397,23 +436,197 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
 
     // MARK: - removal
 
-    /// An organization removed from the phone is written empty: by `forgetQuietKinds`, which
-    /// the root's `forgetTenant` calls, and by every later write, since it is no longer
-    /// saved. The person's own is never dropped that way.
-    func testARemovedOrganizationIsWrittenEmpty() {
+    /// An organization removed from the phone while it is still pinned, so its alerts still
+    /// arrive, has every kind quieted: by `forgetQuietKinds`, which the root's `forgetTenant`
+    /// calls once the saved customers have changed, and by every later write, since it is no
+    /// longer saved. No break-glass exception, even when the organization's Intune settings
+    /// name accounts for it. The person's own organization is unchanged.
+    func testARemovedOrganizationStillPinnedIsQuieted() {
+        knobs.customers = ["t-customer"]
+        let prefs = store(Self.prefs(enabled: true, kinds: [.breakGlassSignIn, .securityIncident]),
+                          Self.prefs(Self.customer, enabled: true, kinds: Self.allRelayed))
+        let alerts = relay(pins: ["t-home": "pinned", "t-customer": "pinned"], preferences: prefs)
+        XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange"]], "a saved customer with every kind on: nothing quieted")
+
+        saved([], alerts)
+        alerts.forgetQuietKinds(for: "t-customer")
+        let every = ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]
+        XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange"], "t-customer": every])
+        for kind in QuietKinds.relayed {
+            XCTAssertEqual(RelayDisplay.decide(kind: kind, tenant: "t-customer", severity: .high, quiet: quiet), .quiet, kind)
+        }
+
+        knobs.managed = Self.namedThroughIntune(pin: "t-customer")
+        alerts.writeQuietKinds()
+        XCTAssertEqual(quiet["t-customer"], every, "no break-glass exception for an organization removed from the phone")
+        XCTAssertEqual(quiet["t-home"], ["conditionalAccessChange"], "the person's own is unchanged")
+
+        saved(["t-customer"], alerts)
+        XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange"]], "saved again: its own preferences decide")
+    }
+
+    /// One removed from the phone and not pinned can open nothing on it: its entry is cleared.
+    /// `forgetQuietKinds` for a customer still saved, or for the person's own organization,
+    /// changes nothing.
+    func testARemovedOrganizationNotPinnedIsCleared() {
         knobs.customers = ["t-customer"]
         let prefs = store(Self.prefs(enabled: true, kinds: [.breakGlassSignIn, .securityIncident]),
                           Self.prefs(Self.customer, enabled: true, kinds: []))
-        let alerts = relay(pins: ["t-home": "pinned", "t-customer": "pinned"], preferences: prefs)
+        // An entry an earlier write left for the customer, as when it was pinned.
+        let alerts = relay(quiet: ["t-customer": ["securityIncident"]], preferences: prefs)
         XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange"],
                                "t-customer": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]])
 
         alerts.forgetQuietKinds(for: "t-customer")
-        XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange"]])
+        alerts.forgetQuietKinds(for: "t-home")
+        XCTAssertEqual(quiet["t-customer"]?.count, 3, "still saved: unchanged")
+        XCTAssertEqual(quiet["t-home"], ["conditionalAccessChange"], "the person's own: unchanged")
 
-        knobs.customers = []
+        saved([], alerts)
+        alerts.forgetQuietKinds(for: "t-customer")
+        XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange"]])
         alerts.writeQuietKinds()
         XCTAssertEqual(quiet, ["t-home": ["conditionalAccessChange"]], "no longer saved: not written back")
+    }
+
+    /// `forgetQuietKinds` writes a customer removed from the phone even when the preferences
+    /// cannot be read, when the write the saved customers' change makes writes nothing.
+    func testForgettingQuietsWhenThePreferencesCannotBeRead() {
+        knobs.customers = ["t-customer"]
+        let prefs = UnreadablePreferencesStore(store(Self.prefs(enabled: true, kinds: Self.allRelayed),
+                                                     Self.prefs(Self.customer, enabled: true, kinds: Self.allRelayed)))
+        let alerts = relay(pins: ["t-home": "pinned", "t-customer": "pinned"], preferences: prefs)
+        XCTAssertEqual(quiet, [:])
+
+        prefs.unreadable = true
+        saved([], alerts)
+        XCTAssertEqual(quiet, [:], "the preferences cannot be read: that write writes nothing")
+        alerts.forgetQuietKinds(for: "t-customer")
+        XCTAssertEqual(quiet, ["t-customer": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]])
+    }
+
+    /// A window's root over the customer list `tenants`, sharing `alerts`.
+    private func root(_ tenants: LockableTenantStore, _ alerts: RelayCoordinator) -> AppRootModel {
+        let root = AppRootModel(sessionEnds: SessionEndRecord(defaults: nil), ledger: SharedSessionLedger(), relay: alerts)
+        root.tenantStoreStandIn = tenants
+        return root
+    }
+
+    /// Removing a customer through the root writes at once: `forgetTenant` changes the saved
+    /// customers, whose didSet writes, then calls `forgetQuietKinds`, which must not undo it.
+    /// Which customers are saved comes from the root's list, read through `refreshTenants`:
+    /// the setup here names none, as the root's own setup does once that root has gone.
+    func testRemovingACustomerThroughTheRootWritesAtOnce() async {
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed),
+                          Self.prefs(Self.customer, enabled: true, kinds: [.securityIncident]))
+        let alerts = relay(pins: ["t-home": "pinned", "t-customer": "pinned"], preferences: prefs, customersKnown: false)
+        let tenants = LockableTenantStore([TenantReference(tenantId: "t-customer", label: "Fabrikam")])
+        let root = root(tenants, alerts)
+
+        await root.refreshTenants()
+        XCTAssertEqual(quiet, ["t-customer": ["breakGlassSignIn", "conditionalAccessChange"]],
+                       "saved on the root's list: its own preferences decide")
+
+        root.forgetTenant("t-customer")
+        XCTAssertEqual(tenants.tenants, [])
+        XCTAssertEqual(quiet, ["t-customer": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]])
+    }
+
+    /// A customer list that cannot be read, as while the phone is locked, is not a list with
+    /// nothing on it (loop 25 review, R1-1): at launch the customers stay unknown and every
+    /// entry stays as stored; after a read, a pinned saved customer keeps the entry its
+    /// preferences give it through a failed read, and a removal that cannot read the list
+    /// changes neither the list nor its entry.
+    func testACustomerListThatCannotBeReadChangesNothing() async {
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed),
+                          Self.prefs(Self.customer, enabled: true, kinds: [.securityIncident]))
+        let stored = ["t-customer": ["securityIncident"]]
+        let alerts = relay(pins: ["t-home": "pinned", "t-customer": "pinned"], quiet: stored, preferences: prefs,
+                           customersKnown: false)
+        let tenants = LockableTenantStore([TenantReference(tenantId: "t-customer", label: "Fabrikam")])
+        let root = root(tenants, alerts)
+
+        tenants.locked = true
+        await root.refreshTenants()
+        XCTAssertFalse(alerts.customersKnown, "a read that failed: still not known")
+        XCTAssertEqual(quiet, stored, "nothing taken as removed")
+
+        tenants.locked = false
+        await root.refreshTenants()
+        let fromPreferences = ["t-customer": ["breakGlassSignIn", "conditionalAccessChange"]]
+        XCTAssertEqual(quiet, fromPreferences)
+
+        tenants.locked = true
+        await root.refreshTenants()
+        XCTAssertEqual(quiet, fromPreferences, "a failed read after a good one: the customer is still saved")
+        XCTAssertEqual(root.savedTenants.map(\.tenantId), ["t-customer"])
+        root.forgetTenant("t-customer")
+        XCTAssertEqual(quiet, fromPreferences, "a removal that cannot read the list changes nothing")
+        XCTAssertEqual(tenants.tenants.map(\.tenantId), ["t-customer"])
+    }
+
+    /// Two windows, each with its own root over the one customer list (loop 25 review, R1-1).
+    /// A customer removed in one window is quieted while the other still holds the list from
+    /// before, and a customer still saved keeps its preferences after both roots have gone:
+    /// the coordinator decides from the list it was last given, not from either root.
+    func testTwoWindowsAndRootsThatHaveGone() async {
+        let other = NotificationTenant(id: "t-other", label: "Northwind")
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed),
+                          Self.prefs(Self.customer, enabled: true, kinds: Self.allRelayed),
+                          Self.prefs(other, enabled: true, kinds: [.securityIncident]))
+        let alerts = relay(pins: ["t-home": "pinned", "t-customer": "pinned", "t-other": "pinned"], preferences: prefs,
+                           customersKnown: false)
+        let tenants = LockableTenantStore([TenantReference(tenantId: "t-customer", label: "Fabrikam"),
+                                           TenantReference(tenantId: "t-other", label: "Northwind")])
+        var first: AppRootModel? = root(tenants, alerts)
+        var second: AppRootModel? = root(tenants, alerts)
+        await first?.refreshTenants()
+        await second?.refreshTenants()
+        let otherFromPreferences = ["breakGlassSignIn", "conditionalAccessChange"]
+        XCTAssertEqual(quiet, ["t-other": otherFromPreferences])
+
+        first?.forgetTenant("t-customer")
+        XCTAssertEqual(second?.savedTenants.count, 2, "the other window still holds the list from before")
+        let every = ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]
+        alerts.writeQuietKinds()
+        XCTAssertEqual(quiet, ["t-customer": every, "t-other": otherFromPreferences])
+
+        first = nil
+        second = nil
+        alerts.writeQuietKinds()
+        XCTAssertEqual(quiet, ["t-customer": every, "t-other": otherFromPreferences],
+                       "both roots gone: the saved customer is still saved, the removed one still quieted")
+    }
+
+    /// The question before Notify me goes off counts only what can still show: a pinned
+    /// organization removed from the phone counts for nothing, with its stale Notify me on
+    /// preference stored, and with the organization's Intune settings naming break-glass
+    /// accounts for it. Saved again, its Notify me on counts.
+    func testARemovedOrganizationDoesNotStopTheQuestion() async {
+        let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed),
+                          Self.prefs(NotificationTenant(id: "t-gone", label: "Gone"), enabled: true, kinds: Self.allRelayed))
+        let alerts = relay(pins: ["t-home": "pinned", "t-gone": "pinned"], preferences: prefs)
+        let model = model(prefs, relay: alerts)
+        XCTAssertEqual(quiet, ["t-gone": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]])
+        let current = try? prefs.load()
+
+        XCTAssertFalse(alerts.showsAnythingWithNotifyMeOff(for: "t-home", in: current!))
+        await model.setEnabled(false, for: Self.home)
+        XCTAssertEqual(model.confirmingInstantAlertsOff, Self.home, "a stale Notify me on for a removed organization: asked")
+        model.cancelInstantAlertsQuestion()
+
+        knobs.managed = Self.namedThroughIntune(pin: "t-gone")
+        XCTAssertFalse(alerts.showsAnythingWithNotifyMeOff(for: "t-home", in: current!))
+        await model.setEnabled(false, for: Self.home)
+        XCTAssertEqual(model.confirmingInstantAlertsOff, Self.home, "break-glass named for a removed organization: asked")
+        model.cancelInstantAlertsQuestion()
+        XCTAssertEqual(try? prefs.load().tenant("t-home")?.enabled, true, "nothing changed")
+
+        knobs.managed = ManagedConfiguration()
+        saved(["t-gone"], alerts)
+        XCTAssertTrue(alerts.showsAnythingWithNotifyMeOff(for: "t-home", in: current!))
+        await model.setEnabled(false, for: Self.home)
+        XCTAssertNil(model.confirmingInstantAlertsOff, "saved again with Notify me on: it can still show, nothing asked")
     }
 
     /// The app's order at launch: the session is set while the saved customers are not yet
@@ -428,8 +641,7 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
                            customersKnown: false)
         XCTAssertEqual(quiet, stored, "session set, customers not yet read: nothing dropped")
 
-        knobs.customers = ["t-customer"]
-        alerts.customersLoaded()
+        saved(["t-customer"], alerts)
         XCTAssertEqual(quiet, ["t-customer": ["breakGlassSignIn", "conditionalAccessChange"]],
                        "customers read: the customer written from its preferences, the gone one cleared")
     }
@@ -686,7 +898,7 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
                        "before the write, the extension shows it")
 
         alerts.setup = setup()
-        alerts.customersLoaded()
+        alerts.customersLoaded([])
         XCTAssertEqual(quiet, ["t-home": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]])
         XCTAssertEqual(RelayDisplay.decide(kind: "conditionalAccessChange", tenant: "t-home", quiet: quiet), .quiet)
     }
@@ -701,7 +913,7 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
                                            quiet: quiet, incidentFloor: floors), .show)
 
         alerts.setup = setup()
-        alerts.customersLoaded()
+        alerts.customersLoaded([])
         XCTAssertEqual(floors, ["t-home": .high])
         XCTAssertEqual(RelayDisplay.decide(kind: "securityIncident", tenant: "t-home", severity: .medium,
                                            quiet: quiet, incidentFloor: floors), .quiet)
@@ -724,7 +936,8 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
     }
 
     /// An organization removed from the phone loses its floor, by `forgetQuietKinds` and by
-    /// a later write once it is no longer saved, even with no kind quieted beside it.
+    /// a later write once it is no longer saved: while pinned it has every kind quieted
+    /// instead, and gone, with only a floor stored, it is cleared.
     func testARemovedOrganizationLosesItsFloor() {
         knobs.customers = ["t-customer"]
         let prefs = store(Self.prefs(enabled: true, kinds: Self.allRelayed),
@@ -733,10 +946,12 @@ final class InstantAlertsQuietKindsTests: XCTestCase {
         XCTAssertEqual(floors, ["t-home": .high, "t-customer": .high])
         XCTAssertEqual(quiet, [:])
 
+        saved([], alerts)
         alerts.forgetQuietKinds(for: "t-customer")
         XCTAssertEqual(floors, ["t-home": .high])
+        XCTAssertEqual(quiet, ["t-customer": ["breakGlassSignIn", "conditionalAccessChange", "securityIncident"]],
+                       "still pinned: every kind quieted in place of the floor")
 
-        knobs.customers = []
         try? RelayPhone(store: relayStore).setQuietKinds([], incidentFloor: .high, for: "t-gone")
         alerts.writeQuietKinds()
         XCTAssertEqual(floors, ["t-home": .high],

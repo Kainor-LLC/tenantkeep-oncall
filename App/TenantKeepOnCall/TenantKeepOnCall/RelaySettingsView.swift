@@ -1109,10 +1109,13 @@ final class RelayCoordinator {
     /// build counts while its Notify me is on, though the service may have ended that
     /// registration after 30 days without a check-in: pins are never removed, so this errs
     /// toward not asking, and Settings then says Notify me is off and alerts arrive silently.
+    /// An organization removed from this phone (`isRemovedFromPhone`) never counts, whatever
+    /// preferences remain stored for it: every alert from it is quieted.
     func showsAnythingWithNotifyMeOff(for tenantId: String, in preferences: NotificationPreferences) -> Bool {
         let off = tenantId.lowercased()
         var arriving = Set(phone.pinnedTenants().map { $0.lowercased() })
         if let actingOnTenant { arriving.insert(actingOnTenant) }
+        arriving = arriving.filter { !isRemovedFromPhone($0) }
         return arriving.contains { tenant in
             if tenant != off, preferences.tenant(tenant)?.enabled == true { return true }
             return breakGlassNamedThroughIntune(tenant)
@@ -1127,46 +1130,84 @@ final class RelayCoordinator {
         return QuietKinds.incidentFloor(notifyMe: prefs.enabled, highOnly: prefs.incidentSeverity == .highOnly)
     }
 
-    /// Whether the customers saved on this phone have been read since launch. Until then a
-    /// customer is not named, which is not the same as removed (loop 3 review, R1-1).
-    @ObservationIgnored private(set) var customersKnown = false
+    /// The customers saved on this phone, by tenant ID, lowercased, as a root last read them
+    /// from their Keychain item or changed them: nil until then, when a customer not named is
+    /// not the same as one removed (loop 3 review, R1-1). Held here rather than read back
+    /// through one window's root, so a root that has gone, or another window still holding
+    /// the list from before a change, never decides which organizations are removed. A read
+    /// that fails never reaches here (`AppRootModel.refreshTenants`; loop 25 review, R1-1).
+    @ObservationIgnored private(set) var savedCustomers: Set<String>?
 
-    /// The root read or changed the customers saved on this phone: from now on one not named
-    /// is one removed, and each is written as it is now.
-    func customersLoaded() {
-        customersKnown = true
+    /// Whether the customers saved on this phone have been read since launch.
+    var customersKnown: Bool { savedCustomers != nil }
+
+    /// A root read or changed the customers saved on this phone, and they are `tenantIds`:
+    /// from now on one not on the list is one removed, and each is written as it is now.
+    func customersLoaded(_ tenantIds: [String]) {
+        savedCustomers = Set(tenantIds.map { $0.lowercased() })
         writeQuietKinds()
+    }
+
+    /// Whether `tenant`, lowercased, is a customer saved on this phone: by the list once one
+    /// has been read, and before that by the name the session's setup gives it.
+    private func isSavedCustomer(_ tenant: String, setup: InstantAlertsSetup) -> Bool {
+        if let savedCustomers { return savedCustomers.contains(tenant) }
+        return setup.customerName(tenant) != nil
+    }
+
+    /// Whether `tenantId` is an organization removed from this phone: neither the person's
+    /// own organization nor a saved customer, once the saved customers are known. False
+    /// without a session or before the saved customers are read, when that cannot be told.
+    func isRemovedFromPhone(_ tenantId: String) -> Bool {
+        guard customersKnown, let setup else { return false }
+        let tenant = tenantId.lowercased()
+        return tenant != setup.tenantId.lowercased() && !isSavedCustomer(tenant, setup: setup)
+    }
+
+    /// What is written for an organization removed from this phone: while it is pinned, its
+    /// alerts still arrive and open, so every kind is quieted, with no incident floor needed
+    /// (`QuietKinds.forRemovedOrganization`); otherwise nothing from it can open, and its
+    /// entry is cleared.
+    private func writeRemoved(_ tenant: String, pinned: Set<String>) {
+        try? phone.setQuietKinds(pinned.contains(tenant) ? QuietKinds.forRemovedOrganization : [], for: tenant)
     }
 
     /// Writes the kinds quieted, and the incident severity floor, for every organization
     /// alerts can arrive for or that has an entry: the person's own, every pinned one and
-    /// every one already listed. One no longer
-    /// on this phone, neither the person's own nor a saved customer, is written empty once
-    /// the saved customers are known, so a forgotten organization keeps nothing quieted;
-    /// before that, its entry stays as stored. `preferences`, when given, are the ones just
-    /// saved; otherwise they are read. Nothing is written while Instant alerts are off (there
-    /// is no item), without a session (the person's own organization is not known), or when
-    /// the preferences cannot be read (what is stored stays).
+    /// every one already listed. One no longer on this phone, neither the person's own nor a
+    /// saved customer, is written once the saved customers are known: every kind quieted
+    /// while it is pinned, since its alerts still arrive and nothing on the phone is left to
+    /// stop them, and its entry cleared otherwise; before that, its entry stays as stored.
+    /// `preferences`, when given, are the ones just saved; otherwise they are read. Nothing
+    /// is written while Instant alerts are off (there is no item), without a session (the
+    /// person's own organization is not known), or when the preferences cannot be read
+    /// (what is stored stays).
     func writeQuietKinds(_ preferences: NotificationPreferences? = nil) {
         guard phone.isOn, let setup else { return }
         guard let preferences = preferences ?? (try? dependencies.preferences.load()) else { return }
         let own = setup.tenantId.lowercased()
-        let tenants = Set(phone.pinnedTenants()).union(phone.quietKinds().keys).union(phone.incidentFloors().keys).union([own])
+        let pinned = Set(phone.pinnedTenants().map { $0.lowercased() })
+        let tenants = pinned.union(phone.quietKinds().keys.map { $0.lowercased() })
+            .union(phone.incidentFloors().keys.map { $0.lowercased() }).union([own])
         for tenant in tenants.sorted() {
-            if tenant == own || setup.customerName(tenant) != nil {
+            if tenant == own || isSavedCustomer(tenant, setup: setup) {
                 try? phone.setQuietKinds(kindsToQuiet(for: tenant, in: preferences),
                                          incidentFloor: incidentFloor(for: tenant, in: preferences), for: tenant)
             } else if customersKnown {
-                try? phone.setQuietKinds([], for: tenant)
+                writeRemoved(tenant, pinned: pinned)
             }
         }
     }
 
-    /// An organization removed from this phone: nothing is quieted for it any more, and it
-    /// has no incident severity floor.
+    /// A customer removed from this phone, written at once as `writeQuietKinds` writes an
+    /// organization no longer on it, whether or not the preferences can be read: every kind
+    /// quieted while it is pinned, and its entry cleared otherwise. The root's `forgetTenant`
+    /// calls it after the saved customers have changed, so it never undoes the write their
+    /// change made. Nothing without a session, or for the person's own organization or a
+    /// customer still saved; the next write covers them.
     func forgetQuietKinds(for tenantId: String) {
-        guard phone.isOn else { return }
-        try? phone.setQuietKinds([], for: tenantId)
+        guard phone.isOn, isRemovedFromPhone(tenantId) else { return }
+        writeRemoved(tenantId.lowercased(), pinned: Set(phone.pinnedTenants().map { $0.lowercased() }))
     }
 
     /// What this phone shows as Instant alerts for `tenantId`, said under their switch: the
