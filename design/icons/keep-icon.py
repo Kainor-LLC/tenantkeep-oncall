@@ -216,9 +216,11 @@ GLYPH_SHIELD_PT = 16                    # the shield's height in points
 SHIELD_X = (162, 861)
 SHIELD_Y = (114, 912)
 # The attention dot: solid, top right, with a transparent ring between it and the shield.
-GLYPH_DOT_CENTRE_PT = (14.75, 3.25)
-GLYPH_DOT_RADIUS_PT = 3.0
-GLYPH_DOT_RING_PT = 1.25
+# 4 pt across in the canvas's top right corner, so at 1x and 2x it fills whole pixels, and
+# its 1 pt ring stops short of the outer right merlon.
+GLYPH_DOT_CENTRE_PT = (16.0, 2.0)
+GLYPH_DOT_RADIUS_PT = 2.0
+GLYPH_DOT_RING_PT = 1.0
 
 
 def menu_bar_glyph(scale, attention=False):
