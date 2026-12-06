@@ -119,10 +119,17 @@ public enum InventoryFill {
     }
 
     /// What a failure that is not an `InventoryError` means to the fill: a cancelled
-    /// request is a cancellation, and anything else (the URL system's errors, a body that
-    /// does not parse) is a transport failure, which the fill asks again for.
-    static func failure(from error: Error) -> InventoryError {
+    /// request or task is a cancellation, and anything else (the URL system's errors, a body
+    /// that does not parse) is a transport failure, which the fill asks again for.
+    ///
+    /// Public so the device list records a first page or a page by hand that failed this way
+    /// by the same meaning, rather than as unknown (loop task 32): the service lets these
+    /// out as they are, and the Mac's list and the search across organizations word them
+    /// from that. The fill catches `CancellationError` before it asks this, so the line for
+    /// it changes nothing in the fill.
+    public static func failure(from error: Error) -> InventoryError {
         if let url = error as? URLError, url.code == .cancelled { return .cancelled }
+        if error is CancellationError { return .cancelled }
         return .transport(status: -1)
     }
 }

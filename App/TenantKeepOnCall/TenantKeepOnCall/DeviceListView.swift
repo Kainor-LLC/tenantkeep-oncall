@@ -29,6 +29,10 @@ final class DeviceListModel {
         didSet { if query != oldValue { scheduleFilter() } }
     }
     var isLoading = false
+    /// The last load's first page was cancelled under the list before it had any answer to
+    /// show: nothing on screen, nothing failed. The screen stays loading, as it was, for the
+    /// next load or the restart that cancelled it (loop task 32's first review, R1-1).
+    private(set) var cancelledBeforeAnAnswer = false
     var isLoadingMore = false
     var hasMore = false
     var errorMessage: String? {
@@ -54,6 +58,25 @@ final class DeviceListModel {
     /// The window's sign-in, as its sign-in screen offers it: says why first when nothing has
     /// yet, then signs in, asking for credentials after an ended session. Nil in demo.
     @ObservationIgnored private let signInAfterEnd: (@MainActor () async -> Void)?
+
+    /// What the screen shows: the list, or in its place while there are no devices, loading,
+    /// a failure, or the tenant's answer that it has none.
+    enum Screen: Equatable {
+        case loading
+        case failed(String)
+        /// The tenant answered with no devices.
+        case empty
+        case list
+    }
+
+    var screen: Screen {
+        guard devices.isEmpty else { return .list }
+        if isLoading { return .loading }
+        if let errorMessage { return .failed(errorMessage) }
+        // A cancelled first read is not an answer, so the tenant is not said to be empty.
+        if cancelledBeforeAnAnswer { return .loading }
+        return .empty
+    }
 
     /// Which read `errorMessage` is about, so Try again repeats that one: the first page or
     /// a refresh, a page loaded by hand, or the background fill.
@@ -442,6 +465,10 @@ final class DeviceListModel {
         // Counted by the inventory in this same turn, so the load the list takes as the
         // latest is the one the inventory keeps in the cache, whichever reaches it first.
         let counted = inventory.countFirstPage()
+        // What the list said before this load, put back if its first page is cancelled.
+        let saidBefore = (message: errorMessage, ended: sessionEnded, linkRefused: nextLinkRefused)
+        let fillBefore = fill
+        cancelledBeforeAnAnswer = false
         isLoading = true
         errorMessage = nil
         nextLinkRefused = false
@@ -486,6 +513,26 @@ final class DeviceListModel {
         } catch {
             // A later load started while this one was out, and the list is its to say.
             guard generation == loadGeneration else {
+                await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
+                return
+            }
+            // Cancelled under the list, as when Microsoft's Intune App SDK restarts the app
+            // after its sign-in: not a failure, so no error line and no Try again. A later
+            // load or the restart owns the screen (loop task 32). What the list said before
+            // this load is put back: an earlier failure keeps its line and Try again, and an
+            // empty list that had no answer yet stays loading rather than saying the tenant
+            // has no devices. A fill this load stopped is settled as a cancelled fill is.
+            if Self.isCancellation(error) {
+                errorMessage = saidBefore.message
+                sessionEnded = saidBefore.ended
+                nextLinkRefused = saidBefore.linkRefused
+                switch fillBefore {
+                case .filling:    settleCancelledFill(refreshing: false)
+                case .refreshing: settleCancelledFill(refreshing: true)
+                case .idle, .complete, .incomplete, .refreshFailed: break
+                }
+                // Only a tenant read to the end with no devices has said it has none.
+                cancelledBeforeAnAnswer = devices.isEmpty && errorMessage == nil && fillBefore != .complete
                 await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
                 return
             }
@@ -611,7 +658,9 @@ final class DeviceListModel {
                     // devices updated, new ones added, any gone from Intune dropped.
                     replaceDevices(refreshBuffer, sorted: true)
                 case .cancelled:
-                    return
+                    // A page's request cancelled under the refresh: settled and recorded
+                    // below, with nothing said.
+                    break
                 case .failed, .signInRefused:
                     // The list on screen is kept rather than replaced by part of a tenant.
                     // Recorded below, once the failure is written: an await here let a
@@ -631,6 +680,12 @@ final class DeviceListModel {
                 endedWithNoAnswerSince = nil
                 if failedRead != .firstPage { signInAgain.readAnswered() }
             case .cancelled:
+                // Not this fill's task, which was checked above: a page's request was
+                // cancelled under it, as at the Intune App SDK's restart. Nothing is said
+                // on the list, the fill is not left saying it is still loading, and the read
+                // is recorded as the cancellation it was (loop task 32).
+                settleCancelledFill(refreshing: refreshing)
+                await Self.record(.deviceListNextPage, Self.outcome(for: InventoryError.cancelled), since: Date())
                 return
             case .failed, .signInRefused:
                 // The sign-in's own refusal arrives as the sign-in said it, the error the
@@ -654,6 +709,21 @@ final class DeviceListModel {
                 })
                 await Self.record(.deviceListNextPage, Self.outcome(for: error), since: Date())
             }
+        }
+    }
+
+    /// A fill stopped by a cancellation, with nothing said on the list. A fill of the list's
+    /// own walk stops short, and Load more carries that walk on. A refresh's fill leaves the
+    /// list from before the refresh, as a failed refresh does, and nothing pages by itself:
+    /// the inventory's walk is the refresh's, and paging it into the list from before would
+    /// mix the two (fix 3's first review, R1-12; Q16). A pull to refresh reads it again.
+    private func settleCancelledFill(refreshing: Bool) {
+        if refreshing {
+            fill = refreshingWholeList ? .refreshFailed : .incomplete(loaded: devices.count)
+            refreshBuffer = []
+            hasMore = false
+        } else {
+            fill = .incomplete(loaded: devices.count)
         }
     }
 
@@ -687,9 +757,12 @@ final class DeviceListModel {
             if failedRead != .firstPage { signInAgain.readAnswered() }
             endedWithNoAnswerSince = nil
             await Self.record(.deviceListNextPage, .success, since: started)
-        } catch is CancellationError {
-            // The inventory dropped this page because a newer load overtook it. That load's
-            // answer or failure is what the list says; this page says nothing (M1b).
+        } catch let error where Self.isCancellation(error) {
+            // The inventory dropped this page because a newer load overtook it, or its
+            // request was cancelled under it. That load's answer or the restart is what the
+            // list says; this page says nothing (M1b), and is recorded as cancelled (loop
+            // task 32).
+            await Self.record(.deviceListNextPage, Self.outcome(for: error), since: started)
             return
         } catch {
             // A claims challenge offers Sign in again, as the first page does (fix 3).
@@ -747,10 +820,13 @@ final class DeviceListModel {
 
     /// For the diagnostics report. The sign-in's own refusals, which a page meets before
     /// any request is sent, by what they were, as the activation's failures are
-    /// (`AppRootModel.outcome(for:)`): they were all recorded as unknown.
+    /// (`AppRootModel.outcome(for:)`): they were all recorded as unknown. A failure the
+    /// inventory lets out as it came, the URL system's own error or a cancelled task, by
+    /// what the background fill takes it to mean (`InventoryFill.failure(from:)`): it was
+    /// recorded as unknown (loop task 32).
     static func outcome(for error: Error) -> DiagnosticOutcome {
         if let auth = error as? AuthError { return AppRootModel.outcome(for: auth) }
-        guard let e = error as? InventoryError else { return .unknown }
+        guard let e = inventoryFailure(error) else { return .unknown }
         switch e {
         case .notAuthorized:      return .notAuthorized
         case .consentRequired:    return .consentRequired
@@ -761,6 +837,18 @@ final class DeviceListModel {
         case .decodeFailure:      return .decodeFailure
         case .cancelled:          return .userCancelled
         }
+    }
+
+    /// A read's failure as the inventory means it: its own error, or what the fill takes a
+    /// failure the service let out as it came to mean. Nil for the sign-in's refusals.
+    static func inventoryFailure(_ error: Error) -> InventoryError? {
+        if error is AuthError { return nil }
+        return (error as? InventoryError) ?? InventoryFill.failure(from: error)
+    }
+
+    /// A read cancelled under the list, which says nothing for it.
+    static func isCancellation(_ error: Error) -> Bool {
+        inventoryFailure(error) == .cancelled
     }
 
     /// Where Microsoft's end of the session was heard, when a read's failure is that end;
@@ -873,14 +961,11 @@ struct DeviceListView: View {
     var body: some View {
         let _ = PerfProbe.body("DeviceListView")
         Group {
-            if model.isLoading && model.devices.isEmpty {
-                loadingState
-            } else if let error = model.errorMessage, model.devices.isEmpty {
-                errorState(error)
-            } else if model.devices.isEmpty {
-                emptyState
-            } else {
-                deviceList
+            switch model.screen {
+            case .loading:            loadingState
+            case .failed(let error):  errorState(error)
+            case .empty:              emptyState
+            case .list:               deviceList
             }
         }
         .navigationTitle("Devices")

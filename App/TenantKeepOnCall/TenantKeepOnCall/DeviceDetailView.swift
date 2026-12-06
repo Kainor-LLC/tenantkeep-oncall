@@ -1159,7 +1159,14 @@ final class DeviceDetailModel {
         )
     }
 
+    /// A reveal or a key read whose request the URL system failed, or whose task was
+    /// cancelled, by what the device list and its fill take it to mean
+    /// (`InventoryFill.failure(from:)`): the readers let these out as they came, and they were
+    /// recorded as unknown (loop task 32's first review, R1-3).
     static func outcome(for error: Error) -> DiagnosticOutcome {
+        if error is URLError || error is CancellationError {
+            return InventoryFill.failure(from: error) == .cancelled ? .userCancelled : .transportError
+        }
         guard let e = error as? CredentialError else { return .unknown }
         switch e {
         case .consentRequired:        return .consentRequired

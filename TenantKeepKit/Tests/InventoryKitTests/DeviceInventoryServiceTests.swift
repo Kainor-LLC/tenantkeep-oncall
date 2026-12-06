@@ -409,6 +409,47 @@ final class DeviceInventoryServiceTests: XCTestCase {
         XCTAssertEqual(InventoryFill.failure(from: URLError(.networkConnectionLost)), .transport(status: -1))
         XCTAssertEqual(InventoryFill.failure(from: CocoaError(.propertyListReadCorrupt)), .transport(status: -1))
     }
+
+    /// Loop task 32: the device list asks the same mapping for a first page or a page by hand,
+    /// which can end in a cancelled task as well as a cancelled request. Both are a
+    /// cancellation.
+    func test_aCancelledTaskIsACancellationToo() {
+        XCTAssertEqual(InventoryFill.failure(from: CancellationError()), .cancelled)
+    }
+
+    /// Loop task 32, the fill unchanged: a page whose request is cancelled under a running
+    /// fill stops it as cancelled, at once, with nothing asked again and what was loaded kept.
+    func test_aPageCancelledUnderTheFillStopsItAsCancelled() async throws {
+        let service = DeviceInventoryService(auth: SwitchableAuth(operating: "t"), pageSize: 2, fillPageSize: 2,
+                                             session: InventoryStub.session())
+        InventoryStub.replies = [
+            .init(body: page(["d1", "d2"], next: nextLink)),
+            .init(body: "", failure: .cancelled),
+            .init(body: page(["d3"])),
+        ]
+        try await service.loadFirstPage()
+        let (outcome, waits) = await fill(service)
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertTrue(waits.isEmpty, "a cancellation is not asked again")
+        let all = try await service.cachedDevices()
+        XCTAssertEqual(all.map(\.id), ["d1", "d2"])
+    }
+
+    /// Loop task 32: the service lets the URL system's error out as it came. The Mac's list
+    /// and the search across organizations word a failure from it, so the device list maps
+    /// it where it records it rather than here.
+    func test_aFirstPageCutOffLetsTheURLErrorOut() async {
+        let service = DeviceInventoryService(auth: SwitchableAuth(operating: "t"), pageSize: 2, fillPageSize: 2,
+                                             session: InventoryStub.session())
+        InventoryStub.replies = [.init(body: "", failure: .networkConnectionLost)]
+        do {
+            try await service.loadFirstPage()
+            XCTFail("the first page should fail")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+            XCTAssertEqual(InventoryFill.failure(from: error), .transport(status: -1))
+        }
+    }
 }
 
 private actor WaitLog {
