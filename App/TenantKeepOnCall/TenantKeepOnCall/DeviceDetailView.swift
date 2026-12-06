@@ -168,8 +168,8 @@ final class DeviceDetailModel {
     @ObservationIgnored private let fileVaultRevealEnabled: @Sendable () -> Bool
     /// Currently revealed FileVault key, if any.
     private var fileVaultSecret: SensitiveValue?
-    /// The biometric gate for the FileVault reveal: the real one, or a stand-in in the app's
-    /// tests only, as the device actions' is.
+    /// The biometric gate for every reveal (the password, a BitLocker key, the FileVault key):
+    /// the real one, or a stand-in in the app's tests only, as the device actions' is.
     @ObservationIgnored private let gateAvailability: @Sendable () -> BiometricAvailability
     @ObservationIgnored private let authenticate: @Sendable (BiometricPurpose) async -> BiometricGateOutcome
 
@@ -517,7 +517,7 @@ final class DeviceDetailModel {
         }
 
         // STEP 2: the gate. Before any network call.
-        let availability = gate.availability()
+        let availability = gateAvailability()
         guard availability.canAuthenticate else {
             errorMessage = BiometricPolicy.noAuthConfiguredMessage
             return
@@ -528,7 +528,7 @@ final class DeviceDetailModel {
         let started = Date()
         defer { confirming = .none }
 
-        switch await gate.authenticate(for: .revealPassword(device: device.deviceName)) {
+        switch await authenticate(.revealPassword(device: device.deviceName)) {
         case .authenticated:
             break
         case .cancelledByUser, .fallbackDismissed:
@@ -696,7 +696,7 @@ final class DeviceDetailModel {
             return
         }
 
-        let availability = gate.availability()
+        let availability = gateAvailability()
         guard availability.canAuthenticate else {
             errorMessage = BiometricPolicy.noAuthConfiguredMessage
             return
@@ -706,7 +706,7 @@ final class DeviceDetailModel {
         confirming = .bitLockerKey(id: info.id)
         defer { confirming = .none }
 
-        switch await gate.authenticate(for: .revealRecoveryKey(device: device.deviceName)) {
+        switch await authenticate(.revealRecoveryKey(device: device.deviceName)) {
         case .authenticated: break
         case .cancelledByUser, .fallbackDismissed: return
         case .failed:
@@ -857,6 +857,7 @@ final class DeviceDetailModel {
     /// A failed FileVault key reveal's line, about a FileVault key, never a password.
     static func describeFileVaultReveal(_ error: Error) -> String {
         if let auth = error as? AuthError { return describeKeyRevealSignIn(auth) }
+        if let cut = describeCutOffOrDropped(error, revealing: "the FileVault recovery key") { return cut }
         guard let e = error as? CredentialError else {
             return "Something went wrong retrieving the FileVault key. Try again."
         }
@@ -992,6 +993,7 @@ final class DeviceDetailModel {
     /// charge, and no charge for any failure here.
     static func describeBitLockerReveal(_ error: Error) -> String {
         if let auth = error as? AuthError { return describeKeyRevealSignIn(auth) }
+        if let cut = describeCutOffOrDropped(error, revealing: "the BitLocker recovery key") { return cut }
         guard let e = error as? CredentialError else {
             return "Something went wrong retrieving the recovery key. Try again."
         }
@@ -1162,8 +1164,11 @@ final class DeviceDetailModel {
     /// A reveal or a key read whose request the URL system failed, or whose task was
     /// cancelled, by what the device list and its fill take it to mean
     /// (`InventoryFill.failure(from:)`): the readers let these out as they came, and they were
-    /// recorded as unknown (loop task 32's first review, R1-3).
+    /// recorded as unknown (loop task 32's first review, R1-3). The sign-in's own refusals, which
+    /// a reveal meets before its request is sent, by what they were, as the device list records
+    /// them (`AppRootModel.outcome(for:)`): they were recorded as unknown (loop task 34).
     static func outcome(for error: Error) -> DiagnosticOutcome {
+        if let auth = error as? AuthError { return AppRootModel.outcome(for: auth) }
         if error is URLError || error is CancellationError {
             return InventoryFill.failure(from: error) == .cancelled ? .userCancelled : .transportError
         }
@@ -1185,9 +1190,25 @@ final class DeviceDetailModel {
 
     // MARK: - error copy (§8)
 
+    /// A reveal cut off before Microsoft answered (the URL system's own cancel, or a cancelled
+    /// task), as at the Intune App SDK's restart or on leaving the screen.
+    static let revealInterrupted = "The reveal was interrupted. Try again."
+
+    /// A reveal whose request was cut off, or whose connection failed, in the words of what was
+    /// being revealed: the readers let the URL system's error, and a cancelled task, out as
+    /// they came, and every one said something went wrong (loop task 34). Cut off is told
+    /// apart as the device list tells it (`InventoryFill.failure(from:)`). Nil for any other
+    /// failure, whose line is the reveal's own.
+    static func describeCutOffOrDropped(_ error: Error, revealing what: String) -> String? {
+        guard error is URLError || error is CancellationError else { return nil }
+        if InventoryFill.failure(from: error) == .cancelled { return revealInterrupted }
+        return "The connection failed, so \(what) wasn't revealed. Check your connection and try again."
+    }
+
     /// `platform` changes the three answers that differ on a Mac: which role, and where the
     /// password comes from. BitLocker passes nothing and gets the Windows copy.
     static func describe(_ error: Error, platform: DevicePlatform = .windows) -> String {
+        if let cut = describeCutOffOrDropped(error, revealing: "the password") { return cut }
         guard let e = error as? CredentialError else {
             return "Something went wrong retrieving the password. Try again."
         }
