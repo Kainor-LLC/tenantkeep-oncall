@@ -502,7 +502,7 @@ final class DeviceListModel {
                     // review, R1-1).
                     if !cutOffRecorded {
                         cutOffRecorded = true
-                        await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
+                        await Self.record(.deviceListFirstPage, failure: error, since: started)
                     }
                     cutOffs += 1
                     guard let wait = FillRetry.wait(after: .transient, failures: cutOffs) else {
@@ -551,7 +551,7 @@ final class DeviceListModel {
             let alreadyRecorded = cutOffRecorded && (Self.isCancellation(error) || error is CutOffEveryTime)
             // A later load started while this one was out, and the list is its to say.
             guard generation == loadGeneration else {
-                if !alreadyRecorded { await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started) }
+                if !alreadyRecorded { await Self.record(.deviceListFirstPage, failure: error, since: started) }
                 return
             }
             // Cancelled with this load: its own task was cancelled, as when the view goes away,
@@ -572,7 +572,7 @@ final class DeviceListModel {
                 }
                 // Only a tenant read to the end with no devices has said it has none.
                 cancelledBeforeAnAnswer = devices.isEmpty && errorMessage == nil && fillBefore != .complete
-                if !alreadyRecorded { await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started) }
+                if !alreadyRecorded { await Self.record(.deviceListFirstPage, failure: error, since: started) }
                 return
             }
             // From here a failure is said. A first page cut off every time it was asked says
@@ -591,7 +591,7 @@ final class DeviceListModel {
                 fill = .incomplete(loaded: devices.count)
             }
             showFailure(error, line: signInAgain.readFailed(error) { [weak self] in await self?.load() })
-            if !alreadyRecorded { await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started) }
+            if !alreadyRecorded { await Self.record(.deviceListFirstPage, failure: error, since: started) }
         }
     }
 
@@ -676,10 +676,11 @@ final class DeviceListModel {
         let fillStarted = ContinuousClock.now
         fillTask = Task { [weak self] in
             guard let self else { return }
-            let outcome = await InventoryFill.run(inventory, sleep: retryWait, onCutOff: {
+            let outcome = await InventoryFill.run(inventory, sleep: retryWait, onCutOff: { urlErrorCode in
                 // Each page cut off under the fill, once, as loop task 32 recorded the read.
                 // The fill asks it again; nothing is said on the list (loop task 33).
-                await Self.record(.deviceListNextPage, Self.outcome(for: InventoryError.cancelled), since: Date())
+                await Self.record(.deviceListNextPage, Self.outcome(for: InventoryError.cancelled),
+                                  urlErrorCode: urlErrorCode, since: Date())
             }) { @MainActor [weak self] added, total in
                 guard let self else { return }
                 // A page that landed after this fill was stopped, by a newer load, joins
@@ -760,7 +761,8 @@ final class DeviceListModel {
                 showFailure(error, line: signInAgain.readFailed(error) { [weak self] in
                     if refreshing { await self?.load() } else { await self?.resumeFill() }
                 })
-                await Self.record(.deviceListNextPage, Self.outcome(for: error), since: Date())
+                await Self.record(.deviceListNextPage, Self.outcome(for: error),
+                                  urlErrorCode: outcome.urlErrorCode, since: Date())
             }
         }
     }
@@ -815,7 +817,7 @@ final class DeviceListModel {
             // request was cancelled under it. That load's answer or the restart is what the
             // list says; this page says nothing (M1b), and is recorded as cancelled (loop
             // task 32).
-            await Self.record(.deviceListNextPage, Self.outcome(for: error), since: started)
+            await Self.record(.deviceListNextPage, failure: error, since: started)
             return
         } catch {
             // A claims challenge offers Sign in again, as the first page does (fix 3).
@@ -824,7 +826,7 @@ final class DeviceListModel {
             // tenant again from the first page (Q16).
             nextLinkRefused = (error as? InventoryError)?.refusesTheLink ?? false
             showFailure(error, line: signInAgain.readFailed(error) { [weak self] in await self?.loadMore() })
-            await Self.record(.deviceListNextPage, Self.outcome(for: error), since: started)
+            await Self.record(.deviceListNextPage, failure: error, since: started)
         }
     }
 
@@ -839,14 +841,23 @@ final class DeviceListModel {
     static func record(
         _ op: DiagnosticOperation,
         _ outcome: DiagnosticOutcome,
+        urlErrorCode: Int? = nil,
         since started: Date
     ) async {
         let ms = Int(Date().timeIntervalSince(started) * 1000)
         await DiagnosticsRecorder.shared.record(
             op, outcome,
             endpointTemplate: DiagnosticEndpoint.managedDevicesList,
-            durationMs: ms
+            durationMs: ms,
+            urlErrorCode: urlErrorCode
         )
+    }
+
+    /// Records a read that failed, by what it was (`outcome(for:)`), with the URL system's
+    /// code when the read met one: offline, a dropped connection, a timeout or a cut-off,
+    /// which were all one `transportError` in a report.
+    static func record(_ op: DiagnosticOperation, failure error: Error, since started: Date) async {
+        await record(op, outcome(for: error), urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started)
     }
 
     /// What a failed read shows: `line`, Sign in again's for a claims challenge, or the

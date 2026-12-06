@@ -98,6 +98,12 @@ private func recorded(_ operation: DiagnosticOperation, after before: Set<UUID>)
         .filter { !before.contains($0.id) && $0.operation == operation }.map(\.outcome)
 }
 
+/// The events recorded for `operation` after `before`, oldest first.
+private func recordedEvents(_ operation: DiagnosticOperation, after before: Set<UUID>) async -> [DiagnosticEvent] {
+    await DiagnosticsRecorder.shared.recentEvents()
+        .filter { !before.contains($0.id) && $0.operation == operation }
+}
+
 /// The list's own words for a read that failed without a typed error: unchanged by task 32.
 private let connectionLine = "Couldn't load devices. Check your connection and try again."
 
@@ -604,6 +610,87 @@ final class DeviceListCancelledReadTests: XCTestCase {
         XCTAssertFalse(model.hasMore, "the refresh's walk is not paged into the list")
         await model.loadMore()
         XCTAssertEqual(model.devices.map(\.id), ["a", "b"], "nothing from the refresh's walk")
+    }
+
+    // MARK: - the URL system's code (loop task 36)
+
+    /// A dropped connection on the first page records -1005 with its transport error, and
+    /// the report's line for it says so, beside the endpoint.
+    func testADroppedFirstPageRecordsItsURLCodeAndTheReportLineShowsIt() async {
+        let inventory = ScriptedInventory(pages: [[device("a")]])
+        await inventory.failTheFirstPage(with: URLError(.networkConnectionLost))
+        let model = DeviceListModel(inventory: inventory)
+        let before = await recordedSoFar()
+        await model.load()
+
+        let events = await recordedEvents(.deviceListFirstPage, after: before)
+        XCTAssertEqual(events.map(\.outcome), [.transportError])
+        XCTAssertEqual(events.map(\.urlErrorCode), [-1005])
+        let line = events.first?.reportLine ?? ""
+        XCTAssertTrue(line.contains("  deviceListFirstPage  transportError  urlError=-1005  endpoint=/v1.0/deviceManagement/managedDevices  ms="), line)
+        XCTAssertEqual(model.errorMessage, connectionLine, "the list's words, unchanged")
+    }
+
+    /// A first page cut off under a live load records -999, once, then the answer.
+    func testAFirstPageCutOffRecordsMinus999() async {
+        let inventory = ScriptedInventory(pages: [[device("a")]])
+        await inventory.failTheFirstPage(with: URLError(.cancelled))
+        let model = listModel(inventory)
+        let before = await recordedSoFar()
+        await model.load()
+        let events = await recordedEvents(.deviceListFirstPage, after: before)
+        XCTAssertEqual(events.map(\.outcome), [.userCancelled, .success])
+        XCTAssertEqual(events.map(\.urlErrorCode), [-999, nil])
+    }
+
+    /// A page by hand that times out records -1001; a refusal Graph answered records none.
+    func testAPageByHandRecordsItsURLCode() async {
+        let inventory = ScriptedInventory(pages: [[device("a")], [device("b")], [device("c")]])
+        await inventory.fail(page: 2, with: InventoryError.notAuthorized)
+        let model = DeviceListModel(inventory: inventory)
+        let before = await recordedSoFar()
+        await model.load()
+        await settle { !model.isFilling }
+        var events = await recordedEvents(.deviceListNextPage, after: before)
+        XCTAssertEqual(events.map(\.outcome), [.notAuthorized])
+        XCTAssertEqual(events.map(\.urlErrorCode), [nil])
+
+        await inventory.fail(page: 2, with: URLError(.timedOut))
+        let again = await recordedSoFar()
+        await model.loadMore()
+        events = await recordedEvents(.deviceListNextPage, after: again)
+        XCTAssertEqual(events.map(\.outcome), [.transportError])
+        XCTAssertEqual(events.map(\.urlErrorCode), [-1001])
+    }
+
+    /// The fill: a page cut off records -999 as it happens, and a page dropped on every
+    /// attempt ends the fill recorded with -1005.
+    func testTheFillRecordsTheURLCodeOfACutOffAndOfTheFailureItEndsOn() async {
+        let inventory = ScriptedInventory(pages: [[device("a")], [device("b")], [device("c")]])
+        await inventory.fail(page: 2, with: URLError(.cancelled))
+        for _ in 1..<FillRetry.maxAttempts { await inventory.fail(page: 2, with: URLError(.networkConnectionLost)) }
+        let model = listModel(inventory)
+        let before = await recordedSoFar()
+        await model.load()
+        await settle { !model.isFilling }
+
+        let events = await recordedEvents(.deviceListNextPage, after: before)
+        XCTAssertEqual(events.map(\.outcome), [.userCancelled, .transportError])
+        XCTAssertEqual(events.map(\.urlErrorCode), [-999, -1005])
+        XCTAssertEqual(model.devices.map(\.id), ["a"])
+    }
+
+    /// Every read through the shared Graph client records the code its call record carries.
+    func testAGraphReadRecordsTheCodeItsCallRecordCarries() {
+        let record = GraphCallRecord(template: "/security/alerts_v2", version: .v1_0, method: .get,
+                                     httpStatus: nil, durationMs: 12, retries: 0, urlErrorCode: -1009)
+        let event = GraphDiagnostics.event(for: record)
+        XCTAssertEqual(event.outcome, .transportError)
+        XCTAssertEqual(event.urlErrorCode, -1009)
+        XCTAssertTrue(event.reportLine.hasSuffix("  graphRead  transportError  urlError=-1009  endpoint=/v1.0/security/alerts_v2  ms=12"), event.reportLine)
+        let answered = GraphCallRecord(template: "/security/alerts_v2", version: .v1_0, method: .get,
+                                       httpStatus: 503, durationMs: 12, retries: 1)
+        XCTAssertNil(GraphDiagnostics.event(for: answered).urlErrorCode)
     }
 
     /// The mapping by value: what the fill means by a failure the inventory let out as it

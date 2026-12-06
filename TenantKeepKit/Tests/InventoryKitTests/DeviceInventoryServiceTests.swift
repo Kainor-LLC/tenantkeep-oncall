@@ -352,7 +352,7 @@ final class DeviceInventoryServiceTests: XCTestCase {
         let waits = WaitLog()
         let cutOffs = WaitLog()
         let outcome = await InventoryFill.run(service, sleep: { await waits.add($0) },
-                                              onCutOff: { await cutOffs.add(0) }, onPage: { _, _ in })
+                                              onCutOff: { _ in await cutOffs.add(0) }, onPage: { _, _ in })
         return (outcome, await waits.all, await cutOffs.all.count)
     }
 
@@ -404,7 +404,8 @@ final class DeviceInventoryServiceTests: XCTestCase {
             + Array(repeating: InventoryStub.Reply(body: "", failure: .notConnectedToInternet), count: FillRetry.maxAttempts)
         try await service.loadFirstPage()
         let (outcome, waits) = await fill(service)
-        XCTAssertEqual(outcome, .failed(.transport(status: -1)))
+        // With the URL system's code since loop task 36: offline, from the real service.
+        XCTAssertEqual(outcome, .failed(.transport(status: -1), urlErrorCode: -1009))
         XCTAssertEqual(waits.count, FillRetry.maxAttempts - 1)
         let all = try await service.cachedDevices()
         XCTAssertEqual(all.map(\.id), ["d1", "d2"])
@@ -524,7 +525,7 @@ final class DeviceInventoryServiceTests: XCTestCase {
         let cutOffs = WaitLog()
         let fill = Task {
             await InventoryFill.run(service, sleep: { await waits.add($0) },
-                                    onCutOff: { await cutOffs.add(0) }, onPage: { _, _ in })
+                                    onCutOff: { _ in await cutOffs.add(0) }, onPage: { _, _ in })
         }
         while InventoryStub.lock.withLock({ InventoryStub.requested.count }) < 2 {
             try await Task.sleep(for: .milliseconds(10))
@@ -596,7 +597,7 @@ final class DeviceInventoryServiceTests: XCTestCase {
         let cutOffs = WaitLog()
         let fill = Task {
             await InventoryFill.run(service, sleep: { await waits.add($0) },
-                                    onCutOff: { await cutOffs.add(0) }, onPage: { _, _ in })
+                                    onCutOff: { _ in await cutOffs.add(0) }, onPage: { _, _ in })
         }
         while InventoryStub.lock.withLock({ InventoryStub.requested.count }) < 2 {
             try await Task.sleep(for: .milliseconds(10))

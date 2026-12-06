@@ -229,6 +229,31 @@ final class RevealCutOffTests: XCTestCase {
         }
     }
 
+    /// Loop task 36: each reveal records the URL system's code with its outcome, so a report
+    /// tells a cut-off from offline, a dropped connection and a timeout. A reader's own error
+    /// carries none.
+    func testEachRevealRecordsTheURLSystemsCode() async {
+        let cases: [(Error, Int?)] = [
+            (URLError(.cancelled), -999), (URLError(.networkConnectionLost), -1005),
+            (URLError(.notConnectedToInternet), -1009), (URLError(.timedOut), -1001),
+            (CancellationError(), nil), (CredentialError.transport(status: 500), nil),
+        ]
+        for path in Path.allCases {
+            for (error, code) in cases {
+                let run = screen(path, error: error)
+                let before = await recordedSoFar()
+                await tap(path, on: run.screen)
+                let events = await DiagnosticsRecorder.shared.recentEvents()
+                    .filter { !before.contains($0.id) && $0.operation == .credentialReveal }
+                XCTAssertEqual(events.map(\.urlErrorCode), [code], "\(path) \(error)")
+                if let code {
+                    XCTAssertTrue(events.first?.reportLine.contains("  urlError=\(code)  endpoint=") ?? false,
+                                  events.first?.reportLine ?? "nothing recorded")
+                }
+            }
+        }
+    }
+
     /// After a missing role, a dropped reveal on the same page is not a missing role.
     func testADroppedRevealAfterAMissingRoleIsNotAMissingRole() async {
         for path in [Path.windowsPassword, .bitLocker] {

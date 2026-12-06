@@ -43,7 +43,10 @@ public enum InventoryFill {
         /// again carries on from the same next link (loop task 33).
         case cutOff
         /// A page failed after its retries. Everything loaded so far is kept and usable.
-        case failed(InventoryError)
+        /// `urlErrorCode` is the URL system's code when the last attempt failed with one
+        /// (-1005 a dropped connection, -1001 a timeout), for the diagnostics report: the
+        /// `InventoryError` alone says only that the connection failed.
+        case failed(InventoryError, urlErrorCode: Int? = nil)
         /// The sign-in refused a page's token: the session ended, nobody is signed in, or it
         /// needs a prompt or a permission. Never asked again, and handed on as the sign-in
         /// said it, the error a first page meets the same way, so the list says what it says
@@ -74,7 +77,8 @@ public enum InventoryFill {
     /// the fill `cutOff`. Swift sets a task's cancellation only when that task, or one it
     /// belongs to, is cancelled, and never clears it, while cancelling a URL request or
     /// invalidating its session does not touch it, so the flag answers which one happened.
-    /// `onCutOff` is called once for each page cut off, the first time, not once per retry.
+    /// `onCutOff` is called once for each page cut off, the first time, not once per retry,
+    /// with the URL system's code when the cut-off was one (-999), nil for a cancelled task.
     /// A read of an inventory whose session has ended (`InventoryClosed`, after a sign-out or
     /// a switch) is a stop as well, whatever the task: it ends `cancelled` at once, with no
     /// `onCutOff` and no wait.
@@ -87,7 +91,7 @@ public enum InventoryFill {
         _ inventory: any DeviceInventoryProviding,
         maxDevices: Int = defaultMaxDevices,
         sleep: @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
-        onCutOff: @Sendable () async -> Void = {},
+        onCutOff: @Sendable (_ urlErrorCode: Int?) async -> Void = { _ in },
         onPage: @Sendable (_ added: [ManagedDeviceSummary], _ total: Int) async -> Void
     ) async -> Outcome {
         var total = (try? await inventory.cachedDevices().count) ?? 0
@@ -129,14 +133,14 @@ public enum InventoryFill {
                     if Task.isCancelled { return .cancelled }
                     if !cutOffSaid {
                         cutOffSaid = true
-                        await onCutOff()
+                        await onCutOff(Self.urlErrorCode(of: error))
                     }
                 }
                 failures += 1
                 guard let problem = cutOff ? .transient : failure.fillRetryProblem,
                       let wait = FillRetry.wait(after: problem, failures: failures) else {
                     // The last attempt's reason is the one the fill ends on.
-                    return cutOff ? .cutOff : .failed(failure)
+                    return cutOff ? .cutOff : .failed(failure, urlErrorCode: Self.urlErrorCode(of: error))
                 }
                 do {
                     try await sleep(wait)
@@ -158,6 +162,12 @@ public enum InventoryFill {
     static func stopsTheFill(_ refusal: AuthError) -> Bool {
         if case .underlying = refusal { return false }
         return true
+    }
+
+    /// The URL system's code for an error that is a `URLError`: a number only. Nil for any
+    /// other error. The diagnostics report allowlists it again.
+    static func urlErrorCode(of error: Error) -> Int? {
+        (error as? URLError)?.code.rawValue
     }
 
     /// What a failure that is not an `InventoryError` means to the fill: a cancelled
@@ -182,10 +192,16 @@ extension InventoryFill.Outcome {
     /// The error the fill stopped on, nil when it did not stop on one.
     public var failure: Error? {
         switch self {
-        case .failed(let error): return error
+        case .failed(let error, _): return error
         case .signInRefused(let refusal): return refusal
         case .complete, .capped, .cancelled, .cutOff: return nil
         }
+    }
+
+    /// The URL system's code the fill stopped on, nil when it did not stop on one.
+    public var urlErrorCode: Int? {
+        if case .failed(_, let code) = self { return code }
+        return nil
     }
 }
 

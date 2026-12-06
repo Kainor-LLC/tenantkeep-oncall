@@ -173,15 +173,20 @@ public struct GraphCallRecord: Sendable, Equatable {
     /// How many times the request was sent again before this outcome: 429s waited out,
     /// and a 503 or 504 retried.
     public let retries: Int
+    /// The URL system's error code when the request failed without an HTTP answer (-1009
+    /// offline, -1005 a dropped connection, -1001 a timeout, -999 cut off). A number only;
+    /// the error's description and failing URL never reach the record.
+    public let urlErrorCode: Int?
 
     public init(template: String, version: GraphAPIVersion, method: GraphRequest.Method,
-                httpStatus: Int?, durationMs: Int, retries: Int) {
+                httpStatus: Int?, durationMs: Int, retries: Int, urlErrorCode: Int? = nil) {
         self.template = template
         self.version = version
         self.method = method
         self.httpStatus = httpStatus
         self.durationMs = durationMs
         self.retries = retries
+        self.urlErrorCode = urlErrorCode
     }
 }
 
@@ -493,6 +498,8 @@ public final class GraphClient: Sendable {
         var throttledRetries = 0
         var serviceRetries = 0
         var lastStatus: Int?
+        // The URL system's code when the last send failed without an answer, for the record.
+        var lastURLErrorCode: Int?
 
         do {
             // The session this client's connection belongs to has ended: nothing is asked of
@@ -544,8 +551,10 @@ public final class GraphClient: Sendable {
                 } catch is CancellationError {
                     throw Self.cutOff(request)
                 } catch let error as URLError where error.code == .cancelled {
+                    lastURLErrorCode = error.code.rawValue
                     throw Self.cutOff(request)
                 } catch {
+                    lastURLErrorCode = (error as? URLError)?.code.rawValue
                     throw GraphError.transport(status: -1)
                 }
 
@@ -614,11 +623,11 @@ public final class GraphClient: Sendable {
                 return (graphResponse, token)
             }
         } catch let error as GraphError {
-            record(request, status: lastStatus, started: started, retries: retries)
+            record(request, status: lastStatus, started: started, retries: retries, urlErrorCode: lastURLErrorCode)
             throw error
         } catch {
             // Only the injected sleep can throw anything else, and it throws on cancellation.
-            record(request, status: lastStatus, started: started, retries: retries)
+            record(request, status: lastStatus, started: started, retries: retries, urlErrorCode: lastURLErrorCode)
             throw GraphError.cancelled
         }
     }
@@ -651,7 +660,7 @@ public final class GraphClient: Sendable {
         }
     }
 
-    private func record(_ request: GraphRequest, status: Int?, started: Date, retries: Int) {
+    private func record(_ request: GraphRequest, status: Int?, started: Date, retries: Int, urlErrorCode: Int? = nil) {
         guard let observer else { return }
         observer(GraphCallRecord(
             template: request.template,
@@ -659,7 +668,8 @@ public final class GraphClient: Sendable {
             method: request.method,
             httpStatus: status,
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
-            retries: retries))
+            retries: retries,
+            urlErrorCode: urlErrorCode))
     }
 
     // MARK: - validating

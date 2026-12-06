@@ -12,7 +12,7 @@ private actor ScriptedInventory: DeviceInventoryProviding {
     private let pages: [[ManagedDeviceSummary]]
     /// Errors to throw, keyed by the 1-based index of the page being fetched. Each entry is
     /// consumed once, so a page can be made to throttle once and then succeed.
-    private var failures: [Int: [InventoryError]]
+    private var failures: [Int: [Error]]
     /// Sleep before each page, so a cancellation test has a suspension point to land on.
     private let latency: Duration
 
@@ -21,8 +21,13 @@ private actor ScriptedInventory: DeviceInventoryProviding {
     private(set) var fetches = 0
 
     init(pages: [[ManagedDeviceSummary]], failures: [Int: [InventoryError]] = [:], latency: Duration = .zero) {
+        self.init(pages: pages, errors: failures.mapValues { $0.map { $0 as Error } }, latency: latency)
+    }
+
+    /// Any error, as the service lets the URL system's own out as it came.
+    init(pages: [[ManagedDeviceSummary]], errors: [Int: [Error]], latency: Duration = .zero) {
         self.pages = pages
-        self.failures = failures
+        self.failures = errors
         self.latency = latency
     }
 
@@ -212,7 +217,7 @@ final class InventoryFillTests: XCTestCase {
         let waits = PageLog()
         let cutOffs = PageLog()
         let outcome = await InventoryFill.run(inv, sleep: { await waits.record([], Int($0)) },
-                                              onCutOff: { await cutOffs.record([], 0) }) { await log.record($0, $1) }
+                                              onCutOff: { _ in await cutOffs.record([], 0) }) { await log.record($0, $1) }
         XCTAssertEqual(outcome, .complete)
         let counts = await log.counts
         XCTAssertEqual(counts, [6, 9, 12], "every page once, in order")
@@ -222,6 +227,36 @@ final class InventoryFillTests: XCTestCase {
         XCTAssertEqual(handedOn, 2, "once for page two, once for page three")
     }
 
+    /// Loop task 36: the URL system's code reaches the caller, for the diagnostics report. A
+    /// page cut off hands on -999, and a page that ends the fill on a dropped connection ends
+    /// it with -1005; what the fill does is unchanged.
+    func test_theFillHandsOnTheURLSystemsCode() async throws {
+        let dropped = Array(repeating: URLError(.networkConnectionLost) as Error, count: FillRetry.maxAttempts - 1)
+        let inv = ScriptedInventory(pages: (1...3).map { page($0) },
+                                    errors: [2: [URLError(.cancelled)] + dropped])
+        _ = try await inv.loadFirstPage()
+        let cutOffs = PageLog()
+        let outcome = await InventoryFill.run(inv, sleep: { _ in },
+                                              onCutOff: { await cutOffs.record([], $0 ?? 0) }) { _, _ in }
+        XCTAssertEqual(outcome, .failed(.transport(status: -1), urlErrorCode: -1005))
+        XCTAssertEqual(outcome.urlErrorCode, -1005)
+        XCTAssertEqual(outcome.failure as? InventoryError, .transport(status: -1))
+        let codes = await cutOffs.counts
+        XCTAssertEqual(codes, [-999])
+
+        // A cancelled task is a cut-off with no URL code, and an InventoryError carries none.
+        let quiet = ScriptedInventory(pages: (1...3).map { page($0) },
+                                      errors: [2: [CancellationError()] + Array(repeating: InventoryError.serviceUnavailable(status: 503) as Error, count: FillRetry.maxAttempts - 1)])
+        _ = try await quiet.loadFirstPage()
+        let none = PageLog()
+        let ended = await InventoryFill.run(quiet, sleep: { _ in },
+                                            onCutOff: { await none.record([], $0 ?? 0) }) { _, _ in }
+        XCTAssertEqual(ended, .failed(.serviceUnavailable(status: 503)))
+        XCTAssertNil(ended.urlErrorCode)
+        let handed = await none.counts
+        XCTAssertEqual(handed, [0], "handed on once, with no code")
+    }
+
     /// Loop task 33: the fill's own task cancelled while a page is out still ends it as
     /// cancelled at once: not asked again, and no cut-off handed on.
     func test_theFillsOwnCancellationIsNotACutOff() async throws {
@@ -229,7 +264,7 @@ final class InventoryFillTests: XCTestCase {
         let cutOffs = PageLog()
         let task = Task {
             await InventoryFill.run(inv, sleep: { _ in XCTFail("a stop is not waited out") },
-                                    onCutOff: { await cutOffs.record([], 0) }) { _, _ in }
+                                    onCutOff: { _ in await cutOffs.record([], 0) }) { _, _ in }
         }
         try await Task.sleep(for: .milliseconds(50))
         task.cancel()

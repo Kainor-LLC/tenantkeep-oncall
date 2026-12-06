@@ -106,7 +106,7 @@ final class SignInRenewalInventoryTests: XCTestCase {
         ChallengeStub.replies = [.init(status: 200, body: first), challenged, challenged]
         _ = try await inventory.loadFirstPage()
         let outcome = await InventoryFill.run(inventory, sleep: { _ in XCTFail("a challenge is not waited out") }) { _, _ in }
-        guard case .failed(let error) = outcome else { return XCTFail("expected the fill to stop, got \(outcome)") }
+        guard case .failed(let error, _) = outcome else { return XCTFail("expected the fill to stop, got \(outcome)") }
         XCTAssertNotNil(SignInRenewal.carried(by: error))
         XCTAssertEqual(ChallengeStub.sent, 2, "the challenged page was asked for once")
     }

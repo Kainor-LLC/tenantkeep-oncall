@@ -37,6 +37,9 @@ private final class StubProtocol: URLProtocol {
         var status: Int
         var body: String
         var headers: [String: String] = [:]
+        /// The URL system's own failure in place of an answer: a dropped connection, a
+        /// timeout, a request cut off.
+        var failure: URLError.Code? = nil
     }
     nonisolated(unsafe) static var replies: [String: [Reply]] = [:]
     nonisolated(unsafe) static var requests: [URLRequest] = []
@@ -59,6 +62,10 @@ private final class StubProtocol: URLProtocol {
             return next
         } ?? Reply(status: 599, body: "{}")
 
+        if let failure = reply.failure {
+            client?.urlProtocol(self, didFailWithError: URLError(failure))
+            return
+        }
         let response = HTTPURLResponse(
             url: request.url!, statusCode: reply.status,
             httpVersion: "HTTP/1.1", headerFields: reply.headers)!
@@ -673,6 +680,26 @@ final class GraphClientTests: XCTestCase {
         StubProtocol.replies = ["policies": [.init(status: 500, body: "")]]
         await assertThrows(.serviceUnavailable(status: 500)) { try await client.send(policies()) }
         XCTAssertEqual(records.all.last?.httpStatus, 500)
+        XCTAssertNil(records.all.last?.urlErrorCode, "an answer, not a URL failure")
+    }
+
+    /// Loop task 36. A request the URL system failed reaches the record with its code, so a
+    /// report says offline, dropped, timed out or cut off rather than only no answer. The
+    /// error the caller sees is unchanged.
+    func test_theObserverSeesTheURLSystemsCodeForAFailureWithoutAnAnswer() async {
+        let cases: [(URLError.Code, GraphError, Int)] = [
+            (.networkConnectionLost, .transport(status: -1), -1005),
+            (.notConnectedToInternet, .transport(status: -1), -1009),
+            (.timedOut, .transport(status: -1), -1001),
+            (.cancelled, .cancelled, -999),
+        ]
+        for (failure, thrown, code) in cases {
+            StubProtocol.replies = ["policies": [.init(status: 0, body: "", failure: failure)]]
+            await assertThrows(thrown) { try await client.send(policies()) }
+            let record = records.all.last
+            XCTAssertNil(record?.httpStatus, "\(code)")
+            XCTAssertEqual(record?.urlErrorCode, code)
+        }
     }
 
     // MARK: auth

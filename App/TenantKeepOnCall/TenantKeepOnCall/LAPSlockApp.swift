@@ -2912,7 +2912,8 @@ enum GraphDiagnostics {
             outcome: outcome(for: record.httpStatus),
             httpStatus: record.httpStatus,
             endpointTemplate: "/" + record.version.rawValue + record.template,
-            durationMs: record.durationMs)
+            durationMs: record.durationMs,
+            urlErrorCode: record.urlErrorCode)
     }
 
     /// A 401 is Microsoft refusing the token sent, recorded as not authorized, as the

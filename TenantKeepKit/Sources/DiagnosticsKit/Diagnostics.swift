@@ -126,6 +126,21 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
     /// answers the question and one that wastes a device cycle guessing.
     public let graphErrorCode: String?
 
+    /// The URL system's own error code when the request failed before any HTTP answer:
+    /// -1009 offline, -1005 a dropped connection, -1001 a timeout, -999 a request cut off.
+    /// A number in the range `NSURLErrorDomain` uses and nothing else (`urlErrorCodeRange`).
+    ///
+    /// Added because every one of those was recorded as `transportError` with no detail, so
+    /// a report could not say which of them happened. Optional, so an event encoded before
+    /// it decodes as one without it.
+    public let urlErrorCode: Int?
+
+    /// The codes kept. Every code Apple defines in `NSURLErrorDomain` lies between -1
+    /// (unknown) and -3007 (the last of the download decoding codes); the range stops at
+    /// -3999 so a code Apple adds in that span is kept. Anything outside it is dropped,
+    /// whoever passed it in.
+    public static let urlErrorCodeRange: ClosedRange<Int> = -3999...(-1)
+
     public init(
         operation: DiagnosticOperation,
         outcome: DiagnosticOutcome,
@@ -139,7 +154,8 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         oauthError: String? = nil,
         correlationId: String? = nil,
         brokerInvolved: Bool? = nil,
-        graphErrorCode: String? = nil
+        graphErrorCode: String? = nil,
+        urlErrorCode: Int? = nil
     ) {
         self.id = UUID()
         self.timestamp = Date()
@@ -160,6 +176,30 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         // An identifier, never a sentence: letters, digits and underscores only. Graph puts
         // a prose message next to the code and that message must not ride along.
         self.graphErrorCode = Self.sanitizedShape(graphErrorCode, "^[A-Za-z][A-Za-z0-9_]{2,60}$")
+        // A URL system code, never any other number: kept only inside the range.
+        self.urlErrorCode = urlErrorCode.flatMap { Self.urlErrorCodeRange.contains($0) ? $0 : nil }
+    }
+
+    /// The URL system's code for an error that is a `URLError`, or an `NSError` in
+    /// `NSURLErrorDomain`, or one that carries either as its underlying error. Nil for any
+    /// other error, and for a code outside `urlErrorCodeRange`. Only the number is read: the
+    /// error's description and its failing URL are never touched.
+    public static func urlErrorCode(of error: Error) -> Int? {
+        let code: Int?
+        if let url = error as? URLError {
+            code = url.code.rawValue
+        } else {
+            let ns = error as NSError
+            if ns.domain == NSURLErrorDomain {
+                code = ns.code
+            } else if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError,
+                      underlying.domain == NSURLErrorDomain {
+                code = underlying.code
+            } else {
+                code = nil
+            }
+        }
+        return code.flatMap { urlErrorCodeRange.contains($0) ? $0 : nil }
     }
 
     /// A copy carrying a Graph request id, with `id` and `timestamp` preserved.
@@ -193,6 +233,7 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         let time = ISO8601DateFormatter().string(from: timestamp)
         var parts = ["\(time)", operation.rawValue, outcome.rawValue]
         if let httpStatus { parts.append("http=\(httpStatus)") }
+        if let urlErrorCode { parts.append("urlError=\(urlErrorCode)") }
         if let endpointTemplate { parts.append("endpoint=\(endpointTemplate)") }
         if let devicePlatform { parts.append("platform=\(devicePlatform)") }
         if let durationMs { parts.append("ms=\(durationMs)") }
@@ -298,7 +339,8 @@ public actor DiagnosticsRecorder {
         graphRequestId: String? = nil,
         endpointTemplate: String? = nil,
         devicePlatform: String? = nil,
-        durationMs: Int? = nil
+        durationMs: Int? = nil,
+        urlErrorCode: Int? = nil
     ) {
         record(DiagnosticEvent(
             operation: operation,
@@ -307,7 +349,8 @@ public actor DiagnosticsRecorder {
             graphRequestId: graphRequestId,
             endpointTemplate: endpointTemplate,
             devicePlatform: devicePlatform,
-            durationMs: durationMs
+            durationMs: durationMs,
+            urlErrorCode: urlErrorCode
         ))
     }
 
@@ -415,6 +458,7 @@ public enum DiagnosticReportText {
         let operation: DiagnosticOperation
         let outcome: DiagnosticOutcome
         let httpStatus: Int?
+        let urlErrorCode: Int?
         let endpointTemplate: String?
         let graphErrorCode: String?
         let aadErrorCode: String?
@@ -425,6 +469,7 @@ public enum DiagnosticReportText {
             operation = event.operation
             outcome = event.outcome
             httpStatus = event.httpStatus
+            urlErrorCode = event.urlErrorCode
             endpointTemplate = event.endpointTemplate
             graphErrorCode = event.graphErrorCode
             aadErrorCode = event.aadErrorCode
@@ -435,6 +480,7 @@ public enum DiagnosticReportText {
         var description: String {
             var parts = [operation.rawValue, outcome.rawValue]
             if let httpStatus { parts.append("http=\(httpStatus)") }
+            if let urlErrorCode { parts.append("urlError=\(urlErrorCode)") }
             if let endpointTemplate { parts.append("endpoint=\(endpointTemplate)") }
             if let graphErrorCode { parts.append("graph-error=\(graphErrorCode)") }
             if let aadErrorCode { parts.append("aad=\(aadErrorCode)") }

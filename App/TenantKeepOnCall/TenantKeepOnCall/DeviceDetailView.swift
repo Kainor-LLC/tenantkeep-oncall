@@ -591,6 +591,7 @@ final class DeviceDetailModel {
             if !challenged { errorMessage = Self.describe(error, platform: device.platform) }
             lastFailureWasMissingRole = (error as? CredentialError).map { if case .notAuthorized = $0 { return true } else { return false } } ?? false
             await Self.record(.credentialReveal, Self.outcome(for: error),
+                              urlErrorCode: DiagnosticEvent.urlErrorCode(of: error),
                               endpoint: revealEndpoint,
                               platform: device.platform, since: fetchStarted)
         }
@@ -738,6 +739,7 @@ final class DeviceDetailModel {
             if !challenged { errorMessage = Self.describeBitLockerReveal(error) }
             lastFailureWasMissingRole = (error as? CredentialError).map { if case .notAuthorized = $0 { return true } else { return false } } ?? false
             await Self.record(.credentialReveal, Self.outcome(for: error),
+                              urlErrorCode: DiagnosticEvent.urlErrorCode(of: error),
                               endpoint: "/v1.0/informationProtection/bitlocker/recoveryKeys/{id}",
                               platform: device.platform, since: started)
         }
@@ -831,6 +833,7 @@ final class DeviceDetailModel {
             } != nil
             if !challenged { fileVaultError = Self.describeFileVaultReveal(error) }
             await Self.record(.credentialReveal, Self.outcome(for: error),
+                              urlErrorCode: DiagnosticEvent.urlErrorCode(of: error),
                               endpoint: DiagnosticEndpoint.macFileVaultKey,
                               platform: device.platform, since: started)
         }
@@ -1141,7 +1144,8 @@ final class DeviceDetailModel {
     // MARK: - diagnostics
 
     /// Records an operation outcome. Typed fields only; the event type cannot carry a
-    /// credential, a device name, or a response body.
+    /// credential, a device name, or a response body. `urlErrorCode` is the URL system's code
+    /// for a reveal whose request failed without an answer, a number the event allowlists.
     ///
     /// TODO before launch: capture Graph's `request-id` header. It is the most useful
     /// field for a Microsoft support case and the services don't surface it on their
@@ -1149,6 +1153,7 @@ final class DeviceDetailModel {
     static func record(
         _ op: DiagnosticOperation,
         _ outcome: DiagnosticOutcome,
+        urlErrorCode: Int? = nil,
         endpoint: String? = nil,
         platform: DevicePlatform? = nil,
         since started: Date
@@ -1157,7 +1162,8 @@ final class DeviceDetailModel {
             op, outcome,
             endpointTemplate: endpoint,
             devicePlatform: platform?.rawValue,
-            durationMs: Int(Date().timeIntervalSince(started) * 1000)
+            durationMs: Int(Date().timeIntervalSince(started) * 1000),
+            urlErrorCode: urlErrorCode
         )
     }
 
