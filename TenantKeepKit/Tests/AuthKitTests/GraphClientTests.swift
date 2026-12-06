@@ -911,6 +911,50 @@ final class GraphClientTests: XCTestCase {
         XCTAssertFalse(GraphClient.isPageLink(URL(string: "https://example.com/graph.microsoft.com")!))
     }
 
+    // MARK: the session's end (loop task 35)
+
+    /// A 429, and the session ends (a sign-out or a switch) during Graph's wait: the retry
+    /// after the wait sends nothing on the invalidated connection, which would stop the app,
+    /// and the read ends as a cancellation. A real URLSession, really invalidated.
+    func test_aSessionEndingDuringA429WaitSendsNoSecondRequest() async {
+        let connection = SessionConnection(StubProtocol.session())
+        let waited = SleepLog()
+        let client = GraphClient(
+            auth: auth, connection: connection,
+            retryPolicy: GraphRetryPolicy(maxRetries: 2, maxWait: 10, defaultWait: 2),
+            tracer: tracer,
+            sleep: { seconds in
+                _ = try await waited.sleeper()(seconds)
+                connection.end()
+            },
+            jitter: { _ in 0 },
+            ledger: ledger)
+        StubProtocol.replies = ["policies": [
+            .init(status: 429, body: "", headers: ["Retry-After": "3"]),
+            .init(status: 200, body: policyBody),
+        ]]
+        await assertThrows(.cancelled) { try await client.send(policies()) }
+        XCTAssertEqual(waited.recorded, [3], "it waited as Graph asked")
+        XCTAssertEqual(StubProtocol.requests.count, 1, "no second request after the end")
+        XCTAssertTrue(connection.hasEnded)
+    }
+
+    /// After the end nothing is asked of the sign-in and nothing is sent, a write included:
+    /// nothing went, so the write is cancelled, not "no answer".
+    func test_anEndedConnectionAsksForNoTokenAndSendsNothing() async {
+        let connection = SessionConnection(StubProtocol.session())
+        let client = GraphClient(auth: auth, connection: connection, tracer: tracer, sleep: sleeps.sleeper(),
+                                 jitter: { _ in 0 }, ledger: ledger)
+        StubProtocol.replies = ["policies": [.init(status: 200, body: policyBody)]]
+        connection.end()
+        await assertThrows(.cancelled) { try await client.send(policies()) }
+        let write = GraphRequest(method: .post, path: "/identity/conditionalAccess/policies",
+                                 body: Data("{}".utf8), scopes: scopes)
+        await assertThrows(.cancelled) { try await client.send(write) }
+        XCTAssertEqual(StubProtocol.requests.count, 0)
+        XCTAssertTrue(auth.calls.isEmpty, "no token asked for")
+    }
+
     // MARK: helpers
 
     private func assertThrows<T>(

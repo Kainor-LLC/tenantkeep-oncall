@@ -1370,7 +1370,7 @@ final class CrossTenantSignInLineTests: XCTestCase {
         ]
         for (refusal, expected) in cases {
             do {
-                _ = try await CrossTenantSources.live(base: RefusingAuth(refusal: refusal), tenantId: "tenant-2", session: Graph.session())
+                _ = try await CrossTenantSources.live(base: RefusingAuth(refusal: refusal), tenantId: "tenant-2", connection: SessionConnection(Graph.session()))
                 XCTFail("expected \(refusal) to stop the search")
             } catch {
                 XCTAssertEqual(error as? CrossTenantFailure, expected, "\(refusal)")

@@ -392,9 +392,11 @@ final class AppRootModel {
         /// The one connection pool for everything here that talks to Graph: the read
         /// modules, inventory, names and PIM. Ephemeral, with no cache and no cookies, and
         /// the token goes with each request, so sharing it shares connections and nothing
-        /// else. When the session ends, on a switch or sign-out, it is invalidated, which
-        /// also cancels the old tenant's requests still in flight.
-        let urlSession: URLSession
+        /// else. When the session ends, on a switch or sign-out, it is ended (`end()`):
+        /// nothing more is started on it, and the old tenant's requests still in flight are
+        /// cancelled. Every reader here sends through it, so none can start a request on the
+        /// invalidated URLSession, which would stop the app (loop task 35).
+        let connection: SessionConnection
         /// The credential providers, one each for the session rather than one per device
         /// opened, so the second device onward reuses a warm connection. Each keeps the
         /// session CredentialKit builds for it: credential traffic never shares a pool with
@@ -411,11 +413,11 @@ final class AppRootModel {
             self.tenantId = sessionTenant
             let pinned = SessionPinnedAuth(base: auth, tenantId: sessionTenant)
             self.pinnedAuth = pinned
-            let urlSession = GraphClient.makeSession()
-            self.urlSession = urlSession
-            self.inventory = DeviceInventoryService(auth: pinned, session: urlSession)
-            self.names = UserNameResolver(auth: pinned, session: urlSession)
-            let graph = GraphClient(auth: pinned, session: urlSession, observer: { record in
+            let connection = SessionConnection(GraphClient.makeSession())
+            self.connection = connection
+            self.inventory = DeviceInventoryService(auth: pinned, connection: connection)
+            self.names = UserNameResolver(auth: pinned, connection: connection)
+            let graph = GraphClient(auth: pinned, connection: connection, observer: { record in
                 Task { await DiagnosticsRecorder.shared.record(GraphDiagnostics.event(for: record)) }
             })
             self.graph = graph
@@ -428,7 +430,7 @@ final class AppRootModel {
             let shiftLog = FileShiftLog.shared
             self.shiftLog = shiftLog
             let tenant: @Sendable () async -> String = { sessionTenant }
-            let privileged = PrivilegedAccessService(auth: pinned, session: urlSession)
+            let privileged = PrivilegedAccessService(auth: pinned, connection: connection)
             self.privileged = privileged
             let runner = ActionRunner(
                 graph: graph,
@@ -446,6 +448,15 @@ final class AppRootModel {
             self.bitLockerKeys = BitLockerService(auth: pinned)
             // The Mac password reveal's switch: one switch for both Mac secrets.
             self.fileVaultKeys = FileVaultKeyService(auth: pinned, revealEnabled: { AppSettings.macOSRevealIsOn() })
+        }
+
+        /// The session has ended: every reader on its connection stops. The inventory is
+        /// closed first, so its fill ends as a stop rather than as a cut-off it asks again
+        /// (loop task 33), then the connection ends, which refuses every request from then on
+        /// and cancels those still out. Safe to call more than once.
+        func end() {
+            inventory.close()
+            connection.end()
         }
 
         /// The session's credential provider for one platform.
@@ -553,17 +564,27 @@ final class AppRootModel {
         customersWaitingToMove = customers
     }
 
+    /// The emptying of the device cache of the last session that ended, which runs on the
+    /// inventory's actor after the session is replaced: a test waits for it.
+    @ObservationIgnored private(set) var inventoryTeardown: Task<Void, Never>?
+
     /// Live services, created after sign-in so they share the authenticated session.
     /// Nil whenever the app is not signed in.
     private(set) var liveSession: LiveSession? {
         didSet {
             // The old tenant's connections end with its session: whatever it still had in
             // flight is cancelled rather than landing after a switch or a sign-out.
-            if let old = oldValue?.urlSession, old !== liveSession?.urlSession {
-                // First, so the device list's fill, which asks a cut-off page again after a
-                // wait, never starts a request on the invalidated connection (loop task 33).
-                oldValue?.inventory.close()
-                old.invalidateAndCancel()
+            if let old = oldValue, old.connection !== liveSession?.connection {
+                // Every reader of the old session stops before its URLSession is
+                // invalidated, so none starts a request on it (loop tasks 33 and 35).
+                old.end()
+                // And its device cache goes with it (DeviceInventoryProviding, spec section 7).
+                let inventory = old.inventory
+                let earlier = inventoryTeardown
+                inventoryTeardown = Task {
+                    await earlier?.value
+                    await inventory.reset()
+                }
             }
             // Instant alerts register as the person's own organization, whichever one the
             // session is for (V2.1-PLAN.md, item 5, D1); none without a session.
@@ -1179,6 +1200,11 @@ final class AppRootModel {
 
     func signOut() async {
         if case .live(let account) = mode, let auth {
+            // The session's readers stop as sign-out begins, not once the account has gone:
+            // a read landing in between found nobody signed in and said a permission was
+            // missing (loop task 33's review, R2-2). Instant alerts and app protection, below,
+            // use the sign-in, not this connection, and what sign-out erases is unchanged.
+            liveSession?.end()
             // Before the sign-in goes: unregistering from Instant alerts needs it. Only from
             // a live session: leaving the demo after a sign-in that could not be restored
             // deleted the real alert key and told no one (second review, R2-17).
@@ -1751,11 +1777,11 @@ final class AppRootModel {
         let base: any AuthManaging = session.auth
         // The signed-in session's connections: each organization still gets its own auth
         // and its own Graph client, and the token goes with each request.
-        let urlSession = session.urlSession
+        let connection = session.connection
         return CrossTenantSearchSetup(
             targets: { [weak self] in self?.crossTenantTargets ?? [] },
             currentTenantId: { [weak self] in self?.operatingTenantId ?? self?.signedInTenantId },
-            sources: { target in try await CrossTenantSources.live(base: base, tenantId: target.tenantId, session: urlSession) },
+            sources: { target in try await CrossTenantSources.live(base: base, tenantId: target.tenantId, connection: connection) },
             open: { [weak self] search, target in await self?.openSavedSearch(search, in: target) })
     }
 

@@ -37,7 +37,7 @@ public actor UserNameResolver: UserNameResolving {
     static let parallelBatches = 4
 
     private let auth: any AuthManaging
-    private let session: URLSession
+    private let connection: SessionConnection
     private let base: String
 
     /// Lowercased UPN → display name, or nil for "looked up, nothing there". Caching the
@@ -50,10 +50,15 @@ public actor UserNameResolver: UserNameResolving {
     /// asks again picks up the lookup it started rather than throwing it away.
     private var inFlight: [String: Task<[String: String], Error>] = [:]
 
-    public init(auth: any AuthManaging, base: String = "https://graph.microsoft.com", session: URLSession? = nil) {
+    /// - session: a URLSession of the caller's own; tests pass one.
+    /// - connection: the signed-in session's shared one, in place of `session`. Once it has
+    ///   ended, a lookup asks the sign-in for nothing, sends nothing and throws
+    ///   `CancellationError` (loop task 35).
+    public init(auth: any AuthManaging, base: String = "https://graph.microsoft.com", session: URLSession? = nil,
+                connection: SessionConnection? = nil) {
         self.auth = auth
         self.base = base
-        self.session = session ?? InventoryHTTP.makeSession()
+        self.connection = connection ?? SessionConnection(session ?? InventoryHTTP.makeSession())
     }
 
     public func displayNames(forUserPrincipalNames upns: [String]) async throws -> [String: String] {
@@ -63,22 +68,26 @@ public actor UserNameResolver: UserNameResolving {
         // Never interactive. Consent for the scope is requested by the Settings toggle, at
         // the moment of the decision; a list that pops a permission prompt while scrolling
         // would be asking at the worst possible time.
+        // The session has ended: nothing new is asked for, and a lookup already running stops
+        // at its next request.
+        if !missing.isEmpty, connection.hasEnded { throw CancellationError() }
         if !missing.isEmpty {
             let rounds = Self.rounds(Self.batches(missing))
             let auth = auth
-            let session = session
+            let connection = connection
             let base = base
             // Registered before anything here waits, the token included, so a caller
             // arriving meanwhile finds it rather than starting the same lookup. Not a child
             // of the caller: it finishes even if the caller is cancelled, so the work is
             // there for whoever asks next.
             let work = Task { () async throws -> [String: String] in
+                if connection.hasEnded { throw CancellationError() }
                 let token = try await auth.token(scopes: [Self.scope], allowInteractive: false)
                 var found: [String: String] = [:]
                 for round in rounds {
                     try await withThrowingTaskGroup(of: [String: String].self) { group in
                         for batch in round {
-                            group.addTask { try await Self.fetch(batch, token: token, session: session, base: base, auth: auth) }
+                            group.addTask { try await Self.fetch(batch, token: token, connection: connection, base: base, auth: auth) }
                         }
                         for try await part in group { found.merge(part) { first, _ in first } }
                     }
@@ -115,7 +124,7 @@ public actor UserNameResolver: UserNameResolving {
         return result
     }
 
-    private static func fetch(_ upns: [String], token: String, session: URLSession, base: String, auth: any AuthManaging) async throws -> [String: String] {
+    private static func fetch(_ upns: [String], token: String, connection: SessionConnection, base: String, auth: any AuthManaging) async throws -> [String: String] {
         var comps = URLComponents(string: base)!
         comps.path = "/v1.0/users"
         comps.queryItems = [
@@ -126,7 +135,15 @@ public actor UserNameResolver: UserNameResolving {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let (data, response) = try await session.data(for: req)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await connection.data(for: req)
+        } catch {
+            // Refused after the end, or cut off by it: the session's stop, not a failure.
+            if connection.hasEnded { throw CancellationError() }
+            throw error
+        }
         try InventoryHTTP.validate(response, scopes: [Self.scope], auth: auth)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw InventoryError.decodeFailure

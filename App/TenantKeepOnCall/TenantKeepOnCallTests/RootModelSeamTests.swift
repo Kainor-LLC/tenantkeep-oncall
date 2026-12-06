@@ -1,6 +1,7 @@
 import XCTest
 import CryptoKit
 import AuthKit
+import InventoryKit
 import NotificationsKit
 import RelayKit
 import SavedSearchKit
@@ -245,7 +246,13 @@ private actor StandInSignIn: AppSignIn {
 
     func signIn() async throws -> AdminAccount { throw AuthError.userCancelled }
 
+    /// Asked as the sign-out reaches the manager, when set; its answer is kept.
+    private var atSignOut: (@Sendable () -> Bool)?
+    private(set) var seenAtSignOut: Bool?
+    func asking(atSignOut check: @escaping @Sendable () -> Bool) { atSignOut = check }
+
     func signOut(account: AdminAccount) async throws {
+        seenAtSignOut = atSignOut?()
         events.add("signOut")
         if followsTheLedger { ledger.endSession() }
         person = nil
@@ -1464,6 +1471,83 @@ final class ReadApprovalOnTheRootTests: RootModelSeamTestCase {
             XCTAssertEqual(root.mode, .signedOut)
             XCTAssertNil(root.consentState, "a cancel is not a decline: \(String(describing: detail))")
             XCTAssertNil(root.signInError, "a cancel is not an error")
+        }
+    }
+}
+
+// MARK: - the session's connection at its end (loop task 35)
+
+final class SessionEndConnectionOnTheRootTests: RootModelSeamTestCase {
+
+    /// A sign-out ends the session's connection as it begins, before the manager signs the
+    /// person out, so no read lands between the account going and the readers stopping
+    /// (loop task 33's review, R2-2). The device cache is emptied after (`reset()`), which
+    /// moves the inventory's count of first-page loads once more than the test's own count.
+    func testASignOutEndsTheConnectionBeforeTheSignInGoesAndEmptiesTheDeviceCache() async throws {
+        makeRoot()
+        await restored()
+        let old = try XCTUnwrap(root.liveSession)
+        let connection = old.connection
+        XCTAssertFalse(connection.hasEnded)
+        await signIn.asking(atSignOut: { connection.hasEnded })
+        let before = old.inventory.countFirstPage()
+
+        await root.signOut()
+        await root.inventoryTeardown?.value
+
+        let seen = await signIn.seenAtSignOut
+        XCTAssertEqual(seen, true, "ended before the manager was asked to sign out")
+        XCTAssertTrue(connection.hasEnded)
+        XCTAssertEqual(old.inventory.countFirstPage(), before + 2, "reset() ran on the old inventory")
+        XCTAssertEqual(events.all, ["DELETE", "signOut"], "nothing more is asked of the sign-in or the alert service")
+        do {
+            _ = try await old.inventory.cachedDevices()
+            XCTFail("the organization signed out of is not readable")
+        } catch {
+            XCTAssertTrue(error is InventoryClosed, "\(error)")
+        }
+    }
+
+    /// A switch of organization ends the old session's connection and empties its device
+    /// cache; the new session's connection is open.
+    func testASwitchEndsTheOldConnectionAndEmptiesItsDeviceCache() async throws {
+        makeRoot()
+        await restored()
+        let old = try XCTUnwrap(root.liveSession)
+        let before = old.inventory.countFirstPage()
+
+        let answer = await root.switchTenant(to: customerA)
+        await root.inventoryTeardown?.value
+
+        XCTAssertEqual(answer, .switched)
+        let now = try XCTUnwrap(root.liveSession)
+        XCTAssertEqual(now.tenantId, customerA)
+        XCTAssertTrue(old.connection.hasEnded)
+        XCTAssertFalse(now.connection.hasEnded)
+        XCTAssertFalse(now.connection === old.connection)
+        XCTAssertEqual(old.inventory.countFirstPage(), before + 2, "reset() ran on the old inventory")
+    }
+
+    /// The session's readers on its ended connection send nothing and do not stop the app:
+    /// the Graph client and the name lookups, as a screen of the session that ended would
+    /// ask them.
+    func testTheEndedSessionsReadersSendNothing() async throws {
+        makeRoot()
+        await restored()
+        let old = try XCTUnwrap(root.liveSession)
+        await root.signOut()
+
+        do {
+            _ = try await old.graph.send(GraphRequest(path: "/deviceManagement/managedDevices", scopes: DeviceInventoryService.requiredScopes))
+            XCTFail("an ended session's Graph client sends nothing")
+        } catch {
+            XCTAssertEqual(error as? GraphError, .cancelled)
+        }
+        do {
+            _ = try await old.names.displayNames(forUserPrincipalNames: ["someone@contoso.com"])
+            XCTFail("an ended session's name lookups send nothing")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
         }
     }
 }

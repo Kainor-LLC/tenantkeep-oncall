@@ -476,8 +476,9 @@ final class DeviceInventoryServiceTests: XCTestCase {
     /// Loop task 33: the session ended (a sign-out or a switch) and its connection was
     /// invalidated. A request started on it would stop the app, and the list from before can
     /// still be running a fill that asks a cut-off page again. Closed first, the inventory
-    /// sends nothing more: each attempt fails as a cut-off without a request, and the fill
-    /// ends cut off.
+    /// sends nothing more: the fill ends `cancelled` at once, with no wait and no cut-off
+    /// handed on, and a first page asked for afterwards fails as `InventoryClosed` without a
+    /// request.
     func test_aClosedInventorySendsNothingOnItsInvalidatedConnection() async throws {
         let session = InventoryStub.session()
         let service = DeviceInventoryService(auth: SwitchableAuth(operating: "t"), pageSize: 2, fillPageSize: 2,
@@ -539,6 +540,74 @@ final class DeviceInventoryServiceTests: XCTestCase {
         XCTAssertEqual(cut, 0)
         let tokensAfter = await auth.tokens
         XCTAssertEqual(tokensAfter, tokensBefore + 1, "only the page in flight asked for a token")
+        XCTAssertEqual(InventoryStub.lock.withLock { InventoryStub.requested.count }, 2)
+    }
+
+    /// Loop task 35: the inventory sends through the session's connection, as the app builds
+    /// it. When the session ends (a sign-out or a switch: the app ends the connection, then
+    /// resets the inventory), the inventory is closed without its own `close()`, sends
+    /// nothing on the invalidated URLSession, and its cache of the organization left is
+    /// empty and not readable.
+    func test_theSessionsEndClosesTheInventoryAndTheResetEmptiesItsCache() async throws {
+        let connection = SessionConnection(InventoryStub.session())
+        let service = DeviceInventoryService(auth: SwitchableAuth(operating: "t"), pageSize: 2, fillPageSize: 2,
+                                             connection: connection)
+        InventoryStub.replies = [.init(body: page(["d1", "d2"], next: nextLink)), .init(body: page(["d3"]))]
+        try await service.loadFirstPage()
+        let held = await service.cachedTenantCount
+        XCTAssertEqual(held, 1)
+        let sent = InventoryStub.lock.withLock { InventoryStub.requested.count }
+
+        connection.end()
+        await service.reset()
+
+        let left = await service.cachedTenantCount
+        XCTAssertEqual(left, 0, "nothing of the organization left stays in memory")
+        do {
+            _ = try await service.loadNextPage()
+            XCTFail("a closed inventory sends no next page")
+        } catch {
+            XCTAssertTrue(error is InventoryClosed, "\(error)")
+        }
+        do {
+            _ = try await service.cachedDevices()
+            XCTFail("the cache of the organization left is not readable")
+        } catch {
+            XCTAssertTrue(error is InventoryClosed, "\(error)")
+        }
+        let (outcome, waits) = await fill(service)
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertEqual(waits, [])
+        XCTAssertEqual(InventoryStub.lock.withLock { InventoryStub.requested.count }, sent, "nothing sent after the end")
+    }
+
+    /// Loop task 35: a fill page out when the session's connection ends is the session's
+    /// stop, as with `close()` (loop task 33): no wait, no cut-off, nothing more sent.
+    func test_aFillPageOutWhenTheConnectionEndsStopsTheFill() async throws {
+        let connection = SessionConnection(InventoryStub.session())
+        let service = DeviceInventoryService(auth: SwitchableAuth(operating: "t"), pageSize: 2, fillPageSize: 2,
+                                             connection: connection)
+        InventoryStub.replies = [
+            .init(body: page(["d1", "d2"], next: nextLink)),
+            .init(body: page(["d3"]), delay: 2),
+        ]
+        try await service.loadFirstPage()
+        let waits = WaitLog()
+        let cutOffs = WaitLog()
+        let fill = Task {
+            await InventoryFill.run(service, sleep: { await waits.add($0) },
+                                    onCutOff: { await cutOffs.add(0) }, onPage: { _, _ in })
+        }
+        while InventoryStub.lock.withLock({ InventoryStub.requested.count }) < 2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        connection.end()
+        let outcome = await fill.value
+        XCTAssertEqual(outcome, .cancelled)
+        let waited = await waits.all
+        XCTAssertEqual(waited, [])
+        let cut = await cutOffs.all.count
+        XCTAssertEqual(cut, 0)
         XCTAssertEqual(InventoryStub.lock.withLock { InventoryStub.requested.count }, 2)
     }
 

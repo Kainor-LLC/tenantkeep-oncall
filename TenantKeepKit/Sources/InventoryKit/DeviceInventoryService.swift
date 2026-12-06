@@ -121,7 +121,7 @@ public actor DeviceInventoryService {
     public static let requiredScopes = ["DeviceManagementManagedDevices.Read.All"]
 
     private let auth: AuthManaging
-    private let session: URLSession
+    private let connection: SessionConnection
     private let pageSize: Int
     private let fillPageSize: Int
 
@@ -156,17 +156,22 @@ public actor DeviceInventoryService {
     /// next pages stand. With the two, a refresh or a reset is never followed by a stale
     /// page appended to the fresh list or overwriting its next link.
     private var arrivals = 0
-    /// Set by `close()`, when the session this inventory's connection belongs to has ended.
-    private let closing = Closing()
+    /// Set by `close()`, or by the end of the connection, when the session this inventory's
+    /// connection belongs to has ended.
+    private let closing: Closing
 
     /// - pageSize: the first page. 100 keeps it fast on a phone.
     /// - fillPageSize: every page after it. Larger pages are fewer round trips: 20,000
     ///   devices in 20 requests rather than 200. Graph documents no maximum for this
     ///   resource; if it returns fewer, the walk simply takes more pages.
-    /// - session: the signed-in session's shared one; tests pass their own.
-    public init(auth: AuthManaging, pageSize: Int = 100, fillPageSize: Int = 1000, session: URLSession? = nil) {
+    /// - session: a URLSession of the caller's own; tests pass one.
+    /// - connection: the signed-in session's shared one, in place of `session`. Once it has
+    ///   ended the inventory is closed, as by `close()`.
+    public init(auth: AuthManaging, pageSize: Int = 100, fillPageSize: Int = 1000, session: URLSession? = nil,
+                connection: SessionConnection? = nil) {
         self.auth = auth
-        self.session = session ?? InventoryHTTP.makeSession()
+        self.connection = connection ?? SessionConnection(session ?? InventoryHTTP.makeSession())
+        self.closing = Closing(connection: self.connection)
         self.pageSize = max(1, min(pageSize, 1000))
         self.fillPageSize = max(self.pageSize, min(fillPageSize, 1000))
     }
@@ -333,7 +338,7 @@ public actor DeviceInventoryService {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await connection.data(for: req)
         } catch {
             // The request in flight when the connection was invalidated arrives cancelled.
             // close() comes first, so it is told from a request cut off under a live session.
@@ -365,7 +370,13 @@ public actor DeviceInventoryService {
         return (nextLinkByTenant[tenantId] ?? nil) != nil
     }
 
-    /// Full teardown. MUST be called on sign-out and on account switch (§7).
+    /// How many tenants the cache holds devices for: for the tests, which read it after a
+    /// close, when `cachedDevices()` no longer answers.
+    var cachedTenantCount: Int { cache.count }
+
+    /// Full teardown. MUST be called on sign-out and on account switch (§7). The app calls it
+    /// as the session's connection ends, after `close()`, so the organization signed out of
+    /// or left leaves nothing in memory (loop task 35).
     public func reset() {
         _ = generation.next()
         cache.removeAll()
@@ -400,11 +411,14 @@ public struct InventoryClosed: Error, Sendable, Equatable {
     public init() {}
 }
 
-/// Whether the inventory's session has ended, set and read under a lock.
+/// Whether the inventory's session has ended, set and read under a lock: closed by
+/// `close()`, or by the end of the connection the inventory sends through (loop task 35).
 private final class Closing: @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
-    var isClosed: Bool { lock.withLock { closed } }
+    private let connection: SessionConnection
+    init(connection: SessionConnection) { self.connection = connection }
+    var isClosed: Bool { lock.withLock { closed } || connection.hasEnded }
     func close() { lock.withLock { closed = true } }
 }
 

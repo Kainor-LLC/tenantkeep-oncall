@@ -39,8 +39,9 @@ final class WatchConnector: NSObject {
     /// For a request that woke the app in the background before any screen said which
     /// mode it is in. Dropped as soon as the screens configure.
     private var headless: Handlers?
-    /// The connections a headless request's session opened, closed when the screens take over.
-    private var headlessSession: URLSession?
+    /// The headless request's session, ended when the screens take over: its requests still
+    /// out finish, and none of its readers starts another (loop task 35).
+    private var headlessSession: AppRootModel.LiveSession?
     /// False until the app's screens have said which mode it is in. A background launch for
     /// the notification check builds no screens, and must not tell the watch "signed out".
     private var configured = false
@@ -69,7 +70,7 @@ final class WatchConnector: NSObject {
     func configure(_ handlers: Handlers?) {
         self.handlers = handlers
         headless = nil
-        headlessSession?.finishTasksAndInvalidate()
+        headlessSession?.connection.end(cancellingInFlight: false)
         headlessSession = nil
         configured = true
         generation += 1
@@ -181,7 +182,7 @@ final class WatchConnector: NSObject {
         let account = start.account
         let tenant = start.tenant
         let session = AppRootModel.LiveSession(auth: manager, tenantId: tenant, home: account)
-        headlessSession = session.urlSession
+        headlessSession = session
         let domain = account.username.split(separator: "@").last.map(String.init)
         let built = WatchHandlers.live(
             graph: session.graph, privileged: session.privileged, tenant: domain ?? "Your tenant",

@@ -26,7 +26,7 @@ struct CrossTenantSources: Sendable {
     /// The live organization's reads, after a silent token proves the tenant needs no
     /// foreground sign-in. The probe asks for the device scope consented at sign-in, as the
     /// alerts run does; a module consent missing later shows on its own row.
-    static func live(base: any AuthManaging, tenantId: String, session: URLSession) async throws -> CrossTenantSources {
+    static func live(base: any AuthManaging, tenantId: String, connection: SessionConnection) async throws -> CrossTenantSources {
         let scoped = TenantScopedAuth(base: base, tenantId: tenantId)
         do {
             _ = try await scoped.token(scopes: DeviceInventoryService.requiredScopes, allowInteractive: false)
@@ -35,11 +35,13 @@ struct CrossTenantSources: Sendable {
             // said it too until fix 3's first review (R1-6).
             throw Self.classify(error)
         }
-        let graph = GraphClient(auth: scoped, session: session)
+        // The window's session's connection: once that session ends, none of these sends
+        // anything more (loop task 35).
+        let graph = GraphClient(auth: scoped, connection: connection)
         return CrossTenantSources(
             // No first page to paint here, so every page is a large one: a 5,000-device
             // customer in 5 requests rather than 50, inside the run's 30 seconds.
-            inventory: DeviceInventoryService(auth: scoped, pageSize: 1000, session: session),
+            inventory: DeviceInventoryService(auth: scoped, pageSize: 1000, connection: connection),
             signIns: SignInTriageService(graph: graph),
             security: SecurityService(graph: graph),
             hunting: EmailHuntingService(graph: graph))

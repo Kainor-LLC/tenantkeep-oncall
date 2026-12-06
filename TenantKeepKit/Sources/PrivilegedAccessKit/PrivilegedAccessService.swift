@@ -34,7 +34,7 @@ public protocol PrivilegedAccessProviding: Sendable {
 public struct PrivilegedAccessService: PrivilegedAccessProviding {
 
     private let auth: any AuthManaging
-    private let session: URLSession
+    private let connection: SessionConnection
     private let base: String
     /// The surfaces whose trimmed `$expand` Graph refused, for the life of this service.
     private let refusals = ExpandRefusals()
@@ -42,11 +42,14 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
     public init(
         auth: any AuthManaging,
         base: String = "https://graph.microsoft.com",
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        connection: SessionConnection? = nil
     ) {
         self.auth = auth
         self.base = base
-        self.session = session ?? Self.makeSession()
+        // The signed-in session's shared connection, in place of `session`: once it has
+        // ended, nothing more is sent (loop task 35).
+        self.connection = connection ?? SessionConnection(session ?? Self.makeSession())
     }
 
     /// Ephemeral: no disk cache, no cookie store. Nothing about a privileged operation is
@@ -151,6 +154,7 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         do {
             // Reading eligibility never needs interaction: it is a plain read, and a consent
             // prompt here would appear before the user has asked to activate anything.
+            try ensureOpen()
             let token = try await auth.token(scopes: [surface.scope], allowInteractive: false)
             let request = Request.get(
                 url(surface.path, [URLQueryItem(name: "$expand", value: surface.expand(trimmed: trimmed))]),
@@ -207,6 +211,7 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         }
 
         do {
+            try ensureOpen()
             let token = try await auth.token(scopes: [scope], allowInteractive: false)
             let url = url(PrivilegedAccessGraph.policyPath, [
                 URLQueryItem(name: "$filter", value: "scopeId eq '\(scopeId)' and scopeType eq '\(scopeType)'"),
@@ -291,6 +296,7 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
     /// prompt is not an acceptable answer to "has it finished yet?", the token is seconds
     /// old in the case this exists for.
     public func status(ofRequest requestId: String, for access: EligibleAccess) async throws -> ActivationOutcome {
+        try ensureOpen()
         let token: String
         do {
             token = try await auth.token(scopes: [access.activateScope], allowInteractive: false)
@@ -309,7 +315,9 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
 
     private func post(_ prepared: ActivationRequest.Prepared, claims: String?) async throws -> ActivationOutcome {
         // Interactive: activation is an explicit user action, and the consent prompt for the
-        // activation scope belongs here rather than at app launch.
+        // activation scope belongs here rather than at app launch. Never after the session
+        // ended: no prompt for a session that has gone.
+        try ensureOpen()
         let token = try await auth.token(
             scopes: PrivilegedAccessGraph.activateScopes,
             claims: claims,
@@ -369,13 +377,22 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         return comps.url!
     }
 
+    /// The session this service's connection belongs to has ended: nothing is asked of the
+    /// sign-in, so no prompt opens for a session that has gone, and nothing is sent.
+    private func ensureOpen() throws {
+        if connection.hasEnded { throw CancellationError() }
+    }
+
     private func send(_ request: Request) async throws -> (Data, HTTPURLResponse) {
         do {
-            let (data, response) = try await session.data(for: request.urlRequest)
+            let (data, response) = try await connection.data(for: request.urlRequest)
             guard let http = response as? HTTPURLResponse else { throw PrivilegedAccessError.transport }
             return (data, http)
         } catch let error as PrivilegedAccessError {
             throw error
+        } catch is SessionConnectionEnded {
+            // The session ended before this was sent: nothing went (loop task 35).
+            throw CancellationError()
         } catch {
             throw PrivilegedAccessError.transport
         }

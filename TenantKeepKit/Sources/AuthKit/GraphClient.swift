@@ -259,7 +259,7 @@ public final class GraphClient: Sendable {
 
     private let auth: any AuthManaging
     private let base: URL
-    private let session: URLSession
+    private let connection: SessionConnection
     private let retryPolicy: GraphRetryPolicy
     private let observer: Observer?
     private let tracer: GraphResponseTracer
@@ -269,8 +269,11 @@ public final class GraphClient: Sendable {
     private let throttle = Throttle()
 
     /// - Parameters:
-    ///   - session: the app passes the signed-in session's one session, so every service
-    ///     reuses its connections; tests pass their own. Nil builds an ephemeral one.
+    ///   - session: a URLSession of the caller's own; tests pass one. Nil builds an
+    ///     ephemeral one.
+    ///   - connection: the app passes the signed-in session's one connection, so every
+    ///     service reuses its connections and none sends anything once it has ended. Used
+    ///     in place of `session` when given.
     ///   - observer: receives one record per call, success or failure. The app wires it to
     ///     the diagnostics recorder; the Kits never see it.
     ///   - sleep: injected by tests so a 429 retry does not actually wait.
@@ -281,6 +284,7 @@ public final class GraphClient: Sendable {
         auth: any AuthManaging,
         base: URL = GraphClient.defaultBase,
         session: URLSession? = nil,
+        connection: SessionConnection? = nil,
         retryPolicy: GraphRetryPolicy = .standard,
         observer: Observer? = nil,
         tracer: GraphResponseTracer = .shared,
@@ -290,7 +294,7 @@ public final class GraphClient: Sendable {
     ) {
         self.auth = auth
         self.base = base
-        self.session = session ?? Self.makeSession()
+        self.connection = connection ?? SessionConnection(session ?? Self.makeSession())
         self.retryPolicy = retryPolicy
         self.observer = observer
         self.tracer = tracer
@@ -491,6 +495,9 @@ public final class GraphClient: Sendable {
         var lastStatus: Int?
 
         do {
+            // The session this client's connection belongs to has ended: nothing is asked of
+            // the sign-in and nothing is sent (loop task 35).
+            if connection.hasEnded { throw GraphError.cancelled }
             let token: String
             if let held {
                 token = held
@@ -528,7 +535,12 @@ public final class GraphClient: Sendable {
                 let data: Data
                 let response: URLResponse
                 do {
-                    (data, response) = try await session.data(for: urlRequest)
+                    // Refused without a request once the connection has ended, a 429's or a
+                    // 503's retry after its wait included: nothing was sent, so a write is
+                    // cancelled too, not "no answer".
+                    (data, response) = try await connection.data(for: urlRequest)
+                } catch is SessionConnectionEnded {
+                    throw GraphError.cancelled
                 } catch is CancellationError {
                     throw Self.cutOff(request)
                 } catch let error as URLError where error.code == .cancelled {

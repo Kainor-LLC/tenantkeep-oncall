@@ -140,6 +140,15 @@ private struct StaticAuth: AuthManaging {
     func signOut(account: AdminAccount) async throws {}
 }
 
+/// Counts the tokens asked for.
+private actor CountingAuth: AuthManaging {
+    private(set) var tokens = 0
+    var currentAccount: AdminAccount? { AdminAccount(id: "a.t", tenantId: "t", username: "admin@example.com") }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { tokens += 1; return "t" }
+    func signIn() async throws -> AdminAccount { throw AuthError.userCancelled }
+    func signOut(account: AdminAccount) async throws {}
+}
+
 final class UserNameResolverLookupTests: XCTestCase {
 
     override func setUp() { UsersStub.reset() }
@@ -170,6 +179,45 @@ final class UserNameResolverLookupTests: XCTestCase {
         _ = try await resolver.displayNames(forUserPrincipalNames: upns(15))
         _ = try await resolver.displayNames(forUserPrincipalNames: upns(20))
         XCTAssertEqual(UsersStub.requests, 2, "the second call asked only for the five it did not know")
+    }
+
+    /// Loop task 35: once the session's connection has ended, a lookup asks the sign-in for
+    /// nothing, creates no request on the invalidated URLSession and throws a cancellation.
+    func test_afterTheSessionEndsALookupSendsNothing() async {
+        let connection = SessionConnection(UsersStub.session())
+        let auth = CountingAuth()
+        let resolver = UserNameResolver(auth: auth, connection: connection)
+        connection.end()
+        do {
+            _ = try await resolver.displayNames(forUserPrincipalNames: upns(20))
+            XCTFail("an ended session looks nobody up")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertEqual(UsersStub.requests, 0)
+        let tokens = await auth.tokens
+        XCTAssertEqual(tokens, 0)
+    }
+
+    /// Loop task 35: a lookup of seven batches, four at a time, when the session ends with
+    /// the first four out. Those are cut off, the last three are never created, and the
+    /// lookup ends as a cancellation.
+    func test_aLookupRunningWhenTheSessionEndsSendsNoMore() async throws {
+        let connection = SessionConnection(UsersStub.session())
+        let resolver = UserNameResolver(auth: StaticAuth(), connection: connection)
+        let lookup = Task { try await resolver.displayNames(forUserPrincipalNames: upns(100)) }
+        while UsersStub.lock.withLock({ UsersStub.requests }) < 1 {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        connection.end()
+        do {
+            _ = try await lookup.value
+            XCTFail("the lookup should stop with the session")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertLessThanOrEqual(UsersStub.requests, 4, "nothing after the first round")
     }
 }
 
