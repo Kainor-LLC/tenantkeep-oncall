@@ -3097,11 +3097,37 @@ enum GraphDiagnostics {
     static func event(for record: GraphCallRecord) -> DiagnosticEvent {
         DiagnosticEvent(
             operation: .graphRead,
-            outcome: outcome(for: record.httpStatus),
+            outcome: outcome(of: record),
             httpStatus: record.httpStatus,
             endpointTemplate: "/" + record.version.rawValue + record.template,
             durationMs: record.durationMs,
             urlErrorCode: record.urlErrorCode)
+    }
+
+    /// A call the client ended itself is what the module screens record for the error it
+    /// threw, whatever status an earlier attempt met (a 429 waited out, then refused at the
+    /// end): cut off or refused by an ended connection a cancellation; the sign-in without a
+    /// token, or the token's session ended in the ledger, consent required, as every screen
+    /// records `.consentRequired`; the sign-in meeting Microsoft's end not authorized, as
+    /// every screen records `.sessionEnded`. Loop task 42 and its first review: these had no
+    /// status and were recorded as transport errors, or as throttled after a 429.
+    static func outcome(of record: GraphCallRecord) -> DiagnosticOutcome {
+        switch record.refusal {
+        case .cancelled:                             return .userCancelled
+        case .consentRequired, .tokensSessionEnded: return .consentRequired
+        case .signInSessionEnded:                    return .notAuthorized
+        case nil:                                    return outcome(for: record.httpStatus)
+        }
+    }
+
+    /// A module's `.transport(status:)` for its own record of a read the shared client also
+    /// records: an HTTP status by `outcome(for:)` below, so a 409 is `badRequest` in both lines
+    /// and a 404 `notFound`, and -1 (nothing arrived) or any other number that is not an
+    /// HTTP status a transport error. Loop task 42: the modules recorded every
+    /// `.transport(status:)` as a transport error while the client's line said what the
+    /// status was.
+    static func outcome(forTransportStatus status: Int) -> DiagnosticOutcome {
+        (100...599).contains(status) ? outcome(for: status) : .transportError
     }
 
     /// A 401 is Microsoft refusing the token sent, recorded as not authorized, as the

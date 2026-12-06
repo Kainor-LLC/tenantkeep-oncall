@@ -177,9 +177,20 @@ public struct GraphCallRecord: Sendable, Equatable {
     /// offline, -1005 a dropped connection, -1001 a timeout, -999 cut off). A number only;
     /// the error's description and failing URL never reach the record.
     public let urlErrorCode: Int?
+    /// How the call ended when the client ended it itself, rather than by what Graph
+    /// answered: cut off, refused because its session had ended, or refused by the sign-in.
+    /// Nil when the call ended on an answer (its `httpStatus`) or on a failed send (its
+    /// `urlErrorCode`). Without it each of these had no status and no code, as a dropped
+    /// connection does, and was recorded as a transport error, and one that met a 429 first
+    /// was recorded as throttled (loop task 42 and its first review).
+    public let refusal: GraphCallRefusal?
+
+    /// True when the call ended as `GraphError.cancelled` (`GraphCallRefusal.cancelled`).
+    public var cancelled: Bool { refusal == .cancelled }
 
     public init(template: String, version: GraphAPIVersion, method: GraphRequest.Method,
-                httpStatus: Int?, durationMs: Int, retries: Int, urlErrorCode: Int? = nil) {
+                httpStatus: Int?, durationMs: Int, retries: Int, urlErrorCode: Int? = nil,
+                refusal: GraphCallRefusal? = nil) {
         self.template = template
         self.version = version
         self.method = method
@@ -187,6 +198,43 @@ public struct GraphCallRecord: Sendable, Equatable {
         self.durationMs = durationMs
         self.retries = retries
         self.urlErrorCode = urlErrorCode
+        self.refusal = refusal
+    }
+}
+
+/// Why the client ended a call itself, for the record (loop task 42). Each names the error
+/// the call threw, so the app's line for the call can say what the module's own line for
+/// the same failure says.
+public enum GraphCallRefusal: Sendable, Equatable {
+    /// Thrown as `GraphError.cancelled`: a read cut off while it was out (-999 in
+    /// `urlErrorCode` when the URL system gave it, nothing when the task was cancelled), a
+    /// request refused because its session's connection had ended (before the token was
+    /// asked for, after a wait, or at send), or a sign-in that did not finish. A write cut
+    /// off is not one: it may have reached Microsoft, so it ends as no answer (`cutOff(_:)`)
+    /// and stays a transport failure with its -999.
+    case cancelled
+    /// Thrown as `GraphError.consentRequired`: the sign-in had no token for the request
+    /// without asking (consent or interaction required, or no account).
+    case consentRequired
+    /// Thrown as `GraphError.consentRequired`: the session the request's token belongs to
+    /// ended in the ledger while its connection still stood (Microsoft's end, heard before
+    /// the app replaced the session), found after a workload's hold or before a retry, so
+    /// nothing more was sent with that token. A sign-out or an organization switch ends the
+    /// connection first and is `cancelled`.
+    case tokensSessionEnded
+    /// Thrown as `GraphError.sessionEnded`: the sign-in met Microsoft's end of the session.
+    case signInSessionEnded
+
+    /// What the sign-in's refusal, as `token(for:)` throws it, is in the record. Nil for a
+    /// failure the record has no more to say about than a nil status (a tenant mismatch, the
+    /// library's own error).
+    static func ofSignIn(_ error: GraphError) -> GraphCallRefusal? {
+        switch error {
+        case .cancelled:       return .cancelled
+        case .consentRequired: return .consentRequired
+        case .sessionEnded:    return .signInSessionEnded
+        default:               return nil
+        }
     }
 }
 
@@ -487,7 +535,9 @@ public final class GraphClient: Sendable {
     /// and otherwise the session when this request began, before its token was asked for.
     /// Once that session has ended (a sign-out, Microsoft's end, an erase, in any window),
     /// nothing more goes out with its token, and this throws `consentRequired`, as the walk
-    /// does between pages (Q7's review).
+    /// does between pages (Q7's review). The connection is asked first: once it has ended
+    /// (a sign-out or a switch ends it before the ledger) this throws `cancelled`, as the
+    /// send itself would (loop task 42).
     private func perform(
         url: URL, request: GraphRequest, validate: Bool = true, token held: String?,
         stillValid: (@Sendable () -> Bool)? = nil, session began: Int? = nil
@@ -500,6 +550,9 @@ public final class GraphClient: Sendable {
         var lastStatus: Int?
         // The URL system's code when the last send failed without an answer, for the record.
         var lastURLErrorCode: Int?
+        // Set where the client ends the call itself and the thrown error alone would not say
+        // why, for the record.
+        var refusal: GraphCallRefusal?
 
         do {
             // The session this client's connection belongs to has ended: nothing is asked of
@@ -509,7 +562,12 @@ public final class GraphClient: Sendable {
             if let held {
                 token = held
             } else {
-                token = try await self.token(for: request)
+                do {
+                    token = try await self.token(for: request)
+                } catch let error as GraphError {
+                    refusal = GraphCallRefusal.ofSignIn(error)
+                    throw error
+                }
             }
             if let stillValid, !stillValid() { throw GraphError.cancelled }
             // A read waits out a 429 another request to the same workload already met, once,
@@ -521,12 +579,24 @@ public final class GraphClient: Sendable {
                     try await sleep(pause + jitter(pause))
                     // That wait can be up to a minute: the token goes only while its session
                     // stands, as on a retry (Q23a review, R1-2).
-                    if ledger.ended != tokensSession { throw GraphError.consentRequired }
+                    // The connection first: a sign-out or a switch ends it before the
+                    // ledger, and a request it refuses is cancelled (loop task 42, R1-1).
+                    if connection.hasEnded { throw GraphError.cancelled }
+                    if ledger.ended != tokensSession {
+                        refusal = .tokensSessionEnded
+                        throw GraphError.consentRequired
+                    }
                 }
             }
             while true {
                 // A retry, after a wait: only while the token's session stands.
-                if retries > 0, ledger.ended != tokensSession { throw GraphError.consentRequired }
+                if retries > 0 {
+                    if connection.hasEnded { throw GraphError.cancelled }
+                    if ledger.ended != tokensSession {
+                        refusal = .tokensSessionEnded
+                        throw GraphError.consentRequired
+                    }
+                }
                 var urlRequest = URLRequest(url: url)
                 urlRequest.httpMethod = request.method.rawValue
                 urlRequest.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
@@ -623,11 +693,13 @@ public final class GraphClient: Sendable {
                 return (graphResponse, token)
             }
         } catch let error as GraphError {
-            record(request, status: lastStatus, started: started, retries: retries, urlErrorCode: lastURLErrorCode)
+            record(request, status: lastStatus, started: started, retries: retries, urlErrorCode: lastURLErrorCode,
+                   refusal: refusal ?? (error == .cancelled ? .cancelled : nil))
             throw error
         } catch {
             // Only the injected sleep can throw anything else, and it throws on cancellation.
-            record(request, status: lastStatus, started: started, retries: retries, urlErrorCode: lastURLErrorCode)
+            record(request, status: lastStatus, started: started, retries: retries, urlErrorCode: lastURLErrorCode,
+                   refusal: .cancelled)
             throw GraphError.cancelled
         }
     }
@@ -660,7 +732,8 @@ public final class GraphClient: Sendable {
         }
     }
 
-    private func record(_ request: GraphRequest, status: Int?, started: Date, retries: Int, urlErrorCode: Int? = nil) {
+    private func record(_ request: GraphRequest, status: Int?, started: Date, retries: Int, urlErrorCode: Int? = nil,
+                        refusal: GraphCallRefusal? = nil) {
         guard let observer else { return }
         observer(GraphCallRecord(
             template: request.template,
@@ -669,7 +742,8 @@ public final class GraphClient: Sendable {
             httpStatus: status,
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
             retries: retries,
-            urlErrorCode: urlErrorCode))
+            urlErrorCode: urlErrorCode,
+            refusal: refusal))
     }
 
     // MARK: - validating

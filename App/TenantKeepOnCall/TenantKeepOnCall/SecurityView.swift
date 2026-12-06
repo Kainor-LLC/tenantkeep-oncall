@@ -212,7 +212,7 @@ final class SecurityListModel {
         case .notAuthorized:      return .notAuthorized
         case .throttled:          return .throttled
         case .serviceUnavailable: return .serviceUnavailable
-        case .transport:          return .transportError
+        case .transport(let status): return GraphDiagnostics.outcome(forTransportStatus: status)
         case .decodeFailure:      return .decodeFailure
         case .cancelled:          return .userCancelled
         }

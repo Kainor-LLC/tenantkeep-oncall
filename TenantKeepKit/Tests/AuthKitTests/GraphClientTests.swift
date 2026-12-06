@@ -982,6 +982,183 @@ final class GraphClientTests: XCTestCase {
         XCTAssertTrue(auth.calls.isEmpty, "no token asked for")
     }
 
+    // MARK: what the record says a failure was (loop task 42)
+
+    /// A read cut off while it was out, and one whose task was cancelled, end as a
+    /// cancellation in the record, with -999 where the URL system gave it.
+    func test_aCutOffReadIsRecordedAsCancelled() async {
+        StubProtocol.replies = ["policies": [.init(status: 0, body: "", failure: .cancelled)]]
+        await assertThrows(.cancelled) { try await client.send(policies()) }
+        XCTAssertEqual(records.all.last?.cancelled, true)
+        XCTAssertEqual(records.all.last?.urlErrorCode, -999)
+        XCTAssertNil(records.all.last?.httpStatus)
+    }
+
+    /// A read refused because its session's connection had ended, before it was sent and on
+    /// a 429's retry after the end: a cancellation in the record, with no URL code, which is
+    /// what tells it apart from a failed sign-in or a dropped connection.
+    func test_aReadRefusedAfterTheEndIsRecordedAsCancelled() async {
+        let connection = SessionConnection(StubProtocol.session())
+        let client = GraphClient(auth: auth, connection: connection, observer: records.observer(), tracer: tracer,
+                                 sleep: sleeps.sleeper(), jitter: { _ in 0 }, ledger: ledger)
+        connection.end()
+        await assertThrows(.cancelled) { try await client.send(policies()) }
+        XCTAssertEqual(records.all.last?.cancelled, true)
+        XCTAssertNil(records.all.last?.urlErrorCode)
+        XCTAssertNil(records.all.last?.httpStatus)
+
+        let retried = SessionConnection(StubProtocol.session())
+        let retrying = GraphClient(
+            auth: auth, connection: retried,
+            retryPolicy: GraphRetryPolicy(maxRetries: 2, maxWait: 10, defaultWait: 2),
+            observer: records.observer(), tracer: tracer,
+            sleep: { _ in retried.end() }, jitter: { _ in 0 }, ledger: ledger)
+        StubProtocol.replies = ["policies": [.init(status: 429, body: "", headers: ["Retry-After": "3"])]]
+        await assertThrows(.cancelled) { try await retrying.send(policies()) }
+        XCTAssertEqual(records.all.last?.cancelled, true)
+        XCTAssertEqual(records.all.last?.httpStatus, 429, "the status the first attempt met")
+        XCTAssertNil(records.all.last?.urlErrorCode)
+    }
+
+    /// A dropped connection, a timeout and offline are not cancellations; nor is a 409, nor a
+    /// sign-in that failed for its own reason.
+    func test_aDroppedConnectionAnAnsweredRefusalAndAFailedSignInAreNotCancelled() async {
+        for failure in [URLError.Code.networkConnectionLost, .timedOut, .notConnectedToInternet] {
+            StubProtocol.replies = ["policies": [.init(status: 0, body: "", failure: failure)]]
+            await assertThrows(.transport(status: -1)) { try await client.send(policies()) }
+            XCTAssertEqual(records.all.last?.cancelled, false, "\(failure)")
+            XCTAssertEqual(records.all.last?.urlErrorCode, failure.rawValue)
+        }
+        StubProtocol.replies = ["policies": [.init(status: 409, body: "{}")]]
+        await assertThrows(.transport(status: 409)) { try await client.send(policies()) }
+        XCTAssertEqual(records.all.last?.cancelled, false)
+        XCTAssertEqual(records.all.last?.httpStatus, 409)
+
+        auth.failures = ["Policy.Read.All": .underlying("library")]
+        await assertThrows(.transport(status: -1)) { try await client.send(policies()) }
+        XCTAssertEqual(records.all.last?.cancelled, false)
+        XCTAssertNil(records.all.last?.urlErrorCode)
+    }
+
+    /// A sign-in that did not finish is the client's cancellation, and the record says so.
+    func test_aCancelledSignInIsRecordedAsCancelled() async {
+        auth.failures = ["Policy.Read.All": .userCancelled]
+        await assertThrows(.cancelled) { try await client.send(policies()) }
+        XCTAssertEqual(records.all.last?.cancelled, true)
+    }
+
+    /// The token's session ended in the ledger while its connection stood (Microsoft's end),
+    /// during a 429's wait and during a workload's hold: the call throws consent required,
+    /// sends nothing more, and the record says why, where it said throttled after the 429
+    /// and gave nothing at all after the hold (loop task 42, R1-1).
+    func test_aReadRefusedByTheLedgerSaysSoInTheRecord() async {
+        let ledger = self.ledger!
+        StubProtocol.replies = ["policies": [
+            .init(status: 429, body: "", headers: ["Retry-After": "1"]),
+            .init(status: 200, body: policyBody),
+        ]]
+        StubProtocol.onRequest = { count in if count == 1 { ledger.endSession() } }
+        await assertThrows(.consentRequired) { try await client.send(policies()) }
+        XCTAssertEqual(StubProtocol.requests.count, 1)
+        XCTAssertEqual(records.all.last?.refusal, .tokensSessionEnded)
+        XCTAssertEqual(records.all.last?.httpStatus, 429, "the status the first attempt met")
+        XCTAssertNil(records.all.last?.urlErrorCode)
+
+        StubProtocol.reset()
+        StubProtocol.replies = ["policies": [
+            .init(status: 429, body: "", headers: ["Retry-After": "30"]),
+            .init(status: 200, body: policyBody),
+        ]]
+        let holding = GraphClient(
+            auth: auth, session: StubProtocol.session(),
+            retryPolicy: GraphRetryPolicy(maxRetries: 2, maxWait: 10, defaultWait: 2),
+            observer: records.observer(), tracer: tracer,
+            sleep: { _ in ledger.endSession() }, jitter: { _ in 0 }, ledger: ledger)
+        await assertThrows(.throttled(retryAfter: 30)) { try await holding.send(policies()) }
+        await assertThrows(.consentRequired) { try await holding.send(policies()) }
+        XCTAssertEqual(StubProtocol.requests.count, 1, "the read waiting out the hold is not sent")
+        XCTAssertEqual(records.all.last?.refusal, .tokensSessionEnded)
+        XCTAssertNil(records.all.last?.httpStatus)
+    }
+
+    /// A sign-out ends the connection before the ledger. A read asleep in a 429's wait or a
+    /// workload's hold then is cancelled, as the send would have been, not refused as
+    /// consent required (loop task 42, R1-1).
+    func test_aReadAsleepWhenTheConnectionAndLedgerEndIsCancelled() async {
+        let ledger = self.ledger!
+        let retried = SessionConnection(StubProtocol.session())
+        let retrying = GraphClient(
+            auth: auth, connection: retried,
+            retryPolicy: GraphRetryPolicy(maxRetries: 2, maxWait: 10, defaultWait: 2),
+            observer: records.observer(), tracer: tracer,
+            sleep: { _ in retried.end(); ledger.endSession() }, jitter: { _ in 0 }, ledger: ledger)
+        StubProtocol.replies = ["policies": [
+            .init(status: 429, body: "", headers: ["Retry-After": "1"]),
+            .init(status: 200, body: policyBody),
+        ]]
+        await assertThrows(.cancelled) { try await retrying.send(policies()) }
+        XCTAssertEqual(StubProtocol.requests.count, 1)
+        XCTAssertEqual(records.all.last?.refusal, .cancelled)
+        XCTAssertEqual(records.all.last?.httpStatus, 429)
+
+        StubProtocol.reset()
+        let held = SessionConnection(StubProtocol.session())
+        let holding = GraphClient(
+            auth: auth, connection: held,
+            retryPolicy: GraphRetryPolicy(maxRetries: 2, maxWait: 10, defaultWait: 2),
+            observer: records.observer(), tracer: tracer,
+            sleep: { _ in held.end(); ledger.endSession() }, jitter: { _ in 0 }, ledger: ledger)
+        StubProtocol.replies = ["policies": [.init(status: 429, body: "", headers: ["Retry-After": "30"])]]
+        await assertThrows(.throttled(retryAfter: 30)) { try await holding.send(policies()) }
+        await assertThrows(.cancelled) { try await holding.send(policies()) }
+        XCTAssertEqual(StubProtocol.requests.count, 1)
+        XCTAssertEqual(records.all.last?.refusal, .cancelled)
+        XCTAssertNil(records.all.last?.httpStatus)
+    }
+
+    /// The sign-in's refusals say what they were in the record, as the error thrown does;
+    /// a failure that says no more than a nil status leaves it empty (loop task 42, R1-2).
+    func test_aRefusedTokenSaysWhyInTheRecord() async {
+        let cases: [(AuthError, GraphError, GraphCallRefusal?)] = [
+            (.consentRequired, .consentRequired, .consentRequired),
+            (.interactionRequired, .consentRequired, .consentRequired),
+            (.noAccount, .consentRequired, .consentRequired),
+            (.sessionEnded(.home), .sessionEnded(.home), .signInSessionEnded),
+            (.userCancelled, .cancelled, .cancelled),
+            (.underlying("library"), .transport(status: -1), nil),
+        ]
+        for (refused, thrown, recorded) in cases {
+            auth.failures = ["Policy.Read.All": refused]
+            await assertThrows(thrown) { try await client.send(policies()) }
+            XCTAssertEqual(records.all.last?.refusal, recorded, "\(refused)")
+            XCTAssertNil(records.all.last?.httpStatus)
+            XCTAssertNil(records.all.last?.urlErrorCode)
+        }
+        XCTAssertTrue(StubProtocol.requests.isEmpty)
+    }
+
+    /// A write's 401 stays what its status says in the record, though it throws consent
+    /// required: nothing the client decided itself.
+    func test_aWritesRefusalByStatusLeavesTheRecordsRefusalEmpty() async {
+        StubProtocol.replies = ["policies": [.init(status: 401, body: "{}")]]
+        let write = GraphRequest(method: .post, path: "/identity/conditionalAccess/policies",
+                                 body: Data("{}".utf8), scopes: scopes)
+        await assertThrows(.consentRequired) { try await client.send(write) }
+        XCTAssertNil(records.all.last?.refusal)
+        XCTAssertEqual(records.all.last?.httpStatus, 401)
+    }
+
+    /// A write cut off may have reached Microsoft, so it ends as no answer and the record
+    /// keeps it a transport failure with its -999 (R2-21).
+    func test_aCutOffWriteIsNotRecordedAsCancelled() async {
+        StubProtocol.replies = ["policies": [.init(status: 0, body: "", failure: .cancelled)]]
+        let write = GraphRequest(method: .post, path: "/identity/conditionalAccess/policies",
+                                 body: Data("{}".utf8), scopes: scopes)
+        await assertThrows(.transport(status: 0)) { try await client.send(write) }
+        XCTAssertEqual(records.all.last?.cancelled, false)
+        XCTAssertEqual(records.all.last?.urlErrorCode, -999)
+    }
+
     // MARK: helpers
 
     private func assertThrows<T>(
