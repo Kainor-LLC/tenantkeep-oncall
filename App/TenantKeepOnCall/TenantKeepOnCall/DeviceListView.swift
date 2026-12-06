@@ -29,9 +29,10 @@ final class DeviceListModel {
         didSet { if query != oldValue { scheduleFilter() } }
     }
     var isLoading = false
-    /// The last load's first page was cancelled under the list before it had any answer to
-    /// show: nothing on screen, nothing failed. The screen stays loading, as it was, for the
-    /// next load or the restart that cancelled it (loop task 32's first review, R1-1).
+    /// The last load was cancelled, its own task, before it had any answer to show: nothing
+    /// on screen, nothing failed. The screen stays loading, as it was, for the next load,
+    /// as when the view appears again (loop task 32's first review, R1-1). A first page cut
+    /// off under a load still running is asked again instead (loop task 33).
     private(set) var cancelledBeforeAnAnswer = false
     var isLoadingMore = false
     var hasMore = false
@@ -184,6 +185,9 @@ final class DeviceListModel {
     private static let searchDebounce = 180
 
     private let inventory: any DeviceInventoryProviding
+    /// The wait before a read cut off under the list, or a fill page that failed for a
+    /// passing reason, is asked again (`FillRetry`). Tests pass one that returns at once.
+    @ObservationIgnored private let retryWait: @Sendable (TimeInterval) async throws -> Void
 
     /// Looks up primary users' display names when Intune left them empty. Nil in demo, and
     /// consulted only while the Settings toggle is on, it is the only thing in this model
@@ -231,9 +235,11 @@ final class DeviceListModel {
         settings: AppSettings? = nil,
         shortcutStore: (any DeviceShortcutStoring)? = nil,
         tenantId: String? = nil,
-        signInAfterEnd: (@MainActor () async -> Void)? = nil
+        signInAfterEnd: (@MainActor () async -> Void)? = nil,
+        retryWait: (@Sendable (TimeInterval) async throws -> Void)? = nil
     ) {
         self.inventory = inventory
+        self.retryWait = retryWait ?? { try await Task.sleep(for: .seconds($0)) }
         self.signInAfterEnd = signInAfterEnd
         self.nameResolver = nameResolver
         self.settings = settings
@@ -475,9 +481,38 @@ final class DeviceListModel {
         let started = Date()
         // A load a later one overtook leaves the indicator to that one.
         defer { if generation == loadGeneration { isLoading = false } }
+        // The first page cut off under this load has been recorded, once for the load.
+        var cutOffRecorded = false
         do {
             let firstPageStarted = ContinuousClock.now
-            let first = try await inventory.loadFirstPage(counted: counted).devices
+            var first: [ManagedDeviceSummary] = []
+            var cutOffs = 0
+            while true {
+                do {
+                    first = try await inventory.loadFirstPage(counted: counted).devices
+                    break
+                } catch let error where Self.isCancellation(error) && !(error is InventoryClosed)
+                            && !Task.isCancelled && generation == loadGeneration {
+                    // Cut off under the list while this load is still running and still the
+                    // list's, as at the Intune App SDK's restart: a passing failure, asked
+                    // again as the fill asks a page (`FillRetry`). This load's own task
+                    // cancelled is its caller's stop, and a later load owns the list; both
+                    // are taken below (loop task 33). So is an inventory whose session
+                    // ended, a sign-out or a switch, which is never asked again (its first
+                    // review, R1-1).
+                    if !cutOffRecorded {
+                        cutOffRecorded = true
+                        await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
+                    }
+                    cutOffs += 1
+                    guard let wait = FillRetry.wait(after: .transient, failures: cutOffs) else {
+                        throw CutOffEveryTime()
+                    }
+                    // Throws only when this load's own task is cancelled meanwhile.
+                    try await retryWait(wait)
+                    guard generation == loadGeneration else { throw error }
+                }
+            }
             PerfProbe.mark("deviceFirstPage", since: firstPageStarted, "devices=" + String(first.count))
             let more = try await inventory.hasMore()
             // A later load started while this one was out: its answer or its failure is
@@ -511,17 +546,21 @@ final class DeviceListModel {
             await Self.record(.deviceListFirstPage, .success, since: started)
             await refreshFill?.value
         } catch {
+            // Recorded once for the load: a cut-off already recorded is not recorded again
+            // when the load ends on it.
+            let alreadyRecorded = cutOffRecorded && (Self.isCancellation(error) || error is CutOffEveryTime)
             // A later load started while this one was out, and the list is its to say.
             guard generation == loadGeneration else {
-                await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
+                if !alreadyRecorded { await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started) }
                 return
             }
-            // Cancelled under the list, as when Microsoft's Intune App SDK restarts the app
-            // after its sign-in: not a failure, so no error line and no Try again. A later
-            // load or the restart owns the screen (loop task 32). What the list said before
-            // this load is put back: an earlier failure keeps its line and Try again, and an
-            // empty list that had no answer yet stays loading rather than saying the tenant
-            // has no devices. A fill this load stopped is settled as a cancelled fill is.
+            // Cancelled with this load: its own task was cancelled, as when the view goes away,
+            // or its wait to ask again was (loop task 33). Not a failure, so no error line and
+            // no Try again. A later load or the view's next appearance owns the screen (loop
+            // task 32). What the list said before this load is put back: an earlier failure
+            // keeps its line and Try again, and an empty list that had no answer yet stays
+            // loading rather than saying the tenant has no devices. A fill this load stopped
+            // is settled as a cancelled fill is.
             if Self.isCancellation(error) {
                 errorMessage = saidBefore.message
                 sessionEnded = saidBefore.ended
@@ -533,9 +572,13 @@ final class DeviceListModel {
                 }
                 // Only a tenant read to the end with no devices has said it has none.
                 cancelledBeforeAnAnswer = devices.isEmpty && errorMessage == nil && fillBefore != .complete
-                await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
+                if !alreadyRecorded { await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started) }
                 return
             }
+            // From here a failure is said. A first page cut off every time it was asked says
+            // the connection line with Try again, as build 17 did, and as any read the URL
+            // system ended does (`describe`): never "No managed devices" from a read that
+            // returned nothing. A refresh's keeps the list from before it, as below.
             failedRead = .firstPage
             // A refresh's first page failing is the refresh failing, with the list from
             // before it on screen. The fill it stopped above is not running any more.
@@ -548,9 +591,13 @@ final class DeviceListModel {
                 fill = .incomplete(loaded: devices.count)
             }
             showFailure(error, line: signInAgain.readFailed(error) { [weak self] in await self?.load() })
-            await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started)
+            if !alreadyRecorded { await Self.record(.deviceListFirstPage, Self.outcome(for: error), since: started) }
         }
     }
+
+    /// A first page cut off under the list every time it was asked, until `FillRetry` had
+    /// no more waits. Said as the connection line; recorded as the cancellation it was, once.
+    struct CutOffEveryTime: Error {}
 
     /// Try again, for whichever read failed. The devices on screen stay meanwhile.
     func tryAgain() async {
@@ -629,7 +676,11 @@ final class DeviceListModel {
         let fillStarted = ContinuousClock.now
         fillTask = Task { [weak self] in
             guard let self else { return }
-            let outcome = await InventoryFill.run(inventory) { @MainActor [weak self] added, total in
+            let outcome = await InventoryFill.run(inventory, sleep: retryWait, onCutOff: {
+                // Each page cut off under the fill, once, as loop task 32 recorded the read.
+                // The fill asks it again; nothing is said on the list (loop task 33).
+                await Self.record(.deviceListNextPage, Self.outcome(for: InventoryError.cancelled), since: Date())
+            }) { @MainActor [weak self] added, total in
                 guard let self else { return }
                 // A page that landed after this fill was stopped, by a newer load, joins
                 // nothing and says nothing of a fill that is not running, as in People and
@@ -657,9 +708,9 @@ final class DeviceListModel {
                     // The tenant as it is now, replacing what was on screen: changed
                     // devices updated, new ones added, any gone from Intune dropped.
                     replaceDevices(refreshBuffer, sorted: true)
-                case .cancelled:
-                    // A page's request cancelled under the refresh: settled and recorded
-                    // below, with nothing said.
+                case .cancelled, .cutOff:
+                    // A page cut off under the refresh until its retries ran out: settled
+                    // below with nothing said, and the list from before the refresh kept.
                     break
                 case .failed, .signInRefused:
                     // The list on screen is kept rather than replaced by part of a tenant.
@@ -679,13 +730,15 @@ final class DeviceListModel {
                 fill = .incomplete(loaded: devices.count)
                 endedWithNoAnswerSince = nil
                 if failedRead != .firstPage { signInAgain.readAnswered() }
-            case .cancelled:
-                // Not this fill's task, which was checked above: a page's request was
-                // cancelled under it, as at the Intune App SDK's restart. Nothing is said
-                // on the list, the fill is not left saying it is still loading, and the read
-                // is recorded as the cancellation it was (loop task 32).
+            case .cutOff, .cancelled:
+                // A page cut off under the fill, as at the Intune App SDK's restart, every
+                // time it was asked (loop task 33). Not a failure: nothing is said on the
+                // list, and the fill is not left saying it is still loading. Its own list
+                // stops short, and Load more or Load the rest carries on from where it
+                // stopped; a refresh's keeps the list from before it. Each cut-off page was
+                // recorded as it happened (`onCutOff`). `cancelled` is the fill's own task
+                // stopped, which returned above; it is settled the same way all the same.
                 settleCancelledFill(refreshing: refreshing)
-                await Self.record(.deviceListNextPage, Self.outcome(for: InventoryError.cancelled), since: Date())
                 return
             case .failed, .signInRefused:
                 // The sign-in's own refusal arrives as the sign-in said it, the error the

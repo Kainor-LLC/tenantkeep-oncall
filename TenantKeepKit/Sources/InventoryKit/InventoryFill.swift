@@ -33,8 +33,15 @@ public enum InventoryFill {
         /// Stopped at the cap with pages remaining. Search is NOT complete, and the UI
         /// must say so rather than showing an empty result as if it were an answer.
         case capped
-        /// The caller cancelled, refresh, sign-out or tenant switch.
+        /// The fill's own task was cancelled: the caller stopped it, as a refresh does. Or
+        /// the inventory's session ended under it (`InventoryClosed`), as a sign-out or a
+        /// switch ends it.
         case cancelled
+        /// A page's request kept being cut off under the fill (cancelled while the fill's own
+        /// task was not, as at the Intune App SDK's restart) until its retries ran out. Not a
+        /// failure and not the caller's stop: everything loaded is kept, and running the fill
+        /// again carries on from the same next link (loop task 33).
+        case cutOff
         /// A page failed after its retries. Everything loaded so far is kept and usable.
         case failed(InventoryError)
         /// The sign-in refused a page's token: the session ended, nobody is signed in, or it
@@ -58,6 +65,20 @@ public enum InventoryFill {
     /// the manual "load more" remains, and search says it is incomplete. A token the sign-in
     /// refused stops it at once (`signInRefused`).
     ///
+    /// A page whose request is cut off (`URLError.cancelled`, a `CancellationError`, or the
+    /// inventory's own `cancelled`) is told apart by the fill's own task. Cancelled, the
+    /// caller stopped the fill (a refresh or a new load cancels it before anything else) and
+    /// it ends `cancelled` at once. Not cancelled, something else cut the request off under a
+    /// fill nobody stopped, and the page is a passing failure like a dropped connection,
+    /// asked again under the same `FillRetry` rules; its retries used up on a cut-off end
+    /// the fill `cutOff`. Swift sets a task's cancellation only when that task, or one it
+    /// belongs to, is cancelled, and never clears it, while cancelling a URL request or
+    /// invalidating its session does not touch it, so the flag answers which one happened.
+    /// `onCutOff` is called once for each page cut off, the first time, not once per retry.
+    /// A read of an inventory whose session has ended (`InventoryClosed`, after a sign-out or
+    /// a switch) is a stop as well, whatever the task: it ends `cancelled` at once, with no
+    /// `onCutOff` and no wait.
+    ///
     /// Run again after it stopped, it carries on from the inventory's next link, never the
     /// first page. After stopping at the cap it is given another cap's worth, so asking for
     /// the rest of a capped list loads more (V2.1-PLAN.md, item 2): it used to count what
@@ -66,11 +87,14 @@ public enum InventoryFill {
         _ inventory: any DeviceInventoryProviding,
         maxDevices: Int = defaultMaxDevices,
         sleep: @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+        onCutOff: @Sendable () async -> Void = {},
         onPage: @Sendable (_ added: [ManagedDeviceSummary], _ total: Int) async -> Void
     ) async -> Outcome {
         var total = (try? await inventory.cachedDevices().count) ?? 0
         let cap = total >= maxDevices ? total + maxDevices : maxDevices
         var failures = 0
+        // Whether this page's cut-off has been handed to `onCutOff` yet.
+        var cutOffSaid = false
 
         while total < cap {
             if Task.isCancelled { return .cancelled }
@@ -78,24 +102,42 @@ public enum InventoryFill {
                 guard try await inventory.hasMore() else { return .complete }
                 guard let page = try await inventory.loadNextPage() else { return .complete }
                 failures = 0
+                cutOffSaid = false
                 total += page.devices.count
                 await onPage(page.devices, total)
-            } catch is CancellationError {
-                return .cancelled
             } catch let refusal as AuthError where Self.stopsTheFill(refusal) {
                 // Before Q17b these became a transport failure and were asked again three
                 // times, and the list said the connection had failed.
                 return .signInRefused(refusal)
+            } catch is InventoryClosed {
+                // The inventory's session ended (a sign-out or a switch closed it): a stop,
+                // as the fill's own task cancelled is, not a cut-off to ask again. Before
+                // this, the page cut off by the close was waited on and asked again, and the
+                // next read found nobody signed in and said so (loop task 33's first review,
+                // R1-1).
+                return .cancelled
             } catch {
                 // A dropped connection, a timeout or a body cut off arrives as the URL
                 // system's own error, or as a body that does not parse, never as an
                 // InventoryError. Each is as passing as a 5xx. Before the second review
                 // (R2-2, 2026-11-24) these ended the fill on the first one.
                 let failure = (error as? InventoryError) ?? Self.failure(from: error)
-                if failure == .cancelled { return .cancelled }
+                let cutOff = failure == .cancelled
+                if cutOff {
+                    // Stopped by its caller: nothing more to do. Otherwise the request was cut
+                    // off under a fill nobody stopped, and it passes (loop task 33).
+                    if Task.isCancelled { return .cancelled }
+                    if !cutOffSaid {
+                        cutOffSaid = true
+                        await onCutOff()
+                    }
+                }
                 failures += 1
-                guard let problem = failure.fillRetryProblem,
-                      let wait = FillRetry.wait(after: problem, failures: failures) else { return .failed(failure) }
+                guard let problem = cutOff ? .transient : failure.fillRetryProblem,
+                      let wait = FillRetry.wait(after: problem, failures: failures) else {
+                    // The last attempt's reason is the one the fill ends on.
+                    return cutOff ? .cutOff : .failed(failure)
+                }
                 do {
                     try await sleep(wait)
                 } catch {
@@ -125,9 +167,10 @@ public enum InventoryFill {
     /// Public so the device list records a first page or a page by hand that failed this way
     /// by the same meaning, rather than as unknown (loop task 32): the service lets these
     /// out as they are, and the Mac's list and the search across organizations word them
-    /// from that. The fill catches `CancellationError` before it asks this, so the line for
-    /// it changes nothing in the fill.
+    /// from that. To the fill a cancellation is a request cut off or its own stop, which it
+    /// tells apart by its own task (loop task 33).
     public static func failure(from error: Error) -> InventoryError {
+        if error is InventoryClosed { return .cancelled }
         if let url = error as? URLError, url.code == .cancelled { return .cancelled }
         if error is CancellationError { return .cancelled }
         return .transport(status: -1)
@@ -141,7 +184,7 @@ extension InventoryFill.Outcome {
         switch self {
         case .failed(let error): return error
         case .signInRefused(let refusal): return refusal
-        case .complete, .capped, .cancelled: return nil
+        case .complete, .capped, .cancelled, .cutOff: return nil
         }
     }
 }

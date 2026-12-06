@@ -13,6 +13,11 @@ import DiagnosticsKit
 // anything else as a transport failure (`InventoryFill.failure(from:)`), and the list now
 // records and shows them by the same meaning. These run the list's model against an
 // inventory that fails each read as a test says.
+//
+// Loop task 33. A read cut off while its own task is still running, and still the list's, is
+// asked again under the fill's retry rules (`FillRetry`): the first page, a refresh's first
+// page and every fill page. A read whose own task was cancelled says nothing, as loop task
+// 32 made it; those tests run the read in a task cancelled before it starts.
 
 /// Device pages from a script, each read failing as the test says, once.
 private actor ScriptedInventory: DeviceInventoryProviding {
@@ -50,6 +55,8 @@ private actor ScriptedInventory: DeviceInventoryProviding {
         if holdPage {
             holdPage = false
             await withCheckedContinuation { held = $0 }
+            // A refresh may have read the rest of the walk meanwhile.
+            guard cursor < pages.count else { return nil }
         }
         if var queue = pageFailures[cursor + 1], !queue.isEmpty {
             let error = queue.removeFirst()
@@ -94,20 +101,46 @@ private func recorded(_ operation: DiagnosticOperation, after before: Set<UUID>)
 /// The list's own words for a read that failed without a typed error: unchanged by task 32.
 private let connectionLine = "Couldn't load devices. Check your connection and try again."
 
+/// The waits the list asked for before asking a read again, returned at once.
+private actor Waits {
+    private(set) var all: [TimeInterval] = []
+    func add(_ wait: TimeInterval) { all.append(wait) }
+}
+
+/// The list's model with waits that return at once, counted in `waits`.
+@MainActor
+private func listModel(_ inventory: ScriptedInventory, waits: Waits = Waits()) -> DeviceListModel {
+    DeviceListModel(inventory: inventory, retryWait: { await waits.add($0) })
+}
+
+/// Runs `read` in a task cancelled before it starts: the read's own task stopped, as when
+/// the view goes away, rather than a request cut off under a read still running (loop task
+/// 33).
+@MainActor
+private func withItsTaskCancelled(_ read: @escaping @MainActor () async -> Void) async {
+    let task = Task { @MainActor in await read() }
+    task.cancel()
+    await task.value
+}
+
 @MainActor
 final class DeviceListCancelledReadTests: XCTestCase {
 
-    /// The defect itself: a first page cut off by a cancelled request, or a cancelled task,
-    /// is recorded as the cancellation it was and says nothing on the list. It was recorded
-    /// as unknown and said "Couldn't load devices" with Try again. On a list with nothing on
-    /// it yet the screen stays loading: it does not say the tenant has no devices (R1-1).
+    /// Loop task 32, as loop task 33 leaves it: a first page cancelled with its load's own
+    /// task (the view went away) is recorded as the cancellation it was and says nothing on
+    /// the list. On a list with nothing on it yet the screen stays loading: it does not say
+    /// the tenant has no devices (R1-1). A request cut off under a load still running is
+    /// asked again instead (the two tests after this one).
     func testACancelledFirstPageIsRecordedAsCancelledAndSaysNothing() async {
         for cancellation: Error in [URLError(.cancelled), CancellationError(), InventoryError.cancelled] {
             let inventory = ScriptedInventory(pages: [[device("a")]])
             await inventory.failTheFirstPage(with: cancellation)
-            let model = DeviceListModel(inventory: inventory)
+            let waits = Waits()
+            let model = listModel(inventory, waits: waits)
             let before = await recordedSoFar()
-            await model.load()
+            await withItsTaskCancelled { await model.load() }
+            let waited = await waits.all
+            XCTAssertTrue(waited.isEmpty, "a stopped load is not asked again: \(cancellation)")
 
             let outcomes = await recorded(.deviceListFirstPage, after: before)
             XCTAssertEqual(outcomes, [.userCancelled], "\(cancellation)")
@@ -121,13 +154,88 @@ final class DeviceListCancelledReadTests: XCTestCase {
         }
     }
 
+    /// Loop task 33, item 0: a first page whose request is cut off while its load is still
+    /// running, and still the list's, is asked again after a wait, and the list shows. The
+    /// cut-off is recorded once, then the answer.
+    func testAFirstPageCutOffUnderALiveLoadIsAskedAgainAndAnswers() async {
+        for cancellation: Error in [URLError(.cancelled), CancellationError(), InventoryError.cancelled] {
+            let inventory = ScriptedInventory(pages: [[device("a")]])
+            await inventory.failTheFirstPage(with: cancellation)
+            let waits = Waits()
+            let model = listModel(inventory, waits: waits)
+            let before = await recordedSoFar()
+            await model.load()
+
+            let waited = await waits.all
+            XCTAssertEqual(waited.count, 1, "asked again once: \(cancellation)")
+            XCTAssertEqual(model.devices.map(\.id), ["a"], "\(cancellation)")
+            XCTAssertEqual(model.screen, .list, "\(cancellation)")
+            XCTAssertNil(model.errorMessage, "\(cancellation)")
+            XCTAssertEqual(model.fill, .complete, "\(cancellation)")
+            let outcomes = await recorded(.deviceListFirstPage, after: before)
+            XCTAssertEqual(outcomes, [.userCancelled, .success], "\(cancellation)")
+        }
+    }
+
+    /// Loop task 33, item 0 (loop task 32's second review, R2-1): a first page cut off every
+    /// time it is asked, on an empty list, says the connection line with Try again, as build
+    /// 17 did, rather than "Loading devices" with nothing running and no control. Recorded
+    /// once, as the cancellation it was. A tenant with no devices is not said to have none
+    /// from a read that returned nothing.
+    func testAFirstPageCutOffEveryTimeSaysTheConnectionLineRecordedOnce() async {
+        for pages in [[[device("a")]], [[]]] as [[[ManagedDeviceSummary]]] {
+            let inventory = ScriptedInventory(pages: pages)
+            for _ in 0..<FillRetry.maxAttempts { await inventory.failTheFirstPage(with: URLError(.cancelled)) }
+            let waits = Waits()
+            let model = listModel(inventory, waits: waits)
+            let before = await recordedSoFar()
+            await model.load()
+
+            let waited = await waits.all
+            XCTAssertEqual(waited.count, FillRetry.maxAttempts - 1, "the fill's retry rules")
+            XCTAssertEqual(model.screen, .failed(connectionLine), "not loading, not No managed devices")
+            XCTAssertEqual(model.failedRead, .firstPage, "Try again reads the first page")
+            XCTAssertFalse(model.sessionEnded, "Try again, not Sign in")
+            XCTAssertFalse(model.isLoading)
+            XCTAssertEqual(model.fill, .idle)
+            let outcomes = await recorded(.deviceListFirstPage, after: before)
+            XCTAssertEqual(outcomes, [.userCancelled], "once, as the cancellation")
+
+            await model.tryAgain()
+            XCTAssertNil(model.errorMessage)
+            XCTAssertEqual(model.screen, pages[0].isEmpty ? .empty : .list, "the tenant's answer, once it answers")
+        }
+    }
+
+    /// Loop task 33, item 0: a refresh's first page cut off every time keeps the list from
+    /// before it and says what a failed refresh of that list says, with Try again reading
+    /// the tenant again. Recorded once.
+    func testARefreshFirstPageCutOffEveryTimeKeepsTheListAndSaysTheRefreshFailed() async {
+        let inventory = ScriptedInventory(pages: [[device("a"), device("b")]])
+        let model = listModel(inventory)
+        await model.load()
+        XCTAssertEqual(model.fill, .complete)
+
+        for _ in 0..<FillRetry.maxAttempts { await inventory.failTheFirstPage(with: URLError(.cancelled)) }
+        let before = await recordedSoFar()
+        await model.load()
+        XCTAssertEqual(model.devices.map(\.id), ["a", "b"], "the list from before the refresh")
+        XCTAssertEqual(model.fill, .refreshFailed, "a list that had every device")
+        XCTAssertEqual(model.problemOverRows, connectionLine)
+        XCTAssertEqual(model.problemPlace, .aboveRows)
+        XCTAssertEqual(model.failedRead, .firstPage)
+        XCTAssertEqual(model.partialSearchNote, DeviceListModel.refreshFailedNote)
+        let outcomes = await recorded(.deviceListFirstPage, after: before)
+        XCTAssertEqual(outcomes, [.userCancelled])
+    }
+
     /// The screen after a cancelled first page is still the screen's to change: the next load
     /// answers and the list shows, and a tenant that really has no devices then says so.
     func testAfterACancelledFirstPageTheNextLoadOwnsTheScreen() async {
         let inventory = ScriptedInventory(pages: [[device("a")]])
         await inventory.failTheFirstPage(with: URLError(.cancelled))
-        let model = DeviceListModel(inventory: inventory)
-        await model.load()
+        let model = listModel(inventory)
+        await withItsTaskCancelled { await model.load() }
         XCTAssertEqual(model.screen, .loading)
 
         await model.load()
@@ -135,8 +243,8 @@ final class DeviceListCancelledReadTests: XCTestCase {
 
         let none = ScriptedInventory(pages: [[]])
         await none.failTheFirstPage(with: URLError(.cancelled))
-        let emptyModel = DeviceListModel(inventory: none)
-        await emptyModel.load()
+        let emptyModel = listModel(none)
+        await withItsTaskCancelled { await emptyModel.load() }
         XCTAssertEqual(emptyModel.screen, .loading)
         await emptyModel.load()
         XCTAssertEqual(emptyModel.screen, .empty, "the tenant answered with no devices")
@@ -147,12 +255,12 @@ final class DeviceListCancelledReadTests: XCTestCase {
     func testACancelledTryAgainOnAnEmptyListKeepsTheFailure() async {
         let inventory = ScriptedInventory(pages: [[device("a")]])
         await inventory.failTheFirstPage(with: URLError(.networkConnectionLost))
-        let model = DeviceListModel(inventory: inventory)
+        let model = listModel(inventory)
         await model.load()
         XCTAssertEqual(model.screen, .failed(connectionLine))
 
         await inventory.failTheFirstPage(with: URLError(.cancelled))
-        await model.tryAgain()
+        await withItsTaskCancelled { await model.tryAgain() }
         XCTAssertEqual(model.screen, .failed(connectionLine))
         XCTAssertEqual(model.failedRead, .firstPage)
     }
@@ -161,13 +269,13 @@ final class DeviceListCancelledReadTests: XCTestCase {
     /// said: not "The refresh didn't finish".
     func testACancelledRefreshLeavesTheListAsItWas() async {
         let inventory = ScriptedInventory(pages: [[device("a"), device("b")]])
-        let model = DeviceListModel(inventory: inventory)
+        let model = listModel(inventory)
         await model.load()
         XCTAssertEqual(model.fill, .complete)
 
         await inventory.failTheFirstPage(with: URLError(.cancelled))
         let before = await recordedSoFar()
-        await model.load()
+        await withItsTaskCancelled { await model.load() }
         XCTAssertEqual(model.devices.map(\.id), ["a", "b"])
         XCTAssertEqual(model.fill, .complete, "not refreshFailed")
         XCTAssertNil(model.errorMessage)
@@ -198,7 +306,7 @@ final class DeviceListCancelledReadTests: XCTestCase {
         XCTAssertEqual(model.fill, .refreshing(loaded: 1))
 
         await inventory.failTheFirstPage(with: URLError(.cancelled))
-        await model.load()
+        await withItsTaskCancelled { await model.load() }
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(model.fill, .refreshFailed, "not Not every device is loaded")
         XCTAssertEqual(model.partialSearchNote, DeviceListModel.refreshFailedNote)
@@ -240,7 +348,7 @@ final class DeviceListCancelledReadTests: XCTestCase {
         XCTAssertNotNil(note, "the note stands where Load more would page by itself")
 
         await inventory.failTheFirstPage(with: URLError(.cancelled))
-        await model.tryAgain()
+        await withItsTaskCancelled { await model.tryAgain() }
         XCTAssertEqual(model.problemOverRows, line, "the failure and its Try again stay")
         XCTAssertEqual(model.problemPlace, .aboveRows)
         XCTAssertEqual(model.endOfListNote, note, "still no Load more row")
@@ -260,7 +368,7 @@ final class DeviceListCancelledReadTests: XCTestCase {
         XCTAssertTrue(model.isFilling)
 
         await inventory.failTheFirstPage(with: URLError(.cancelled))
-        await model.load()
+        await withItsTaskCancelled { await model.load() }
         XCTAssertEqual(model.fill, .incomplete(loaded: 1))
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(model.devices.map(\.id), ["a"])
@@ -326,35 +434,163 @@ final class DeviceListCancelledReadTests: XCTestCase {
         XCTAssertEqual(model.failedRead, .nextPage)
     }
 
-    /// The fill, as Load the rest runs it: a page whose request is cancelled under it stops
-    /// it as InventoryFill always has, with nothing said; the list records the read as
-    /// cancelled rather than nothing, and is not left saying it is still loading (R1-6).
-    func testAFillPageCancelledSaysNothingAndIsRecordedAsCancelled() async {
+    /// Loop task 33, item 1, replacing loop task 32's "a fill page cancelled stops the fill":
+    /// a page cut off under a fill nobody stopped is asked again after a wait, and the fill
+    /// completes. Recorded once, as loop task 32 recorded it; nothing said.
+    func testAFillPageCutOffIsAskedAgainAndTheFillCompletes() async {
         let inventory = ScriptedInventory(pages: [[device("a")], [device("b")]])
         await inventory.fail(page: 2, with: URLError(.cancelled))
+        let waits = Waits()
         let before = await recordedSoFar()
-        let model = DeviceListModel(inventory: inventory)
+        let model = listModel(inventory, waits: waits)
         await model.load()
-        await settle { await !recorded(.deviceListNextPage, after: before).isEmpty }
+        await settle { model.fill == .complete }
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertEqual(model.devices.map(\.id), ["a", "b"])
+        XCTAssertNil(model.errorMessage)
+        let waited = await waits.all
+        XCTAssertEqual(waited.count, 1)
         let outcomes = await recorded(.deviceListNextPage, after: before)
         XCTAssertEqual(outcomes, [.userCancelled])
-        XCTAssertNil(model.errorMessage)
-        XCTAssertNil(model.problemOverRows)
-        XCTAssertEqual(model.devices.map(\.id), ["a"])
-        XCTAssertEqual(model.fill, .incomplete(loaded: 1), "stopped short, not still loading")
-        XCTAssertFalse(model.isFilling)
     }
 
-    /// R1-4. A refresh's fill whose page is cancelled under it records the read as
-    /// cancelled, says nothing, and keeps the list from before the refresh.
-    func testARefreshFillPageCancelledIsRecordedAsCancelled() async {
+    /// Loop task 33, items 2, 4 and 5: a page cut off every time it is asked ends the fill
+    /// short with nothing said: "Not every device is loaded", no error line, no Try again, not still loading.
+    /// Recorded once for the page, not once per attempt. Load the rest then carries on from
+    /// where it stopped.
+    func testFillPagesCutOffEveryTimeEndAsNotFullyLoadedAndLoadTheRestWorks() async {
+        for cancellation: Error in [URLError(.cancelled), CancellationError()] {
+            let inventory = ScriptedInventory(pages: [[device("a")], [device("b")], [device("c")]])
+            for _ in 0..<FillRetry.maxAttempts { await inventory.fail(page: 2, with: cancellation) }
+            let waits = Waits()
+            let before = await recordedSoFar()
+            let model = listModel(inventory, waits: waits)
+            await model.load()
+            await settle { !model.isFilling }
+
+            XCTAssertEqual(model.fill, .incomplete(loaded: 1), "\(cancellation)")
+            XCTAssertFalse(model.isFilling, "nothing says it is still loading: \(cancellation)")
+            XCTAssertNil(model.errorMessage, "\(cancellation)")
+            XCTAssertNil(model.problemOverRows, "\(cancellation)")
+            XCTAssertNil(model.endOfListNote, "Load more stands at the end: \(cancellation)")
+            XCTAssertTrue(model.hasMore, "\(cancellation)")
+            XCTAssertTrue(model.partialSearchNote?.hasPrefix("Not every device is loaded (1 so far).") ?? false, "\(cancellation)")
+            let waited = await waits.all
+            XCTAssertEqual(waited.count, FillRetry.maxAttempts - 1, "\(cancellation)")
+            let outcomes = await recorded(.deviceListNextPage, after: before)
+            XCTAssertEqual(outcomes, [.userCancelled], "once for the page: \(cancellation)")
+
+            model.query = "5CG12"
+            XCTAssertTrue(model.offersToLoadTheRest, "\(cancellation)")
+            await model.loadTheRest()
+            XCTAssertEqual(model.fill, .complete, "\(cancellation)")
+            XCTAssertEqual(model.devices.map(\.id), ["a", "b", "c"], "carried on from where it stopped: \(cancellation)")
+            XCTAssertNil(model.errorMessage, "\(cancellation)")
+        }
+    }
+
+    /// Loop task 33's first review, R1-1: a sign-out or a switch closes the session's
+    /// inventory, and the fill page in flight fails as `InventoryClosed`. That is the
+    /// session's stop, as a refresh's is: the fill is not asked again, says nothing, records
+    /// nothing as a failure, and is not left saying it is still loading. Before, the page was
+    /// waited on and asked again, and the next read found nobody signed in and said so.
+    func testAFillPageOnAClosedInventoryStopsTheFillWithNothingSaidOrRecorded() async {
         let inventory = ScriptedInventory(pages: [[device("a")], [device("b")]])
-        let model = DeviceListModel(inventory: inventory)
+        await inventory.fail(page: 2, with: InventoryClosed())
+        let waits = Waits()
+        let before = await recordedSoFar()
+        let model = listModel(inventory, waits: waits)
+        await model.load()
+        await settle { !model.isFilling }
+
+        XCTAssertFalse(model.isFilling, "not left saying it is still loading")
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.sessionEnded)
+        let waited = await waits.all
+        XCTAssertEqual(waited, [], "nothing asked again on a session that is gone")
+        let outcomes = await recorded(.deviceListNextPage, after: before)
+        XCTAssertEqual(outcomes, [], "the stopped fill records nothing")
+    }
+
+    /// Loop task 33's first review, R1-1, for the first page: a first page on a closed
+    /// inventory is the session's stop, never asked again, and says nothing; recorded once,
+    /// as the cancellation it was, as loop task 32 records a stopped first page.
+    func testAFirstPageOnAClosedInventoryIsNotAskedAgainAndSaysNothing() async {
+        let inventory = ScriptedInventory(pages: [[device("a")]])
+        await inventory.failTheFirstPage(with: InventoryClosed())
+        let waits = Waits()
+        let model = listModel(inventory, waits: waits)
+        let before = await recordedSoFar()
+        await model.load()
+
+        let waited = await waits.all
+        XCTAssertEqual(waited, [], "not asked again")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(model.devices.isEmpty)
+        XCTAssertFalse(model.isLoading)
+        XCTAssertEqual(model.screen, .loading, "stays loading, not No managed devices")
+        XCTAssertEqual(model.fill, .idle)
+        let outcomes = await recorded(.deviceListFirstPage, after: before)
+        XCTAssertEqual(outcomes, [.userCancelled])
+    }
+
+    /// A fill stopped by a refresh, its own task cancelled, says nothing, records nothing and
+    /// asks nothing again: the refresh owns the list.
+    func testAFillStoppedByARefreshRecordsNothing() async {
+        let inventory = ScriptedInventory(pages: [[device("a")], [device("b")]])
+        await inventory.holdTheNextPage()
+        let waits = Waits()
+        let model = listModel(inventory, waits: waits)
+        await model.load()
+        await settle { await inventory.isHolding }
+        XCTAssertTrue(model.isFilling)
+
+        let before = await recordedSoFar()
+        // The refresh stops the held fill first; its own first page and fill then answer.
+        let refresh = Task { await model.load() }
+        await settle { model.fill != .filling(loaded: 1) }
+        await inventory.release()
+        await refresh.value
+        await settle { model.fill == .complete }
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertNil(model.errorMessage)
+        let outcomes = await recorded(.deviceListNextPage, after: before)
+        XCTAssertEqual(outcomes, [], "the stopped fill records nothing")
+        let waited = await waits.all
+        XCTAssertTrue(waited.isEmpty, "nothing asked again")
+    }
+
+    /// R1-4, as loop task 33 leaves it: a refresh's fill page cut off once is asked again and
+    /// the refresh completes, replacing the list.
+    func testARefreshFillPageCutOffOnceIsAskedAgainAndTheRefreshCompletes() async {
+        let inventory = ScriptedInventory(pages: [[device("a")], [device("b")]])
+        let model = listModel(inventory)
         await model.load()
         await settle { model.fill == .complete }
 
         await inventory.change(to: [[device("a")], [device("x")]])
         await inventory.fail(page: 2, with: URLError(.cancelled))
+        let before = await recordedSoFar()
+        await model.load()
+        XCTAssertEqual(model.devices.map(\.id), ["a", "x"], "the refreshed tenant")
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertNil(model.errorMessage)
+        let outcomes = await recorded(.deviceListNextPage, after: before)
+        XCTAssertEqual(outcomes, [.userCancelled])
+    }
+
+    /// Loop task 33, item 3: a refresh's fill whose page is cut off every time keeps the list
+    /// from before the refresh and says what a failed refresh of that list says, with no
+    /// error line and nothing of the refresh's walk paged into it. Recorded once.
+    func testARefreshFillPageCutOffEveryTimeKeepsTheListFromBefore() async {
+        let inventory = ScriptedInventory(pages: [[device("a")], [device("b")]])
+        let model = listModel(inventory)
+        await model.load()
+        await settle { model.fill == .complete }
+
+        await inventory.change(to: [[device("a")], [device("x")]])
+        for _ in 0..<FillRetry.maxAttempts { await inventory.fail(page: 2, with: URLError(.cancelled)) }
         let before = await recordedSoFar()
         // A refresh returns when its fill has stopped.
         await model.load()
@@ -363,8 +599,11 @@ final class DeviceListCancelledReadTests: XCTestCase {
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(model.devices.map(\.id), ["a", "b"], "the list from before the refresh")
         XCTAssertEqual(model.fill, .refreshFailed)
+        XCTAssertEqual(model.partialSearchNote, DeviceListModel.refreshFailedNote)
         XCTAssertFalse(model.isFilling)
         XCTAssertFalse(model.hasMore, "the refresh's walk is not paged into the list")
+        await model.loadMore()
+        XCTAssertEqual(model.devices.map(\.id), ["a", "b"], "nothing from the refresh's walk")
     }
 
     /// The mapping by value: what the fill means by a failure the inventory let out as it

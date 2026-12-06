@@ -560,6 +560,9 @@ final class AppRootModel {
             // The old tenant's connections end with its session: whatever it still had in
             // flight is cancelled rather than landing after a switch or a sign-out.
             if let old = oldValue?.urlSession, old !== liveSession?.urlSession {
+                // First, so the device list's fill, which asks a cut-off page again after a
+                // wait, never starts a request on the invalidated connection (loop task 33).
+                oldValue?.inventory.close()
                 old.invalidateAndCancel()
             }
             // Instant alerts register as the person's own organization, whichever one the

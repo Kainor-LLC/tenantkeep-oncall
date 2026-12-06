@@ -156,6 +156,8 @@ public actor DeviceInventoryService {
     /// next pages stand. With the two, a refresh or a reset is never followed by a stale
     /// page appended to the fresh list or overwriting its next link.
     private var arrivals = 0
+    /// Set by `close()`, when the session this inventory's connection belongs to has ended.
+    private let closing = Closing()
 
     /// - pageSize: the first page. 100 keeps it fast on a phone.
     /// - fillPageSize: every page after it. Larger pages are fewer round trips: 20,000
@@ -180,6 +182,14 @@ public actor DeviceInventoryService {
 
     /// Counts a first-page load now, from any thread, without waiting for this actor.
     public nonisolated func countFirstPage() -> Int { generation.next() }
+
+    /// The session this inventory belongs to has ended: call it, from any thread, before
+    /// the connection is invalidated. A read asked for afterwards sends nothing, asks the
+    /// sign-in for nothing, and fails as `InventoryClosed`, as does the request in flight
+    /// that the invalidation cuts off; the fill ends on it as on its own stop. A request started on a connection that has been invalidated stops
+    /// the app, and the device list asks a cut-off page again after a wait, while the list
+    /// from before a sign-out or a switch can still be running (loop task 33).
+    public nonisolated func close() { closing.close() }
 
     /// The first page, for a load counted by `countFirstPage()`. One counted before another
     /// load or a reset writes nothing to the cache, whenever it arrives here.
@@ -301,14 +311,35 @@ public actor DeviceInventoryService {
     }
 
     private func fetch(url: URL, pageSize: Int) async throws -> DevicePage {
-        let token = try await auth.token(scopes: Self.requiredScopes, allowInteractive: false)
+        // A closed inventory asks the sign-in for nothing more, and its failures are its
+        // close, not the sign-in's or the connection's (loop task 33's first review, R1-1, R1-3).
+        guard !closing.isClosed else { throw InventoryClosed() }
+        let token: String
+        do {
+            token = try await auth.token(scopes: Self.requiredScopes, allowInteractive: false)
+        } catch {
+            if closing.isClosed { throw InventoryClosed() }
+            throw error
+        }
         var req = URLRequest(url: url)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         // Ask Graph to keep going when a single device record is malformed rather than
         // failing the whole page.
         req.setValue("odata.maxpagesize=\(pageSize)", forHTTPHeaderField: "Prefer")
 
-        let (data, response) = try await session.data(for: req)
+        // Checked after the token's wait and with no wait before the request, so a close
+        // that came during the wait is seen here.
+        guard !closing.isClosed else { throw InventoryClosed() }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            // The request in flight when the connection was invalidated arrives cancelled.
+            // close() comes first, so it is told from a request cut off under a live session.
+            if closing.isClosed { throw InventoryClosed() }
+            throw error
+        }
         try InventoryHTTP.validate(response, scopes: Self.requiredScopes, auth: auth)
 
         guard
@@ -344,6 +375,9 @@ public actor DeviceInventoryService {
     }
 
     private func currentTenantId() async throws -> String {
+        // Before the account: after a sign-out there is none, and a closed inventory's read
+        // is a stop, not a consent the list would say (loop task 33's first review, R1-1).
+        guard !closing.isClosed else { throw InventoryClosed() }
         guard let account = await auth.currentAccount else { throw InventoryError.consentRequired }
         return (await auth.operatingTenantId ?? account.tenantId).lowercased()
     }
@@ -356,6 +390,22 @@ private final class Generation: @unchecked Sendable {
     private var value = 0
     var current: Int { lock.withLock { value } }
     func next() -> Int { lock.withLock { value += 1; return value } }
+}
+
+/// What a read of an inventory whose session has ended (`close()`) fails with: the session's
+/// stop, as a sign-out or a switch, never a cut-off to ask again or a failure to say. The fill
+/// ends `cancelled` on it, and the list takes it as a cancellation (loop task 33's first
+/// review, R1-1).
+public struct InventoryClosed: Error, Sendable, Equatable {
+    public init() {}
+}
+
+/// Whether the inventory's session has ended, set and read under a lock.
+private final class Closing: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closed = false
+    var isClosed: Bool { lock.withLock { closed } }
+    func close() { lock.withLock { closed = true } }
 }
 
 // MARK: - search

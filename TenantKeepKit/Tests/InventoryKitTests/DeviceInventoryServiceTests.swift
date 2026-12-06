@@ -348,6 +348,14 @@ final class DeviceInventoryServiceTests: XCTestCase {
     }
     // MARK: - what a phone's connection does to the fill (second review, R2-2)
 
+    private func fillCountingCutOffs(_ service: DeviceInventoryService) async -> (InventoryFill.Outcome, [TimeInterval], Int) {
+        let waits = WaitLog()
+        let cutOffs = WaitLog()
+        let outcome = await InventoryFill.run(service, sleep: { await waits.add($0) },
+                                              onCutOff: { await cutOffs.add(0) }, onPage: { _, _ in })
+        return (outcome, await waits.all, await cutOffs.all.count)
+    }
+
     private func fill(_ service: DeviceInventoryService) async -> (InventoryFill.Outcome, [TimeInterval]) {
         let waits = WaitLog()
         let outcome = await InventoryFill.run(service, sleep: { await waits.add($0) }, onPage: { _, _ in })
@@ -417,9 +425,11 @@ final class DeviceInventoryServiceTests: XCTestCase {
         XCTAssertEqual(InventoryFill.failure(from: CancellationError()), .cancelled)
     }
 
-    /// Loop task 32, the fill unchanged: a page whose request is cancelled under a running
-    /// fill stops it as cancelled, at once, with nothing asked again and what was loaded kept.
-    func test_aPageCancelledUnderTheFillStopsItAsCancelled() async throws {
+    /// Loop task 33, replacing loop task 32's "a page cancelled under the fill stops it as
+    /// cancelled": a page whose request is cut off while the fill's own task is not
+    /// cancelled is a passing failure, asked again after a wait, and the fill completes. The
+    /// cut-off is handed on once.
+    func test_aPageCutOffUnderALiveFillIsAskedAgainAndTheFillCompletes() async throws {
         let service = DeviceInventoryService(auth: SwitchableAuth(operating: "t"), pageSize: 2, fillPageSize: 2,
                                              session: InventoryStub.session())
         InventoryStub.replies = [
@@ -428,11 +438,108 @@ final class DeviceInventoryServiceTests: XCTestCase {
             .init(body: page(["d3"])),
         ]
         try await service.loadFirstPage()
-        let (outcome, waits) = await fill(service)
-        XCTAssertEqual(outcome, .cancelled)
-        XCTAssertTrue(waits.isEmpty, "a cancellation is not asked again")
+        let (outcome, waits, cutOffs) = await fillCountingCutOffs(service)
+        XCTAssertEqual(outcome, .complete)
+        XCTAssertEqual(waits.count, 1, "asked again after one wait")
+        XCTAssertEqual(cutOffs, 1)
         let all = try await service.cachedDevices()
-        XCTAssertEqual(all.map(\.id), ["d1", "d2"])
+        XCTAssertEqual(all.map(\.id), ["d1", "d2", "d3"])
+    }
+
+    /// Loop task 33: a page cut off every time it is asked ends the fill as cut off, not as
+    /// a failure and not as cancelled, with what was loaded kept and the next link kept, so
+    /// running the fill again carries on from there. One cut-off handed on for the page, not
+    /// one per attempt.
+    func test_aPageCutOffEveryTimeEndsTheFillCutOffAndItCarriesOnAfter() async throws {
+        let service = DeviceInventoryService(auth: SwitchableAuth(operating: "t"), pageSize: 2, fillPageSize: 2,
+                                             session: InventoryStub.session())
+        InventoryStub.replies = [InventoryStub.Reply(body: page(["d1", "d2"], next: nextLink))]
+            + Array(repeating: InventoryStub.Reply(body: "", failure: .cancelled), count: FillRetry.maxAttempts)
+            + [InventoryStub.Reply(body: page(["d3"]))]
+        try await service.loadFirstPage()
+        let (outcome, waits, cutOffs) = await fillCountingCutOffs(service)
+        XCTAssertEqual(outcome, .cutOff)
+        XCTAssertNil(outcome.failure, "not a failure")
+        XCTAssertEqual(waits.count, FillRetry.maxAttempts - 1)
+        XCTAssertEqual(cutOffs, 1, "once for the page")
+        let loaded = try await service.cachedDevices()
+        XCTAssertEqual(loaded.map(\.id), ["d1", "d2"])
+        let more = try await service.hasMore()
+        XCTAssertTrue(more)
+
+        let (again, _, _) = await fillCountingCutOffs(service)
+        XCTAssertEqual(again, .complete)
+        let all = try await service.cachedDevices()
+        XCTAssertEqual(all.map(\.id), ["d1", "d2", "d3"])
+    }
+
+    /// Loop task 33: the session ended (a sign-out or a switch) and its connection was
+    /// invalidated. A request started on it would stop the app, and the list from before can
+    /// still be running a fill that asks a cut-off page again. Closed first, the inventory
+    /// sends nothing more: each attempt fails as a cut-off without a request, and the fill
+    /// ends cut off.
+    func test_aClosedInventorySendsNothingOnItsInvalidatedConnection() async throws {
+        let session = InventoryStub.session()
+        let service = DeviceInventoryService(auth: SwitchableAuth(operating: "t"), pageSize: 2, fillPageSize: 2,
+                                             session: session)
+        InventoryStub.replies = [.init(body: page(["d1", "d2"], next: nextLink))]
+        try await service.loadFirstPage()
+        let sent = InventoryStub.lock.withLock { InventoryStub.requested.count }
+
+        service.close()
+        session.invalidateAndCancel()
+        // A switch: the session's stop, at once, with no wait on a session that is gone and
+        // no cut-off recorded (first review, R1-1, R1-3).
+        let (outcome, waits, cutOffs) = await fillCountingCutOffs(service)
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertEqual(waits, [])
+        XCTAssertEqual(cutOffs, 0)
+        do {
+            try await service.loadFirstPage()
+            XCTFail("a closed inventory sends no first page either")
+        } catch {
+            XCTAssertTrue(error is InventoryClosed, "\(error)")
+            XCTAssertEqual(InventoryFill.failure(from: error), .cancelled)
+        }
+        XCTAssertEqual(InventoryStub.lock.withLock { InventoryStub.requested.count }, sent, "nothing sent after the close")
+    }
+
+    /// Loop task 33's first review, R1-1: a sign-out as the app does it. The account goes
+    /// first, then the inventory is closed and its connection invalidated, with a fill page
+    /// in flight. The page the invalidation cuts off is the session's stop: the fill ends
+    /// `cancelled` at once, with no cut-off recorded, no wait, no further token asked for,
+    /// and never `consentRequired` from finding nobody signed in.
+    func test_aSignOutWithAFillPageInFlightStopsTheFill() async throws {
+        let auth = LeavingAuth()
+        let session = InventoryStub.session()
+        let service = DeviceInventoryService(auth: auth, pageSize: 2, fillPageSize: 2, session: session)
+        InventoryStub.replies = [
+            .init(body: page(["d1", "d2"], next: nextLink)),
+            .init(body: "", delay: 0.3, failure: .cancelled),
+        ]
+        try await service.loadFirstPage()
+        let tokensBefore = await auth.tokens
+        let waits = WaitLog()
+        let cutOffs = WaitLog()
+        let fill = Task {
+            await InventoryFill.run(service, sleep: { await waits.add($0) },
+                                    onCutOff: { await cutOffs.add(0) }, onPage: { _, _ in })
+        }
+        while InventoryStub.lock.withLock({ InventoryStub.requested.count }) < 2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await auth.leave()
+        service.close()
+        session.invalidateAndCancel()
+        let outcome = await fill.value
+        XCTAssertEqual(outcome, .cancelled)
+        let waited = await waits.all
+        XCTAssertEqual(waited, [])
+        let cut = await cutOffs.all.count
+        XCTAssertEqual(cut, 0)
+        let tokensAfter = await auth.tokens
+        XCTAssertEqual(tokensAfter, tokensBefore + 1, "only the page in flight asked for a token")
+        XCTAssertEqual(InventoryStub.lock.withLock { InventoryStub.requested.count }, 2)
     }
 
     /// Loop task 32: the service lets the URL system's error out as it came. The Mac's list
@@ -450,6 +557,24 @@ final class DeviceInventoryServiceTests: XCTestCase {
             XCTAssertEqual(InventoryFill.failure(from: error), .transport(status: -1))
         }
     }
+}
+
+/// Signed in until `leave()`, as a sign-out takes the account before the session ends.
+private actor LeavingAuth: AuthManaging {
+    private var signedIn = true
+    private(set) var tokens = 0
+    func leave() { signedIn = false }
+    var currentAccount: AdminAccount? {
+        signedIn ? AdminAccount(id: "a.t", tenantId: "home", username: "admin@example.com") : nil
+    }
+    var operatingTenantId: String? { "t" }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        tokens += 1
+        guard signedIn else { throw AuthError.noAccount }
+        return "t"
+    }
+    func signIn() async throws -> AdminAccount { throw AuthError.userCancelled }
+    func signOut(account: AdminAccount) async throws {}
 }
 
 private actor WaitLog {

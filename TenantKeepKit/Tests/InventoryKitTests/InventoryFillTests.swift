@@ -204,6 +204,51 @@ final class InventoryFillTests: XCTestCase {
         XCTAssertLessThan(fetches, 10, "cancelled after a handful of pages, not fifty")
     }
 
+    /// Loop task 33: a page cut off under a fill nobody stopped is asked again, as a dropped
+    /// connection is, and each page cut off is handed on once, not once per attempt.
+    func test_cutOffPagesAreAskedAgainAndHandedOnOncePerPage() async throws {
+        let inv = try await inventory(pages: 4, failures: [2: [.cancelled, .cancelled], 3: [.cancelled]])
+        let log = PageLog()
+        let waits = PageLog()
+        let cutOffs = PageLog()
+        let outcome = await InventoryFill.run(inv, sleep: { await waits.record([], Int($0)) },
+                                              onCutOff: { await cutOffs.record([], 0) }) { await log.record($0, $1) }
+        XCTAssertEqual(outcome, .complete)
+        let counts = await log.counts
+        XCTAssertEqual(counts, [6, 9, 12], "every page once, in order")
+        let waited = await waits.counts.count
+        XCTAssertEqual(waited, 3, "one wait for each attempt cut off")
+        let handedOn = await cutOffs.counts.count
+        XCTAssertEqual(handedOn, 2, "once for page two, once for page three")
+    }
+
+    /// Loop task 33: the fill's own task cancelled while a page is out still ends it as
+    /// cancelled at once: not asked again, and no cut-off handed on.
+    func test_theFillsOwnCancellationIsNotACutOff() async throws {
+        let inv = try await inventory(pages: 50, latency: .milliseconds(20))
+        let cutOffs = PageLog()
+        let task = Task {
+            await InventoryFill.run(inv, sleep: { _ in XCTFail("a stop is not waited out") },
+                                    onCutOff: { await cutOffs.record([], 0) }) { _, _ in }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        task.cancel()
+        let outcome = await task.value
+        XCTAssertEqual(outcome, .cancelled)
+        let handedOn = await cutOffs.counts.count
+        XCTAssertEqual(handedOn, 0)
+    }
+
+    /// Loop task 33: cut-offs and passing failures on one page share its four attempts, and
+    /// the fill ends on the last one's reason: a real failure is said as before.
+    func test_aPageCutOffThenDroppedEndsOnTheDroppedConnection() async throws {
+        let inv = try await inventory(pages: 3, failures: [2: [.cancelled, .transport(status: -1), .transport(status: -1), .transport(status: -1)]])
+        let outcome = await InventoryFill.run(inv, sleep: { _ in }) { _, _ in }
+        XCTAssertEqual(outcome, .failed(.transport(status: -1)))
+        let loaded = await inv.loaded.count
+        XCTAssertEqual(loaded, 3)
+    }
+
     /// V2.1-PLAN.md, item 2 (b): a fill that stopped at the cap, run again, carries on from
     /// where it stopped and loads another cap's worth. It counted what was loaded against the
     /// same cap and stopped at once, having asked for nothing.
