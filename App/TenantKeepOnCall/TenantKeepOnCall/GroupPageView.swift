@@ -1219,7 +1219,7 @@ struct GroupPageView: View {
         .task {
             model.start()
             #if DEBUG
-            // `-LAPSlockShot group-add`, in demo data: the add review with two colleagues
+            // `-TenantKeepShot group-add`, in demo data: the add review with two colleagues
             // and one person already a member, once the page and its members are read.
             guard ScreenshotRoute.requestedInDemo == "group-add" else { return }
             _ = await ScreenshotRoute.first { model.page != nil && model.memberFill == .complete ? true : nil }

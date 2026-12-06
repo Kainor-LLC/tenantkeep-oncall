@@ -208,7 +208,7 @@ extension Notification.Name {
     /// Posted after a reveal is charged, so every screen showing the free-tier count
     /// re-reads it. The meter itself cannot publish: LicensingKit is capped at Foundation
     /// and CryptoKit by the isolation guard, and Combine is neither.
-    static let revealMeterDidChange = Notification.Name("lapslock.revealMeterDidChange")
+    static let revealMeterDidChange = Notification.Name("tenantkeep.revealMeterDidChange")
 }
 
 /// What the People module needs from the root, built once per session.
@@ -715,7 +715,7 @@ struct ModuleShell: View {
     }
 
     #if DEBUG
-    /// Debug builds only, and only in demo mode: `-LAPSlockShot <name>` opens one screen
+    /// Debug builds only, and only in demo mode: `-TenantKeepShot <name>` opens one screen
     /// with demo data, so App Store screenshots can be taken by a script and taken again
     /// the same way for the next release, on any simulator, the fold included, where
     /// nothing can tap. It selects what a person would have tapped and nothing more:
@@ -1458,19 +1458,19 @@ private struct NoDeviceSelectedView: View {
 }
 
 #if DEBUG
-/// The screen a Debug build was asked to open for a screenshot, `-LAPSlockShot <name>`.
+/// The screen a Debug build was asked to open for a screenshot, `-TenantKeepShot <name>`.
 /// Compiled out of Release builds entirely.
 enum ScreenshotRoute {
     static var requested: String? {
         let args = CommandLine.arguments
-        guard let i = args.firstIndex(of: "-LAPSlockShot"), i + 1 < args.count else { return nil }
+        guard let i = args.firstIndex(of: "-TenantKeepShot"), i + 1 < args.count else { return nil }
         return args[i + 1]
     }
 
     /// The same, for a screen that cannot ask the shell whether this is demo mode. Only a
     /// launch into demo data gets one: with a real sign-in nothing opens by itself.
     static var requestedInDemo: String? {
-        CommandLine.arguments.contains("-LAPSlockDemo") ? requested : nil
+        CommandLine.arguments.contains("-TenantKeepDemo") ? requested : nil
     }
 
     /// Waits for demo data to load, up to about six seconds, and returns the first value.

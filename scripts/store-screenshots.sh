@@ -12,7 +12,7 @@
 #       -destination 'generic/platform=iOS Simulator' -configuration Debug build
 #     xcrun simctl install <udid> <path to TenantKeepOnCall.app>
 #
-# Each shot relaunches the app with -LAPSlockDemo and -LAPSlockShot <screen>, which exist
+# Each shot relaunches the app with -TenantKeepDemo and -TenantKeepShot <screen>, which exist
 # only in Debug builds and only open what a person would have tapped. Nothing here signs
 # in to Microsoft, and nothing but demo data is ever on screen.
 #
@@ -45,9 +45,9 @@ SWITCHES=(-settings.userActionsEnabled YES -settings.groupWritesEnabled YES)
 shot() {
   local name="$1" screen="$2" wait="${3:-6}"
   if [[ -n "$screen" ]]; then
-    xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE" -LAPSlockDemo -LAPSlockShot "$screen" "${LAYOUT[@]}" "${SWITCHES[@]}" >/dev/null
+    xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE" -TenantKeepDemo -TenantKeepShot "$screen" "${LAYOUT[@]}" "${SWITCHES[@]}" >/dev/null
   else
-    xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE" -LAPSlockDemo "${LAYOUT[@]}" "${SWITCHES[@]}" >/dev/null
+    xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE" -TenantKeepDemo "${LAYOUT[@]}" "${SWITCHES[@]}" >/dev/null
   fi
   sleep "$wait"
   if [[ "$screen" == "reveal" ]]; then

@@ -25,7 +25,7 @@ struct OnCallWatchApp: App {
 }
 
 #if DEBUG
-/// Debug builds only: with -LAPSlockDemo, `-LAPSlockShot approval` or `activate` opens that
+/// Debug builds only: with -TenantKeepDemo, `-TenantKeepShot approval` or `activate` opens that
 /// screen on the demo glance, for the scripted App Store screenshots. Otherwise this is
 /// the home view, unchanged.
 private struct WatchScreenshotRoot: View {
@@ -33,7 +33,7 @@ private struct WatchScreenshotRoot: View {
 
     private var shot: String? {
         let args = CommandLine.arguments
-        guard args.contains("-LAPSlockDemo"), let i = args.firstIndex(of: "-LAPSlockShot"), i + 1 < args.count else { return nil }
+        guard args.contains("-TenantKeepDemo"), let i = args.firstIndex(of: "-TenantKeepShot"), i + 1 < args.count else { return nil }
         return args[i + 1]
     }
 

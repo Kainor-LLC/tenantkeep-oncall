@@ -58,10 +58,10 @@ enum DigestAlerts {
     }
 
     #if DEBUG
-    /// `-LAPSlockDigestAlertCheck`: one check at launch, logged under the perf category, so the
+    /// `-TenantKeepDigestAlertCheck`: one check at launch, logged under the perf category, so the
     /// simulator can show the baseline and a real notification without waiting for iOS.
     static func checkNowIfAsked() async {
-        guard ProcessInfo.processInfo.arguments.contains("-LAPSlockDigestAlertCheck") else { return }
+        guard ProcessInfo.processInfo.arguments.contains("-TenantKeepDigestAlertCheck") else { return }
         let seenBefore = (UserDefaults.standard.array(forKey: seenKey) as? [String])?.count
         let posted = await check()
         let remembered = (UserDefaults.standard.array(forKey: seenKey) as? [String])?.count ?? 0

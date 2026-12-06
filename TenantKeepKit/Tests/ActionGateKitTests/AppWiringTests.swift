@@ -38,7 +38,7 @@ final class AppWiringTests: XCTestCase {
     /// a suspension, the new tenant's shell is built on the old tenant's session and keeps
     /// it: customer A's devices under customer B's name.
     func testATenantSwitchChangesTheSessionAndTheTenantTogether() throws {
-        let function = body(of: "private func tail(of session: LiveSession, asked: String, rebuildingWhereItIs: Bool) async -> SwitchAnswer {", in: try appSource("LAPSlockApp.swift"))
+        let function = body(of: "private func tail(of session: LiveSession, asked: String, rebuildingWhereItIs: Bool) async -> SwitchAnswer {", in: try appSource("TenantKeepOnCallApp.swift"))
         let session = try XCTUnwrap(function.range(of: "liveSession = LiveSession("))
         let tenant = try XCTUnwrap(function.range(of: "operatingTenantId = tenant"))
         let between = session.lowerBound < tenant.lowerBound
@@ -119,7 +119,7 @@ final class AppWiringTests: XCTestCase {
     /// initializer. Text, not proof: the app's root is given neither, so it makes the sign-in
     /// library's manager and uses the one coordinator.
     func testTheAppsRootUsesItsOwnSignInAndTheOneCoordinator() throws {
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         XCTAssertTrue(app.contains("@State private var root = AppRootModel()"))
         XCTAssertTrue(app.contains("self.relay = relay ?? .shared"))
         let prepare = body(of: "func prepare() {", in: app)
@@ -144,7 +144,7 @@ final class AppWiringTests: XCTestCase {
         XCTAssertFalse(changed.contains("turnOff"), "a plan that reads as lapsed at launch must not delete the alert key")
         XCTAssertTrue(changed.contains("checkInIfDue()"), "a check-in that waited for the plan is made once it is confirmed")
 
-        let apply = body(of: "private func apply(subscription: SubscriptionEntitlement) {", in: try appSource("LAPSlockApp.swift"))
+        let apply = body(of: "private func apply(subscription: SubscriptionEntitlement) {", in: try appSource("TenantKeepOnCallApp.swift"))
         XCTAssertTrue(apply.contains("relay.planChanged(allows: merged.isPro, answered: planIsConfirmed)"))
 
         // The gated check-in is the only registration nobody asked for.
@@ -259,7 +259,7 @@ final class AppWiringTests: XCTestCase {
     /// after a sign-in and as a restore after a restore, as the Mac does (fix 7, Q3). What
     /// each refusal does is `SessionStarts.refuse`, run by SessionStartsTests.
     func testTheIPhoneRefusesARestoreOutsideThePinAsARestore() throws {
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         let refuse = body(of: "justSignedIn: Bool) async -> String? {", in: app)
         XCTAssertTrue(refuse.contains("try? await auth.refuseRestore(account: account)"), "a refused restore, Q3")
         XCTAssertTrue(refuse.contains("try? await auth.refuseSignIn(account: account)"), "a refused sign-in, fix 7")
@@ -310,7 +310,7 @@ final class AppWiringTests: XCTestCase {
     /// sign-in, then the rest of the Keychain, then files and settings. No Microsoft
     /// sign-out page is shown, because nothing in a wipe may wait on a person.
     func testAnOrganizationsWipeRemovesEverythingAndWaitsOnNobody() throws {
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         let erase = body(of: "func eraseForOrganization() async -> Bool {", in: app)
         // The stores and their order are `OrganizationErase.over`'s, shared with the erase
         // that needs no window (third review, S4).
@@ -381,7 +381,7 @@ final class AppWiringTests: XCTestCase {
     /// the update hands the sign-in manager the customers saved on the device, which it
     /// records as still on the earlier sign-in, and the screen says none of them stops.
     func testFinishingTheUpdateLeavesEachCustomerWhereItWas() throws {
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         let finish = body(of: "func finishReadUpgrade() async -> String? {", in: app)
         XCTAssertTrue(finish.contains("auth.moveReadsToReadRegistration(customers: savedTenants.map(\\.tenantId))"), finish)
         XCTAssertTrue(finish.contains("await refreshUpdateWaiting(from: auth)"))
@@ -398,7 +398,7 @@ final class AppWiringTests: XCTestCase {
     /// What is waiting is read again after everything that can change it, and a switch
     /// reads it before it decides where the customer's writes start.
     func testWhatIsWaitingIsReadPerOrganization() throws {
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         let switching = body(of: "private func tail(of session: LiveSession, asked: String, rebuildingWhereItIs: Bool) async -> SwitchAnswer {", in: app)
         let read = try XCTUnwrap(switching.range(of: "await refreshUpdateWaiting(from: session.auth)"))
         let writes = try XCTUnwrap(switching.range(of: "WriteRoutes.startingRoute(for: tenant, beforeTheSplit: readsThroughOriginalRegistration)"))
@@ -435,7 +435,7 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(watch.contains("async let roles: [ActiveRole]? = privilegedOff ? nil : (failed.read { try await gate.activeRoles() })"))
         XCTAssertTrue(watch.contains("async let eligible = activationEnabled && !privilegedOff ? (failed.read { try await privileged.eligibleAccess() }) : nil"))
 
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         XCTAssertEqual(app.components(separatedBy: "privilegedSheet: AppModule.privilegedAccess.isEnabled ? {").count - 1, 3,
                        "the device screen's sheet, Settings' sheet and People's sheet")
         XCTAssertFalse(app.contains("privilegedSheet: {"), "no sheet offered unconditionally")
@@ -447,7 +447,7 @@ final class AppWiringTests: XCTestCase {
     /// The app asks Microsoft whether the session still stands on coming back to the front
     /// and every ten minutes while there, and acts on the answer.
     func testTheSessionCheckRunsInFrontAndActsOnTheAnswer() throws {
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         let scene = try XCTUnwrap(app.range(of: "private struct SceneChanges: ViewModifier {"))
         let changes = String(app[scene.lowerBound...])
         XCTAssertTrue(changes.contains("root.cameToFront()"))
@@ -460,7 +460,7 @@ final class AppWiringTests: XCTestCase {
         // Who is asked, and what is done with each answer, is run by the app's
         // SessionCheckOnTheRootTests. The switch for the measurement is in debug builds only.
         let check = body(of: "private func checkSession(unlessWithin gap: TimeInterval) async {", in: app)
-        let skip = try XCTUnwrap(check.range(of: "-LAPSlockNoSessionCheck"))
+        let skip = try XCTUnwrap(check.range(of: "-TenantKeepNoSessionCheck"))
         let debug = try XCTUnwrap(check.range(of: "#if DEBUG"))
         XCTAssertLessThan(debug.lowerBound, skip.lowerBound)
 
@@ -486,7 +486,7 @@ final class AppWiringTests: XCTestCase {
     /// shown from the ledger's count; and "in front" outside the tests is the app's own
     /// state.
     func testAnEndKeptAnywhereIsActedOnAtTheLaunchRestore() throws {
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         // The restore acting on a kept end before any session is built, whether or not
         // anyone was found, and going live only on the session its manager has, are run by
         // the app's SessionCheckOnTheRootTests. A sign-in goes live the same way (R4-2),
@@ -535,7 +535,7 @@ final class AppWiringTests: XCTestCase {
         let windowSignedIn = body(of: "nonisolated func windowSignedIn(as objectId: String) async -> (manager: MSALAuthManager, account: AdminAccount)? {", in: runner)
         XCTAssertTrue(windowSignedIn.contains("return await Self.signedIn(among: windows, as: objectId)"))
 
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         let prepare = body(of: "func prepare() {", in: app)
         XCTAssertTrue(prepare.contains("SessionAuth.shared.addWindow(made, root: self)"))
         XCTAssertTrue(prepare.contains("connectAppProtection()"))
@@ -548,7 +548,7 @@ final class AppWiringTests: XCTestCase {
     // MARK: - Instant alerts at sign-out (second review, R2-9, R2-17, R2-18)
 
     func testInstantAlertsEndWithTheSessionThatTurnedThemOn() throws {
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         // Leaving the demo touches no real alert key (R2-17), and each session says whose it
         // is, after a restore and after a sign-in: run by the app's SignOutOnTheRootTests and
         // InstantAlertsOnTheRootTests.
@@ -587,7 +587,7 @@ final class AppWiringTests: XCTestCase {
     // MARK: - countdowns and lookups (second review, R2-24, R2-28)
 
     func testEveryCountdownIsCancelledFromTheRootOnTheWayToTheBackground() throws {
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         let scene = try XCTUnwrap(app.range(of: "private struct SceneChanges: ViewModifier {"))
         let changes = String(app[scene.lowerBound...])
         let background = try XCTUnwrap(changes.range(of: "if phase == .background {"))
@@ -613,7 +613,7 @@ final class AppWiringTests: XCTestCase {
     // MARK: - the plan and the check-in (second review, R2-8, R2-7)
 
     func testNothingIsSwitchedOffBeforeTheAppStoreHasAnswered() throws {
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         // Since 2026-12-04 a lapse switches nothing off at all: the plan is an input to what
         // Instant alerts quiet and to whether the background check runs (the app's
         // `AlertsRunnerPlanTests` and `InstantAlertsQuietKindsTests` run both). The guard is
@@ -737,10 +737,104 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(try appSource("AppProtection.swift")
             .contains("let forExtension = NotificationDetail.forExtension(policy: detail, organizationOff: ManagedConfigStore.read().isDisabled(\"notifications\"))"))
         XCTAssertTrue(relay.contains("} else if ManagedConfigStore.shared.config.isDisabled(\"notifications\") {"))
-        let app = try appSource("LAPSlockApp.swift")
+        let app = try appSource("TenantKeepOnCallApp.swift")
         XCTAssertTrue(app.contains("RelayCoordinator.shared.watchOrganizationSettings()"))
         XCTAssertTrue(app.contains("return TenantAlertPreferences.watchedUPNs("))
         let runner = try appSource("AlertsRunner.swift")
         XCTAssertTrue(runner.contains("own.breakGlassUPNs = TenantAlertPreferences.watchedUPNs("))
+    }
+
+    // MARK: - code names
+
+    /// The old app's code names, renamed to TenantKeep in 2.1: a debug launch argument
+    /// `-LAPSlock<Name>`, the app's type `LAPSlockApp`, and the reveal meter's notification
+    /// name. LAPSlock stays where it names the credentials module, the licence service's wire
+    /// identifiers, a repository or history, and none of those has this shape.
+    private static let oldCodeNames = ["-LAPSlock", "LAPSlockApp", "lapslock.revealMeterDidChange"]
+
+    /// Every place in `text` where an old code name appears. `-LAPSlock` counts only before a
+    /// capital letter, so a file name such as `AppIcon-LAPSlock-1024.png` is not one.
+    private static func codeNameHits(in text: String) -> [String] {
+        var hits: [String] = []
+        for name in oldCodeNames {
+            var from = text.startIndex
+            while let found = text.range(of: name, range: from..<text.endIndex) {
+                from = found.upperBound
+                if name == "-LAPSlock" {
+                    guard found.upperBound < text.endIndex, text[found.upperBound].isUppercase else { continue }
+                }
+                let lineEnd = text[found.lowerBound...].firstIndex(of: "\n") ?? text.endIndex
+                hits.append(String(text[found.lowerBound..<lineEnd]))
+            }
+        }
+        return hits
+    }
+
+    /// The text files under `folder`: sources, scripts, schemes, the project and plists.
+    private static func codeNameFindings(under folder: URL) throws -> [String] {
+        let kinds: Set<String> = ["swift", "sh", "py", "xcscheme", "pbxproj", "plist", "entitlements", "storekit", "json"]
+        guard let walk = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil) else { return [] }
+        var findings: [String] = []
+        for case let file as URL in walk {
+            if file.lastPathComponent == "build" || file.lastPathComponent == ".build" || file.lastPathComponent == "xcuserdata" {
+                walk.skipDescendants()
+                continue
+            }
+            guard kinds.contains(file.pathExtension),
+                  let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            findings += codeNameHits(in: text).map { file.lastPathComponent + ": " + $0 }
+        }
+        return findings
+    }
+
+    /// No old code name comes back in the iPhone, watch, Mac, extension and app test sources,
+    /// the project and its schemes, or the scripts that launch the app.
+    func testNoOldCodeNameReturnsInTheAppsOrTheScripts() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let folders = ["App/TenantKeepOnCall", "scripts"]
+        var findings: [String] = []
+        for folder in folders {
+            let url = root.appendingPathComponent(folder)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), folder + " not found")
+            findings += try Self.codeNameFindings(under: url)
+        }
+        XCTAssertEqual(findings, [])
+        // The renamed names are where the old ones were.
+        XCTAssertTrue(try appSource("TenantKeepOnCallApp.swift").contains("struct TenantKeepOnCallApp: App {"))
+        XCTAssertTrue(try appSource("Modules.swift").contains("Notification.Name(\"tenantkeep.revealMeterDidChange\")"))
+    }
+
+    /// The scan finds each old name in a file of each kind it reads, and passes over the
+    /// LAPSlock lines that stay.
+    func testTheCodeNameScanFindsAnOldNameAndKeepsTheModuleName() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("codenames-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let kept = [
+            "case .credentials:       return \"LAPSlock\"",
+            "\"filename\" : \"AppIcon-LAPSlock-1024.png\"",
+            "let issuer = \"https://kainor.com/lapslock\"",
+            "repo = \"Kainor-LLC/LAPSlock-internal\"",
+        ].joined(separator: "\n")
+        try kept.write(to: folder.appendingPathComponent("Kept.swift"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(try Self.codeNameFindings(under: folder), [])
+
+        try "xcrun simctl launch \"$UDID\" \"$BUNDLE\" -LAPSlockDemo".write(
+            to: folder.appendingPathComponent("shots.sh"), atomically: true, encoding: .utf8)
+        let nested = folder.appendingPathComponent("Nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try "struct LAPSlockApp: App {".write(
+            to: nested.appendingPathComponent("App.swift"), atomically: true, encoding: .utf8)
+        try "argument = \"-LAPSlockShot\"".write(
+            to: nested.appendingPathComponent("Shots.xcscheme"), atomically: true, encoding: .utf8)
+        try "static let x = Notification.Name(\"lapslock.revealMeterDidChange\")".write(
+            to: nested.appendingPathComponent("Names.swift"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(try Self.codeNameFindings(under: folder).sorted(), [
+            "App.swift: LAPSlockApp: App {",
+            "Names.swift: lapslock.revealMeterDidChange\")",
+            "Shots.xcscheme: -LAPSlockShot\"",
+            "shots.sh: -LAPSlockDemo",
+        ])
     }
 }

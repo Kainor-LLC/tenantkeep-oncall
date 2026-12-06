@@ -190,7 +190,7 @@ final class MacModel {
     private func start() async {
         defer { restoring = false }
         #if DEBUG
-        if CommandLine.arguments.contains("-LAPSlockDemo") { enterDemo(); return }
+        if CommandLine.arguments.contains("-TenantKeepDemo") { enterDemo(); return }
         #endif
         guard let auth = prepare() else {
             sessionProblem = "The sign-in library could not start."

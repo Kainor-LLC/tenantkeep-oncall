@@ -249,10 +249,10 @@ final class FirstLaunchTour {
     fileprivate func closedByRecord() { isShowing = false }
 
     #if DEBUG
-    /// `-LAPSlockTourPage N`: opens the tour on page N, for screenshots, which cannot swipe.
+    /// `-TenantKeepTourPage N`: opens the tour on page N, for screenshots, which cannot swipe.
     static var requestedPage: Int {
         let args = CommandLine.arguments
-        guard let i = args.firstIndex(of: "-LAPSlockTourPage"), i + 1 < args.count,
+        guard let i = args.firstIndex(of: "-TenantKeepTourPage"), i + 1 < args.count,
               let page = Int(args[i + 1]), TourPage.all.indices.contains(page) else { return 0 }
         return page
     }

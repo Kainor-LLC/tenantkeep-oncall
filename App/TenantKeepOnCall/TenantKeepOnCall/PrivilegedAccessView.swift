@@ -463,7 +463,7 @@ struct PrivilegedAccessView: View {
     }
 
     #if DEBUG
-    /// `-LAPSlockShot privileged-active`, in demo data only: chooses Cloud Device
+    /// `-TenantKeepShot privileged-active`, in demo data only: chooses Cloud Device
     /// Administrator and taps Activate, for the screenshot of a demo activation. The demo
     /// provider's closures are the only ones this runs with.
     private func activateForScreenshot() async {

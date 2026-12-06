@@ -272,7 +272,7 @@ struct SettingsView: View {
     @State private var showingManageSubscriptions = false
     @State private var purchaseMessage: String?
     #if DEBUG
-    /// `-LAPSlockShot settings-actions`, in demo data: opens on Actions and Permissions.
+    /// `-TenantKeepShot settings-actions`, in demo data: opens on Actions and Permissions.
     @State private var shotPage: SettingsPage? = ScreenshotRoute.requestedInDemo == "settings-actions" ? .actions : nil
     #endif
 
@@ -338,7 +338,7 @@ struct SettingsView: View {
         }
     }
 
-    /// `-LAPSlockShot settings-help`, in demo data: scrolled to Help, for its screenshot,
+    /// `-TenantKeepShot settings-help`, in demo data: scrolled to Help, for its screenshot,
     /// which cannot scroll. The form as it is in every other launch and in a release build.
     @ViewBuilder
     private func scrolledForShot(_ form: some View) -> some View {

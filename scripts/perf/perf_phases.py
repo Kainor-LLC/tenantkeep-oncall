@@ -1,4 +1,4 @@
-# Slices the debug perf log (-LAPSlockPerfLog, category "perf") by the phases of a scripted run.
+# Slices the debug perf log (-TenantKeepPerfLog, category "perf") by the phases of a scripted run.
 # phases.txt: one line per phase, "YYYY-MM-DD HH:MM:SS name", then a line starting END.
 # log: xcrun simctl spawn <device> log show --start ... --end ... --predicate 'subsystem == "com.kainor.tenantkeep.oncall" AND category == "perf"' --style compact
 # python3 -I scripts/perf/perf_phases.py phases.txt perf.log
@@ -29,7 +29,7 @@ if end_time is None:
     end_time = starts[-1][0] + datetime.timedelta(minutes=5)
 
 events = []
-pat = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+.*?\[com\.kainor\.lapslock:perf\]\s+(.*)$")
+pat = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+.*?\[com\.kainor\.tenantkeep\.oncall:perf\]\s+(.*)$")
 for line in open(log_path):
     m = pat.match(line.strip())
     if not m:

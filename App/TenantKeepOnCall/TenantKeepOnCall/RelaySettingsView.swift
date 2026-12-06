@@ -1293,12 +1293,12 @@ import AuthKit
 import UserNotifications
 
 extension RelayCoordinator {
-    /// Debug builds only: `-LAPSlockRelaySelfTest` turns the relay on with a fixed token, pins
+    /// Debug builds only: `-TenantKeepRelaySelfTest` turns the relay on with a fixed token, pins
     /// a throwaway sender, and writes three pushes to the app group for `simctl push`: one
     /// sealed by that sender, one by an impostor, and one the sender raised fifteen minutes
     /// ago, which the phone shows with its age.
     func runSelfTestIfAsked() {
-        guard CommandLine.arguments.contains("-LAPSlockRelaySelfTest"),
+        guard CommandLine.arguments.contains("-TenantKeepRelaySelfTest"),
               let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.kainor.tenantkeep.oncall") else { return }
         do {
             try phone.turnOn(environment: "sandbox")

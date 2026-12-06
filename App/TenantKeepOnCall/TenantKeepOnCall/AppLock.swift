@@ -36,12 +36,12 @@ final class AppLockModel {
     /// calendar never costs a second prompt. Short enough that a phone left on a desk is
     /// protected within the span anybody would leave it unattended.
     ///
-    /// A DEBUG build launched with `-LAPSlockLockGraceSeconds N` uses N instead, so an
+    /// A DEBUG build launched with `-TenantKeepLockGraceSeconds N` uses N instead, so an
     /// automated pass can see the lock engage without leaving the app for five minutes.
     static let graceInterval: TimeInterval = {
         #if DEBUG
         let args = CommandLine.arguments
-        if let i = args.firstIndex(of: "-LAPSlockLockGraceSeconds"), i + 1 < args.count, let n = TimeInterval(args[i + 1]) {
+        if let i = args.firstIndex(of: "-TenantKeepLockGraceSeconds"), i + 1 < args.count, let n = TimeInterval(args[i + 1]) {
             return max(1, n)
         }
         #endif

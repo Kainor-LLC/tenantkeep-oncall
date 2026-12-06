@@ -160,7 +160,7 @@ struct ReadApprovalNotice: Identifiable {
     }
 
     #if DEBUG
-    /// For `-LAPSlockShot read-approval` and `read-approval-sheet`, in demo data only: one
+    /// For `-TenantKeepShot read-approval` and `read-approval-sheet`, in demo data only: one
     /// area, as on the device check, and a link for no organization in particular.
     static let screenshotSample = ReadApprovalNotice(
         areas: [.bitLockerKeys],

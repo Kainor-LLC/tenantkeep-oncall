@@ -18,9 +18,9 @@ final class WatchModel: NSObject {
     override init() {
         super.init()
         #if DEBUG
-        // For App Store screenshots: a Debug build launched with -LAPSlockDemo shows a
+        // For App Store screenshots: a Debug build launched with -TenantKeepDemo shows a
         // made-up glance and never talks to a phone. Compiled out of Release builds.
-        if CommandLine.arguments.contains("-LAPSlockDemo") {
+        if CommandLine.arguments.contains("-TenantKeepDemo") {
             glance = Self.screenshotGlance
             return
         }

@@ -28,7 +28,7 @@ struct HingeMonitor: UIViewRepresentable {
     /// iPad simulator, where nothing can fold.
     static var forcedOpen: Bool {
         #if DEBUG
-        return CommandLine.arguments.contains("-LAPSlockHingeOpen")
+        return CommandLine.arguments.contains("-TenantKeepHingeOpen")
         #else
         return false
         #endif

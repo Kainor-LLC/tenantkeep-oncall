@@ -202,12 +202,12 @@ final class DeviceActionsModel {
         Task { await countdown.sendNow() }
     }
 
-    /// Ten seconds, or longer in a DEBUG build launched with `-LAPSlockUndoSeconds N` so a
+    /// Ten seconds, or longer in a DEBUG build launched with `-TenantKeepUndoSeconds N` so a
     /// slow automated pass can act inside the window. Never shorter than ten.
     static var undoSeconds: Int {
         #if DEBUG
         let args = CommandLine.arguments
-        if let i = args.firstIndex(of: "-LAPSlockUndoSeconds"), i + 1 < args.count, let n = Int(args[i + 1]) {
+        if let i = args.firstIndex(of: "-TenantKeepUndoSeconds"), i + 1 < args.count, let n = Int(args[i + 1]) {
             return max(UndoWindow.standardSeconds, n)
         }
         #endif

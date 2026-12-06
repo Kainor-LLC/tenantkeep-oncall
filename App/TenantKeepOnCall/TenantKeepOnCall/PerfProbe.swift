@@ -5,21 +5,21 @@ import InventoryKit
 // Measuring aids for the optimization pass (OPTIMIZATION-PLAN.md, step C), so each later step
 // can say what it changed in numbers. DEBUG builds only, and silent unless asked for at launch:
 //
-//   -LAPSlockLargeDemo   demo mode at the size of a large customer: 20,000 devices paged 100
-//                        at a time at 450 ms a page, 200 incidents, 150 policies, 300 groups,
-//                        200 Message Center posts and 600 expiring items.
-//   -LAPSlockPerfLog     timings and view body evaluations as notice lines in the "perf"
-//                        category, read back with `log show` or `log stream`.
-//   -LAPSlockRefreshAfter N
-//                        a pull to refresh on the device list N seconds after it first
-//                        loads, for a simulator whose synthesized drags do not set one off.
+//   -TenantKeepLargeDemo   demo mode at the size of a large customer: 20,000 devices paged 100
+//                          at a time at 450 ms a page, 200 incidents, 150 policies, 300 groups,
+//                          200 Message Center posts and 600 expiring items.
+//   -TenantKeepPerfLog     timings and view body evaluations as notice lines in the "perf"
+//                          category, read back with `log show` or `log stream`.
+//   -TenantKeepRefreshAfter N
+//                          a pull to refresh on the device list N seconds after it first
+//                          loads, for a simulator whose synthesized drags do not set one off.
 //
 // A Release build compiles every call here to nothing and never looks at the arguments.
 
 enum PerfProbe {
     static let largeDemo: Bool = {
         #if DEBUG
-        return CommandLine.arguments.contains("-LAPSlockLargeDemo")
+        return CommandLine.arguments.contains("-TenantKeepLargeDemo")
         #else
         return false
         #endif
@@ -27,7 +27,7 @@ enum PerfProbe {
 
     static let isOn: Bool = {
         #if DEBUG
-        return CommandLine.arguments.contains("-LAPSlockPerfLog")
+        return CommandLine.arguments.contains("-TenantKeepPerfLog")
         #else
         return false
         #endif
@@ -37,7 +37,7 @@ enum PerfProbe {
     static let refreshAfter: Double? = {
         #if DEBUG
         let args = CommandLine.arguments
-        guard let i = args.firstIndex(of: "-LAPSlockRefreshAfter"), i + 1 < args.count else { return nil }
+        guard let i = args.firstIndex(of: "-TenantKeepRefreshAfter"), i + 1 < args.count else { return nil }
         return Double(args[i + 1])
         #else
         return nil

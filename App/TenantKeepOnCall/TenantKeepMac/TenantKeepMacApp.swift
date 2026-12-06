@@ -35,13 +35,13 @@ struct TenantKeepMacApp: App {
 }
 
 #if DEBUG
-/// Debug builds only: `-LAPSlockSnapshot <folder>` renders the menu's three tabs with demo
+/// Debug builds only: `-TenantKeepSnapshot <folder>` renders the menu's three tabs with demo
 /// data to PNGs off screen and quits, for checking the layout without screen access.
 @MainActor
 enum MenuSnapshot {
     static func runIfAsked() {
         let args = CommandLine.arguments
-        guard let i = args.firstIndex(of: "-LAPSlockSnapshot"), i + 1 < args.count else { return }
+        guard let i = args.firstIndex(of: "-TenantKeepSnapshot"), i + 1 < args.count else { return }
         let folder = URL(fileURLWithPath: args[i + 1])
         Task { @MainActor in
             let model = MacModel(demo: true)

@@ -39,7 +39,7 @@ import SavedSearchKit
 // no optional left to coalesce a demo double into, which is the point.
 
 @main
-struct LAPSlockApp: App {
+struct TenantKeepOnCallApp: App {
     // Present only to receive broker redirects. See AppDelegate below.
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
@@ -1465,7 +1465,7 @@ final class AppRootModel {
     private func checkSession(unlessWithin gap: TimeInterval) async {
         #if DEBUG
         // For the measurement in CAE-PLAN.md, step 0: Microsoft Graph's own answer is timed.
-        if ProcessInfo.processInfo.arguments.contains("-LAPSlockNoSessionCheck") { return }
+        if ProcessInfo.processInfo.arguments.contains("-TenantKeepNoSessionCheck") { return }
         #endif
         guard case .live(let account) = mode, let auth else { return }
         guard sessionCheckIsDue(within: gap) else { return }
@@ -2444,7 +2444,7 @@ struct AppRootView: View {
                 // Straight into demo mode for simulator screenshots and UI automation, which
                 // cannot tap the button on the sign-in screen. Debug builds only, and it
                 // reaches the same `.demo` branch the button does, so nothing new is exposed.
-                if ProcessInfo.processInfo.arguments.contains("-LAPSlockDemo") {
+                if ProcessInfo.processInfo.arguments.contains("-TenantKeepDemo") {
                     root.enterDemoMode()
                     return
                 }

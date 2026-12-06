@@ -717,7 +717,7 @@ struct PersonActionsView: View {
         .task {
             await model.load()
             #if DEBUG
-            // `-LAPSlockShot confirm` or `confirm-typed`, in demo data: the confirmation a
+            // `-TenantKeepShot confirm` or `confirm-typed`, in demo data: the confirmation a
             // person would have tapped to, for the guide's pictures. It only asks. Sending
             // still takes the tap, or the typing and Face ID. The pause lets the page
             // finish arriving before anything is presented over it.

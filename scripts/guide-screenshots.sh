@@ -5,7 +5,7 @@
 #     ./scripts/guide-screenshots.sh <simulator udid> <output folder>
 #
 # Needs the same Debug build installed on a booted simulator as store-screenshots.sh, and
-# works the same way: each shot relaunches the app with -LAPSlockDemo and -LAPSlockShot.
+# works the same way: each shot relaunches the app with -TenantKeepDemo and -TenantKeepShot.
 # The settings named on the launch line apply to that launch only and are not saved: the
 # app lock off so the app opens, and user actions on so a person has actions to confirm.
 # A confirmation is only opened. Nothing is sent, in demo data or otherwise.
@@ -22,7 +22,7 @@ xcrun simctl status_bar "$UDID" override --time "9:41" --batteryState charged --
 # name, screen, seconds to wait before the picture
 shot() {
   local name="$1" screen="$2" wait="${3:-8}"
-  xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE" -LAPSlockDemo -LAPSlockShot "$screen" \
+  xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE" -TenantKeepDemo -TenantKeepShot "$screen" \
     -settings.listWidthPreset balanced -settings.appLockEnabled NO -settings.userActionsEnabled YES >/dev/null
   sleep "$wait"
   xcrun simctl io "$UDID" screenshot "$OUT/$name.png" >/dev/null 2>&1 && echo "saved $name.png" || echo "FAILED $name.png"
