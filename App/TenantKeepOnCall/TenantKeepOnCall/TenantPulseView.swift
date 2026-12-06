@@ -163,10 +163,45 @@ final class TenantPulseModel {
             messages = Self.saysTheEnd(messages, outcomes.failures[.messages], ended)
             score = Self.saysTheEnd(score, outcomes.failures[.score], ended)
         }
+        let reason = hasLoadedAnything ? nil : Self.reason(outcomes.failures)
         await DiagnosticsRecorder.shared.record(
-            .graphRead, hasLoadedAnything ? .success : .unknown,
+            .graphRead, hasLoadedAnything ? .success : (reason?.outcome ?? .unknown),
             endpointTemplate: "/v1.0/admin/serviceAnnouncement",
-            durationMs: Int(Date().timeIntervalSince(started) * 1000))
+            durationMs: Int(Date().timeIntervalSince(started) * 1000),
+            urlErrorCode: reason?.urlErrorCode)
+    }
+
+    /// Why a load that showed nothing showed nothing, for its one diagnostics event: the
+    /// first card's failure in the screen's order, passing over a cancelled read while
+    /// another card failed for a reason. One event, as before, rather than one per card: the
+    /// shared client already records each read with its own endpoint and status, so four
+    /// more lines would say the same thing twice. It was recorded as unknown, whatever the
+    /// reads met (loop task 39). Nil when no card failed.
+    static func reason(_ failures: [CardKind: Error]) -> (outcome: DiagnosticOutcome, urlErrorCode: Int?)? {
+        let ordered = cardOrder.compactMap { failures[$0] }
+        guard let first = ordered.first(where: { outcome(for: $0) != .userCancelled }) ?? ordered.first else { return nil }
+        return (outcome(for: first), DiagnosticEvent.urlErrorCode(of: first))
+    }
+
+    /// A card's failure for the diagnostics report, as the other modules record theirs: the
+    /// sign-in's refusals, the URL system's errors and a cancelled task as the app records
+    /// them everywhere (`AppRootModel.outcome(ofSignInOrConnection:)`), and the module's own
+    /// error by what it says.
+    static func outcome(for error: Error) -> DiagnosticOutcome {
+        if let shared = AppRootModel.outcome(ofSignInOrConnection: error) { return shared }
+        guard let e = error as? TenantPulseError else { return .unknown }
+        switch e {
+        case .consentRequired:    return .consentRequired
+        // As the app records a refused refresh (`AppRootModel.outcome(for:)`).
+        case .sessionEnded:       return .notAuthorized
+        case .signInRenewal:      return .claimsChallenge
+        case .notAuthorized:      return .notAuthorized
+        case .throttled:          return .throttled
+        case .serviceUnavailable: return .serviceUnavailable
+        case .transport:          return .transportError
+        case .decodeFailure:      return .decodeFailure
+        case .cancelled:          return .userCancelled
+        }
     }
 
     /// After a cancelled load: a card that has an answer keeps it, and any other says what it

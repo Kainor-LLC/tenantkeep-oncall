@@ -701,19 +701,24 @@ final class SignInTriageModel {
                 // a permission (M4's first review, R1-2).
                 signInsError = signInAgain.endedLine ?? line ?? Self.describe(error)
                 lastFailureWasConsent = (error as? SignInTriageError) == .consentRequired && signInAgain.endHeard == nil
-                await Self.record(Self.outcome(for: error), since: started)
+                await Self.record(Self.outcome(for: error), urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started)
             }
         }
     }
 
-    static func record(_ outcome: DiagnosticOutcome, since started: Date) async {
+    static func record(_ outcome: DiagnosticOutcome, urlErrorCode: Int? = nil, since started: Date) async {
         await DiagnosticsRecorder.shared.record(
             .graphRead, outcome,
             endpointTemplate: "/v1.0" + SignInTriageService.signInsPath,
-            durationMs: Int(Date().timeIntervalSince(started) * 1000))
+            durationMs: Int(Date().timeIntervalSince(started) * 1000),
+            urlErrorCode: urlErrorCode)
     }
 
+    /// The sign-in's refusals, the URL system's errors and a cancelled task by what the app
+    /// records them as everywhere (`AppRootModel.outcome(ofSignInOrConnection:)`): they were
+    /// recorded as unknown (loop task 39).
     static func outcome(for error: Error) -> DiagnosticOutcome {
+        if let shared = AppRootModel.outcome(ofSignInOrConnection: error) { return shared }
         guard let e = error as? SignInTriageError else { return .unknown }
         switch e {
         case .consentRequired:    return .consentRequired

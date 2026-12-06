@@ -1112,11 +1112,17 @@ final class AppRootModel {
                 await recordSignInFailure(.missingIdentifier)
             } else {
                 signInError = "Sign-in didn't complete. Check your connection and try again."
-                await recordSignInFailure(.unknown)
+                // By what it was, as every other refusal of the sign-in is recorded: it was
+                // recorded as unknown (loop task 39).
+                await recordSignInFailure(Self.outcome(for: error))
             }
         } catch {
             signInError = "Sign-in didn't complete. Check your connection and try again."
-            await recordSignInFailure(.unknown)
+            // A cancelled task or the URL system's own error by what the app records them as
+            // everywhere, with the URL system's code: they were recorded as unknown (loop task
+            // 39). Anything else the app cannot name.
+            await recordSignInFailure(Self.outcome(ofSignInOrConnection: error) ?? .unknown,
+                                      urlErrorCode: DiagnosticEvent.urlErrorCode(of: error))
         }
     }
 
@@ -1169,6 +1175,18 @@ final class AppRootModel {
         ))
     }
 
+    /// The sign-in's refusals for the diagnostics report.
+    ///
+    /// `differentAccount` is Microsoft answering for an account other than the one asked for,
+    /// which the sign-in refused and removed: the identity guard refusing an answer, as
+    /// `tenantMismatch` is for an organization, and every screen says the two side by side.
+    /// It was recorded as unknown (loop task 39). Not `userCancelled`: the person finished a
+    /// sign-in, and a reader would look for a closed prompt.
+    ///
+    /// `underlying` stays unknown. It carries only the sign-in library's text, never the
+    /// error it came from, so nothing here can tell a dropped connection from any other
+    /// failure of the library. Where one is kept, the MSAL code rides on the event beside it
+    /// (`lastAuthFailure`, on the sign-in and tenant switch events).
     static func outcome(for error: AuthError) -> DiagnosticOutcome {
         switch error {
         case .noAccount:           return .missingIdentifier
@@ -1177,9 +1195,27 @@ final class AppRootModel {
         case .consentRequired:     return .consentRequired
         case .userCancelled:       return .userCancelled
         case .tenantMismatch:      return .tenantMismatch
-        case .differentAccount:    return .unknown
+        case .differentAccount:    return .tenantMismatch
         case .underlying:          return .unknown
         }
+    }
+
+    /// For the diagnostics report, a failure a screen's own error type does not name: the
+    /// sign-in's refusals by `outcome(for:)`; a cancelled task, the URL system's cancel, or a
+    /// read of a session that has ended (`InventoryClosed`, `SessionConnectionEnded`) as a
+    /// cancellation, and any other URL system error as a transport error, as the device list
+    /// and its fill take them (`InventoryFill.failure(from:)`, loop tasks 32 and 34). Nil for
+    /// anything else, which the screen's own mapping names or cannot. Loop task 39: Security,
+    /// People, Conditional Access, Tenant Pulse and the sign-in recorded these as unknown.
+    static func outcome(ofSignInOrConnection error: Error) -> DiagnosticOutcome? {
+        if let auth = error as? AuthError { return outcome(for: auth) }
+        // Refused without a request once the connection has ended, which GraphClient calls
+        // cancelled.
+        if error is SessionConnectionEnded { return .userCancelled }
+        if error is URLError || error is CancellationError || error is InventoryClosed {
+            return InventoryFill.failure(from: error) == .cancelled ? .userCancelled : .transportError
+        }
+        return nil
     }
 
     /// Records a sign-in failure with whatever allowlisted detail MSAL left behind.
@@ -1189,7 +1225,7 @@ final class AppRootModel {
     /// correlation ID and whether the broker was in the path, and nothing else, because
     /// `AuthFailureDetail` and `DiagnosticEvent` each refuse anything that is not a number,
     /// a bool, or a string of a fixed shape.
-    private func recordSignInFailure(_ outcome: DiagnosticOutcome) async {
+    private func recordSignInFailure(_ outcome: DiagnosticOutcome, urlErrorCode: Int? = nil) async {
         let detail = await auth?.lastAuthFailure
         await DiagnosticsRecorder.shared.record(DiagnosticEvent(
             operation: .signIn,
@@ -1199,7 +1235,8 @@ final class AppRootModel {
             aadErrorCode: detail?.aadErrorCode,
             oauthError: detail?.oauthError,
             correlationId: detail?.correlationId,
-            brokerInvolved: detail?.brokerInvolved
+            brokerInvolved: detail?.brokerInvolved,
+            urlErrorCode: urlErrorCode
         ))
     }
 
@@ -2942,6 +2979,13 @@ enum GraphDiagnostics {
     /// modules record it: it was `consentRequired`, which says a permission was missing
     /// (fix 3's last review). A claims challenge is a 401 too, and the module's own record
     /// says which.
+    ///
+    /// Loop task 39: a 408 and the other 4xx statuses were recorded as unknown. A 408 is the
+    /// request not arriving in time, the network's side of a timeout as the URL system's own
+    /// -1001 is, so a transport error; the fills ask for it again as one (`refusesTheLink`).
+    /// Any other 4xx is the request refused, which is what `badRequest` means. Unknown stays
+    /// only for a status outside 2xx, 4xx and 5xx: Graph sends none, and the URL system
+    /// follows a redirect itself, so nothing here can say what one meant.
     static func outcome(for status: Int?) -> DiagnosticOutcome {
         guard let status else { return .transportError }
         switch status {
@@ -2949,8 +2993,9 @@ enum GraphDiagnostics {
         case 401:       return .notAuthorized
         case 403:       return .notAuthorized
         case 404:       return .notFound
+        case 408:       return .transportError
         case 429:       return .throttled
-        case 400:       return .badRequest
+        case 400...499: return .badRequest
         case 500...599: return .serviceUnavailable
         default:        return .unknown
         }

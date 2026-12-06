@@ -165,7 +165,7 @@ final class SecurityListModel {
             // permission (M4's first review, R1-2).
             failure = (message: signInAgain.endedLine ?? line ?? Self.describe(error),
                        consent: (error as? SecurityError) == .consentRequired && signInAgain.endHeard == nil)
-            await Self.record(Self.outcome(for: error), since: started)
+            await Self.record(Self.outcome(for: error), urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started)
         }
     }
 
@@ -190,14 +190,19 @@ final class SecurityListModel {
         incidents[index] = fresh
     }
 
-    static func record(_ outcome: DiagnosticOutcome, since started: Date) async {
+    static func record(_ outcome: DiagnosticOutcome, urlErrorCode: Int? = nil, since started: Date) async {
         await DiagnosticsRecorder.shared.record(
             .graphRead, outcome,
             endpointTemplate: "/v1.0" + SecurityService.incidentsPath,
-            durationMs: Int(Date().timeIntervalSince(started) * 1000))
+            durationMs: Int(Date().timeIntervalSince(started) * 1000),
+            urlErrorCode: urlErrorCode)
     }
 
+    /// The sign-in's refusals, the URL system's errors and a cancelled task by what the app
+    /// records them as everywhere (`AppRootModel.outcome(ofSignInOrConnection:)`): they were
+    /// recorded as unknown (loop task 39).
     static func outcome(for error: Error) -> DiagnosticOutcome {
+        if let shared = AppRootModel.outcome(ofSignInOrConnection: error) { return shared }
         guard let e = error as? SecurityError else { return .unknown }
         switch e {
         case .consentRequired:    return .consentRequired
