@@ -720,4 +720,101 @@ final class DeviceListCancelledReadTests: XCTestCase {
         XCTAssertEqual(DeviceDetailModel.outcome(for: CredentialError.notAuthorized), .notAuthorized)
         XCTAssertEqual(DeviceDetailModel.outcome(for: CredentialError.decodeFailure), .decodeFailure)
     }
+
+    // MARK: - what a search with no match says (loop task 38, part A)
+
+    private static let partlyLoaded = "Not every device is loaded (1 so far). Search also asks Microsoft for an exact device name, serial number or sign-in address, or a device name that starts with what you type."
+    private static let loadMoreLine = "Not every device is loaded yet. Clear the search and load more, then search again."
+
+    /// The fill stopped short with Load more at the end of the list: the no-match line tells
+    /// the person to clear the search and load more, in the words it always had, and the
+    /// other lines keep theirs.
+    func testANoMatchWhereLoadMoreIsOfferedKeepsItsWords() async {
+        let inventory = ScriptedInventory(pages: [[device("a")], [device("b")]])
+        for _ in 0..<FillRetry.maxAttempts { await inventory.fail(page: 2, with: URLError(.cancelled)) }
+        let model = listModel(inventory)
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+        XCTAssertTrue(model.hasMore, "Load more stands at the end of the list")
+        XCTAssertNil(model.endOfListNote)
+        XCTAssertNil(model.problemOverRows)
+
+        model.query = "zzz"
+        XCTAssertEqual(model.noMatchNote, Self.loadMoreLine)
+        XCTAssertEqual(model.partialSearchNote, Self.partlyLoaded)
+        model.query = "5CG12"
+        XCTAssertTrue(model.offersToLoadTheRest)
+        XCTAssertEqual(DeviceListModel.serialNote,
+                       "Not every device is loaded, and Intune finds a serial number only when all of it is typed. Load the rest to search every serial number.")
+    }
+
+    /// Loop 32's review, R2-3: a refresh over a partly loaded list whose fill is cut off every
+    /// time leaves that list with no more pages to load, so no Load more row and no Load the
+    /// rest. The no-match line said "Clear the search and load more"; it now says a pull to
+    /// refresh reads the rest. No other line on the list tells the person to load more.
+    func testANoMatchAfterARefreshOverAPartListWasCutOffSaysPullToRefresh() async {
+        let inventory = ScriptedInventory(pages: [[device("a")], [device("b")]])
+        for _ in 0..<FillRetry.maxAttempts { await inventory.fail(page: 2, with: URLError(.cancelled)) }
+        let model = listModel(inventory)
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+
+        for _ in 0..<FillRetry.maxAttempts { await inventory.fail(page: 2, with: URLError(.cancelled)) }
+        // A refresh returns when its fill has stopped.
+        await model.load()
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1), "the state still exists")
+        XCTAssertFalse(model.hasMore, "no Load more row")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(model.endOfListNote)
+
+        model.query = "zzz"
+        XCTAssertEqual(model.noMatchNote,
+                       "Not every device is loaded. Pull down on the list to refresh it and load every device.")
+        XCTAssertEqual(model.partialSearchNote, Self.partlyLoaded)
+        model.query = "5CG12"
+        XCTAssertFalse(model.offersToLoadTheRest, "no Load the rest, and so no serial line")
+
+        // A pull to refresh does read the rest.
+        model.query = ""
+        await model.load()
+        XCTAssertEqual(model.fill, .complete)
+        XCTAssertEqual(model.devices.map(\.id), ["a", "b"])
+        model.query = "zzz"
+        XCTAssertNil(model.noMatchNote)
+    }
+
+    /// The fill failed for real: the line above the devices says why, with Try again, and the
+    /// end of the list says so in place of Load more. The no-match line points there rather
+    /// than at a Load more row that is not offered.
+    func testANoMatchAfterAFailedFillPointsToTheLineAboveTheDevices() async {
+        let inventory = ScriptedInventory(pages: [[device("a")], [device("b")]])
+        await inventory.fail(page: 2, with: InventoryError.notAuthorized)
+        let model = listModel(inventory)
+        await model.load()
+        await settle { !model.isFilling }
+        XCTAssertEqual(model.fill, .incomplete(loaded: 1))
+        XCTAssertTrue(model.hasMore)
+        XCTAssertNotNil(model.problemOverRows)
+        XCTAssertEqual(model.endOfListNote, "Loading stopped at 1 device. The top of the list says why.")
+
+        model.query = "zzz"
+        XCTAssertEqual(model.problemPlace, .aboveRows)
+        XCTAssertEqual(model.noMatchNote,
+                       "Not every device is loaded. The top of the list says why loading stopped.")
+        XCTAssertEqual(model.partialSearchNote, Self.partlyLoaded)
+    }
+
+    /// Outside a list that stopped short there is no such line: a whole list, one still
+    /// loading, and one whose refresh failed say their own.
+    func testANoMatchNoteOnlyWhereTheListStoppedShort() async {
+        let inventory = ScriptedInventory(pages: [[device("a")], [device("b")]])
+        let model = listModel(inventory)
+        await model.load()
+        await settle { model.fill == .complete }
+        model.query = "zzz"
+        XCTAssertNil(model.noMatchNote)
+        XCTAssertNil(model.partialSearchNote)
+    }
 }

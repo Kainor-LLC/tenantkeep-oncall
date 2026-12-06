@@ -365,19 +365,21 @@ final class RevealCutOffTests: XCTestCase {
             (.windowsPassword, .userCancelled), (.bitLocker, .consentRequired),
             (.fileVault, .tenantMismatch), (.bitLocker, .interactionRequired),
         ]
-        for (path, error) in cases {
+        // In words, not from the functions that make them (loop 34's review, R1-2).
+        let expected: [String] = [
+            "The Microsoft prompt was closed, so the password wasn't shown.",
+            "Microsoft didn't grant TenantKeep permission to read recovery keys in this organization, so the key wasn't shown. An administrator may need to approve it.",
+            "Microsoft answered for a different organization than this one, so TenantKeep didn't use the answer.",
+            "TenantKeep couldn't show Microsoft's sign-in for the recovery key, so the key wasn't shown. Try again.",
+        ]
+        for ((path, error), words) in zip(cases, expected) {
             let run = screen(path, error: error)
             let before = await recordedSoFar()
             await tap(path, on: run.screen)
             let outcomes = await reveals(after: before)
             XCTAssertEqual(outcomes, [AppRootModel.outcome(for: error)], "\(path) \(error)")
             XCTAssertNotEqual(outcomes, [.unknown], "\(path) \(error)")
-            let expected: String = switch path {
-            case .windowsPassword, .macPassword: DeviceDetailModel.describe(error)
-            case .bitLocker: DeviceDetailModel.describeBitLockerReveal(error)
-            case .fileVault: DeviceDetailModel.describeFileVaultReveal(error)
-            }
-            XCTAssertEqual(line(path, run.screen), expected, "\(path) \(error)")
+            XCTAssertEqual(line(path, run.screen), words, "\(path) \(error)")
         }
         XCTAssertEqual(DeviceDetailModel.outcome(for: AuthError.userCancelled), .userCancelled)
         XCTAssertEqual(DeviceDetailModel.outcome(for: AuthError.consentRequired), .consentRequired)
@@ -385,5 +387,71 @@ final class RevealCutOffTests: XCTestCase {
         XCTAssertEqual(DeviceDetailModel.outcome(for: AuthError.tenantMismatch), .tenantMismatch)
         XCTAssertEqual(DeviceDetailModel.describeBitLockerReveal(AuthError.userCancelled),
                        "The Microsoft prompt was closed, so the recovery key wasn't shown.", "unchanged")
+    }
+
+    // MARK: - the password reveal's sign-in lines (loop task 38, part B)
+
+    private static let endedAtHome = "Microsoft ended your sign-in. An administrator may have revoked your sessions or blocked your account, or your password may have changed. Sign in again, or ask an administrator if Microsoft refuses."
+    private static let endedInContoso = "Microsoft ended your sign-in while TenantKeep was working in Contoso. That organization's sign-in policy can do this, and so can an administrator in your own organization. Sign in again: Microsoft asks for your credentials this time."
+    private static let otherOrganization = "Microsoft answered for a different organization than this one, so TenantKeep didn't use the answer."
+
+    /// Every refusal the sign-in can give, each with its line on the password reveal.
+    private static let passwordSignInLines: [(AuthError, String)] = [
+        (.userCancelled, "The Microsoft prompt was closed, so the password wasn't shown."),
+        (.consentRequired, "Microsoft didn't grant TenantKeep permission to read local administrator passwords in this organization, so the password wasn't shown. An administrator may need to approve it."),
+        (.interactionRequired, "TenantKeep couldn't show Microsoft's sign-in for the password, so the password wasn't shown. Try again."),
+        (.sessionEnded(.home), endedAtHome),
+        (.sessionEnded(.customer("Contoso")), endedInContoso),
+        (.noAccount, "You're signed out, so the password can't be shown."),
+        (.tenantMismatch, otherOrganization),
+        (.differentAccount, "Microsoft signed in a different account, so TenantKeep did not use it and removed it from this device. The password wasn't shown."),
+        (.underlying("MSAL error"), "Microsoft stopped the sign-in for the password with an error, so the password wasn't shown. A diagnostics report from Settings carries Microsoft's error details."),
+    ]
+
+    /// The same refusals on a BitLocker or FileVault key reveal, in the words they had before.
+    private static let keySignInLines: [(AuthError, String)] = [
+        (.userCancelled, "The Microsoft prompt was closed, so the recovery key wasn't shown."),
+        (.consentRequired, "Microsoft didn't grant TenantKeep permission to read recovery keys in this organization, so the key wasn't shown. An administrator may need to approve it."),
+        (.interactionRequired, "TenantKeep couldn't show Microsoft's sign-in for the recovery key, so the key wasn't shown. Try again."),
+        (.sessionEnded(.home), endedAtHome),
+        (.sessionEnded(.customer("Contoso")), endedInContoso),
+        (.noAccount, "You're signed out, so the recovery key can't be shown."),
+        (.tenantMismatch, otherOrganization),
+        (.differentAccount, "Microsoft signed in a different account, so TenantKeep did not use it and removed it from this device. The recovery key wasn't shown."),
+        (.underlying("MSAL error"), "Microsoft stopped the sign-in for the recovery key with an error, so the key wasn't shown. A diagnostics report from Settings carries Microsoft's error details."),
+    ]
+
+    /// The password reveal, Windows and Mac, says each sign-in refusal as the key reveals do,
+    /// naming the password, where it said "Something went wrong retrieving the password". The
+    /// key reveals keep their words. None of them costs a reveal, holds anything, or is a
+    /// missing role, and each passed Face ID first and asked once.
+    func testEachSignInRefusalIsSaidOnEveryRevealInItsWords() async {
+        for path in Path.allCases {
+            let lines = (path == .windowsPassword || path == .macPassword) ? Self.passwordSignInLines : Self.keySignInLines
+            for (error, words) in lines {
+                let run = screen(path, error: error)
+                await tap(path, on: run.screen)
+                XCTAssertEqual(line(path, run.screen), words, "\(path) \(error)")
+                XCTAssertEqual(run.faceID.prompts.count, 1, "\(path) \(error): Face ID before the request")
+                XCTAssertEqual(run.answer.calls, 1, "\(path) \(error)")
+                XCTAssertEqual(run.meter.remaining(isPro: false), 5, "\(path) \(error): no reveal charged")
+                XCTAssertEqual(run.screen.remainingReveals, 5, "\(path) \(error)")
+                XCTAssertFalse(run.screen.lastFailureWasMissingRole, "\(path) \(error)")
+                XCTAssertNil(run.screen.credentialSignInLine, "\(path) \(error): not the claims challenge's line")
+                nothingHeld(run.screen, path)
+            }
+        }
+    }
+
+    /// Out of reveals, a reveal that would meet a sign-in refusal asks neither Face ID nor the
+    /// sign-in: the meter still comes first.
+    func testASignInRefusalStillMeetsTheMeterFirst() async {
+        for path in Path.allCases {
+            let run = screen(path, error: AuthError.userCancelled, free: 0)
+            await tap(path, on: run.screen)
+            XCTAssertTrue(run.faceID.prompts.isEmpty, "\(path)")
+            XCTAssertEqual(run.answer.calls, 0, "\(path)")
+            XCTAssertTrue(line(path, run.screen)?.hasPrefix("You've used all your free reveals") ?? false, "\(path)")
+        }
     }
 }

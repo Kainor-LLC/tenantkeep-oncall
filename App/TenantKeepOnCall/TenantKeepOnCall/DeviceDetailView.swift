@@ -176,7 +176,6 @@ final class DeviceDetailModel {
     let device: ManagedDeviceSummary
     let capabilities: CredentialCapabilities
     private let provider: any LocalAdminCredentialProviding
-    private let gate: BiometricGate
     private let session: RevealSession
     let isDemo: Bool
     /// Mirrors the Settings toggle for device actions. When false, the actions section
@@ -253,7 +252,6 @@ final class DeviceDetailModel {
         self.isDemo = isDemo
         self.actionsEnabled = actionsEnabled
         let gate = BiometricGate()
-        self.gate = gate
         self.gateAvailability = gateAvailability ?? { gate.availability() }
         self.authenticate = authenticate ?? { await gate.authenticate(for: $0) }
         self.session = RevealSession(visibleDuration: visibleDuration)
@@ -859,7 +857,7 @@ final class DeviceDetailModel {
 
     /// A failed FileVault key reveal's line, about a FileVault key, never a password.
     static func describeFileVaultReveal(_ error: Error) -> String {
-        if let auth = error as? AuthError { return describeKeyRevealSignIn(auth) }
+        if let auth = error as? AuthError { return describeRevealSignIn(auth, .recoveryKey) }
         if let cut = describeCutOffOrDropped(error, revealing: "the FileVault recovery key") { return cut }
         guard let e = error as? CredentialError else {
             return "Something went wrong retrieving the FileVault key. Try again."
@@ -995,7 +993,7 @@ final class DeviceDetailModel {
     /// included (CAE-PLAN.md, section 6). The reveal itself is unchanged: meter, gate, Graph,
     /// charge, and no charge for any failure here.
     static func describeBitLockerReveal(_ error: Error) -> String {
-        if let auth = error as? AuthError { return describeKeyRevealSignIn(auth) }
+        if let auth = error as? AuthError { return describeRevealSignIn(auth, .recoveryKey) }
         if let cut = describeCutOffOrDropped(error, revealing: "the BitLocker recovery key") { return cut }
         guard let e = error as? CredentialError else {
             return "Something went wrong retrieving the recovery key. Try again."
@@ -1030,27 +1028,41 @@ final class DeviceDetailModel {
         }
     }
 
-    /// The key reveal asks for its token with a prompt allowed, the first time for its
+    /// What a reveal's sign-in lines name: the thing not shown, the same in short, and what
+    /// the permission reads.
+    struct RevealSubject {
+        let named: String
+        let short: String
+        let readable: String
+        /// A BitLocker or FileVault recovery key: the key reveals' words as they always were.
+        static let recoveryKey = RevealSubject(named: "the recovery key", short: "the key", readable: "recovery keys")
+        /// The local administrator password, Windows or Mac (loop task 38, part B).
+        static let password = RevealSubject(named: "the password", short: "the password",
+                                            readable: "local administrator passwords")
+    }
+
+    /// Every reveal asks for its token with a prompt allowed, the first time for its
     /// permission, so these come from the sign-in before any request reaches Graph. Each says
-    /// what happened to the key: none was shown and nothing was charged.
-    private static func describeKeyRevealSignIn(_ error: AuthError) -> String {
+    /// what happened to what was being revealed: nothing was shown and nothing was charged.
+    private static func describeRevealSignIn(_ error: AuthError, _ subject: RevealSubject) -> String {
         switch error {
         case .userCancelled:
-            return "The Microsoft prompt was closed, so the recovery key wasn't shown."
+            return "The Microsoft prompt was closed, so \(subject.named) wasn't shown."
         case .consentRequired:
-            return "Microsoft didn't grant TenantKeep permission to read recovery keys in this organization, so the key wasn't shown. An administrator may need to approve it."
+            return "Microsoft didn't grant TenantKeep permission to read \(subject.readable) in this organization, so \(subject.short) wasn't shown. An administrator may need to approve it."
         case .interactionRequired:
-            return "TenantKeep couldn't show Microsoft's sign-in for the recovery key, so the key wasn't shown. Try again."
+            return "TenantKeep couldn't show Microsoft's sign-in for \(subject.named), so \(subject.short) wasn't shown. Try again."
         case .sessionEnded(let heard):
             return SessionStanding.endedSentence(heard: heard)
         case .noAccount:
-            return "You're signed out, so the recovery key can't be shown."
+            return "You're signed out, so \(subject.named) can't be shown."
         case .tenantMismatch:
             return "Microsoft answered for a different organization than this one, so TenantKeep didn't use the answer."
         case .differentAccount:
-            return "Microsoft signed in a different account, so TenantKeep did not use it and removed it from this device. The recovery key wasn't shown."
+            let sentence = subject.named.prefix(1).uppercased() + subject.named.dropFirst()
+            return "Microsoft signed in a different account, so TenantKeep did not use it and removed it from this device. \(sentence) wasn't shown."
         case .underlying:
-            return "Microsoft stopped the sign-in for the recovery key with an error, so the key wasn't shown. A diagnostics report from Settings carries Microsoft's error details."
+            return "Microsoft stopped the sign-in for \(subject.named) with an error, so \(subject.short) wasn't shown. A diagnostics report from Settings carries Microsoft's error details."
         }
     }
 
@@ -1213,7 +1225,10 @@ final class DeviceDetailModel {
 
     /// `platform` changes the three answers that differ on a Mac: which role, and where the
     /// password comes from. BitLocker passes nothing and gets the Windows copy.
+    /// The sign-in's own refusals come first, as the key reveals' do: the reveal asks for its
+    /// token with a prompt allowed, and closing Microsoft's prompt was "Something went wrong".
     static func describe(_ error: Error, platform: DevicePlatform = .windows) -> String {
+        if let auth = error as? AuthError { return describeRevealSignIn(auth, .password) }
         if let cut = describeCutOffOrDropped(error, revealing: "the password") { return cut }
         guard let e = error as? CredentialError else {
             return "Something went wrong retrieving the password. Try again."

@@ -34,6 +34,10 @@ struct SettingsDiagnosticsPage: View {
         }
     }
 
+    /// The footer's first paragraph: examples of what the report holds, not the whole list,
+    /// in the privacy page's words for the network error number (loop task 38, part C).
+    static let whatItCollects = "Collects what happened, not what you saw, such as operation outcomes, HTTP status codes, Microsoft Graph request IDs, and, when a request got no answer, the network error number iOS gave. It contains no passwords, recovery keys, usernames, device names, or response data. Those cannot be represented in the report at all."
+
     // MARK: - diagnostics
 
     private var diagnosticsSection: some View {
@@ -82,7 +86,7 @@ struct SettingsDiagnosticsPage: View {
             }
         } footer: {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Collects what happened, not what you saw: operation outcomes, HTTP status codes, and Microsoft Graph request IDs. It contains no passwords, recovery keys, usernames, device names, or response data. Those cannot be represented in the report at all.")
+                Text(Self.whatItCollects)
                 Text("Kept in memory only and cleared when the app closes, so reproduce the problem first, then gather.")
                 Text("Sent as a file, the report goes from memory straight to the app you choose, and TenantKeep On-Call saves no file of its own. iOS and that app may keep a copy.")
             }

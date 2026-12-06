@@ -103,6 +103,15 @@ final class DiagnosticsSendAsTests: XCTestCase {
         XCTAssertEqual(file.fileName, "TenantKeep-diagnostics-" + stamp + ".txt")
     }
 
+    // MARK: - the footer (loop task 38, part C)
+
+    /// Since loop task 36 the report also holds iOS's network error number: the footer names
+    /// it in the privacy page's words, as examples rather than the whole list.
+    func test_theFooterNamesTheNetworkErrorNumber() {
+        XCTAssertEqual(SettingsDiagnosticsPage.whatItCollects,
+                       "Collects what happened, not what you saw, such as operation outcomes, HTTP status codes, Microsoft Graph request IDs, and, when a request got no answer, the network error number iOS gave. It contains no passwords, recovery keys, usernames, device names, or response data. Those cannot be represented in the report at all.")
+    }
+
     // MARK: - the choice
 
     func test_theChoiceStartsAsEmailText() {

@@ -385,9 +385,9 @@ final class FileVaultRevealTests: XCTestCase {
         XCTAssertNil(screen.endedLine(for: .fileVaultKey))
     }
 
-    /// The password's own line is unchanged and stays in the password section. The password
-    /// reveal uses the real Face ID gate, which a test cannot pass, so this sets the state a
-    /// password window leaves (the item it held, then the wipe, then the revocation) directly.
+    /// The password's own line is unchanged and stays in the password section. This sets the
+    /// state a password window leaves (the item it held, then the wipe, then the revocation)
+    /// directly, without a reveal.
     func testAPasswordScreenshotStaysInThePasswordSectionInItsWords() throws {
         let screen = screen(keys: StandInFileVault(), gate: StandInGate())
         screen.revealedItem = .lapsPassword
@@ -400,7 +400,7 @@ final class FileVaultRevealTests: XCTestCase {
     }
 
     /// A BitLocker key's line shows in that key's row, in BitLocker words, and nowhere else.
-    /// Set directly, as above: the BitLocker reveal uses the real Face ID gate too.
+    /// Set directly, as above.
     func testABitLockerScreenshotIsSaidInThatKeysRowInItsWords() throws {
         let screen = screen(device: windows, keys: nil, gate: StandInGate())
         screen.revealedItem = .bitLockerKey(id: "k1")
@@ -418,7 +418,7 @@ final class FileVaultRevealTests: XCTestCase {
 
     /// A failed FileVault reveal leaves its line; a password reveal that follows clears it.
     /// The screen is recorded for the password tap so the reveal stops at its capture check,
-    /// before the real gate: the line must go whichever way the password reveal ends.
+    /// before the gate: the line must go whichever way the password reveal ends.
     func testAPasswordRevealClearsTheFileVaultLine() async {
         let screen = screen(keys: StandInFileVault(), gate: StandInGate(answer: .failed))
         await screen.revealFileVaultKey()

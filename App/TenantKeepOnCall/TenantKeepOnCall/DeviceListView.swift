@@ -638,6 +638,20 @@ final class DeviceListModel {
 
     static let refreshFailedNote = "The refresh didn't finish, so this is the list from before it, which had every device."
 
+    /// Beneath "No match among the N devices loaded", after the list stopped short: how the
+    /// rest can be read. "Clear the search and load more" only where clearing the search
+    /// shows Load more (loop task 38). After a refresh of a partly loaded list stopped, there
+    /// are no more pages to load and only a pull to refresh reads the rest; after a failure,
+    /// the line above the devices says why loading stopped, with what to do, and the end of
+    /// the list says that in place of Load more. Nil outside `incomplete`.
+    var noMatchNote: String? {
+        guard case .incomplete = fill else { return nil }
+        if isLookingUp { return "Asking Intune directly for an exact match." }
+        if !hasMore { return "Not every device is loaded. Pull down on the list to refresh it and load every device." }
+        if problemOverRows != nil { return "Not every device is loaded. The top of the list says why loading stopped." }
+        return "Not every device is loaded yet. Clear the search and load more, then search again."
+    }
+
     static let serialNote = "Not every device is loaded, and Intune finds a serial number only when all of it is typed. Load the rest to search every serial number."
 
     /// Load the rest, from a search for part of a serial: the fill carries on from where it
@@ -1297,9 +1311,7 @@ struct DeviceListView: View {
             case .incomplete(let loaded):
                 Text("No match among the \(loaded) devices loaded")
                     .font(.subheadline.weight(.medium))
-                Text(model.isLookingUp
-                     ? "Asking Intune directly for an exact match."
-                     : "Not every device is loaded yet. Clear the search and load more, then search again.")
+                Text(model.noMatchNote ?? "")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
