@@ -242,7 +242,7 @@ final class MenuBarActivationTests: XCTestCase {
 
     func testTheWordsFollowTheRules() {
         let lines = [MenuBarActivation.ticketNumberLine]
-            + [PrivilegedAccessError.transport, .sessionEnded(scopes: [], heard: .home), .signInDidNotFinish(.userCancelled),
+            + [PrivilegedAccessError.transport, .cancelled, .sessionEnded(scopes: [], heard: .home), .signInDidNotFinish(.userCancelled),
                .signInDidNotFinish(.noAccount), .signInDidNotFinish(.interactionRequired), .notAuthorized].map(MenuBarActivation.line(for:))
             + [PrivilegedAccessError.consentRequired, .notAuthorized, .transport, .decodeFailure].compactMap(MenuBarActivation.eligibleReadLine(for:))
         for line in lines {

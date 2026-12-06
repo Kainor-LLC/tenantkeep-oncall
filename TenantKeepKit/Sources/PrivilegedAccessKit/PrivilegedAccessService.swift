@@ -180,6 +180,9 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
             default:
                 return .failure(.notAuthorized)
             }
+        } catch is CancellationError {
+            // Cut off while the token was asked for: a cancellation, not a network failure.
+            return .failure(.cancelled)
         } catch {
             return .failure(.transport)
         }
@@ -266,7 +269,10 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         if let usable {
             current = usable
         } else {
-            current = await policy(for: access)
+            // Outside the caller's capture: a URL error on this read is not the
+            // activation's, and must not ride beside whatever the POST's outcome is
+            // (loop task 37, review R2-1).
+            current = await URLErrorCodeCapture.$current.withValue(nil) { await policy(for: access) }
         }
         let upfrontClaims = current.authenticationContextClaim.map(Self.claimsRequest(forAcrs:)) ?? nil
 
@@ -282,6 +288,10 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
             // The sign-in for either request did not finish, so that request was not sent.
             // The screen says why rather than "Couldn't reach Microsoft" (fix 3).
             throw PrivilegedAccessError.signInDidNotFinish(error)
+        } catch is CancellationError {
+            // Cut off while the sign-in was asked for. Never sent again from here: an
+            // activation is a write (loop task 37).
+            throw PrivilegedAccessError.cancelled
         }
     }
 
@@ -304,6 +314,8 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
             // Microsoft refused the refresh: the screen says the session ended (fix 3).
             // Every other token failure goes on as it was.
             throw PrivilegedAccessError.sessionEnded(scopes: [access.activateScope], heard: heard)
+        } catch is CancellationError {
+            throw PrivilegedAccessError.cancelled
         }
         // Percent-encoded against the RFC 3986 unreserved set, so a GUID's hyphens survive
         // intact. The id comes from Graph and is always a GUID, but building a URL path by
@@ -380,7 +392,7 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
     /// The session this service's connection belongs to has ended: nothing is asked of the
     /// sign-in, so no prompt opens for a session that has gone, and nothing is sent.
     private func ensureOpen() throws {
-        if connection.hasEnded { throw CancellationError() }
+        if connection.hasEnded { throw PrivilegedAccessError.cancelled }
     }
 
     private func send(_ request: Request) async throws -> (Data, HTTPURLResponse) {
@@ -392,8 +404,16 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
             throw error
         } catch is SessionConnectionEnded {
             // The session ended before this was sent: nothing went (loop task 35).
-            throw CancellationError()
+            throw PrivilegedAccessError.cancelled
+        } catch is CancellationError {
+            throw PrivilegedAccessError.cancelled
+        } catch let error as URLError where error.code == .cancelled {
+            // Cut off before an answer, as at the Intune App SDK's restart: a cancellation,
+            // not a network failure. A write may still have reached Microsoft (loop task 37).
+            URLErrorCodeCapture.current?.note(error)
+            throw PrivilegedAccessError.cancelled
         } catch {
+            URLErrorCodeCapture.current?.note(error)
             throw PrivilegedAccessError.transport
         }
     }
@@ -501,4 +521,29 @@ private final class ExpandRefusals: @unchecked Sendable {
 
     func isRefused(_ key: String) -> Bool { lock.withLock { refused.contains(key) } }
     func refuse(_ key: String) { lock.withLock { _ = refused.insert(key) } }
+}
+
+/// The URL system's code for the last request in this module that failed with one, for the
+/// diagnostics event a caller records (loop task 37, review R1-1). `PrivilegedAccessError`
+/// keeps `.transport` and `.cancelled` without a payload, so the code rides beside the
+/// error instead: a caller makes one capture, runs its call inside
+/// `URLErrorCodeCapture.$current.withValue(capture)`, and reads `code` afterwards. Only the
+/// number is kept, never the error's description or its URL. Nothing is noted outside such
+/// a call, and one capture belongs to the one call it was made for. The policy read an
+/// activation makes for itself is not noted: its code is not the activation's (review R2-1).
+public final class URLErrorCodeCapture: @unchecked Sendable {
+    @TaskLocal public static var current: URLErrorCodeCapture?
+
+    private let lock = NSLock()
+    private var noted: Int?
+
+    public init() {}
+
+    /// The last code noted, nil when no request in the call failed with a URL error.
+    public var code: Int? { lock.withLock { noted } }
+
+    func note(_ error: Error) {
+        guard let url = error as? URLError else { return }
+        lock.withLock { noted = url.code.rawValue }
+    }
 }

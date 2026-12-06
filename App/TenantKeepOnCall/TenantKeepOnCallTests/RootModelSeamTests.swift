@@ -3,6 +3,8 @@ import CryptoKit
 import AuthKit
 import InventoryKit
 import NotificationsKit
+import PrivilegedAccessKit
+import DiagnosticsKit
 import RelayKit
 import SavedSearchKit
 @testable import TenantKeepOnCall
@@ -71,6 +73,7 @@ private actor StandInSignIn: AppSignIn {
     private var signedIn = SignedInPerson()
     /// What a restore at launch finds, and what Microsoft said at it.
     private var restores: AdminAccount?
+    private var tokenScopes: Set<String> = []
     private(set) var lastSessionStanding: SessionStanding?
     /// Who the next interactive sign-in signs in, and the token of the person recorded with
     /// Instant alerts, by the sign-in library's identifier, it hands over when asked.
@@ -144,6 +147,8 @@ private actor StandInSignIn: AppSignIn {
         self.cached = cached
     }
     func failingSignIn(with error: AuthError?) { signInFailure = error }
+    /// Graph tokens for these scopes only, asked for with a prompt allowed. None by default.
+    func givingTokens(for scopes: [String]) { tokenScopes = Set(scopes) }
     /// The next sign-in fails with `error`, leaving `detail` as its kept failure.
     func failingSignIn(with error: AuthError, detail: AuthFailureDetail?) {
         signInFailure = error
@@ -305,8 +310,17 @@ private actor StandInSignIn: AppSignIn {
     func forgetReadRoute(for tenantId: String) async {}
     func moveReadsToReadRegistration(customers: [String]) async throws {}
 
-    func token(scopes: [String], allowInteractive: Bool) async throws -> String { throw AuthError.noAccount }
-    func silentToken(scopes: [String], tenantId: String) async throws -> String { throw AuthError.noAccount }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        // Only for the scopes a test named (loop task 37), and only to the person signed in.
+        guard let person, !scopes.isEmpty, Set(scopes).isSubset(of: tokenScopes) else { throw AuthError.noAccount }
+        return standInToken(issuedIn: person.tenantId)
+    }
+    func silentToken(scopes: [String], tenantId: String) async throws -> String {
+        // The same, for a read's silent token (review R2-1): only for scopes a test named,
+        // and only in the signed-in person's own tenant.
+        guard let person, person.tenantId.lowercased() == tenantId.lowercased() else { throw AuthError.noAccount }
+        return try await token(scopes: scopes, allowInteractive: false)
+    }
 
     func ownOrganizationToken(scopes: [String], allowInteractive: Bool) async throws -> String {
         guard let person else { throw AuthError.noAccount }
@@ -1551,3 +1565,155 @@ final class SessionEndConnectionOnTheRootTests: RootModelSeamTestCase {
         }
     }
 }
+
+// MARK: - Privileged Access after the session's connection ended (loop task 37)
+
+final class PrivilegedAccessAfterTheEndOnTheRootTests: RootModelSeamTestCase {
+
+    private let role = EligibleAccess(
+        id: "s1", kind: .directoryRole(roleDefinitionId: "7698a772-787b-4ac8-901f-60d6b08affd2", directoryScopeId: "/"),
+        displayName: "Cloud Device Administrator", eligibilityEndsAt: nil)
+
+    /// A read or an activation refused because the session's connection ended is a
+    /// cancellation, through the root's own wrappers, not `.transport` (loop 35's review,
+    /// R1-1). The activation is recorded by what it was, a cancellation, and nothing is sent.
+    func testTheRootsPrivilegedAccessAfterTheEndIsACancellationAndIsRecordedAsOne() async throws {
+        makeRoot(registeredBy: nil)
+        let withObjectId = AdminAccount(id: person.id, tenantId: home, username: person.username, objectId: "oid-1")
+        await restored(as: withObjectId)
+        let session = try XCTUnwrap(root.liveSession)
+        session.connection.end()
+
+        let before = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
+        let activated = await root.activatePrivilegedAccess(role, justification: "On-call work", ticketNumber: nil, duration: "PT1H")
+        XCTAssertEqual(activated, .failure(.cancelled))
+        let recorded = await DiagnosticsRecorder.shared.recentEvents()
+            .filter { !before.contains($0.id) && $0.operation == .roleActivation }
+        XCTAssertEqual(recorded.map(\.outcome), [.userCancelled], "the cancellation outcome, not transportError")
+        XCTAssertEqual(recorded.first?.endpointTemplate, PrivilegedAccessGraph.roleActivationPath)
+
+        let eligible = await root.loadEligibleAccess()
+        XCTAssertEqual(eligible, .failure(.cancelled))
+        let status = await root.recheckPrivilegedRequest("r1", for: role)
+        XCTAssertEqual(status, .failure(.cancelled))
+
+        // What the form then says: nothing for the read, the interrupted line for Activate.
+        let state = ActivateFormState()
+        await state.load(ActivateFormReads(eligible: { await self.root.loadEligibleAccess() }, policy: { _ in .unknown }),
+                         defaultJustification: "On-call work")
+        XCTAssertNil(state.failure, "said as nothing: the session is ending")
+    }
+
+    /// The URL system's code reaches the activation's event, through the root's own
+    /// recording (loop task 37, review R1-1): a dropped connection records transportError
+    /// with -1005, one cut off records the cancellation with -999. Each is sent once.
+    func testTheRootRecordsAnActivationsURLErrorCodeWithItsOutcome() async throws {
+        let cases: [(URLError.Code, PrivilegedAccessError, DiagnosticOutcome, Int)] = [
+            (.networkConnectionLost, .transport, .transportError, -1005),
+            (.cancelled, .cancelled, .userCancelled, -999),
+        ]
+        let before = AppRootModel.LiveSession.makeConnectionSession
+        defer { AppRootModel.LiveSession.makeConnectionSession = before }
+        AppRootModel.LiveSession.makeConnectionSession = { FailingActivationGraph.session() }
+
+        for (code, error, outcome, number) in cases {
+            FailingActivationGraph.reset(failing: code)
+            makeRoot(registeredBy: nil)
+            await signIn.givingTokens(for: PrivilegedAccessGraph.activateScopes)
+            let withObjectId = AdminAccount(id: person.id, tenantId: home, username: person.username, objectId: "oid-1")
+            await restored(as: withObjectId)
+
+            let earlier = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
+            let activated = await root.activatePrivilegedAccess(
+                role, justification: "On-call work", ticketNumber: nil, duration: "PT1H",
+                policy: ActivationPolicy(maximumDuration: "PT8H", justificationRequired: true))
+            XCTAssertEqual(activated, .failure(error), "\(code)")
+            XCTAssertEqual(FailingActivationGraph.posts, 1, "sent once, never again: \(code)")
+            let recorded = await DiagnosticsRecorder.shared.recentEvents()
+                .filter { !earlier.contains($0.id) && $0.operation == .roleActivation }
+            XCTAssertEqual(recorded.map(\.outcome), [outcome], "\(code)")
+            XCTAssertEqual(recorded.map(\.urlErrorCode), [number], "\(code)")
+            XCTAssertTrue(recorded.first?.reportLine.contains("urlError=\(number)") ?? false,
+                          recorded.first?.reportLine ?? "nothing recorded")
+        }
+        FailingActivationGraph.reset(failing: nil)
+    }
+
+    /// Review R2-1: the form had no policy, so the activation reads it itself, and that read
+    /// drops. Microsoft then answers the POST with a 500. The event is the activation's
+    /// outcome with no URL error code: the dropped read was not the activation.
+    func testTheRootRecordsNoURLErrorCodeFromThePolicyReadBesideAnAnsweredActivation() async throws {
+        let before = AppRootModel.LiveSession.makeConnectionSession
+        defer {
+            AppRootModel.LiveSession.makeConnectionSession = before
+            FailingActivationGraph.reset(failing: nil)
+        }
+        AppRootModel.LiveSession.makeConnectionSession = { FailingActivationGraph.session() }
+        FailingActivationGraph.reset(failing: nil, policy: .networkConnectionLost)
+        makeRoot(registeredBy: nil)
+        await signIn.givingTokens(for: PrivilegedAccessGraph.activateScopes + PrivilegedAccessGraph.readScopes)
+        let withObjectId = AdminAccount(id: person.id, tenantId: home, username: person.username, objectId: "oid-1")
+        await restored(as: withObjectId)
+
+        let earlier = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
+        let activated = await root.activatePrivilegedAccess(
+            role, justification: "On-call work", ticketNumber: nil, duration: "PT1H", policy: nil)
+        XCTAssertEqual(activated, .failure(.serviceError(status: 500, code: nil)))
+        XCTAssertEqual(FailingActivationGraph.policyReads, 1, "the policy was read, and dropped")
+        XCTAssertEqual(FailingActivationGraph.posts, 1)
+        let recorded = await DiagnosticsRecorder.shared.recentEvents()
+            .filter { !earlier.contains($0.id) && $0.operation == .roleActivation }
+        XCTAssertEqual(recorded.map(\.outcome), [.serviceUnavailable])
+        XCTAssertEqual(recorded.map(\.urlErrorCode), [nil])
+        XCTAssertFalse(recorded.first?.reportLine.contains("urlError=") ?? true,
+                       recorded.first?.reportLine ?? "nothing recorded")
+    }
+}
+
+/// Microsoft Graph, stood in for: the activation POST fails with the URL error set, the
+/// policy read with its own, and everything else is an empty 500. Counts the POSTs.
+private final class FailingActivationGraph: URLProtocol {
+    nonisolated(unsafe) static var failing: URLError.Code?
+    nonisolated(unsafe) static var failingPolicy: URLError.Code?
+    nonisolated(unsafe) static var methods: [String] = []
+    nonisolated(unsafe) static var policyGets = 0
+    static let lock = NSLock()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let isActivation = request.httpMethod == "POST"
+            && (request.url?.path ?? "").contains(PrivilegedAccessGraph.roleActivationPath)
+        let isPolicy = request.httpMethod == "GET"
+            && (request.url?.path ?? "").contains(PrivilegedAccessGraph.policyPath)
+        let code: URLError.Code? = Self.lock.withLock {
+            Self.methods.append(request.httpMethod ?? "")
+            if isPolicy { Self.policyGets += 1 }
+            return isActivation ? Self.failing : isPolicy ? Self.failingPolicy : nil
+        }
+        if let code {
+            client?.urlProtocol(self, didFailWithError: URLError(code))
+            return
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: [:])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    static func reset(failing code: URLError.Code?, policy: URLError.Code? = nil) {
+        lock.withLock { failing = code; failingPolicy = policy; methods = []; policyGets = 0 }
+    }
+    static var posts: Int { lock.withLock { methods.filter { $0 == "POST" }.count } }
+    static var policyReads: Int { lock.withLock { policyGets } }
+
+    static func session() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [FailingActivationGraph.self]
+        return URLSession(configuration: cfg)
+    }
+}
+

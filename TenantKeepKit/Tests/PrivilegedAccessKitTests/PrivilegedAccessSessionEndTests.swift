@@ -53,9 +53,9 @@ final class PrivilegedAccessSessionEndTests: XCTestCase {
             _ = try await service.eligibleAccess()
             XCTFail("an ended session reads nothing")
         } catch {
-            // What the two surfaces' failure has always been called; the screen that asked
-            // belongs to the session that ended.
-            XCTAssertEqual(error as? PrivilegedAccessError, .transport)
+            // A cancellation, not a network failure: the screen that asked belongs to the
+            // session that ended, and says nothing (loop task 37, from loop 35's R1-1).
+            XCTAssertEqual(error as? PrivilegedAccessError, .cancelled)
         }
         let policy = await service.policy(for: role)
         XCTAssertEqual(policy, .unknown)
@@ -63,13 +63,13 @@ final class PrivilegedAccessSessionEndTests: XCTestCase {
             _ = try await service.activate(role, justification: "Ticket 42", policy: .unknown)
             XCTFail("an ended session activates nothing")
         } catch {
-            XCTAssertTrue(error is CancellationError, "\(error)")
+            XCTAssertEqual(error as? PrivilegedAccessError, .cancelled, "\(error)")
         }
         do {
             _ = try await service.status(ofRequest: "r1", for: role)
             XCTFail("an ended session reads no status")
         } catch {
-            XCTAssertTrue(error is CancellationError, "\(error)")
+            XCTAssertEqual(error as? PrivilegedAccessError, .cancelled, "\(error)")
         }
         XCTAssertEqual(auth.tokens, 0, "no token asked for, so no prompt")
         XCTAssertEqual(sent, 0, "nothing created on the invalidated session")

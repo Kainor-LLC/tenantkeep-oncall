@@ -77,10 +77,16 @@ public enum MenuBarActivation {
             return "The sign-in this needed didn't finish, so nothing was activated. Check your connection and try again."
         case .transport:
             return "Couldn't reach Microsoft. Check the connection and try again. Nothing was activated."
+        case .cancelled:
+            return cutOffLine
         default:
             return ticketNumberLine
         }
     }
+
+    /// An activation cut off before Microsoft answered. It may have arrived, so this does
+    /// not say nothing was activated, and nothing sends it again (loop task 37).
+    static let cutOffLine = "The activation was interrupted before Microsoft answered, so TenantKeep can't tell whether it was activated. Check My roles in Privileged Identity Management before you activate again."
 
     static let ticketNumberLine = "Couldn't activate. Your policy may need a ticket number; use the iPhone or iPad app for that."
 
@@ -92,6 +98,9 @@ public enum MenuBarActivation {
     public static func eligibleReadLine(for error: Error) -> String? {
         switch error as? PrivilegedAccessError {
         case .noEligibleAccess?:
+            return nil
+        // Cut off, or refused because the session ended: nothing to say (loop task 37).
+        case .cancelled?:
             return nil
         case .sessionEnded(_, let heard)?:
             return SessionStanding.endedSentence(heard: heard)

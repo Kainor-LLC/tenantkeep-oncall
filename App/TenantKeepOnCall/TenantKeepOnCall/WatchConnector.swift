@@ -473,6 +473,10 @@ enum WatchHandlers {
             return WatchReply(outcome: .failed, message: endedLine(heard))
         case .signInDidNotFinish?:
             return WatchReply(outcome: .failed, message: "The sign-in this needed didn't finish, so " + name + " was not activated. Activate it on your iPhone.")
+        case .cancelled?:
+            // Cut off before Microsoft answered: it may have arrived, so this does not say it
+            // was not activated, and nothing sends it again (loop task 37).
+            return WatchReply(outcome: .failed, message: "Activating " + name + " was interrupted before Microsoft answered, so it may or may not be active. Check your active roles before you try again.")
         default:
             return WatchReply(outcome: .failed, message: "Couldn't activate " + name + ". Your policy may need a ticket number; use your iPhone.")
         }

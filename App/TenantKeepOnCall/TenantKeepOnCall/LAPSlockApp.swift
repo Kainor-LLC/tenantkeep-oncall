@@ -406,6 +406,11 @@ final class AppRootModel {
         private let bitLockerKeys: BitLockerService
         private let fileVaultKeys: FileVaultKeyService
 
+        /// What the session's one connection is made from. The app never changes it; the
+        /// root's tests put a stand-in for Microsoft Graph here, so a request cut off or
+        /// dropped reaches the root's own recording by value (loop task 37, review R1-1).
+        nonisolated(unsafe) static var makeConnectionSession: () -> URLSession = { GraphClient.makeSession() }
+
         init(auth: any AppSignIn, tenantId: String, home: AdminAccount) {
             self.auth = auth
             self.home = home
@@ -413,7 +418,7 @@ final class AppRootModel {
             self.tenantId = sessionTenant
             let pinned = SessionPinnedAuth(base: auth, tenantId: sessionTenant)
             self.pinnedAuth = pinned
-            let connection = SessionConnection(GraphClient.makeSession())
+            let connection = SessionConnection(Self.makeConnectionSession())
             self.connection = connection
             self.inventory = DeviceInventoryService(auth: pinned, connection: connection)
             self.names = UserNameResolver(auth: pinned, connection: connection)
@@ -2146,6 +2151,8 @@ final class AppRootModel {
             return .success(try await session.privileged.eligibleAccess())
         } catch let error as PrivilegedAccessError {
             return .failure(error)
+        } catch is CancellationError {
+            return .failure(.cancelled)
         } catch {
             return .failure(.transport)
         }
@@ -2160,15 +2167,24 @@ final class AppRootModel {
         policy: ActivationPolicy? = nil
     ) async -> Result<ActivationOutcome, PrivilegedAccessError> {
         guard let session = liveSession else { return .failure(.notAuthorized) }
+        // The URL system's code for a request cut off or dropped, carried to the event as
+        // the reveals and the device list carry theirs (loop task 37, review R1-1).
+        let capture = URLErrorCodeCapture()
         do {
-            let outcome = try await session.privileged.activate(
-                access, justification: justification, ticketNumber: ticketNumber, duration: duration, policy: policy)
+            let outcome = try await URLErrorCodeCapture.$current.withValue(capture) {
+                try await session.privileged.activate(
+                    access, justification: justification, ticketNumber: ticketNumber, duration: duration, policy: policy)
+            }
             return .success(outcome)
         } catch let error as PrivilegedAccessError {
-            await recordActivationFailure(error, access: access)
+            await recordActivationFailure(error, access: access, urlErrorCode: capture.code)
             return .failure(error)
+        } catch is CancellationError {
+            await recordActivationFailure(.cancelled, access: access, urlErrorCode: capture.code)
+            return .failure(.cancelled)
         } catch {
-            await recordActivationFailure(.transport, access: access)
+            await recordActivationFailure(.transport, access: access,
+                                          urlErrorCode: capture.code ?? DiagnosticEvent.urlErrorCode(of: error))
             return .failure(.transport)
         }
     }
@@ -2190,6 +2206,8 @@ final class AppRootModel {
             return .success(outcome)
         } catch let error as PrivilegedAccessError {
             return .failure(error)
+        } catch is CancellationError {
+            return .failure(.cancelled)
         } catch {
             return .failure(.transport)
         }
@@ -2221,7 +2239,7 @@ final class AppRootModel {
     ///
     /// The role and the justification are NOT recorded. Which role somebody tried to
     /// activate and why is their business and their audit log's, not a support inbox's.
-    private func recordActivationFailure(_ error: PrivilegedAccessError, access: EligibleAccess) async {
+    private func recordActivationFailure(_ error: PrivilegedAccessError, access: EligibleAccess, urlErrorCode: Int? = nil) async {
         let detail = await auth?.lastAuthFailure
 
         // A 4xx is our request being rejected; a 5xx is Microsoft being unavailable. Mapping
@@ -2237,6 +2255,9 @@ final class AppRootModel {
             case .signInDidNotFinish(let why): return Self.outcome(for: why)
             case .noEligibleAccess, .alreadyActive: return .notFound
             case .transport: return .transportError
+            // Cut off before an answer, recorded as a cancellation, as the device list
+            // records one (loop task 37).
+            case .cancelled: return .userCancelled
             case .decodeFailure: return .decodeFailure
             case .serviceError(let status, _): return status < 500 ? .badRequest : .serviceUnavailable
             }
@@ -2264,7 +2285,8 @@ final class AppRootModel {
             oauthError: detail?.oauthError,
             correlationId: detail?.correlationId,
             brokerInvolved: detail?.brokerInvolved,
-            graphErrorCode: graphCode
+            graphErrorCode: graphCode,
+            urlErrorCode: urlErrorCode
         ))
     }
 

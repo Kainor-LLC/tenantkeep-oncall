@@ -719,6 +719,15 @@ final class ActivateFormState {
             justification = defaultJustification
             phase = .ready
             if let only = selected { await loadPolicy(for: only, using: reads.policy) }
+        case .failure(.cancelled):
+            // Cut off, or refused because the session ended: nothing to say. The form goes
+            // back to what it said, as for a load the screen cancelled, and the next visit
+            // reads again (loop task 37). Never left saying it is checking: a first read cut
+            // off leaves the form empty, and a pull to refresh reads again.
+            phase = beforeLoad.phase == .loading ? .ready : beforeLoad.phase
+            failure = beforeLoad.failure
+            recheckEndedScopes = beforeLoad.recheckEnded
+            return
         case .failure(let error):
             if let endedBefore {
                 failure = PrivilegedFailure(endedBefore)
@@ -769,6 +778,7 @@ final class ActivateFormState {
     func recheck(_ requestId: String, for access: EligibleAccess, _ reads: ActivateFormReads) async {
         guard let recheck = reads.recheck else { return }
         isChecking = true
+        let before = (failed: lastCheckFailed, ended: recheckEndedScopes)
         lastCheckFailed = false
         recheckEndedScopes = nil
         switch await recheck(requestId, access) {
@@ -776,6 +786,12 @@ final class ActivateFormState {
             outcome = updated
             recheckSignIn.readAnswered()
             recheckSignInLine = nil
+        case .failure(.cancelled):
+            // The status read was cut off, or refused because the session ended: nothing
+            // to say, and the outcome stands (loop task 37). What the section said before
+            // stands too, as `load` puts back what it cleared (review R2-2).
+            lastCheckFailed = before.failed
+            recheckEndedScopes = before.ended
         case .failure(let error):
             lastCheckFailed = true
             recheckSignInLine = recheckSignIn.readFailed(error, readAgain: { [weak self] in
@@ -821,6 +837,9 @@ struct PrivilegedFailure: Equatable {
     /// in again: on step 0's run D the broker answered with no sign-in sheet at all, so as far
     /// as the person could tell nobody signed in (fix 3's first review, R1-11).
     static let activationStillRefusedLine = "TenantKeep asked Microsoft for a new sign-in and sent the activation once more, and Microsoft still asked for one, so TenantKeep stopped. Nothing was activated. Sign out and sign in again, or ask an administrator."
+
+    /// Activate's request cut off before Microsoft answered (loop task 37).
+    static let activationCutOffLine = "The request was cut off before Microsoft answered, so TenantKeep can't tell whether it was activated. Microsoft may have received it. Check My roles in Privileged Identity Management, in the Microsoft Entra admin center, before you try again."
 
     /// Why the sign-in Activate needed did not finish. Each says nothing was activated.
     static func activationSignIn(_ error: AuthError) -> String {
@@ -971,6 +990,13 @@ struct PrivilegedFailure: Equatable {
         case .transport:
             title = "Couldn't reach Microsoft"
             explanation = "Check the connection and try again. Nothing was changed."
+        case .cancelled:
+            // Activate's request was cut off before Microsoft answered, as at the Intune App
+            // SDK's restart. A write that may have arrived: not "Nothing was changed", and
+            // nothing here sends it again (loop task 37). A read cut off never reaches this:
+            // the form says nothing for it.
+            title = "The activation was interrupted"
+            explanation = Self.activationCutOffLine
         case .decodeFailure:
             title = "Microsoft returned something unexpected"
             explanation = "Nothing was changed. Please report this with a diagnostics report from Settings."

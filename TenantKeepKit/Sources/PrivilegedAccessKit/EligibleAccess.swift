@@ -257,6 +257,12 @@ public enum PrivilegedAccessError: Error, Sendable, Equatable, SignInRenewalCarr
     case alreadyActive
     case notAuthorized
     case transport
+    /// The request was cut off before Microsoft answered (`URLError.cancelled`, a cancelled
+    /// task), or the session's connection had ended and it was never sent. Not `transport`,
+    /// which it was until loop task 37. A read cut off says nothing, its screen is going or
+    /// its session ending; an activation cut off may still have reached Microsoft, so it
+    /// says it cannot tell, and is never sent again on its own.
+    case cancelled
     case decodeFailure
     /// Graph rejected the request or the service failed. `code` is Graph's own error
     /// identifier when it sent one, which is usually the only thing that explains a 400.
