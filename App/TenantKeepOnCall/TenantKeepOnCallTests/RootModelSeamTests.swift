@@ -1,7 +1,15 @@
 import XCTest
+import SwiftUI
 import CryptoKit
 import AuthKit
+import ApprovalsKit
+import ConditionalAccessKit
+import GroupWritesKit
 import InventoryKit
+import SecurityKit
+import SignInTriageKit
+import TenantPulseKit
+import ThreatDigestKit
 import NotificationsKit
 import PrivilegedAccessKit
 import DiagnosticsKit
@@ -175,6 +183,14 @@ private actor StandInSignIn: AppSignIn {
     func holdTheNextTenantRead() { holdNextTenantRead = true }
     var isHoldingTenantRead: Bool { heldTenantRead != nil }
     func releaseTenantRead() { heldTenantRead?.resume(); heldTenantRead = nil }
+    /// The next restore is held until `releaseRestore()`, as a slow answer from Microsoft is
+    /// (loop task 41). How many restores were asked of the manager.
+    func holdTheNextRestore() { holdNextRestore = true }
+    var isHoldingRestore: Bool { heldRestore != nil }
+    func releaseRestore() { heldRestore?.resume(); heldRestore = nil }
+    private(set) var restoresAsked = 0
+    private var holdNextRestore = false
+    private var heldRestore: CheckedContinuation<Void, Never>?
     /// The manager acts as nobody, as when another window signed out, while this window's
     /// root still holds its session.
     func actAsNobody() { person = nil }
@@ -229,6 +245,16 @@ private actor StandInSignIn: AppSignIn {
     }
 
     func restoreSession() async -> AdminAccount? {
+        restoresAsked += 1
+        // Held before it finds anyone, when asked, as Microsoft's answer can take a while.
+        if holdNextRestore {
+            holdNextRestore = false
+            await withCheckedContinuation { heldRestore = $0 }
+            // A restore whose task was cancelled while it waited finds nobody, as the sign-in
+            // library's does: its silent request throws at once, and the restore answers nil
+            // without asking anyone (loop task 41 review, R1-2).
+            if Task.isCancelled { return nil }
+        }
         person = restores
         keepHeard()
         defer { if loseSessionAfterRestore { person = nil } }
@@ -1717,3 +1743,354 @@ private final class FailingActivationGraph: URLProtocol {
     }
 }
 
+
+// MARK: - a session replaced in the same organization (loop task 41)
+
+// TestFlight 2.1 (18), the first launch after an update over 17 under Intune app protection:
+// the device list's first page and both approvals lists were cut off at once, the device
+// list never loaded and Approvals never answered, until the account was removed and added
+// again. That fits a second LiveSession for the same organization replacing the first: the
+// first one's connection ended under the screens (loop task 35), and the module shell, keyed
+// by the organization alone, kept the models it had built on it. What built the second
+// session on the phone is not known from the code; a device log of an update launch is
+// needed. The tests below hold what the app does whichever place replaces it, and the one
+// launch path that could do it by reading, a launch task that runs again during the restore.
+
+final class SessionReplacedInTheSameOrganizationTests: RootModelSeamTestCase {
+
+    /// The root view's launch task runs again while the first restore is still waiting on
+    /// Microsoft and the first goes on. The second waits for it: one restore is asked of the
+    /// sign-in, one session is built and it is never ended under the screens.
+    func testALaunchTaskThatRunsAgainDuringTheRestoreBuildsOneSession() async throws {
+        makeRoot(registeredBy: nil)
+        await signIn.restoring(person)
+        await signIn.holdTheNextRestore()
+        let first = Task { await root.restoreSession() }
+        try await waitUntil { await signIn.isHoldingRestore }
+        let second = Task { await root.restoreSession() }
+        await settle()
+        XCTAssertTrue(root.isRestoringSession, "still restoring while the first restore waits")
+        await signIn.releaseRestore()
+        await first.value
+        await second.value
+
+        XCTAssertEqual(root.mode, .live(person))
+        let asked = await signIn.restoresAsked
+        XCTAssertEqual(asked, 1, "the second launch task waited for the restore under way")
+        let session = try XCTUnwrap(root.liveSession)
+        XCTAssertFalse(session.connection.hasEnded, "the session the screens were built on was not ended")
+        await settle()
+        XCTAssertTrue(root.liveSession?.connection === session.connection, "and not replaced after")
+        XCTAssertFalse(root.isRestoringSession)
+    }
+
+    /// A re-run `.task` cancels the first one. Its restore finds nobody because it was cut
+    /// short, not because anyone refused, so the call waiting on it restores in its place:
+    /// the person is back, through one session (loop task 41 review, R1-2).
+    func testARestoreCutShortByItsCancelledTaskIsTakenOverByTheOneWaiting() async throws {
+        makeRoot(registeredBy: nil)
+        await signIn.restoring(person)
+        await signIn.holdTheNextRestore()
+        let first = Task { await root.restoreSession() }
+        try await waitUntil { await signIn.isHoldingRestore }
+        let second = Task { await root.restoreSession() }
+        await settle()
+        first.cancel()
+        await signIn.releaseRestore()
+        await first.value
+        await second.value
+
+        XCTAssertEqual(root.mode, .live(person), "the person is restored, not left on the sign-in screen")
+        let asked = await signIn.restoresAsked
+        XCTAssertEqual(asked, 2, "the waiting call asked again, once")
+        let session = try XCTUnwrap(root.liveSession)
+        XCTAssertFalse(session.connection.hasEnded)
+        XCTAssertNil(root.signInError)
+        XCTAssertFalse(root.isRestoringSession)
+    }
+
+    /// Nobody to restore, by Microsoft's answer and not a cancellation: the call waiting asks
+    /// nothing again and the sign-in screen shows.
+    func testARestoreThatFindsNobodyIsNotAskedAgain() async throws {
+        makeRoot(registeredBy: nil)
+        await signIn.restoring(nil)
+        await signIn.holdTheNextRestore()
+        let first = Task { await root.restoreSession() }
+        try await waitUntil { await signIn.isHoldingRestore }
+        let second = Task { await root.restoreSession() }
+        await settle()
+        await signIn.releaseRestore()
+        await first.value
+        await second.value
+
+        XCTAssertEqual(root.mode, .signedOut)
+        let asked = await signIn.restoresAsked
+        XCTAssertEqual(asked, 1)
+    }
+
+    /// Cancelled, but Microsoft had said the session ended: that answer is acted on and the
+    /// call waiting does not restore over it.
+    func testACancelledRestoreThatHeardTheSessionEndIsNotAskedAgain() async throws {
+        makeRoot(registeredBy: nil)
+        await signIn.restoring(nil, said: .ended)
+        await signIn.holdTheNextRestore()
+        let first = Task { await root.restoreSession() }
+        try await waitUntil { await signIn.isHoldingRestore }
+        let second = Task { await root.restoreSession() }
+        await settle()
+        first.cancel()
+        await signIn.releaseRestore()
+        await first.value
+        await second.value
+
+        XCTAssertEqual(root.mode, .signedOut)
+        XCTAssertEqual(root.signInError, SessionStanding.endedSentence)
+        let asked = await signIn.restoresAsked
+        XCTAssertEqual(asked, 1, "the end Microsoft heard is not restored over")
+    }
+}
+
+/// What the screens do when the session is replaced in the same organization by a path that
+/// does it: a return home from home, through the switch's tail. The live shell is hosted as
+/// the root view hosts it (`LiveShellHost`), with the module shell the app builds: the old
+/// screens' reads are cut off with their session, and the shell on screen is built again on
+/// the new one and reads through it by itself. The watch is configured again through
+/// `FollowsLiveShell`, as the root view does.
+final class SessionReplacedUnderTheScreensTests: RootModelSeamTestCase {
+
+    private var connectionBefore: (() -> URLSession)?
+    private var lastUsedBefore: AppModule?
+    private var windows: [UIWindow] = []
+
+    override func setUp() async throws {
+        try await super.setUp()
+        connectionBefore = AppRootModel.LiveSession.makeConnectionSession
+        AppRootModel.LiveSession.makeConnectionSession = { HeldGraph.session() }
+        HeldGraph.reset(holding: true)
+        lastUsedBefore = AppModule.lastUsed
+    }
+
+    override func tearDown() async throws {
+        windows.forEach { $0.isHidden = true }
+        windows = []
+        AppModule.lastUsed = lastUsedBefore
+        if let connectionBefore { AppRootModel.LiveSession.makeConnectionSession = connectionBefore }
+        HeldGraph.reset(holding: false)
+        try await super.tearDown()
+    }
+
+    /// The models the hosted shell built, each with the connection of the session it was
+    /// built on, and what the watch was configured with each time.
+    @MainActor
+    private final class Built {
+        var lists: [(model: DeviceListModel, connection: ObjectIdentifier)] = []
+        var approvals: [(model: ApprovalsModel, connection: ObjectIdentifier)] = []
+        var watch: [AppRootModel.LiveShellIdentity?] = []
+    }
+
+    @Observable
+    final class Route { var route: AlertRoute? }
+
+    private struct Hosted: View {
+        let root: AppRootModel
+        let built: Built
+        @Bindable var route: Route
+
+        var body: some View {
+            LiveShellHost(root: root) { session in
+                ModuleShell(
+                    isDemo: false, isPro: true,
+                    credentials: CredentialsColumns(
+                        makeListModel: {
+                            let model = DeviceListModel(inventory: session.inventory, retryWait: { _ in })
+                            built.lists.append((model, ObjectIdentifier(session.connection)))
+                            return model
+                        },
+                        detailBuilder: { _ in fatalError("no device is opened here") }),
+                    conditionalAccess: ConditionalAccessColumns(
+                        makeListModel: { ConditionalAccessListModel(provider: DemoConditionalAccessProvider()) },
+                        makeDetailModel: { ConditionalAccessDetailModel(policy: $0, provider: DemoConditionalAccessProvider()) }),
+                    signInTriage: PeopleColumns(
+                        makeModel: { SignInTriageModel(provider: DemoSignInTriageProvider(latency: .milliseconds(1))) },
+                        makeDirectory: { PeopleDirectoryModel(provider: DemoSignInTriageProvider(latency: .milliseconds(1))) }),
+                    groups: GroupsColumns(
+                        makeDirectory: { GroupDirectoryModel(provider: DemoGroupWritesProvider()) },
+                        makePage: { id, _ in GroupPageModel(groupId: id, provider: DemoGroupWritesProvider(), policy: GroupWritePolicy(mode: .all), writesAllowed: false) }),
+                    tenantPulse: TenantPulseColumns(makeModel: { TenantPulseModel(provider: DemoTenantPulseProvider()) }),
+                    security: SecurityColumns(
+                        makeModel: { SecurityListModel(provider: DemoSecurityProvider()) },
+                        makeDigestModel: { ThreatDigestModel(provider: DemoThreatDigestProvider()) }),
+                    settingsBuilder: { fatalError("Settings is not opened here") },
+                    privilegedColumn: nil,
+                    makeApprovals: {
+                        let model = ApprovalsModel(provider: session.approvals)
+                        built.approvals.append((model, ObjectIdentifier(session.connection)))
+                        return model
+                    },
+                    openRoute: $route.route,
+                    savedSearches: nil)
+            }
+            .modifier(FollowsLiveShell(root: root, changed: { built.watch.append(root.liveShellIdentity) }))
+        }
+    }
+
+    /// The live shell on screen, wide, as on an iPad or a Mac window, where the module
+    /// remembered opens with the shell.
+    private func host(opening route: AlertRoute? = nil) throws -> (Built, Route) {
+        let built = Built()
+        let routeBox = Route()
+        routeBox.route = route
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 1300, height: 900)
+        window.traitOverrides.horizontalSizeClass = .regular
+        window.rootViewController = UIHostingController(rootView: Hosted(root: root, built: built, route: routeBox))
+        window.isHidden = false
+        window.layoutIfNeeded()
+        windows.append(window)
+        return (built, routeBox)
+    }
+
+    /// A new session in the organization the app is already in: the same tenant, another
+    /// connection, the old one ended.
+    private func replaceInTheSameOrganization() async throws -> (old: AppRootModel.LiveSession, new: AppRootModel.LiveSession) {
+        let old = try XCTUnwrap(root.liveSession)
+        let answer = await root.switchTenant(to: nil)
+        XCTAssertEqual(answer, .switched)
+        let new = try XCTUnwrap(root.liveSession)
+        XCTAssertEqual(new.tenantId, old.tenantId, "the same organization")
+        XCTAssertEqual(root.operatingTenantId, old.tenantId, "the organization worked in did not change")
+        XCTAssertFalse(new.connection === old.connection, "a new session")
+        XCTAssertTrue(old.connection.hasEnded)
+        return (old, new)
+    }
+
+    func testTheDeviceListOnScreenLoadsOnTheNewSessionWithNoFailureLine() async throws {
+        makeRoot(registeredBy: nil)
+        await signIn.givingTokens(for: DeviceInventoryService.requiredScopes)
+        await restored()
+        AppModule.lastUsed = .credentials
+        let (built, _) = try host()
+        try await waitUntil { HeldGraph.heldCount == 1 }
+        XCTAssertEqual(built.lists.count, 1)
+        XCTAssertEqual(HeldGraph.heldCount, 1, "the first page is out, on the first session")
+
+        HeldGraph.setHolding(false)
+        let (old, new) = try await replaceInTheSameOrganization()
+        XCTAssertEqual(built.lists.first?.connection, ObjectIdentifier(old.connection))
+
+        // The shell on screen is built again on the new session and its list reads by itself.
+        try await waitUntil { built.lists.count == 2 && built.lists[1].model.screen == .list }
+        XCTAssertEqual(built.lists.count, 2, "the shell on screen built a new device list")
+        let list = try XCTUnwrap(built.lists.last)
+        XCTAssertEqual(list.connection, ObjectIdentifier(new.connection), "on the new session")
+        XCTAssertEqual(list.model.screen, .list)
+        XCTAssertEqual(list.model.devices.map(\.deviceName), ["LT-FIELD-207"])
+        XCTAssertNil(list.model.errorMessage, "no failure line")
+        XCTAssertEqual(HeldGraph.answeredDevicePages, 1, "the first page came through the new session")
+        try await waitUntil { HeldGraph.heldCount == 0 }
+        XCTAssertEqual(HeldGraph.heldCount, 0, "the first session's page was cut off")
+
+        // The watch is given the new session's services.
+        XCTAssertEqual(built.watch.last ?? nil, root.liveShellIdentity)
+        XCTAssertEqual(built.watch.last??.connection, ObjectIdentifier(new.connection))
+    }
+
+    func testApprovalsOnScreenReadOnTheNewSessionWithNoFailureLine() async throws {
+        makeRoot(registeredBy: nil)
+        await signIn.givingTokens(for: ApprovalScopes.module)
+        await restored()
+        AppModule.lastUsed = .privilegedAccess
+        let approvalsRoute = try XCTUnwrap(AlertRoute(["module": AppModule.privilegedAccess.rawValue, "tab": "approvals"]))
+        let (built, routeBox) = try host(opening: approvalsRoute)
+        try await waitUntil { HeldGraph.heldCount == 2 }
+        XCTAssertEqual(built.approvals.count, 1)
+        XCTAssertEqual(HeldGraph.heldCount, 2, "both lists are out, on the first session")
+
+        HeldGraph.setHolding(false)
+        let (_, new) = try await replaceInTheSameOrganization()
+        try await waitUntil { HeldGraph.heldCount == 0 }
+        XCTAssertEqual(HeldGraph.heldCount, 0, "the first session's lists were cut off")
+
+        // A rebuilt shell opens on Activate, as after a switch; Approvals opened again reads
+        // on the new session.
+        routeBox.route = approvalsRoute
+        try await waitUntil { built.approvals.count == 2 && built.approvals[1].model.loaded }
+        XCTAssertEqual(built.approvals.count, 2, "the shell on screen built a new Approvals model")
+        let approvals = try XCTUnwrap(built.approvals.last)
+        XCTAssertEqual(approvals.connection, ObjectIdentifier(new.connection), "on the new session")
+        XCTAssertTrue(approvals.model.loaded)
+        XCTAssertNil(approvals.model.errorMessage, "no failure line")
+        XCTAssertEqual(HeldGraph.answeredApprovalLists, 2, "both lists came through the new session")
+        XCTAssertEqual(built.watch.last??.connection, ObjectIdentifier(new.connection))
+    }
+
+    /// A switch to a customer, a sign-out and a sign-in still move the identity as before.
+    func testASwitchAndASignOutStillMoveTheShell() async throws {
+        makeRoot(registeredBy: nil)
+        await restored()
+        let atHome = try XCTUnwrap(root.liveShellIdentity)
+        let answer = await root.switchTenant(to: customerA)
+        XCTAssertEqual(answer, .switched)
+        let away = try XCTUnwrap(root.liveShellIdentity)
+        XCTAssertEqual(away.tenant, customerA)
+        XCTAssertNotEqual(away, atHome)
+        await root.signOut()
+        XCTAssertNil(root.liveShellIdentity)
+    }
+}
+
+/// Microsoft Graph, stood in for. While holding, a device page or an approvals list is kept
+/// unanswered until its connection ends; otherwise each is answered: one device, or an empty
+/// list. Everything else is an empty list.
+private final class HeldGraph: URLProtocol {
+    nonisolated(unsafe) static var holding = false
+    nonisolated(unsafe) static var held: [ObjectIdentifier] = []
+    nonisolated(unsafe) static var devicePages = 0
+    nonisolated(unsafe) static var approvalLists = 0
+    static let lock = NSLock()
+    static let devicePage = #"{"value":[{"id":"m1","deviceName":"LT-FIELD-207","operatingSystem":"Windows","azureADDeviceId":"e1"}]}"#
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let path = request.url?.path ?? ""
+        let isDevices = path.contains("/deviceManagement/managedDevices")
+        let isApprovals = path.contains("filterByCurrentUser")
+        let hold: Bool = Self.lock.withLock {
+            guard Self.holding, isDevices || isApprovals else {
+                if isDevices { Self.devicePages += 1 }
+                if isApprovals { Self.approvalLists += 1 }
+                return false
+            }
+            Self.held.append(ObjectIdentifier(self))
+            return true
+        }
+        if hold { return }
+        let body = isDevices ? Self.devicePage : #"{"value":[]}"#
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [:])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {
+        let me = ObjectIdentifier(self)
+        Self.lock.withLock { Self.held.removeAll { $0 == me } }
+    }
+
+    static func reset(holding: Bool) {
+        lock.withLock { self.holding = holding; held = []; devicePages = 0; approvalLists = 0 }
+    }
+    static func setHolding(_ on: Bool) { lock.withLock { holding = on } }
+    static var heldCount: Int { lock.withLock { held.count } }
+    static var answeredDevicePages: Int { lock.withLock { devicePages } }
+    static var answeredApprovalLists: Int { lock.withLock { approvalLists } }
+
+    static func session() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [HeldGraph.self]
+        return URLSession(configuration: cfg)
+    }
+}

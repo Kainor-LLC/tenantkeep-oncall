@@ -23,6 +23,7 @@ import UserNotifications
 import TenantPulseKit
 import SignInTriageKit
 import SavedSearchKit
+import OSLog
 
 // App root. Owns the one decision the rest of the app depends on: which data source
 // is in play, a live tenant, or demo mode.
@@ -617,6 +618,24 @@ final class AppRootModel {
         }
     }
 
+    /// What the live module shell is keyed by: the organization worked in, as before, and
+    /// the session's connection, which is what the `liveSession` didSet calls a different
+    /// session. A new session in the same organization is a new shell, so every module's
+    /// model is built again on it, as a switch builds them, and none keeps the ended one's
+    /// services (loop task 41). The old connection is held by the old shell's models until
+    /// that shell is gone, so the new one cannot share its identifier. Nil out of a live
+    /// session.
+    struct LiveShellIdentity: Hashable {
+        let tenant: String
+        let connection: ObjectIdentifier
+    }
+
+    var liveShellIdentity: LiveShellIdentity? {
+        guard case .live = mode, let session = liveSession else { return nil }
+        return LiveShellIdentity(tenant: operatingTenantId ?? signedInTenantId ?? "",
+                                 connection: ObjectIdentifier(session.connection))
+    }
+
     /// Tenant of the signed-in account, offered as an opt-in field in diagnostics.
     var signedInTenantId: String? {
         if case .live(let account) = mode { return account.tenantId }
@@ -860,8 +879,9 @@ final class AppRootModel {
         await switchTails.run { [self] in
             // A new session rather than a reset of each service: every module's cache goes
             // with the old one, including caches a later module adds and nobody remembers
-            // to reset. The module shell is keyed by the operating tenant, so every screen
-            // model is rebuilt from the new session as well.
+            // to reset. The module shell is keyed by the operating tenant and the session
+            // (`liveShellIdentity`), so every screen model is rebuilt from the new session as
+            // well.
             let tenant = await session.auth.operatingTenantId ?? session.tenantId
             if !rebuildingWhereItIs, let now = liveSession, now.auth === session.auth,
                now.home.id == session.home.id, now.tenantId.lowercased() == tenant.lowercased() {
@@ -894,9 +914,11 @@ final class AppRootModel {
             // and what replaced the switch is what shows.
             guard let now = liveSession, now.auth === session.auth, now.home.id == session.home.id else { return .replaced }
             // These two change together, with no suspension between them. The shell is keyed
-            // on the operating tenant and builds every module's model from the session it
-            // finds at that moment: an await here lets it build the new tenant's shell on
-            // the old tenant's session, and keep it. A test holds the two lines together.
+            // on the operating tenant and the session, and builds every module's model from
+            // the session it finds at that moment: an await here lets it build the new
+            // tenant's shell on the old tenant's session, and keep it. A test holds the two
+            // lines together.
+            noteSessionAssigned(by: "switch tail", tenant: tenant)
             liveSession = LiveSession(auth: session.auth, tenantId: tenant, home: session.home)
             operatingTenantId = tenant
             Task { await settleAllWriteRoutes() }
@@ -972,7 +994,29 @@ final class AppRootModel {
     /// Silent only, see `MSALAuthManager.restoreSession`. Nothing here overrides Entra: a
     /// revoked or expired refresh token, or a Conditional Access policy demanding
     /// reauthentication, simply produces nil and the sign-in screen.
+    ///
+    /// One at a time. `mode` stays signed out while a restore waits on Microsoft, so the
+    /// guard below alone would let a second call build a second session for the same
+    /// organization over the first, and end the first one's connection under the screens
+    /// just built on it. Whether that is what happened on the phone in loop task 41 is not
+    /// known: this guards against one possible cause, a launch task that runs again during
+    /// the restore. A call while a restore is under way waits for it and starts nothing,
+    /// unless that restore found nobody only because its own task was cancelled (a re-run
+    /// `.task` cancels the first): then the waiter restores, as the first would have. Not
+    /// when Microsoft or the organization's pin refused (loop task 41 review, R1-2).
     func restoreSession() async {
+        if restoreUnderWay {
+            await withCheckedContinuation { restoreWaiters.append($0) }
+            guard restoreCutShort, !Task.isCancelled else { return }
+            #if DEBUG
+            Self.sessionLog.notice("restore again: the one waited for was cut short")
+            #endif
+            await restoreSession()
+            return
+        }
+        restoreUnderWay = true
+        restoreCutShort = false
+        defer { releaseRestoreWaiters() }
         defer { isRestoringSession = false }
         guard case .signedOut = mode, let auth else { return }
         isRestoringSession = true
@@ -982,6 +1026,10 @@ final class AppRootModel {
             // is disabled or gone: the same as the check in use would have (CAE-PLAN.md).
             if let standing = await auth.lastSessionStanding, standing.endsTheSession {
                 await act(on: standing, for: nil)
+            } else if Task.isCancelled {
+                // Nobody found because this task was cancelled while it asked, not because
+                // anyone refused: a call waiting on this one restores in its place.
+                restoreCutShort = true
             }
             // Or said so while the app was not in front: to the background check, the
             // watch's background launch, or a request cancelled in flight, which ended the
@@ -1003,6 +1051,7 @@ final class AppRootModel {
         await refreshUpdateWaiting(from: auth)
         await auth.setCombinedWrites(
             WriteRoutes.startingRoute(for: tenant, beforeTheSplit: readsThroughOriginalRegistration), inTenant: tenant)
+        noteSessionAssigned(by: "restore", tenant: tenant)
         liveSession = LiveSession(auth: auth, tenantId: tenant, home: account)
         // Only on the session the manager restored, while it still acts as the person: a
         // session that ended meanwhile, here or in another window, is not shown (R4-2).
@@ -1011,6 +1060,9 @@ final class AppRootModel {
             await actOnRecordedEnd(for: nil)
             return
         }
+        // Live: a call waiting on this restore has nothing to do, and need not wait for the
+        // rest below, which reaches the network (loop task 41 review, R1-4).
+        releaseRestoreWaiters()
         // The restore asked Microsoft through the session check, which read what the read
         // registration holds.
         await refreshReadPermissions(for: account, from: auth)
@@ -1021,6 +1073,47 @@ final class AppRootModel {
         cameToFront()
         await relay.sessionStarted(for: account.id)
         await refreshTenants()
+    }
+
+    /// Whether the launch restore is running, the calls waiting for it, and whether it found
+    /// nobody only because its task was cancelled.
+    @ObservationIgnored private var restoreUnderWay = false
+    @ObservationIgnored private var restoreWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var restoreCutShort = false
+
+    /// The restore under way is over, or has gone live: the calls waiting on it go on.
+    private func releaseRestoreWaiters() {
+        restoreUnderWay = false
+        let waiting = restoreWaiters
+        restoreWaiters = []
+        for waiter in waiting { waiter.resume() }
+    }
+
+    #if DEBUG
+    /// Debug builds only, for a console capture of an update launch (loop task 41): when the
+    /// launch task starts, and which of the three places assigned a session. No identifier,
+    /// account or tenant is written, only whether the organization changed.
+    static let sessionLog = Logger(subsystem: "com.kainor.tenantkeep.oncall", category: "session")
+    private static var launchTasksStarted = 0
+
+    static func noteLaunchTask() {
+        launchTasksStarted += 1
+        sessionLog.notice("launch task started, number \(launchTasksStarted, privacy: .public)")
+    }
+    #endif
+
+    /// Debug builds only: a line naming which place is about to assign `liveSession`, and
+    /// whether the organization is the one the session before it was for.
+    private func noteSessionAssigned(by site: String, tenant: String) {
+        #if DEBUG
+        let change: String
+        if let before = liveSession {
+            change = before.tenantId.lowercased() == tenant.lowercased() ? "same tenant" : "tenant changed"
+        } else {
+            change = "no session before"
+        }
+        Self.sessionLog.notice("liveSession assigned by \(site, privacy: .public): \(change, privacy: .public)")
+        #endif
     }
 
     /// The organization pinned the app to its own tenant: an account from any other is
@@ -1071,6 +1164,7 @@ final class AppRootModel {
             await auth.setCombinedWrites(WriteRoutes.startingRoute(for: tenant, beforeTheSplit: false), inTenant: tenant)
             updateWaiting = nil
             customersWaitingToMove = []
+            noteSessionAssigned(by: "sign-in", tenant: tenant)
             liveSession = LiveSession(auth: auth, tenantId: tenant, home: account)
             // Only while the manager still acts as the person who signed in: another window
             // can sign out, or Microsoft end the session, before this one goes live (R4-2).
@@ -2399,6 +2493,36 @@ private let demoQuietPrivileged = DemoPrivilegedAccessProvider(quiet: true)
 /// background because there is no tenant to check.
 private let demoNotificationPreferences = InMemoryNotificationPreferencesStore()
 
+/// The live module shell, keyed by the tenant being operated in and by the session. A switch
+/// rebuilds every module's model, so nothing one customer loaded can stay on screen in
+/// another (spec section 7). A new session in the same organization rebuilds them too, so no
+/// screen keeps reading through one that has ended (loop task 41). Its own type so a test
+/// can host it on a root of its own.
+struct LiveShellHost<Shell: View>: View {
+    let root: AppRootModel
+    @ViewBuilder let shell: (AppRootModel.LiveSession) -> Shell
+
+    var body: some View {
+        if let session = root.liveSession {
+            shell(session)
+                .id(root.liveShellIdentity)
+                .transition(.opacity)
+        }
+    }
+}
+
+/// Runs `changed` when the live shell's identity moves: a switch, a sign-in or sign-out, or
+/// a new session in the same organization. The watch is configured again through it, so it
+/// is given the new session's services and not an ended one's (loop task 41).
+struct FollowsLiveShell: ViewModifier {
+    let root: AppRootModel
+    let changed: () -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: root.liveShellIdentity) { _, _ in changed() }
+    }
+}
+
 struct AppRootView: View {
     // Built on every init of this view and kept on the first: both initializers only set
     // defaults, and the work waits for `prepare()` and `armAtLaunch` in the task below.
@@ -2411,9 +2535,9 @@ struct AppRootView: View {
     @State private var tour = FirstLaunchTour()
 
     /// The shell's identity: a new value is a new shell, for a switch of organization or
-    /// sample customer, or a sign-in.
-    private var shellKey: String {
-        root.mode == .demo ? root.demoCustomer.rawValue : (root.operatingTenantId ?? root.signedInTenantId ?? "")
+    /// sample customer, a sign-in, or a new session in the same organization (loop task 41).
+    private var shellKey: AnyHashable {
+        root.mode == .demo ? AnyHashable(root.demoCustomer.rawValue) : AnyHashable(root.liveShellIdentity)
     }
 
     var body: some View {
@@ -2429,6 +2553,9 @@ struct AppRootView: View {
                 window: { $0.overrideUserInterfaceStyle = settings.appearance.interfaceStyle },
                 found: { scene in lockPresenter.attach(to: scene, model: appLock) }))
             .task {
+                #if DEBUG
+                AppRootModel.noteLaunchTask()
+                #endif
                 appLock.armAtLaunch(enabled: settings.appLockEffective)
                 // Before anything can sign this window out or in: the tour shows here if it
                 // has not been seen and no other window shows it.
@@ -2479,7 +2606,9 @@ struct AppRootView: View {
             }
             .overlay(alignment: .bottom) { AlertNoticeOverlay(root: root) }
             .background { RootAlertsHost(root: root) }
-            .onChange(of: root.operatingTenantId) { _, _ in configureWatch() }
+            // The organization or the session: the watch is given the new session's
+            // services, not an ended one's (loop task 41).
+            .modifier(FollowsLiveShell(root: root, changed: configureWatch))
             .onChange(of: root.demoCustomer) { _, _ in configureWatch() }
             .onChange(of: settings.privilegedActivationEnabled) { _, _ in configureWatch() }
             .modifier(SceneChanges(appLock: appLock, root: root, settings: settings))
@@ -2646,207 +2775,207 @@ struct AppRootView: View {
                 pendingSearch: $root.pendingSearch
             )
             .environment(\.awayTenant, quiet ? root.demoCustomer.label : nil)
-            // Keyed by the sample customer, as the live shell is by tenant: a switch rebuilds
-            // every module's model.
+            // Keyed by the sample customer, as the live shell is by tenant and session: a
+            // switch rebuilds every module's model.
             .id(root.demoCustomer.rawValue)
             .transition(.opacity)
 
         case .live:
-            if let session = root.liveSession {
-                ModuleShell(
-                    isDemo: false,
-                    isPro: root.isPro,
-                    credentials: CredentialsColumns(
-                        makeListModel: {
-                            DeviceListModel(
-                                inventory: session.inventory,
-                                meter: RevealMeters.live,
-                                isPro: root.isPro,
-                                nameResolver: session.names,
-                                settings: AppSettings.shared,
-                                shortcutStore: DeviceShortcutStores.live,
-                                // Keyed by the tenant being OPERATED in, not the signed-in
-                                // one, so an MSP's favourites follow the customer they
-                                // switched to.
-                                tenantId: root.operatingTenantId ?? root.signedInTenantId,
-                                // After Microsoft ended the session, the list's control is
-                                // the session check's sign-in, as the BitLocker list's is.
-                                signInAfterEnd: { await root.signInAfterSessionEnded() }
-                            )
-                        },
-                        tenantSwitcher: root.canSwitchTenants ? {
-                            TenantSwitcherView(
-                                homeTenantId: root.signedInTenantId ?? "",
-                                homeLabel: root.signedInDomain ?? "Your organization",
-                                operatingTenantId: root.operatingTenantId ?? root.signedInTenantId,
-                                saved: root.savedTenants,
-                                resolve: { await root.resolveTenant($0) },
-                                switchTo: { await root.switchTenant(to: $0) },
-                                remember: { root.rememberTenant($0) },
-                                forget: { root.forgetTenant($0) },
-                                consentURL: { tenant in
-                                    AdminConsentLink.url(registration: .read, tenant: tenant)
-                                },
-                                ownUpdateWaiting: root.updateWaiting == .ownOrganization,
-                                waitingToMove: root.customersWaitingToMove
-                            )
-                        } : nil,
-                        onAppearRefresh: { await root.refreshTenants() },
-                        tenantBanner: root.operatingTenantLabel.map {
-                            (label: $0, isAwayFromHome: root.isOperatingAwayFromHome)
-                        },
-                        detailBuilder: { device in
-                            DeviceDetailView(
-                                model: DeviceDetailModel(
-                                    device: device,
-                                    provider: session.provider(for: device.platform),
-                                    bitLocker: session.bitLocker(),
-                                    isDemo: false,
-                                    actionsEnabled: AppSettings.shared.deviceActionsEffective,
+            if root.liveSession != nil {
+                // Built on the session the host hands over, and built again whenever the
+                // organization or the session changes (`LiveShellHost`).
+                LiveShellHost(root: root) { session in
+                    ModuleShell(
+                        isDemo: false,
+                        isPro: root.isPro,
+                        credentials: CredentialsColumns(
+                            makeListModel: {
+                                DeviceListModel(
+                                    inventory: session.inventory,
                                     meter: RevealMeters.live,
                                     isPro: root.isPro,
-                                    bitLockerApprovalLink: { await root.bitLockerApprovalURL() },
-                                    // After Microsoft ended the session: what the session
-                                    // check gives, never a sign-in over a live session
-                                    // (fix 5b; fix 8, from fix 5b's review, R2-4).
-                                    signInAfterEnd: { await root.signInAfterSessionEnded() },
-                                    fileVault: session.fileVault(for: device.platform),
-                                    fileVaultRevealEnabled: { AppSettings.macOSRevealIsOn() }
-                                ),
-                                // Not offered when the organization turned Privileged Access off,
-                                // which also takes "Activate your role" off the device screen.
-                                privilegedSheet: AppModule.privilegedAccess.isEnabled ? {
-                                    privilegedAccessView(deviceName: device.deviceName, embedded: false)
-                                } : nil,
-                                makeActionsModel: AppSettings.shared.deviceActionsEffective
-                                    ? { DeviceActionsModel(target: DeviceActionTarget(summary: device), provider: session.deviceActions) }
-                                    : nil
-                            )
-                        }
-                    ),
-                    conditionalAccess: ConditionalAccessColumns(
-                        makeListModel: { ConditionalAccessListModel(provider: session.conditionalAccess) },
-                        makeDetailModel: { policy in
-                            ConditionalAccessDetailModel(policy: policy, provider: session.conditionalAccess)
-                        },
-                        requestConsent: { await root.requestConditionalAccessConsent() },
-                        requestChangesConsent: { await root.requestConditionalAccessChangesConsent() }
-                    ),
-                    signInTriage: PeopleColumns(
-                        makeModel: { SignInTriageModel(provider: session.signInTriage) },
-                        makeDirectory: { PeopleDirectoryModel(provider: session.signInTriage) },
-                        requestConsent: { await root.requestSignInTriageConsent() },
-                        requestSecondAddressConsent: { await root.requestSecondAddressConsent() },
-                        makeUserActions: AppSettings.shared.userActionsEffective
-                            ? { target in UserActionsModel(target: target, provider: session.userActions, tapIssuer: session.temporaryAccessPass) }
-                            : nil,
-                        makeDeviceActions: AppSettings.shared.deviceActionsEffective
-                            ? { target in DeviceActionsModel(target: target, provider: session.deviceActions) }
-                            : nil,
-                        snapshot: AppSettings.shared.userActionsEffective
-                            ? { target in await session.userActions.snapshot(of: target) }
-                            : nil,
-                        makeGroups: AppSettings.shared.groupWritesEffective
-                            ? { member in PersonGroupsModel(member: member, provider: session.groupWrites, policy: AppSettings.shared.groupWritePolicy) }
-                            : nil,
-                        // As on the device screen: not offered when the organization turned
-                        // Privileged Access off.
-                        privilegedSheet: AppModule.privilegedAccess.isEnabled ? {
-                            privilegedAccessView(deviceName: nil, embedded: false)
-                        } : nil
-                    ),
-                    groups: GroupsColumns(
-                        makeDirectory: { GroupDirectoryModel(provider: session.groupWrites) },
-                        makePage: { id, listed in
-                            let people = session.signInTriage
-                            // Policy and switch are read each time the page decides (R1-3). The
-                            // module's permission request goes with the page, so a page opened
-                            // from a person's groups offers it too (R1-1, R1-2).
-                            return GroupPageModel(groupId: id, listed: listed, provider: session.groupWrites,
-                                                  policy: AppSettings.shared.groupWritePolicy,
-                                                  writesAllowed: AppSettings.shared.groupWritesEffective,
-                                                  searchPeople: { try await people.searchUsers(prefix: $0) },
-                                                  requestConsent: { await root.requestGroupsConsent() })
-                        },
-                        requestConsent: { await root.requestGroupsConsent() }
-                    ),
-                    tenantPulse: TenantPulseColumns(
-                        makeModel: { TenantPulseModel(provider: session.tenantPulse) },
-                        requestConsent: { await root.requestTenantPulseConsent() }
-                    ),
-                    security: SecurityColumns(
-                        makeModel: { SecurityListModel(provider: session.security) },
-                        makeDigestModel: { ThreatDigestModel(provider: session.threatDigest) },
-                        requestConsent: { await root.requestSecurityConsent() },
-                        emailHunting: session.emailHunting,
-                        requestHuntingConsent: { await root.requestHuntingConsent() }
-                    ),
-                    settingsBuilder: {
-                        SettingsView(
-                            settings: AppSettings.shared,
-                            requestDeviceActionsConsent: { await root.requestDeviceActionsConsent() },
-                            requestUserActionsConsent: { await root.requestUserActionsConsent() },
-                            requestGroupWritesConsent: { await root.requestGroupWritesConsent() },
-                            isDemo: false,
-                            shiftLog: session.shiftLog,
-                            shiftLogTenantId: session.tenantId,
-                            notificationTenants: root.notificationTenants,
-                            notificationsStore: AlertsRunner.preferencesStore,
-                            tenantId: root.signedInTenantId,
-                            meter: RevealMeters.live,
-                            isPro: root.isPro,
-                            entitlement: Entitlements.live,
-                            entitlementDidChange: { root.recomputeEntitlement() },
-                            lastAuthFailure: { await session.auth.lastAuthFailure },
-                            signedInDomain: root.signedInDomain,
-                            signedInAccount: root.signedInUsername,
-                            operatingLabel: root.isOperatingAwayFromHome ? root.operatingTenantLabel : nil,
-                            endSession: { await root.signOut() },
-                            // Nil hides Settings' role activation rows, for the same switch (R2-3).
-                            requestPrivilegedConsent: AppModule.privilegedAccess.isEnabled
-                                ? { await root.requestPrivilegedActivationConsent() } : nil,
-                            requestUserNamesConsent: { await root.requestUserNamesConsent() },
-                            turnOnAppProtection: { await root.turnOnAppProtection() },
-                            requestMacOSRevealConsent: { await root.requestMacOSRevealConsent() },
-                            registrations: SettingsRegistrations(
-                                waiting: root.updateWaiting,
-                                awayFromHome: root.isOperatingAwayFromHome,
-                                customerCount: root.savedTenants.count,
-                                finishReadUpgrade: { await root.finishReadUpgrade() },
-                                // The link is for the organization Finish updating signs in to.
-                                readConsentURL: root.updateWaiting == .thisCustomer ? root.consentURL(for: .read) : root.consentURL,
-                                writeRouteChoice: root.writeRouteChoice,
-                                setWriteRouteChoice: { await root.setWriteRouteChoice($0) }),
+                                    nameResolver: session.names,
+                                    settings: AppSettings.shared,
+                                    shortcutStore: DeviceShortcutStores.live,
+                                    // Keyed by the tenant being OPERATED in, not the signed-in
+                                    // one, so an MSP's favourites follow the customer they
+                                    // switched to.
+                                    tenantId: root.operatingTenantId ?? root.signedInTenantId,
+                                    // After Microsoft ended the session, the list's control is
+                                    // the session check's sign-in, as the BitLocker list's is.
+                                    signInAfterEnd: { await root.signInAfterSessionEnded() }
+                                )
+                            },
+                            tenantSwitcher: root.canSwitchTenants ? {
+                                TenantSwitcherView(
+                                    homeTenantId: root.signedInTenantId ?? "",
+                                    homeLabel: root.signedInDomain ?? "Your organization",
+                                    operatingTenantId: root.operatingTenantId ?? root.signedInTenantId,
+                                    saved: root.savedTenants,
+                                    resolve: { await root.resolveTenant($0) },
+                                    switchTo: { await root.switchTenant(to: $0) },
+                                    remember: { root.rememberTenant($0) },
+                                    forget: { root.forgetTenant($0) },
+                                    consentURL: { tenant in
+                                        AdminConsentLink.url(registration: .read, tenant: tenant)
+                                    },
+                                    ownUpdateWaiting: root.updateWaiting == .ownOrganization,
+                                    waitingToMove: root.customersWaitingToMove
+                                )
+                            } : nil,
+                            onAppearRefresh: { await root.refreshTenants() },
+                            tenantBanner: root.operatingTenantLabel.map {
+                                (label: $0, isAwayFromHome: root.isOperatingAwayFromHome)
+                            },
+                            detailBuilder: { device in
+                                DeviceDetailView(
+                                    model: DeviceDetailModel(
+                                        device: device,
+                                        provider: session.provider(for: device.platform),
+                                        bitLocker: session.bitLocker(),
+                                        isDemo: false,
+                                        actionsEnabled: AppSettings.shared.deviceActionsEffective,
+                                        meter: RevealMeters.live,
+                                        isPro: root.isPro,
+                                        bitLockerApprovalLink: { await root.bitLockerApprovalURL() },
+                                        // After Microsoft ended the session: what the session
+                                        // check gives, never a sign-in over a live session
+                                        // (fix 5b; fix 8, from fix 5b's review, R2-4).
+                                        signInAfterEnd: { await root.signInAfterSessionEnded() },
+                                        fileVault: session.fileVault(for: device.platform),
+                                        fileVaultRevealEnabled: { AppSettings.macOSRevealIsOn() }
+                                    ),
+                                    // Not offered when the organization turned Privileged Access off,
+                                    // which also takes "Activate your role" off the device screen.
+                                    privilegedSheet: AppModule.privilegedAccess.isEnabled ? {
+                                        privilegedAccessView(deviceName: device.deviceName, embedded: false)
+                                    } : nil,
+                                    makeActionsModel: AppSettings.shared.deviceActionsEffective
+                                        ? { DeviceActionsModel(target: DeviceActionTarget(summary: device), provider: session.deviceActions) }
+                                        : nil
+                                )
+                            }
+                        ),
+                        conditionalAccess: ConditionalAccessColumns(
+                            makeListModel: { ConditionalAccessListModel(provider: session.conditionalAccess) },
+                            makeDetailModel: { policy in
+                                ConditionalAccessDetailModel(policy: policy, provider: session.conditionalAccess)
+                            },
+                            requestConsent: { await root.requestConditionalAccessConsent() },
+                            requestChangesConsent: { await root.requestConditionalAccessChangesConsent() }
+                        ),
+                        signInTriage: PeopleColumns(
+                            makeModel: { SignInTriageModel(provider: session.signInTriage) },
+                            makeDirectory: { PeopleDirectoryModel(provider: session.signInTriage) },
+                            requestConsent: { await root.requestSignInTriageConsent() },
+                            requestSecondAddressConsent: { await root.requestSecondAddressConsent() },
+                            makeUserActions: AppSettings.shared.userActionsEffective
+                                ? { target in UserActionsModel(target: target, provider: session.userActions, tapIssuer: session.temporaryAccessPass) }
+                                : nil,
+                            makeDeviceActions: AppSettings.shared.deviceActionsEffective
+                                ? { target in DeviceActionsModel(target: target, provider: session.deviceActions) }
+                                : nil,
+                            snapshot: AppSettings.shared.userActionsEffective
+                                ? { target in await session.userActions.snapshot(of: target) }
+                                : nil,
+                            makeGroups: AppSettings.shared.groupWritesEffective
+                                ? { member in PersonGroupsModel(member: member, provider: session.groupWrites, policy: AppSettings.shared.groupWritePolicy) }
+                                : nil,
+                            // As on the device screen: not offered when the organization turned
+                            // Privileged Access off.
                             privilegedSheet: AppModule.privilegedAccess.isEnabled ? {
                                 privilegedAccessView(deviceName: nil, embedded: false)
-                            } : nil,
-                            subscriptions: root.subscriptions
-                        )
-                    },
-                    privilegedColumn: {
-                        privilegedAccessView(deviceName: nil, embedded: true)
-                    },
-                    makeApprovals: { ApprovalsModel(provider: session.approvals) },
-                    openRoute: $root.openRoute,
-                    // Pro, like the modules most searches belong to.
-                    savedSearches: root.isPro ? root.savedSearches : nil,
-                    // MSP: the switcher's plan, and Pro for the saved searches it runs.
-                    crossTenant: root.isPro && root.canSwitchTenants ? root.crossTenantSetup(session: session) : nil,
-                    pendingSearch: $root.pendingSearch,
-                    updateWaiting: root.updateWaiting,
-                    readApproval: root.missingReadAreas.map { areas in
-                        ReadApprovalNotice(areas: areas, consentURL: root.consentURL,
-                                           dismiss: { root.dismissReadApproval() })
-                    }
-                )
-                .environment(\.awayTenant, root.isOperatingAwayFromHome ? root.operatingTenantLabel : nil)
-                // After a module's read met Microsoft's end of the session: what the session
-                // check gives, as the device list and Privileged Access offer (M4).
-                .environment(\.signInAfterSessionEnded, { await root.signInAfterSessionEnded() })
-
-                // Keyed by the tenant being operated in. A switch rebuilds every module's
-                // model, so nothing one customer loaded can stay on screen in another (§7).
-                .id(root.operatingTenantId ?? root.signedInTenantId ?? "")
+                            } : nil
+                        ),
+                        groups: GroupsColumns(
+                            makeDirectory: { GroupDirectoryModel(provider: session.groupWrites) },
+                            makePage: { id, listed in
+                                let people = session.signInTriage
+                                // Policy and switch are read each time the page decides (R1-3). The
+                                // module's permission request goes with the page, so a page opened
+                                // from a person's groups offers it too (R1-1, R1-2).
+                                return GroupPageModel(groupId: id, listed: listed, provider: session.groupWrites,
+                                                      policy: AppSettings.shared.groupWritePolicy,
+                                                      writesAllowed: AppSettings.shared.groupWritesEffective,
+                                                      searchPeople: { try await people.searchUsers(prefix: $0) },
+                                                      requestConsent: { await root.requestGroupsConsent() })
+                            },
+                            requestConsent: { await root.requestGroupsConsent() }
+                        ),
+                        tenantPulse: TenantPulseColumns(
+                            makeModel: { TenantPulseModel(provider: session.tenantPulse) },
+                            requestConsent: { await root.requestTenantPulseConsent() }
+                        ),
+                        security: SecurityColumns(
+                            makeModel: { SecurityListModel(provider: session.security) },
+                            makeDigestModel: { ThreatDigestModel(provider: session.threatDigest) },
+                            requestConsent: { await root.requestSecurityConsent() },
+                            emailHunting: session.emailHunting,
+                            requestHuntingConsent: { await root.requestHuntingConsent() }
+                        ),
+                        settingsBuilder: {
+                            SettingsView(
+                                settings: AppSettings.shared,
+                                requestDeviceActionsConsent: { await root.requestDeviceActionsConsent() },
+                                requestUserActionsConsent: { await root.requestUserActionsConsent() },
+                                requestGroupWritesConsent: { await root.requestGroupWritesConsent() },
+                                isDemo: false,
+                                shiftLog: session.shiftLog,
+                                shiftLogTenantId: session.tenantId,
+                                notificationTenants: root.notificationTenants,
+                                notificationsStore: AlertsRunner.preferencesStore,
+                                tenantId: root.signedInTenantId,
+                                meter: RevealMeters.live,
+                                isPro: root.isPro,
+                                entitlement: Entitlements.live,
+                                entitlementDidChange: { root.recomputeEntitlement() },
+                                lastAuthFailure: { await session.auth.lastAuthFailure },
+                                signedInDomain: root.signedInDomain,
+                                signedInAccount: root.signedInUsername,
+                                operatingLabel: root.isOperatingAwayFromHome ? root.operatingTenantLabel : nil,
+                                endSession: { await root.signOut() },
+                                // Nil hides Settings' role activation rows, for the same switch (R2-3).
+                                requestPrivilegedConsent: AppModule.privilegedAccess.isEnabled
+                                    ? { await root.requestPrivilegedActivationConsent() } : nil,
+                                requestUserNamesConsent: { await root.requestUserNamesConsent() },
+                                turnOnAppProtection: { await root.turnOnAppProtection() },
+                                requestMacOSRevealConsent: { await root.requestMacOSRevealConsent() },
+                                registrations: SettingsRegistrations(
+                                    waiting: root.updateWaiting,
+                                    awayFromHome: root.isOperatingAwayFromHome,
+                                    customerCount: root.savedTenants.count,
+                                    finishReadUpgrade: { await root.finishReadUpgrade() },
+                                    // The link is for the organization Finish updating signs in to.
+                                    readConsentURL: root.updateWaiting == .thisCustomer ? root.consentURL(for: .read) : root.consentURL,
+                                    writeRouteChoice: root.writeRouteChoice,
+                                    setWriteRouteChoice: { await root.setWriteRouteChoice($0) }),
+                                privilegedSheet: AppModule.privilegedAccess.isEnabled ? {
+                                    privilegedAccessView(deviceName: nil, embedded: false)
+                                } : nil,
+                                subscriptions: root.subscriptions
+                            )
+                        },
+                        privilegedColumn: {
+                            privilegedAccessView(deviceName: nil, embedded: true)
+                        },
+                        makeApprovals: { ApprovalsModel(provider: session.approvals) },
+                        openRoute: $root.openRoute,
+                        // Pro, like the modules most searches belong to.
+                        savedSearches: root.isPro ? root.savedSearches : nil,
+                        // MSP: the switcher's plan, and Pro for the saved searches it runs.
+                        crossTenant: root.isPro && root.canSwitchTenants ? root.crossTenantSetup(session: session) : nil,
+                        pendingSearch: $root.pendingSearch,
+                        updateWaiting: root.updateWaiting,
+                        readApproval: root.missingReadAreas.map { areas in
+                            ReadApprovalNotice(areas: areas, consentURL: root.consentURL,
+                                               dismiss: { root.dismissReadApproval() })
+                        }
+                    )
+                    .environment(\.awayTenant, root.isOperatingAwayFromHome ? root.operatingTenantLabel : nil)
+                    // After a module's read met Microsoft's end of the session: what the session
+                    // check gives, as the device list and Privileged Access offer (M4).
+                    .environment(\.signInAfterSessionEnded, { await root.signInAfterSessionEnded() })
+                }
                 .transition(.opacity)
             } else {
                 // A .live mode with no session shouldn't happen. Recover to signed out
