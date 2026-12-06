@@ -214,13 +214,18 @@ public enum GraphCallRefusal: Sendable, Equatable {
     /// and stays a transport failure with its -999.
     case cancelled
     /// Thrown as `GraphError.consentRequired`: the sign-in had no token for the request
-    /// without asking (consent or interaction required, or no account).
+    /// without asking (consent or interaction required, or no account). Also a request whose
+    /// token's session ended in the ledger with no answer from Microsoft kept for it (a
+    /// sign-out or an erase in another window, its connection still standing), which is what
+    /// the sign-in says once nobody is signed in.
     case consentRequired
-    /// Thrown as `GraphError.consentRequired`: the session the request's token belongs to
-    /// ended in the ledger while its connection still stood (Microsoft's end, heard before
-    /// the app replaced the session), found after a workload's hold or before a retry, so
-    /// nothing more was sent with that token. A sign-out or an organization switch ends the
-    /// connection first and is `cancelled`.
+    /// Thrown as `GraphError.sessionEnded`: Microsoft ended the session the request's token
+    /// belongs to, heard by another request and kept in the record of the end
+    /// (`SessionEndRecord.answer(endingSession:)`), while its connection still stood. Found
+    /// after a workload's hold or before a retry, so nothing more was sent with that token.
+    /// Until loop task 42b it was thrown as `consentRequired`, and a screen said a
+    /// permission was missing. A sign-out or an organization switch ends the connection
+    /// first and is `cancelled`.
     case tokensSessionEnded
     /// Thrown as `GraphError.sessionEnded`: the sign-in met Microsoft's end of the session.
     case signInSessionEnded
@@ -319,6 +324,7 @@ public final class GraphClient: Sendable {
     private let sleep: Sleeper
     private let jitter: Jitter
     private let ledger: SharedSessionLedger
+    private let sessionEnds: SessionEndRecord
     private let throttle = Throttle()
 
     /// - Parameters:
@@ -333,6 +339,9 @@ public final class GraphClient: Sendable {
     ///   - jitter: injected by tests so a wait is exact.
     ///   - ledger: whose sessions a paged walk checks between pages. The process's one;
     ///     a test passes its own.
+    ///   - sessionEnds: where Microsoft's end of a session is kept, read when the ledger
+    ///     says a request's session has ended, to say whether Microsoft ended it and where
+    ///     it was heard. The app's one; a test passes its own.
     public init(
         auth: any AuthManaging,
         base: URL = GraphClient.defaultBase,
@@ -343,7 +352,8 @@ public final class GraphClient: Sendable {
         tracer: GraphResponseTracer = .shared,
         sleep: @escaping Sleeper = GraphClient.systemSleep,
         jitter: @escaping Jitter = GraphClient.systemJitter,
-        ledger: SharedSessionLedger = .process
+        ledger: SharedSessionLedger = .process,
+        sessionEnds: SessionEndRecord = .standard
     ) {
         self.auth = auth
         self.base = base
@@ -354,6 +364,7 @@ public final class GraphClient: Sendable {
         self.sleep = sleep
         self.jitter = jitter
         self.ledger = ledger
+        self.sessionEnds = sessionEnds
     }
 
     /// When this client was last told to slow down, per workload. Every retryable request
@@ -471,9 +482,11 @@ public final class GraphClient: Sendable {
     ///
     /// So the walk asks the ledger before each page after the first whether the session it
     /// began in still stands. Once that session has ended (a sign-out, Microsoft's end, an
-    /// erase, in any window), no further page goes out with its token, and the walk throws
-    /// `consentRequired`, which is what a token request throws once nobody is signed in
-    /// (`AuthError.noAccount`, read as before). A session begun since,
+    /// erase, in any window), no further page goes out with its token. When Microsoft ended
+    /// it the walk throws `sessionEnded`, with where the end was heard, as a token request
+    /// that met the end does (loop task 42b); otherwise `consentRequired`, which is what a
+    /// token request throws once nobody is signed in (`AuthError.noAccount`, read as
+    /// before). See `refusal(endedSession:)`. A session begun since,
     /// even the same person's, is not the walk's. Third review W1, 2026-11-28.
     public func collection<T: Decodable & Sendable>(
         _ type: T.Type,
@@ -488,7 +501,7 @@ public final class GraphClient: Sendable {
         let session = ledger.ended
         while let pageURL = next, pages < max(1, maxPages) {
             guard Self.isPageLink(pageURL, on: base) else { throw GraphError.decodeFailure }
-            if pages > 0, ledger.ended != session { throw GraphError.consentRequired }
+            if pages > 0, ledger.ended != session { throw refusal(endedSession: session).error }
             let sent = try await perform(url: pageURL, request: request, token: token, session: session)
             token = sent.token
             let response = sent.response
@@ -534,8 +547,9 @@ public final class GraphClient: Sendable {
     /// token belongs to still stands: `session` for a page of a walk, which is the walk's,
     /// and otherwise the session when this request began, before its token was asked for.
     /// Once that session has ended (a sign-out, Microsoft's end, an erase, in any window),
-    /// nothing more goes out with its token, and this throws `consentRequired`, as the walk
-    /// does between pages (Q7's review). The connection is asked first: once it has ended
+    /// nothing more goes out with its token, and this throws what the walk throws between
+    /// pages (Q7's review): `sessionEnded` when Microsoft ended it, otherwise
+    /// `consentRequired` (`refusal(endedSession:)`). The connection is asked first: once it has ended
     /// (a sign-out or a switch ends it before the ledger) this throws `cancelled`, as the
     /// send itself would (loop task 42).
     private func perform(
@@ -583,8 +597,9 @@ public final class GraphClient: Sendable {
                     // ledger, and a request it refuses is cancelled (loop task 42, R1-1).
                     if connection.hasEnded { throw GraphError.cancelled }
                     if ledger.ended != tokensSession {
-                        refusal = .tokensSessionEnded
-                        throw GraphError.consentRequired
+                        let refused = self.refusal(endedSession: tokensSession)
+                        refusal = refused.recorded
+                        throw refused.error
                     }
                 }
             }
@@ -593,8 +608,9 @@ public final class GraphClient: Sendable {
                 if retries > 0 {
                     if connection.hasEnded { throw GraphError.cancelled }
                     if ledger.ended != tokensSession {
-                        refusal = .tokensSessionEnded
-                        throw GraphError.consentRequired
+                        let refused = self.refusal(endedSession: tokensSession)
+                        refusal = refused.recorded
+                        throw refused.error
                     }
                 }
                 var urlRequest = URLRequest(url: url)
@@ -702,6 +718,25 @@ public final class GraphClient: Sendable {
                    refusal: .cancelled)
             throw GraphError.cancelled
         }
+    }
+
+    /// What a request whose token's session, `session` by the ledger's count, has ended in
+    /// the ledger is refused with, its connection still standing: the error thrown and the
+    /// record's refusal.
+    ///
+    /// When Microsoft ended that session, the answer is kept in the record of the end
+    /// (`SessionEndRecord.answer(endingSession:)`), by whichever request heard it, in this
+    /// process: `sessionEnded`, with where it was heard read from that answer, as the sign-in
+    /// screen reads it (`SessionEndHeard.from`): an end heard in a customer names none, since
+    /// the record names nobody, and every other is home. Before loop task 42b this was
+    /// `consentRequired`, and a screen said its organization had not granted a permission.
+    /// Otherwise (a sign-out or an erase in another window, before this connection ends),
+    /// `consentRequired` as before, which is what the sign-in says once nobody is signed in.
+    private func refusal(endedSession session: Int) -> (error: GraphError, recorded: GraphCallRefusal) {
+        guard let standing = sessionEnds.answer(endingSession: session), standing.endsTheSession else {
+            return (.consentRequired, .consentRequired)
+        }
+        return (.sessionEnded(SessionEndHeard.from(standing, askedIn: nil, name: { _ in nil })), .tokensSessionEnded)
     }
 
     private func token(for request: GraphRequest) async throws -> String {

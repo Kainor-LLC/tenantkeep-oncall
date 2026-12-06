@@ -122,17 +122,32 @@ final class GraphClientTests: XCTestCase {
     private var records: RecordBox!
     private var client: GraphClient!
     private var ledger: SharedSessionLedger!
+    /// Where Microsoft's end of a session is kept, the test's own (loop task 42b).
+    private var sessionEnds: SessionEndRecord!
+    private var sessionEndsSuite: String!
 
     private let scopes = ["Policy.Read.All"]
 
     override func setUp() {
         super.setUp()
+        makeFixture()
+    }
+
+    override func tearDown() {
+        dropFixture()
+        super.tearDown()
+    }
+
+    /// Everything a test starts from, fresh: for a test that runs several cases in turn.
+    private func makeFixture() {
         StubProtocol.reset()
         auth = RecordingAuth()
         sleeps = SleepLog()
         tracer = GraphResponseTracer()
         records = RecordBox()
         ledger = SharedSessionLedger()
+        sessionEndsSuite = "GraphClientTests." + UUID().uuidString
+        sessionEnds = SessionEndRecord(defaults: UserDefaults(suiteName: sessionEndsSuite)!)
         client = GraphClient(
             auth: auth,
             session: StubProtocol.session(),
@@ -141,12 +156,25 @@ final class GraphClientTests: XCTestCase {
             tracer: tracer,
             sleep: sleeps.sleeper(),
             jitter: { _ in 0 },
-            ledger: ledger)
+            ledger: ledger,
+            sessionEnds: sessionEnds)
     }
 
-    override func tearDown() {
+    private func dropFixture() {
         StubProtocol.reset()
-        super.tearDown()
+        UserDefaults().removePersistentDomain(forName: sessionEndsSuite)
+    }
+
+    /// Microsoft ends the session going on, heard by some other request: its answer kept for
+    /// that session, as the sign-in keeps it (`SilentRequest`), then the session ended in the
+    /// ledger. Nothing here ends the client's connection.
+    private func microsoftEnds(_ standing: SessionStanding = .ended) -> @Sendable () -> Void {
+        let ledger = self.ledger!
+        let sessionEnds = self.sessionEnds!
+        return {
+            sessionEnds.keep(standing, endingSession: ledger.ended)
+            ledger.endSession()
+        }
     }
 
     private func policies(_ version: GraphAPIVersion = .v1_0) -> GraphRequest {
@@ -1047,18 +1075,19 @@ final class GraphClientTests: XCTestCase {
         XCTAssertEqual(records.all.last?.cancelled, true)
     }
 
-    /// The token's session ended in the ledger while its connection stood (Microsoft's end),
-    /// during a 429's wait and during a workload's hold: the call throws consent required,
-    /// sends nothing more, and the record says why, where it said throttled after the 429
-    /// and gave nothing at all after the hold (loop task 42, R1-1).
+    /// The token's session ended in the ledger by Microsoft while its connection stood,
+    /// during a 429's wait and during a workload's hold: the call throws the session's end,
+    /// as the sign-in does when it meets it, sends nothing more, and the record says why,
+    /// where it said throttled after the 429 and gave nothing at all after the hold (loop
+    /// task 42, R1-1). Until loop task 42b it threw consent required.
     func test_aReadRefusedByTheLedgerSaysSoInTheRecord() async {
-        let ledger = self.ledger!
+        let ends = microsoftEnds()
         StubProtocol.replies = ["policies": [
             .init(status: 429, body: "", headers: ["Retry-After": "1"]),
             .init(status: 200, body: policyBody),
         ]]
-        StubProtocol.onRequest = { count in if count == 1 { ledger.endSession() } }
-        await assertThrows(.consentRequired) { try await client.send(policies()) }
+        StubProtocol.onRequest = { count in if count == 1 { ends() } }
+        await assertThrows(.sessionEnded(.home)) { try await client.send(policies()) }
         XCTAssertEqual(StubProtocol.requests.count, 1)
         XCTAssertEqual(records.all.last?.refusal, .tokensSessionEnded)
         XCTAssertEqual(records.all.last?.httpStatus, 429, "the status the first attempt met")
@@ -1069,16 +1098,150 @@ final class GraphClientTests: XCTestCase {
             .init(status: 429, body: "", headers: ["Retry-After": "30"]),
             .init(status: 200, body: policyBody),
         ]]
+        let endsDuringTheHold = microsoftEnds()
         let holding = GraphClient(
             auth: auth, session: StubProtocol.session(),
             retryPolicy: GraphRetryPolicy(maxRetries: 2, maxWait: 10, defaultWait: 2),
             observer: records.observer(), tracer: tracer,
-            sleep: { _ in ledger.endSession() }, jitter: { _ in 0 }, ledger: ledger)
+            sleep: { _ in endsDuringTheHold() }, jitter: { _ in 0 }, ledger: ledger, sessionEnds: sessionEnds)
         await assertThrows(.throttled(retryAfter: 30)) { try await holding.send(policies()) }
-        await assertThrows(.consentRequired) { try await holding.send(policies()) }
+        await assertThrows(.sessionEnded(.home)) { try await holding.send(policies()) }
         XCTAssertEqual(StubProtocol.requests.count, 1, "the read waiting out the hold is not sent")
         XCTAssertEqual(records.all.last?.refusal, .tokensSessionEnded)
         XCTAssertNil(records.all.last?.httpStatus)
+    }
+
+    /// The ledger moved with no answer from Microsoft kept for the session (a sign-out or an
+    /// erase in another window, this connection still standing): consent required, as
+    /// before, which is what the sign-in says once nobody is signed in, and the record says
+    /// that, not Microsoft's end (loop task 42b).
+    func test_aReadRefusedByTheLedgerWithNoEndFromMicrosoftStaysConsentRequired() async {
+        let ledger = self.ledger!
+        StubProtocol.replies = ["policies": [
+            .init(status: 429, body: "", headers: ["Retry-After": "1"]),
+            .init(status: 200, body: policyBody),
+        ]]
+        StubProtocol.onRequest = { count in if count == 1 { ledger.endSession() } }
+        await assertThrows(.consentRequired) { try await client.send(policies()) }
+        XCTAssertEqual(StubProtocol.requests.count, 1)
+        XCTAssertEqual(records.all.last?.refusal, .consentRequired)
+
+        // An answer kept for an earlier session is not this session's.
+        StubProtocol.reset()
+        sessionEnds.keep(.ended, endingSession: ledger.ended - 1)
+        StubProtocol.replies = ["policies": [
+            .init(status: 429, body: "", headers: ["Retry-After": "1"]),
+            .init(status: 200, body: policyBody),
+        ]]
+        StubProtocol.onRequest = { count in if count == 1 { ledger.endSession() } }
+        await assertThrows(.consentRequired) { try await client.send(policies()) }
+        XCTAssertEqual(records.all.last?.refusal, .consentRequired)
+    }
+
+    /// Every place the client refuses a request because the ledger says Microsoft ended the
+    /// token's session, its connection still standing, throws that end with where it was
+    /// heard: a 429's or a 503's retry, a page's retry, a workload's hold, and a walk between
+    /// pages. An end heard in a customer names none (the record names nobody), and an erase
+    /// is heard at home (loop task 42b).
+    func test_everyLedgerRefusalThrowsTheSessionsEndWithWhereItWasHeard() async {
+        let first = #"{"value":[{"id":"p1","displayName":"A"}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies?$skiptoken=abc"}"#
+        let second = #"{"value":[{"id":"p2","displayName":"B"}]}"#
+        let heardAs: [(SessionStanding, SessionEndHeard)] = [
+            (.ended, .home), (.endedInCustomer, .customer(nil)), (.disabled, .home),
+        ]
+        for (standing, heard) in heardAs {
+            // A retry after a 429 or a 503.
+            for status in [429, 503] {
+                dropFixture(); makeFixture()
+                let ends = microsoftEnds(standing)
+                StubProtocol.replies = ["policies": [
+                    .init(status: status, body: "", headers: ["Retry-After": "1"]),
+                    .init(status: 200, body: policyBody),
+                ]]
+                StubProtocol.onRequest = { count in if count == 1 { ends() } }
+                await assertThrows(.sessionEnded(heard)) { try await client.send(policies()) }
+                XCTAssertEqual(StubProtocol.requests.count, 1, "\(standing) \(status): not sent again")
+                XCTAssertEqual(records.all.last?.refusal, .tokensSessionEnded)
+            }
+
+            // A walk, between pages.
+            dropFixture(); makeFixture()
+            let endsBetweenPages = microsoftEnds(standing)
+            StubProtocol.replies = ["policies": [.init(status: 200, body: first), .init(status: 200, body: second)]]
+            StubProtocol.onRequest = { count in if count == 1 { endsBetweenPages() } }
+            await assertThrows(.sessionEnded(heard)) { try await client.collection(Policy.self, from: policies()) }
+            XCTAssertEqual(StubProtocol.requests.count, 1, "\(standing): no page after the end")
+            XCTAssertEqual(auth.calls.count, 1)
+
+            // A page's retry.
+            dropFixture(); makeFixture()
+            let endsInAPagesWait = microsoftEnds(standing)
+            StubProtocol.replies = ["policies": [
+                .init(status: 200, body: first),
+                .init(status: 429, body: "", headers: ["Retry-After": "1"]),
+                .init(status: 200, body: second),
+            ]]
+            StubProtocol.onRequest = { count in if count == 2 { endsInAPagesWait() } }
+            await assertThrows(.sessionEnded(heard)) { try await client.collection(Policy.self, from: policies()) }
+            XCTAssertEqual(StubProtocol.requests.count, 2, "\(standing): the held token is not sent again")
+            XCTAssertEqual(records.all.last?.refusal, .tokensSessionEnded)
+
+            // A workload's hold.
+            dropFixture(); makeFixture()
+            let endsDuringTheHold = microsoftEnds(standing)
+            StubProtocol.replies = ["policies": [.init(status: 429, body: "", headers: ["Retry-After": "30"])]]
+            let holding = GraphClient(
+                auth: auth, session: StubProtocol.session(),
+                retryPolicy: GraphRetryPolicy(maxRetries: 2, maxWait: 10, defaultWait: 2),
+                observer: records.observer(), tracer: tracer,
+                sleep: { _ in endsDuringTheHold() }, jitter: { _ in 0 }, ledger: ledger, sessionEnds: sessionEnds)
+            await assertThrows(.throttled(retryAfter: 30)) { try await holding.send(policies()) }
+            await assertThrows(.sessionEnded(heard)) { try await holding.send(policies()) }
+            XCTAssertEqual(StubProtocol.requests.count, 1, "\(standing): the read waiting out the hold is not sent")
+            XCTAssertEqual(records.all.last?.refusal, .tokensSessionEnded)
+            XCTAssertNil(records.all.last?.httpStatus)
+        }
+    }
+
+    /// A sign-out ends the connection before the ledger, and stays a cancellation even when
+    /// an answer from Microsoft was kept for that session (loop task 42b).
+    func test_anEndedConnectionStaysCancelledWhateverTheLedgerHeard() async {
+        let ends = microsoftEnds()
+        let retried = SessionConnection(StubProtocol.session())
+        let retrying = GraphClient(
+            auth: auth, connection: retried,
+            retryPolicy: GraphRetryPolicy(maxRetries: 2, maxWait: 10, defaultWait: 2),
+            observer: records.observer(), tracer: tracer,
+            sleep: { _ in retried.end(); ends() }, jitter: { _ in 0 }, ledger: ledger, sessionEnds: sessionEnds)
+        StubProtocol.replies = ["policies": [
+            .init(status: 429, body: "", headers: ["Retry-After": "1"]),
+            .init(status: 200, body: policyBody),
+        ]]
+        await assertThrows(.cancelled) { try await retrying.send(policies()) }
+        XCTAssertEqual(StubProtocol.requests.count, 1)
+        XCTAssertEqual(records.all.last?.refusal, .cancelled)
+    }
+
+    /// A write is never held or retried, so the ledger never refuses one here: it goes to the
+    /// sign-in, which refuses it once the session has ended, and nothing is sent, nor sent
+    /// again (loop task 42b).
+    func test_aWriteAfterMicrosoftsEndIsSentNowhere() async {
+        let ends = microsoftEnds()
+        StubProtocol.replies = ["policies": [.init(status: 429, body: "", headers: ["Retry-After": "30"])]]
+        await assertThrows(.throttled(retryAfter: 30)) { try await client.send(policies()) }
+        ends()
+        for refusal in [AuthError.noAccount, .sessionEnded(.home)] {
+            auth.failures = ["Policy.ReadWrite.ConditionalAccess": refusal]
+            let write = GraphRequest(method: .post, path: "/identity/conditionalAccess/policies",
+                                     body: Data("{}".utf8), scopes: ["Policy.ReadWrite.ConditionalAccess"])
+            do {
+                _ = try await client.sendUnvalidated(write)
+                XCTFail("a write after the end was sent")
+            } catch {}
+        }
+        XCTAssertEqual(StubProtocol.requests.count, 1, "only the read before the end")
+        XCTAssertEqual(auth.calls.filter { $0.scopes == ["Policy.ReadWrite.ConditionalAccess"] }.count, 2,
+                       "each write asked for its token once, and was not asked again")
     }
 
     /// A sign-out ends the connection before the ledger. A read asleep in a 429's wait or a

@@ -3107,15 +3107,16 @@ enum GraphDiagnostics {
     /// A call the client ended itself is what the module screens record for the error it
     /// threw, whatever status an earlier attempt met (a 429 waited out, then refused at the
     /// end): cut off or refused by an ended connection a cancellation; the sign-in without a
-    /// token, or the token's session ended in the ledger, consent required, as every screen
-    /// records `.consentRequired`; the sign-in meeting Microsoft's end not authorized, as
-    /// every screen records `.sessionEnded`. Loop task 42 and its first review: these had no
+    /// token consent required, as every screen records `.consentRequired`; the sign-in
+    /// meeting Microsoft's end, or the token's session ended by Microsoft in the ledger, not
+    /// authorized, as every screen records `.sessionEnded`, which both throw (loop task 42b:
+    /// the ledger's was consent required). Loop task 42 and its first review: these had no
     /// status and were recorded as transport errors, or as throttled after a 429.
     static func outcome(of record: GraphCallRecord) -> DiagnosticOutcome {
         switch record.refusal {
-        case .cancelled:                             return .userCancelled
-        case .consentRequired, .tokensSessionEnded: return .consentRequired
-        case .signInSessionEnded:                    return .notAuthorized
+        case .cancelled:                                return .userCancelled
+        case .consentRequired:                          return .consentRequired
+        case .signInSessionEnded, .tokensSessionEnded: return .notAuthorized
         case nil:                                    return outcome(for: record.httpStatus)
         }
     }

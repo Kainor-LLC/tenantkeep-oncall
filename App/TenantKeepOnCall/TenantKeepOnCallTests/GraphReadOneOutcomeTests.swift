@@ -79,27 +79,93 @@ final class GraphReadOneOutcomeTests: XCTestCase {
 
     private static let endpoint = "/v1.0" + ConditionalAccessService.policiesPath
 
-    /// What one read through the Conditional Access screen left: the client's record as the
-    /// report has it, and the screen's own event.
+    /// Where Microsoft's end of a session is kept, this test's own, so nothing another test
+    /// kept in the app's record is read (loop task 42b).
+    private var sessionEnds: SessionEndRecord!
+    private var sessionEndsSuite: String!
+
+    override func setUp() {
+        super.setUp()
+        freshRecord()
+    }
+
+    override func tearDown() {
+        UserDefaults().removePersistentDomain(forName: sessionEndsSuite)
+        super.tearDown()
+    }
+
+    /// A record of the end that has kept nothing, for each case of a test that runs several.
+    private func freshRecord() {
+        if let sessionEndsSuite { UserDefaults().removePersistentDomain(forName: sessionEndsSuite) }
+        sessionEndsSuite = "GraphReadOneOutcomeTests." + UUID().uuidString
+        sessionEnds = SessionEndRecord(defaults: UserDefaults(suiteName: sessionEndsSuite)!)
+    }
+
+    /// A client over the stand-in for Graph, its connection, and its records.
     /// `auth` stands in for the sign-in; `duringWait` runs in each wait the client takes (a
-    /// 429's), with the connection and the ledger, to end either there.
-    private func read(_ answer: OneOutcomeGraph.Answer, endedFirst: Bool = false,
-                      auth: any AuthManaging = AnyToken(),
-                      duringWait: (@Sendable (SessionConnection, SharedSessionLedger) -> Void)? = nil)
-        async -> (client: DiagnosticEvent?, screen: [DiagnosticEvent]) {
+    /// 429's), with the connection, the ledger and the record of the end, to end any there.
+    private func client(_ answer: OneOutcomeGraph.Answer, endedFirst: Bool,
+                        auth: any AuthManaging,
+                        duringWait: (@Sendable (SessionConnection, SharedSessionLedger, SessionEndRecord) -> Void)?)
+        -> (graph: GraphClient, records: Records) {
         OneOutcomeGraph.lock.withLock { OneOutcomeGraph.answer = answer }
         let records = Records()
         let connection = SessionConnection(OneOutcomeGraph.session())
         let ledger = SharedSessionLedger()
+        let sessionEnds = self.sessionEnds!
         let graph = GraphClient(auth: auth, connection: connection, observer: { records.add($0) },
-                                sleep: { _ in duringWait?(connection, ledger) }, jitter: { _ in 0 }, ledger: ledger)
+                                sleep: { _ in duringWait?(connection, ledger, sessionEnds) }, jitter: { _ in 0 },
+                                ledger: ledger, sessionEnds: sessionEnds)
         if endedFirst { connection.end() }
+        return (graph, records)
+    }
+
+    /// What one read through the Conditional Access screen left: the client's record as the
+    /// report has it, the screen's own event, and the screen's model.
+    private func readPolicies(_ answer: OneOutcomeGraph.Answer, endedFirst: Bool = false,
+                              auth: any AuthManaging = AnyToken(),
+                              duringWait: (@Sendable (SessionConnection, SharedSessionLedger, SessionEndRecord) -> Void)? = nil)
+        async -> (client: DiagnosticEvent?, screen: [DiagnosticEvent], model: ConditionalAccessListModel) {
+        let (graph, records) = client(answer, endedFirst: endedFirst, auth: auth, duringWait: duringWait)
         let model = ConditionalAccessListModel(provider: ConditionalAccessService(graph: graph))
         let before = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
         await model.load()
         let screen = await DiagnosticsRecorder.shared.recentEvents()
             .filter { !before.contains($0.id) && $0.endpointTemplate == Self.endpoint }
-        return (records.all.last.map(GraphDiagnostics.event(for:)), screen)
+        return (records.all.last.map(GraphDiagnostics.event(for:)), screen, model)
+    }
+
+    private func read(_ answer: OneOutcomeGraph.Answer, endedFirst: Bool = false,
+                      auth: any AuthManaging = AnyToken(),
+                      duringWait: (@Sendable (SessionConnection, SharedSessionLedger) -> Void)? = nil)
+        async -> (client: DiagnosticEvent?, screen: [DiagnosticEvent]) {
+        let read = await readPolicies(answer, endedFirst: endedFirst, auth: auth,
+                                      duringWait: duringWait.map { wait in { connection, ledger, _ in wait(connection, ledger) } })
+        return (read.client, read.screen)
+    }
+
+    /// The same through the Security screen's incident list.
+    private func readIncidents(_ answer: OneOutcomeGraph.Answer, auth: any AuthManaging = AnyToken(),
+                               duringWait: (@Sendable (SessionConnection, SharedSessionLedger, SessionEndRecord) -> Void)? = nil)
+        async -> (client: DiagnosticEvent?, screen: [DiagnosticEvent], model: SecurityListModel) {
+        let (graph, records) = client(answer, endedFirst: false, auth: auth, duringWait: duringWait)
+        let model = SecurityListModel(provider: SecurityService(graph: graph))
+        let before = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
+        await model.load()
+        let screen = await DiagnosticsRecorder.shared.recentEvents()
+            .filter { !before.contains($0.id) && $0.endpointTemplate == "/v1.0" + SecurityService.incidentsPath }
+        return (records.all.last.map(GraphDiagnostics.event(for:)), screen, model)
+    }
+
+    /// Microsoft ends the session the read's token belongs to while it waits, heard by some
+    /// other request: the answer kept for that session, then the session ended in the
+    /// ledger. The read's connection still stands.
+    private static func microsoftEnds(_ standing: SessionStanding)
+        -> @Sendable (SessionConnection, SharedSessionLedger, SessionEndRecord) -> Void {
+        { _, ledger, sessionEnds in
+            sessionEnds.keep(standing, endingSession: ledger.ended)
+            ledger.endSession()
+        }
     }
 
     /// A read cut off while it was out: a cancellation in both lines, the client's with -999.
@@ -123,14 +189,64 @@ final class GraphReadOneOutcomeTests: XCTestCase {
         XCTAssertEqual(screen.map(\.outcome), [.userCancelled])
     }
 
-    /// Microsoft's end heard in the ledger while a read waits out a 429, its connection still
-    /// standing: consent required in both lines, as the error thrown says, where the client's
-    /// line said throttled (review R1-1).
+    /// The ledger moved while a read waits out a 429, its connection still standing, with no
+    /// answer from Microsoft kept for that session (a sign-out or an erase elsewhere):
+    /// consent required in both lines, as the error thrown says, where the client's line said
+    /// throttled (review R1-1). Microsoft's end is the next test (loop task 42b).
     func testAReadRefusedByTheLedgerInA429sWaitIsTheSameOutcomeInBothLines() async {
         let (client, screen) = await read(.status(429)) { _, ledger in ledger.endSession() }
         XCTAssertEqual(client?.outcome, .consentRequired)
         XCTAssertEqual(client?.httpStatus, 429)
         XCTAssertEqual(screen.map(\.outcome), [.consentRequired])
+    }
+
+    /// Microsoft's end heard in the ledger while a Conditional Access read waits out a 429,
+    /// its connection still standing: the screen says the sign-in ended, with Sign in, as for
+    /// an end the read's own token request met, and both lines record not authorized, where
+    /// the screen said the organization hadn't granted a permission and both lines said
+    /// consent required (loop task 42b).
+    func testConditionalAccessSaysTheSignInEndedWhenTheLedgerHeardItInA429sWait() async {
+        for (standing, heard) in [(SessionStanding.ended, SessionEndHeard.home), (.endedInCustomer, .customer(nil))] {
+            freshRecord()
+            let (client, screen, model) = await readPolicies(.status(429), duringWait: Self.microsoftEnds(standing))
+            XCTAssertEqual(model.errorMessage, SessionStanding.endedSentence(heard: heard), "\(standing)")
+            XCTAssertEqual(model.signInAgain.endHeard, heard, "Sign in is offered")
+            XCTAssertFalse(model.lastFailureWasConsent, "not a missing permission")
+            XCTAssertEqual(ReadProblemOffer.after(model.signInAgain, consentRequired: model.lastFailureWasConsent,
+                                                  canRequestPermission: true, canSignInAfterEnd: true), .signInAfterEnd)
+            XCTAssertEqual(client?.outcome, .notAuthorized, "\(standing)")
+            XCTAssertEqual(client?.httpStatus, 429)
+            XCTAssertEqual(screen.map(\.outcome), [.notAuthorized], "\(standing)")
+        }
+    }
+
+    /// The same through the Security screen: the ended sentence, Sign in, and not authorized
+    /// in both lines (loop task 42b).
+    func testSecuritySaysTheSignInEndedWhenTheLedgerHeardItInA429sWait() async {
+        let (client, screen, model) = await readIncidents(.status(429), duringWait: Self.microsoftEnds(.ended))
+        XCTAssertEqual(model.errorMessage, SessionStanding.endedSentence)
+        XCTAssertEqual(model.signInAgain.endHeard, .home)
+        XCTAssertFalse(model.lastFailureWasConsent)
+        XCTAssertEqual(client?.outcome, .notAuthorized)
+        XCTAssertEqual(screen.map(\.outcome), [.notAuthorized])
+    }
+
+    /// A real consent refusal at the token, with no end anywhere, keeps each screen's consent
+    /// line and its permission request (loop task 42b).
+    func testARealConsentRefusalStillSaysThePermissionIsMissing() async {
+        let policies = await readPolicies(.status(200), auth: RefusingToken(refusal: .consentRequired))
+        XCTAssertEqual(policies.model.errorMessage,
+                       "This organization hasn't granted TenantKeep permission to read Conditional Access policies yet.")
+        XCTAssertTrue(policies.model.lastFailureWasConsent)
+        XCTAssertNil(policies.model.signInAgain.endHeard)
+        XCTAssertEqual(policies.client?.outcome, .consentRequired)
+        XCTAssertEqual(policies.screen.map(\.outcome), [.consentRequired])
+
+        let incidents = await readIncidents(.status(200), auth: RefusingToken(refusal: .consentRequired))
+        XCTAssertEqual(incidents.model.errorMessage,
+                       "This organization hasn't granted TenantKeep permission to read security incidents yet.")
+        XCTAssertTrue(incidents.model.lastFailureWasConsent)
+        XCTAssertNil(incidents.model.signInAgain.endHeard)
     }
 
     /// A sign-out during that wait ends the connection before the ledger: a cancellation in
@@ -201,7 +317,7 @@ final class GraphReadOneOutcomeTests: XCTestCase {
         let expected: [(GraphCallRefusal, DiagnosticOutcome)] = [
             (.cancelled, .userCancelled),
             (.consentRequired, .consentRequired),
-            (.tokensSessionEnded, .consentRequired),
+            (.tokensSessionEnded, .notAuthorized),
             (.signInSessionEnded, .notAuthorized),
         ]
         for (refusal, outcome) in expected {
