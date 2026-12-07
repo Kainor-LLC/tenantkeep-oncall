@@ -100,8 +100,13 @@ enum AlertsRunner {
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: taskIdentifier)
             return
         }
+        submitNext(Date(timeIntervalSinceNow: interval))
+    }
+
+    /// Asks iOS for the next run, no earlier than the date given. A test sets its own.
+    static var submitNext: (Date) -> Void = { earliest in
         let request = BGAppRefreshTaskRequest(identifier: taskIdentifier)
-        request.earliestBeginDate = Date(timeIntervalSinceNow: interval)
+        request.earliestBeginDate = earliest
         try? BGTaskScheduler.shared.submit(request)
     }
 
@@ -118,6 +123,16 @@ enum AlertsRunner {
     @discardableResult
     static func run(auth suppliedAuth: (any AuthManaging)? = nil,
                     restore: () async -> Restored = { await SessionAuth.shared.restoredForCheck() }) async -> Int {
+        // Before the first unlock after a restart nothing protected can be read: not the
+        // switches, the plan, the sign-in cache or what was seen (loop task 46). The run
+        // stops before any of it, says so once in the diagnostics report, and asks for the
+        // next run. Not through `scheduleIfNeeded`: it reads the switches, finds none it can
+        // read, and would cancel every run until the app was next opened.
+        guard FirstUnlock.hasHappened() else {
+            await FirstUnlock.recordSkipped()
+            submitNext(Date(timeIntervalSinceNow: interval))
+            return 0
+        }
         defer { scheduleIfNeeded() }
         let deadline = Date().addingTimeInterval(AlertSchedule.budget)
         let managed = ManagedConfigStore.read()

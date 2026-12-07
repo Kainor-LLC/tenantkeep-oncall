@@ -292,7 +292,7 @@ final class AppWiringTests: XCTestCase {
 
         let watch = try appSource("WatchConnector.swift")
         XCTAssertTrue(body(of: "private func pushOnce() async {", in: watch).contains("if let withheld = AppProtection.shared.watchWithheld {"))
-        XCTAssertTrue(body(of: "fileprivate func handle(_ request: WatchRequest) async -> WatchReply {", in: watch)
+        XCTAssertTrue(body(of: "    func handle(_ request: WatchRequest) async -> WatchReply {", in: watch)
             .contains("if let withheld = AppProtection.shared.watchWithheld {"))
         XCTAssertFalse(watch.contains("content.body = body"))
 

@@ -139,7 +139,15 @@ final class WatchConnector: NSObject {
         lastComplication = snapshot
     }
 
-    fileprivate func handle(_ request: WatchRequest) async -> WatchReply {
+    func handle(_ request: WatchRequest) async -> WatchReply {
+        // A request can wake the app before the phone has been unlocked since it restarted.
+        // Then nothing protected can be read, the sign-in cache included, so nothing is
+        // restored, read or done: the wrist is told why, and the report says so once (loop
+        // task 46). The wrist asks again when the person does; nothing here retries.
+        guard FirstUnlock.hasHappened() else {
+            await FirstUnlock.recordSkipped()
+            return WatchReply(outcome: .failed, message: FirstUnlock.watchMessage)
+        }
         // Nor is anything read or done for the wrist while the policy keeps data off it.
         if let withheld = AppProtection.shared.watchWithheld {
             return WatchReply(outcome: .failed, message: withheld)

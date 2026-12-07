@@ -35,6 +35,8 @@
 		<true/>
 		<key>MAMTelemetryDisabled</key>
 		<true/>
+		<key>MaxFileProtectionLevel</key>
+		<string>NSFileProtectionCompleteUntilFirstUserAuthentication</string>
 	</dict>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>

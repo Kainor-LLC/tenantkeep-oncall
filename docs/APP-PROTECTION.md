@@ -112,6 +112,36 @@ token for that one service and for nothing else.
 Settings, General shows whether a policy is applied and what it is doing to notifications
 and the watch.
 
+## Encrypt Org Data
+
+With "Encrypt org data" set to Required, the SDK encrypts the files the app keeps with iOS
+data protection. TenantKeep tells the SDK the strongest level it supports is protection
+until the first unlock after a restart (`MaxFileProtectionLevel` set to
+`NSFileProtectionCompleteUntilFirstUserAuthentication`), not protection whenever the phone
+is locked. So after a restart the files cannot be read until the phone is unlocked once, and
+from then on they can be read while the phone is locked.
+
+That is what lets the background work run with the phone in a pocket: the break-glass
+check and the other background notifications, the bookkeeping behind Instant alerts, and
+requests from the Apple Watch. At the SDK's own default, complete protection, the app loses
+its files about ten seconds after the phone locks, and a background launch then fails.
+Before the first unlock after a restart, the background check and the watch's requests do not
+start: the check waits for its next turn and the watch says the iPhone has not been unlocked
+since it restarted.
+
+What this setting covers, and what it does not:
+
+- **Passwords, recovery keys and Temporary Access Passes** are never written to disk, so no
+  file protection setting applies to them. They stay in memory for the reveal and are
+  overwritten after it.
+- **Sign-in tokens** are in the iOS Keychain, in Microsoft's sign-in library's cache. File
+  protection does not govern the Keychain, and this setting does not change it.
+- **What is on disk**, and so covered by this setting: the app's settings and preferences,
+  the background check's bookkeeping (what it has already told you about, and when it last
+  checked), the Threat Digest's cache of public feeds, saved searches and the shift log.
+  Saved searches are written with complete protection by the app itself, so they cannot be
+  read while the phone is locked; the shift log is written at protection until first unlock.
+
 ## What It Does Not Do
 
 - **Conditional Access cannot require it yet.** The grant "Require app protection policy"

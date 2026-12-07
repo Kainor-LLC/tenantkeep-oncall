@@ -73,6 +73,11 @@ public enum DiagnosticOutcome: String, Sendable, Codable, CaseIterable {
     /// request being wrong, the other is Microsoft being down. Conflating them sent a
     /// diagnostics reader looking for an outage that was not happening.
     case badRequest
+    /// Background work that did not start because the phone had not been unlocked since it
+    /// restarted, so nothing protected could be read (loop task 46). Its own outcome because
+    /// none of the others says it: a report reader would otherwise look for a sign-in or a
+    /// connection problem that never happened.
+    case notUnlockedSinceRestart
 }
 
 /// One recorded event. Note what ISN'T here: no device name, no UPN, no serial, no URL,

@@ -54,6 +54,17 @@ final class BundleIdentityTests: XCTestCase {
         XCTAssertEqual(mam["AppGroupIdentifiers"] as? [String], [NotificationDetail.appGroup])
     }
 
+    /// Under a policy that encrypts organization data, Microsoft's SDK protects the app's
+    /// files at the level this names, and without it at complete protection, which locks them
+    /// about ten seconds after the phone locks: a background launch then died paging in a
+    /// file (TestFlight 2.1 (19), loop task 46). Read from the built app, which is what the
+    /// SDK reads.
+    func testAppProtectionKeepsFilesReadableAfterTheFirstUnlock() throws {
+        let mam = try XCTUnwrap(info["IntuneMAMSettings"] as? [String: Any])
+        XCTAssertEqual(mam["MaxFileProtectionLevel"] as? String, "NSFileProtectionCompleteUntilFirstUserAuthentication")
+        XCTAssertEqual(mam["MaxFileProtectionLevel"] as? String, FileProtectionType.completeUntilFirstUserAuthentication.rawValue)
+    }
+
     func testTheBackgroundRunIsOneIOSPermits() {
         XCTAssertEqual(AlertsRunner.taskIdentifier, appID + ".notifications.refresh")
         XCTAssertEqual(info["BGTaskSchedulerPermittedIdentifiers"] as? [String], [AlertsRunner.taskIdentifier])

@@ -151,8 +151,11 @@ public actor FileShiftLog: ShiftLogging {
         let directory = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         guard let data = try? Self.encoder.encode(entries) else { return }
-        // Complete protection until first unlock: the file is readable only while the
-        // device is unlocked, the same class the rest of the app's preferences get.
+        // Complete protection until first user authentication: the file cannot be read after
+        // a restart until the device is first unlocked, and from then on it can be read while
+        // the device is locked too. Not readable only while unlocked: that is complete
+        // protection, which this is not. Under an Intune policy that encrypts organization
+        // data the app caps Microsoft's SDK at this same class (Info.plist).
         try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
