@@ -1215,8 +1215,11 @@ final class AppRootModel {
             } else {
                 signInError = "Sign-in didn't complete. Check your connection and try again."
                 // By what it was, as every other refusal of the sign-in is recorded: it was
-                // recorded as unknown (loop task 39).
-                await recordSignInFailure(Self.outcome(for: error))
+                // recorded as unknown (loop task 39). A failure of the sign-in library that
+                // came with the URL system's code, kept by the manager for this sign-in, is a
+                // transport error with that code (loop task 44).
+                let code = Self.urlErrorCode(for: error, kept: await auth.lastAuthFailure, from: [.signIn])
+                await recordSignInFailure(Self.outcome(for: error, urlErrorCode: code), urlErrorCode: code)
             }
         } catch {
             signInError = "Sign-in didn't complete. Check your connection and try again."
@@ -1263,17 +1266,23 @@ final class AppRootModel {
     /// customers, and a support report is a thing people email. The correlation ID lets
     /// Microsoft find the request, tenant included, without putting a customer's directory
     /// ID in our inbox.
+    ///
+    /// A failure of the sign-in library with the URL system's code, from the switch's own
+    /// requests (a silent probe or the prompt it asked for), is a transport error with that
+    /// code (loop task 44).
     private func recordTenantSwitchFailure(_ error: AuthError) async {
         let detail = await auth?.lastAuthFailure
+        let code = Self.urlErrorCode(for: error, kept: detail, from: [.tokenSilent, .tokenInteractive])
         await DiagnosticsRecorder.shared.record(DiagnosticEvent(
             operation: .tenantSwitch,
-            outcome: Self.outcome(for: error),
+            outcome: Self.outcome(for: error, urlErrorCode: code),
             httpStatus: detail?.httpStatus,
             msalErrorCode: detail?.msalErrorCode,
             aadErrorCode: detail?.aadErrorCode,
             oauthError: detail?.oauthError,
             correlationId: detail?.correlationId,
-            brokerInvolved: detail?.brokerInvolved
+            brokerInvolved: detail?.brokerInvolved,
+            urlErrorCode: code
         ))
     }
 
@@ -1285,10 +1294,10 @@ final class AppRootModel {
     /// It was recorded as unknown (loop task 39). Not `userCancelled`: the person finished a
     /// sign-in, and a reader would look for a closed prompt.
     ///
-    /// `underlying` stays unknown. It carries only the sign-in library's text, never the
-    /// error it came from, so nothing here can tell a dropped connection from any other
-    /// failure of the library. Where one is kept, the MSAL code rides on the event beside it
-    /// (`lastAuthFailure`, on the sign-in and tenant switch events).
+    /// `underlying` stays unknown here. It carries only the sign-in library's text, never the
+    /// error it came from. Where the manager kept the URL system's code with the failure,
+    /// `outcome(for:urlErrorCode:)` names it; where one is kept, the MSAL code rides on the
+    /// event beside it (`lastAuthFailure`, on the sign-in and tenant switch events).
     static func outcome(for error: AuthError) -> DiagnosticOutcome {
         switch error {
         case .noAccount:           return .missingIdentifier
@@ -1300,6 +1309,27 @@ final class AppRootModel {
         case .differentAccount:    return .tenantMismatch
         case .underlying:          return .unknown
         }
+    }
+
+    /// `outcome(for:)`, except that a failure of the sign-in library that came with the URL
+    /// system's code is a transport error, or a cancellation for the URL system's cancel
+    /// (-999), as the device list takes a URL error (`InventoryFill.failure(from:)`). Without
+    /// a code, or for any other error, the same as `outcome(for:)` (loop task 44).
+    static func outcome(for error: AuthError, urlErrorCode: Int?) -> DiagnosticOutcome {
+        guard case .underlying = error, let urlErrorCode else { return outcome(for: error) }
+        return urlErrorCode == URLError.cancelled.rawValue ? .userCancelled : .transportError
+    }
+
+    /// The URL system's code the sign-in manager kept with its last failure, for a failure
+    /// of the sign-in library the app holds only as text (`.underlying`), and only when that
+    /// failure was kept by one of `steps`: the sign-in's own request for a sign-in, the
+    /// silent or prompted requests for a switch or a renewal. The kept detail can be an
+    /// earlier request's when the failure is the app's own, as `wasDeclined` says; the step
+    /// check is what keeps a sign-in from taking a switch's code, and the reverse. Nil for
+    /// any other error (loop task 44).
+    static func urlErrorCode(for error: AuthError, kept detail: AuthFailureDetail?, from steps: Set<AuthStep>) -> Int? {
+        guard case .underlying = error, let detail, steps.contains(detail.step) else { return nil }
+        return detail.urlErrorCode
     }
 
     /// For the diagnostics report, a failure a screen's own error type does not name: the
@@ -2380,6 +2410,14 @@ final class AppRootModel {
     /// activate and why is their business and their audit log's, not a support inbox's.
     private func recordActivationFailure(_ error: PrivilegedAccessError, access: EligibleAccess, urlErrorCode: Int? = nil) async {
         let detail = await auth?.lastAuthFailure
+        // A sign-in for the activation, or its renewal, that failed in the sign-in library
+        // with the URL system's code: recorded as a transport error with that code, as the
+        // sign-in and a switch are (loop task 44).
+        let signInCode: Int? = if case .signInDidNotFinish(let why) = error {
+            Self.urlErrorCode(for: why, kept: detail, from: [.tokenSilent, .tokenInteractive])
+        } else {
+            nil
+        }
 
         // A 4xx is our request being rejected; a 5xx is Microsoft being unavailable. Mapping
         // both to serviceUnavailable sent a diagnostics reader hunting an outage that was
@@ -2391,7 +2429,7 @@ final class AppRootModel {
             case .notAuthorized, .claimsChallenge: return .notAuthorized
             // Fix 3: a refused refresh, and a sign-in that did not finish, by what it was.
             case .sessionEnded: return .notAuthorized
-            case .signInDidNotFinish(let why): return Self.outcome(for: why)
+            case .signInDidNotFinish(let why): return Self.outcome(for: why, urlErrorCode: signInCode)
             case .noEligibleAccess, .alreadyActive: return .notFound
             case .transport: return .transportError
             // Cut off before an answer, recorded as a cancellation, as the device list
@@ -2425,7 +2463,7 @@ final class AppRootModel {
             correlationId: detail?.correlationId,
             brokerInvolved: detail?.brokerInvolved,
             graphErrorCode: graphCode,
-            urlErrorCode: urlErrorCode
+            urlErrorCode: urlErrorCode ?? signInCode
         ))
     }
 

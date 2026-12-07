@@ -162,6 +162,20 @@ private actor StandInSignIn: AppSignIn {
         signInFailure = error
         failureDetail = detail
     }
+    /// The next switch fails with `error`, leaving `detail` as its kept failure, as the
+    /// manager's probes and prompt for a switch do (loop task 44).
+    func failingSwitch(with error: AuthError, detail: AuthFailureDetail?) {
+        switchFailure = error
+        failureDetail = detail
+    }
+    private var switchFailure: AuthError?
+    /// Every token request fails with `error`, leaving `detail` as the kept failure, as a
+    /// renewal that failed in the sign-in library does (loop task 44).
+    func failingTokens(with error: AuthError, detail: AuthFailureDetail?) {
+        tokenFailure = error
+        failureDetail = detail
+    }
+    private var tokenFailure: AuthError?
     /// What the next sign-ins, restores and session checks hear the read registration holds.
     func hearing(granted scopes: [String]?) { heardGranted = scopes }
     /// The person's own organization has not moved to the read registration yet:
@@ -299,6 +313,10 @@ private actor StandInSignIn: AppSignIn {
             return
         }
         guard let pin = TenantPin(expected: tenantId) else { throw AuthError.underlying("not a tenant id") }
+        if let switchFailure {
+            self.switchFailure = nil
+            throw switchFailure
+        }
         try await tenantSwitch.move(
             to: pin,
             current: operatingTenantId.flatMap(TenantPin.init(expected:)),
@@ -337,6 +355,7 @@ private actor StandInSignIn: AppSignIn {
     func moveReadsToReadRegistration(customers: [String]) async throws {}
 
     func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        if let tokenFailure { throw tokenFailure }
         // Only for the scopes a test named (loop task 37), and only to the person signed in.
         guard let person, !scopes.isEmpty, Set(scopes).isSubset(of: tokenScopes) else { throw AuthError.noAccount }
         return standInToken(issuedIn: person.tenantId)
@@ -1512,6 +1531,120 @@ final class ReadApprovalOnTheRootTests: RootModelSeamTestCase {
             XCTAssertNil(root.consentState, "a cancel is not a decline: \(String(describing: detail))")
             XCTAssertNil(root.signInError, "a cancel is not an error")
         }
+    }
+}
+
+// MARK: - the URL system's code with a sign-in library failure (loop task 44)
+
+final class SignInURLErrorCodeOnTheRootTests: RootModelSeamTestCase {
+
+    private func signInEvents(after before: Set<UUID>, _ operation: DiagnosticOperation) async -> [DiagnosticEvent] {
+        await DiagnosticsRecorder.shared.recentEvents().filter { !before.contains($0.id) && $0.operation == operation }
+    }
+
+    /// A sign-in that failed in the sign-in library with the URL system's code, kept by the
+    /// manager for this sign-in, is recorded as a transport error with the code, or a
+    /// cancellation for -999. Without a code, or with one an earlier request kept, it stays
+    /// unknown with none, as before. What the screen says is unchanged.
+    func testASignInThatFailedInTheLibraryWithAURLCodeIsRecordedByIt() async {
+        let cases: [(AuthFailureDetail?, DiagnosticOutcome, Int?)] = [
+            (AuthFailureDetail(step: .signIn, urlErrorCode: -1005), .transportError, -1005),
+            (AuthFailureDetail(step: .signIn, msalErrorCode: -50000, urlErrorCode: -1009), .transportError, -1009),
+            (AuthFailureDetail(step: .signIn, urlErrorCode: -999), .userCancelled, -999),
+            (AuthFailureDetail(step: .signIn, msalErrorCode: -50000), .unknown, nil),
+            (nil, .unknown, nil),
+            // An earlier silent request's code is not this sign-in's.
+            (AuthFailureDetail(step: .tokenSilent, urlErrorCode: -1005), .unknown, nil),
+        ]
+        for (detail, outcome, code) in cases {
+            makeRoot(registeredBy: nil)
+            await signIn.failingSignIn(with: .underlying("The network connection was lost."), detail: detail)
+            let before = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
+            await root.signIn()
+            let events = await signInEvents(after: before, .signIn)
+            XCTAssertEqual(events.map(\.outcome), [outcome], "\(String(describing: detail))")
+            XCTAssertEqual(events.map(\.urlErrorCode), [code], "\(String(describing: detail))")
+            XCTAssertEqual(root.mode, .signedOut)
+            XCTAssertEqual(root.signInError, "Sign-in didn't complete. Check your connection and try again.")
+        }
+        // Another refusal keeps its outcome, and takes no code from the detail.
+        makeRoot(registeredBy: nil)
+        await signIn.failingSignIn(with: .interactionRequired, detail: AuthFailureDetail(step: .signIn, urlErrorCode: -1005))
+        let before = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
+        await root.signIn()
+        let events = await signInEvents(after: before, .signIn)
+        XCTAssertEqual(events.map(\.outcome), [.notAuthorized])
+        XCTAssertEqual(events.map(\.urlErrorCode), [nil])
+    }
+
+    /// A tenant switch whose probe or prompt failed in the sign-in library with the URL
+    /// system's code is recorded as a transport error with it; one without stays unknown.
+    /// The answer the picker gets is unchanged.
+    func testATenantSwitchThatFailedInTheLibraryWithAURLCodeIsRecordedByIt() async {
+        let cases: [(AuthFailureDetail?, DiagnosticOutcome, Int?)] = [
+            (AuthFailureDetail(step: .tokenSilent, urlErrorCode: -1005), .transportError, -1005),
+            (AuthFailureDetail(step: .tokenInteractive, urlErrorCode: -1001), .transportError, -1001),
+            (AuthFailureDetail(step: .tokenSilent, urlErrorCode: -999), .userCancelled, -999),
+            (AuthFailureDetail(step: .tokenSilent, msalErrorCode: -50000), .unknown, nil),
+            // A failed sign-in's code, kept from before this session, is not the switch's.
+            (AuthFailureDetail(step: .signIn, urlErrorCode: -1005), .unknown, nil),
+        ]
+        for (detail, outcome, code) in cases {
+            makeRoot(registeredBy: nil)
+            await restored()
+            let failure = AuthError.underlying("The network connection was lost.")
+            await signIn.failingSwitch(with: failure, detail: detail)
+            let before = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
+            let answer = await root.switchTenant(to: customerA)
+            XCTAssertEqual(answer, .failed(failure))
+            let events = await signInEvents(after: before, .tenantSwitch)
+            XCTAssertEqual(events.map(\.outcome), [outcome], "\(String(describing: detail))")
+            XCTAssertEqual(events.map(\.urlErrorCode), [code], "\(String(describing: detail))")
+        }
+    }
+
+    /// An activation whose sign-in or renewal failed in the sign-in library with the URL
+    /// system's code is recorded as a transport error with it; without one, unknown as
+    /// before. Nothing is sent, and the form's answer is unchanged.
+    func testAnActivationWhoseSignInFailedInTheLibraryWithAURLCodeIsRecordedByIt() async throws {
+        let role = EligibleAccess(
+            id: "s1", kind: .directoryRole(roleDefinitionId: "7698a772-787b-4ac8-901f-60d6b08affd2", directoryScopeId: "/"),
+            displayName: "Cloud Device Administrator", eligibilityEndsAt: nil)
+        let cases: [(AuthFailureDetail?, DiagnosticOutcome, Int?)] = [
+            (AuthFailureDetail(step: .tokenInteractive, urlErrorCode: -1005), .transportError, -1005),
+            (AuthFailureDetail(step: .tokenSilent, urlErrorCode: -1009), .transportError, -1009),
+            (AuthFailureDetail(step: .tokenInteractive, msalErrorCode: -50000), .unknown, nil),
+            (AuthFailureDetail(step: .signIn, urlErrorCode: -1005), .unknown, nil),
+        ]
+        for (detail, outcome, code) in cases {
+            makeRoot(registeredBy: nil)
+            let withObjectId = AdminAccount(id: person.id, tenantId: home, username: person.username, objectId: "oid-1")
+            await restored(as: withObjectId)
+            let failure = AuthError.underlying("The network connection was lost.")
+            await signIn.failingTokens(with: failure, detail: detail)
+            let before = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
+            let activated = await root.activatePrivilegedAccess(role, justification: "On-call work", ticketNumber: nil, duration: "PT1H")
+            XCTAssertEqual(activated, .failure(.signInDidNotFinish(failure)), "\(String(describing: detail))")
+            let events = await signInEvents(after: before, .roleActivation)
+            XCTAssertEqual(events.map(\.outcome), [outcome], "\(String(describing: detail))")
+            XCTAssertEqual(events.map(\.urlErrorCode), [code], "\(String(describing: detail))")
+        }
+    }
+
+    func testTheOutcomeOfASignInLibraryFailureByItsURLCode() {
+        let library = AuthError.underlying("MSAL error -50000")
+        XCTAssertEqual(AppRootModel.outcome(for: library, urlErrorCode: -1005), .transportError)
+        XCTAssertEqual(AppRootModel.outcome(for: library, urlErrorCode: -999), .userCancelled)
+        XCTAssertEqual(AppRootModel.outcome(for: library, urlErrorCode: nil), .unknown)
+        // Any other error by `outcome(for:)`, code or not.
+        XCTAssertEqual(AppRootModel.outcome(for: .consentRequired, urlErrorCode: -1005), .consentRequired)
+        XCTAssertEqual(AppRootModel.outcome(for: .userCancelled, urlErrorCode: -1005), .userCancelled)
+        XCTAssertEqual(AppRootModel.urlErrorCode(for: library, kept: AuthFailureDetail(step: .tokenSilent, urlErrorCode: -1009),
+                                                 from: [.tokenSilent, .tokenInteractive]), -1009)
+        XCTAssertNil(AppRootModel.urlErrorCode(for: .interactionRequired, kept: AuthFailureDetail(step: .tokenSilent, urlErrorCode: -1009),
+                                               from: [.tokenSilent]))
+        XCTAssertNil(AppRootModel.urlErrorCode(for: library, kept: AuthFailureDetail(step: .signIn, urlErrorCode: -1009),
+                                               from: [.tokenSilent, .tokenInteractive]))
     }
 }
 

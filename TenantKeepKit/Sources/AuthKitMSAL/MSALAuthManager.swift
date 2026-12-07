@@ -1321,9 +1321,14 @@ public actor MSALAuthManager: AuthManaging {
     /// userInfo keys. The description is consulted for an `AADSTS` code by regex and then
     /// discarded, it can contain the failing URL, and a broker redirect URL can contain an
     /// authorization code, which is why no field here is a description.
+    ///
+    /// The URL system's code is kept for any error that carries one, MSAL's or not: MSAL
+    /// passes a plain network failure up as the `NSURLErrorDomain` error itself, and one it
+    /// wrapped carries it as an underlying error (`AuthFailureDetail.urlErrorCode(of:)`, a
+    /// number only).
     private static func detail(from error: Error?, step: AuthStep) -> AuthFailureDetail {
         guard let error = error as NSError?, error.domain == MSALErrorDomain else {
-            return AuthFailureDetail(step: step)
+            return AuthFailureDetail(step: step, urlErrorCode: AuthFailureDetail.urlErrorCode(of: error))
         }
         let info = error.userInfo
         return AuthFailureDetail(
@@ -1335,7 +1340,8 @@ public actor MSALAuthManager: AuthManaging {
             httpStatus: (info[MSALHTTPResponseCodeKey] as? NSNumber)?.intValue,
             // MSAL sets the broker version key only when the Authenticator broker handled
             // the request. Its presence is the broker-path flag; its value is not kept.
-            brokerInvolved: info[MSALBrokerVersionKey] != nil
+            brokerInvolved: info[MSALBrokerVersionKey] != nil,
+            urlErrorCode: AuthFailureDetail.urlErrorCode(of: error)
         )
     }
 

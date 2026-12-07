@@ -45,6 +45,12 @@ public struct AuthFailureDetail: Sendable, Equatable, Codable {
     /// `false` in practice. There is no signal for "opened", and the
     /// report label says `broker-responded` so nobody reads more into it than it knows.
     public let brokerInvolved: Bool?
+    /// The URL system's code when the failure was a network one: the error's own in
+    /// `NSURLErrorDomain`, or the first such code down its chain of underlying errors
+    /// (`urlErrorCode(domain:code:userInfo:)`). A number in `urlErrorCodeRange` and nothing
+    /// else: never the failing URL or the description. Added because a dropped connection
+    /// during sign-in or a tenant switch was recorded as unknown with no number at all.
+    public let urlErrorCode: Int?
 
     public init(
         step: AuthStep,
@@ -53,7 +59,8 @@ public struct AuthFailureDetail: Sendable, Equatable, Codable {
         oauthError: String? = nil,
         correlationId: String? = nil,
         httpStatus: Int? = nil,
-        brokerInvolved: Bool? = nil
+        brokerInvolved: Bool? = nil,
+        urlErrorCode: Int? = nil
     ) {
         self.step = step
         self.msalErrorCode = msalErrorCode
@@ -62,6 +69,48 @@ public struct AuthFailureDetail: Sendable, Equatable, Codable {
         self.correlationId = Self.sanitizedGUID(correlationId)
         self.httpStatus = httpStatus
         self.brokerInvolved = brokerInvolved
+        self.urlErrorCode = urlErrorCode.flatMap { Self.urlErrorCodeRange.contains($0) ? $0 : nil }
+    }
+
+    // MARK: - the URL system's code
+
+    /// The range `NSURLErrorDomain` uses, the same range `DiagnosticEvent` accepts. AuthKit
+    /// cannot see DiagnosticsKit, so the range is written here too.
+    public static let urlErrorCodeRange: ClosedRange<Int> = -3999...(-1)
+
+    /// How far down a chain of underlying errors the URL system's code is looked for. MSAL
+    /// converts each underlying error in turn (`MSALErrorConverter`), so a network failure can
+    /// sit more than one level down; a few levels is all MSAL builds.
+    static let underlyingDepth = 4
+
+    /// The URL system's code for an error given by its parts: its own code when its domain
+    /// is `NSURLErrorDomain`, otherwise the first `NSURLErrorDomain` code down the chain of
+    /// `NSUnderlyingErrorKey` errors, at most `underlyingDepth` levels. Nil for anything
+    /// else, and for a code outside `urlErrorCodeRange`. Reads the domain, the code and that
+    /// one key, and nothing else: no description, no failing URL.
+    ///
+    /// MSAL hands a plain network failure up as the `NSURLErrorDomain` error itself, so the
+    /// top level is read first; an error MSAL wrapped carries it as an underlying error. A
+    /// pure function over the error's parts so a test can run it on macOS, where the sign-in
+    /// manager compiles to nothing that calls it.
+    public static func urlErrorCode(domain: String, code: Int, userInfo: [String: Any]) -> Int? {
+        var domain = domain, code = code, userInfo = userInfo
+        for _ in 0...underlyingDepth {
+            if domain == NSURLErrorDomain {
+                return urlErrorCodeRange.contains(code) ? code : nil
+            }
+            guard let next = userInfo[NSUnderlyingErrorKey] as? NSError else { return nil }
+            domain = next.domain
+            code = next.code
+            userInfo = next.userInfo
+        }
+        return nil
+    }
+
+    /// `urlErrorCode(domain:code:userInfo:)` for an error.
+    public static func urlErrorCode(of error: Error?) -> Int? {
+        guard let error = error as NSError? else { return nil }
+        return urlErrorCode(domain: error.domain, code: error.code, userInfo: error.userInfo)
     }
 
     // MARK: - allowlist shapes
@@ -105,6 +154,7 @@ public struct AuthFailureDetail: Sendable, Equatable, Codable {
         if let oauthError { parts.append("oauth=\(oauthError)") }
         if let httpStatus { parts.append("http=\(httpStatus)") }
         if let brokerInvolved { parts.append("broker-responded=\(brokerInvolved ? "yes" : "no")") }
+        if let urlErrorCode { parts.append("urlError=\(urlErrorCode)") }
         if let correlationId { parts.append("correlation-id=\(correlationId)") }
         return parts.joined(separator: "  ")
     }
