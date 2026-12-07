@@ -108,25 +108,83 @@ final class DecisionSessionEndedTests: XCTestCase {
         XCTAssertEqual(entries.first?.targetId, "req-2")
     }
 
-    func test_anEndHeardMoreThanTwoMinutesBeforeTheTapIsLookedUpAgain() async {
+    /// Loop task 43b: the end is kept for the service's life, not two minutes. Past the time a
+    /// stage found at sheet open is trusted, the tap still asks for no token.
+    func test_anEndHeardWhenTheSheetOpenedIsKeptPastTwoMinutes() async {
         let auth = EndThenNobody(.home, endsFor: 2)
         let service = service(auth)
         _ = await service.prepare(request)
-        clock.now += 121
+        clock.now += 3600
         let outcome = await service.decide(request, .approve, justification: "Covering the rota")
         XCTAssertEqual(outcome, .failed(.sessionEnded(.home)))
-        XCTAssertEqual(auth.calls, 2)
+        XCTAssertEqual(auth.calls, 1, "no token after the end, however long after")
         XCTAssertEqual(CountSent.count, 0)
     }
 
-    func test_aLookupThatFindsNobodySignedInStillSaysTheObjectIsGone() async {
+    /// Loop task 43b: a second tap after an end heard at the first tap. Before, the end was
+    /// spent by the first tap; the second asked for a token, found nobody signed in, and said
+    /// "Microsoft no longer has this object." with no Sign in and no line in the shift log.
+    func test_aSecondTapAfterAnEndAtTheTapIsTheEndWithNoTokenAndOneLineEach() async {
+        let auth = EndThenNobody(.customer("Contoso"))
+        let log = InMemoryShiftLog()
+        let service = service(auth, log: log)
+        let first = await service.decide(request, .approve, justification: "Covering the rota")
+        let second = await service.decide(request, .approve, justification: "Covering the rota")
+        XCTAssertEqual(first, .failed(.sessionEnded(.customer("Contoso"))))
+        XCTAssertEqual(second, .failed(.sessionEnded(.customer("Contoso"))), "the end, not the object gone")
+        XCTAssertEqual(auth.calls, 1, "the second tap asks for no token")
+        XCTAssertEqual(CountSent.count, 0)
+        let entries = await log.entries(tenantId: "t")
+        XCTAssertEqual(entries.map(\.outcome), ["not sent: session ended", "not sent: session ended"], "one line per decision")
+    }
+
+    /// Loop task 43b: a second tap after an end heard when the sheet opened. 42c spent the end
+    /// kept at sheet open on the first tap.
+    func test_aSecondTapAfterAnEndAtTheSheetIsTheEndWithNoTokenAndOneLineEach() async {
+        let auth = EndThenNobody(.home)
+        let log = InMemoryShiftLog()
+        let service = service(auth, log: log)
+        _ = await service.prepare(request)
+        let first = await service.decide(request, .deny, justification: "Not on the rota")
+        let second = await service.decide(request, .deny, justification: "Not on the rota")
+        XCTAssertEqual(first, .failed(.sessionEnded(.home)))
+        XCTAssertEqual(second, .failed(.sessionEnded(.home)))
+        XCTAssertEqual(auth.calls, 1, "only the sheet's lookup asked for a token")
+        XCTAssertEqual(CountSent.count, 0)
+        let entries = await log.entries(tenantId: "t")
+        XCTAssertEqual(entries.map(\.outcome), ["not sent: session ended", "not sent: session ended"])
+        XCTAssertEqual(entries.map(\.actionId), ["pim.deny", "pim.deny"])
+    }
+
+    /// The end belongs to the service, not to one request: another request's sheet and
+    /// decision ask for no token either.
+    func test_anEndHeardForOneRequestIsEveryLaterRequestsEnd() async {
+        let auth = EndThenNobody(.home)
+        let log = InMemoryShiftLog()
+        let service = service(auth, log: log)
+        _ = await service.prepare(request)
+        let other = PendingApproval(id: "req-1", kind: .role, approvalId: "ap-1", requester: "Sam", requesterUPN: nil,
+                                    target: "Exchange Administrator", justification: nil, ticket: nil, requested: nil,
+                                    start: nil, duration: nil)
+        let opened = await service.prepare(other)
+        XCTAssertNil(opened)
+        let outcome = await service.decide(other, .approve, justification: "Covering the rota")
+        XCTAssertEqual(outcome, .failed(.sessionEnded(.home)))
+        XCTAssertEqual(auth.calls, 1, "neither the second sheet nor its tap asked for a token")
+        let entries = await log.entries(tenantId: "t")
+        XCTAssertEqual(entries.map(\.targetId), ["req-1"])
+    }
+
+    /// Loop task 43b: nobody signed in, without an end heard, is what GraphClient makes of it,
+    /// consent required, and no longer "Microsoft no longer has this object."
+    func test_aLookupThatFindsNobodySignedInSaysConsentNotThatTheObjectIsGone() async {
         let auth = EndThenNobody(.home, endsFor: 0)
         let log = InMemoryShiftLog()
         let outcome = await service(auth, log: log).decide(request, .approve, justification: "Covering the rota")
-        XCTAssertEqual(outcome, .failed(.notFound), "unchanged: only Microsoft's end is the end")
+        XCTAssertEqual(outcome, .failed(.consentRequired))
         XCTAssertEqual(CountSent.count, 0)
         let entries = await log.entries(tenantId: "t")
-        XCTAssertTrue(entries.isEmpty, "notFound stays unlogged, as before")
+        XCTAssertTrue(entries.isEmpty, "a lookup refused for its own reason writes no line, as before")
     }
 
     func test_theReadOnlyCopyLogsNothingAndStillSaysTheEnd() async {

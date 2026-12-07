@@ -834,6 +834,12 @@ final class GroupPageModel {
             case .failed(.sessionEnded(let heard)):
                 lines.append(SessionStanding.endedSentence(heard: heard))
                 unsent.insert(last.action, at: 0)
+            // That change's sign-in answered for another account, so nothing of it was sent:
+            // the line every module says for it, and it is named with the rest as not sent
+            // (loop task 43b). The person is still signed in, so no Sign in beside it.
+            case .failed(.differentAccount):
+                lines.append(GraphError.differentAccountLine)
+                unsent.insert(last.action, at: 0)
             case .failed(let failure):
                 lines.append(label(for: last.action, in: review) + ": " + failure.description)
             case .requested:

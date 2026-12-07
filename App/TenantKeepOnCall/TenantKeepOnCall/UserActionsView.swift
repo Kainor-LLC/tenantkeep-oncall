@@ -477,6 +477,14 @@ final class UserActionsModel {
             await provider.logOffGate(.issueTemporaryAccessPass, on: target, outcome: .failed(failure))
             errorMessage = failure.description + " Nothing was issued."
             writeEnd = WriteEnd(failure, line: errorMessage)
+        } catch AuthError.differentAccount {
+            // The pass's sign-in, which may prompt, answered for another account, so nothing
+            // was sent: the line every module says for it, with this screen's tail, and the
+            // shift log says not sent. It fell to the line below, which says a pass may exist
+            // (loop task 43b). The person is still signed in, so no Sign in beside it.
+            let failure = ActionFailure.differentAccount
+            await provider.logOffGate(.issueTemporaryAccessPass, on: target, outcome: .failed(failure))
+            errorMessage = failure.description + " Nothing was issued."
         } catch {
             // The connection failed with the request out: a pass may exist. Before the second
             // review (R2-22, 2026-11-24) this left no line in the shift log.
@@ -611,9 +619,10 @@ final class UserActionsModel {
         case .failed(let failure):
             // Microsoft's end of the session says so, as a read that met it does, with the
             // window's sign-in beside it (loop task 42c). A wipe it stopped after some
-            // methods went or failed says which, as an incomplete wipe does.
+            // methods went or failed says which, as an incomplete wipe does; so does one a
+            // sign-in that answered for another account stopped (loop task 43b).
             var line = failure.description
-            if kind == .authenticationWipe, failure.sessionEndHeard != nil, let result = wipeResult,
+            if kind == .authenticationWipe, failure.sessionEndHeard != nil || failure == .differentAccount, let result = wipeResult,
                !result.removed.isEmpty || !result.failed.isEmpty {
                 line += " " + result.incompleteDetail
             }

@@ -143,6 +143,12 @@ public enum ActionFailure: Sendable, Equatable {
     /// read that met it does, and offers the window's sign-in. Until loop task 42c it was
     /// `consentRequired`, and the screen said a permission was missing.
     case sessionEnded(SessionEndHeard)
+    /// The write's sign-in answered for another account (`GraphError.differentAccount`): the
+    /// identity guard refused the answer and removed that account, so nothing was sent. It
+    /// is neither sent again nor offered to resume, and the person is still signed in as
+    /// themselves, so the screen offers no sign-in beside it. Until loop task 43b it was
+    /// `cancelled`, and the screen said "Cancelled."
+    case differentAccount
 
     /// Whether the request may have been carried out although it failed: a 5xx can come
     /// back after Microsoft acted, and a connection can drop after the request left the
@@ -181,6 +187,8 @@ public enum ActionFailure: Sendable, Equatable {
         case .confirmationExpired:        return "Not sent. Your confirmation ran out after five minutes. Start the action again to confirm it."
         // The words a read says for the same end, where it was heard (`SignInAgain.endedLine`).
         case .sessionEnded(let heard):    return SessionStanding.endedSentence(heard: heard)
+        // The words every module screen says for the same refusal on a read (loop task 43).
+        case .differentAccount:           return GraphError.differentAccountLine
         }
     }
 }

@@ -230,6 +230,9 @@ public actor ActionRunner {
             // Stopped at its token: nothing reached Microsoft (loop task 42c). It was
             // "failed: consent required".
             case .sessionEnded:       return "not sent: session ended"
+            // Refused at its token by the identity guard: nothing reached Microsoft (loop
+            // task 43b). It was "cancelled".
+            case .differentAccount:   return "not sent: different account"
             }
         }
     }
@@ -258,9 +261,11 @@ public actor ActionRunner {
         case .decodeFailure:                  return .transport(status: -1)
         case .cancelled:                      return .cancelled
         // The write's sign-in answered for another account and was refused, so nothing was
-        // sent. It fails as it did before GraphClient carried it as its own case (loop task
-        // 43): cancelled, never sent again and never resumed.
-        case .differentAccount:               return .cancelled
+        // sent. It fails as its own case, which the screen words as a read's refusal and the
+        // shift log records as not sent (loop task 43b); until then it was cancelled. Either
+        // way it is not sent again and not resumed: `send` returns it, and only a challenge
+        // can be resumed.
+        case .differentAccount:               return .differentAccount
         }
     }
 
