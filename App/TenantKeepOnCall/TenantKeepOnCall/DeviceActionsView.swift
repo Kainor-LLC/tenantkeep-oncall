@@ -37,6 +37,12 @@ final class DeviceActionsModel {
     /// shown with the success mark (Q23b review, R1-5).
     private(set) var cancelled: String?
     private(set) var errorMessage: String?
+    /// An action that met Microsoft's end of the session at its token, with the line set for
+    /// it (loop task 42c).
+    private var writeEnd: WriteEnd?
+    /// Where that end was heard, while its line is the one shown: the screen offers the
+    /// window's sign-in beside it, as a read that met the end does. Nil otherwise.
+    var writeEndHeard: SessionEndHeard? { writeEnd?.heard(whileShowing: errorMessage) }
     private(set) var eligibleForActivation: [EligibleAccess] = []
     /// A write that stopped for a sign-in step, with the moment the person confirmed it:
     /// the resume is sent only within `ResumeWindow` of then (V2.1-PLAN.md, item 5, D3).
@@ -285,7 +291,10 @@ final class DeviceActionsModel {
         case .challenged:
             break
         case .failed(let failure):
+            // Microsoft's end of the session says so, as a read that met it does, with the
+            // window's sign-in beside it (loop task 42c).
             errorMessage = failure.description
+            writeEnd = WriteEnd(failure, line: errorMessage)
         }
         if !outcome.isRequested {
             lastEntry = await provider.lastLogEntry(managedDeviceId: target.managedDeviceId)
@@ -416,6 +425,8 @@ struct DeviceActionsSections: View {
             }
             if let error = model.errorMessage {
                 Text(error).font(.footnote).foregroundStyle(.red)
+                SignInAfterWriteEndButton(heard: model.writeEndHeard)
+                    .font(.footnote.weight(.medium))
             }
             if !model.eligibleForActivation.isEmpty, let activate {
                 Button {

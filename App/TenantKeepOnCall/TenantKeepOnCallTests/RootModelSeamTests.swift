@@ -2094,3 +2094,85 @@ private final class HeldGraph: URLProtocol {
         return URLSession(configuration: cfg)
     }
 }
+
+/// Loop task 42c, from 42b's review: the live session's Graph client reads the record of
+/// Microsoft's end the root itself keeps (`AppRootModel.sessionEnds`), counted by the root's
+/// ledger, where it took the app's own record and the process ledger. A read waiting out a
+/// 429 while Microsoft's end is kept in the root's record and the root's ledger moves then
+/// says the session ended, with where it was heard. Taking the app's record, it carried on
+/// and was answered.
+final class SessionEndRecordOnTheLiveClientTests: RootModelSeamTestCase {
+
+    private var connectionBefore: (() -> URLSession)?
+
+    override func setUp() async throws {
+        try await super.setUp()
+        connectionBefore = AppRootModel.LiveSession.makeConnectionSession
+        AppRootModel.LiveSession.makeConnectionSession = { EndingInAWait.session() }
+    }
+
+    override func tearDown() async throws {
+        if let connectionBefore { AppRootModel.LiveSession.makeConnectionSession = connectionBefore }
+        EndingInAWait.reset(onFirst: nil)
+        try await super.tearDown()
+    }
+
+    func testTheLiveClientReadsTheRootsRecordOfTheEnd() async throws {
+        makeRoot(registeredBy: nil)
+        await signIn.givingTokens(for: ["Policy.Read.All"])
+        await restored()
+        let session = try XCTUnwrap(root.liveSession)
+        let ledger = self.ledger
+        let kept = self.kept
+        EndingInAWait.reset(onFirst: {
+            kept.keep(.endedInCustomer, endingSession: ledger.ended)
+            ledger.endSession()
+        })
+
+        do {
+            _ = try await session.graph.send(GraphRequest(path: "/identity/conditionalAccess/policies", scopes: ["Policy.Read.All"]))
+            XCTFail("the read was answered after the session ended")
+        } catch let error as GraphError {
+            XCTAssertEqual(error, .sessionEnded(.customer(nil)))
+        }
+        XCTAssertEqual(EndingInAWait.requests, 1, "not sent again with the ended session's token")
+    }
+}
+
+/// Microsoft Graph, stood in for: the first request is answered with a 429 asking for a
+/// second's wait, after running what the test set, and every later one with an empty list.
+private final class EndingInAWait: URLProtocol {
+    nonisolated(unsafe) static var onFirst: (@Sendable () -> Void)?
+    nonisolated(unsafe) static var count = 0
+    static let lock = NSLock()
+
+    static func reset(onFirst: (@Sendable () -> Void)?) {
+        lock.withLock { self.onFirst = onFirst; count = 0 }
+    }
+    static var requests: Int { lock.withLock { count } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let (first, hook): (Bool, (@Sendable () -> Void)?) = Self.lock.withLock {
+            Self.count += 1
+            return (Self.count == 1, Self.onFirst)
+        }
+        if first { hook?() }
+        let status = first ? 429 : 200
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: first ? ["Retry-After": "1"] : [:])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"value":[]}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    static func session() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [EndingInAWait.self]
+        return URLSession(configuration: cfg)
+    }
+}

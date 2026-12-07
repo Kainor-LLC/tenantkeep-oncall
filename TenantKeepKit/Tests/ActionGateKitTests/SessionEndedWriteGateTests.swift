@@ -3,11 +3,14 @@ import AuthKit
 import PrivilegedAccessKit
 @testable import ActionGateKit
 
-// M4: `GraphClient` now carries Microsoft's end of the session through as its own case,
-// where it was consent required. The write gate reads it exactly as it read consent
-// required before: a write that meets it fails as consent required, is sent nowhere and is
-// logged as before, the role check that meets it is not tried again until the opt-in, and
-// the role check's read falls back to the activation permission as it did.
+// M4: `GraphClient` carries Microsoft's end of the session through as its own case, where
+// it was consent required. Loop task 42c (Connor, 2026-12-06, "Yes, build 19"): a write that
+// meets it fails as the end, with where it was heard (`ActionFailure.sessionEnded`), so the
+// screen says the sign-in ended, as a read does, where it said a permission was missing; the
+// shift log records it as not sent. Nothing else changes: it is sent nowhere, its token is
+// asked for once and never again, it is never resumed, the role check that meets it is not
+// tried again until the opt-in, and the role check's read falls back to the activation
+// permission as it did.
 
 private final class EndingAuth: AuthManaging, @unchecked Sendable {
     /// The scopes whose token request meets the end; every other scope gets a token.
@@ -60,6 +63,13 @@ private final class CountingGate: RoleGateChecking, @unchecked Sendable {
     func eligibleAccess() async -> [EligibleAccess] { [] }
 }
 
+/// Says the person holds `active`, and nothing eligible.
+private struct ActiveGate: RoleGateChecking {
+    let active: Set<String>
+    func activeRoleTemplateIds() async throws -> Set<String> { active }
+    func eligibleAccess() async -> [EligibleAccess] { [] }
+}
+
 final class SessionEndedWriteGateTests: XCTestCase {
     private let tenant = "4470dc21-a4b7-4729-a232-56d4c0eedf73"
     private let intuneAdmin = "3a2c62db-5318-420d-8d74-23affee5d9d5"
@@ -89,21 +99,75 @@ final class SessionEndedWriteGateTests: XCTestCase {
             successCopy: "Restart requested.")
     }
 
-    func testAWriteThatMeetsTheEndFailsAsConsentRequiredAsBeforeAndIsSentNowhere() async {
-        for heard in [SessionEndHeard.home, .customer("Contoso")] {
+    func testAWriteThatMeetsTheEndFailsAsTheEndAndIsSentNowhere() async {
+        for heard in [SessionEndHeard.home, .customer("Contoso"), .customer(nil)] {
             let auth = EndingAuth(ending: [writeScope], heard: heard)
             let log = InMemoryShiftLog()
             let runner = ActionRunner(graph: graph(auth), gate: CountingGate(error: ActionGateError.gateUnavailable),
                                       log: log, tenantId: { [tenant] in tenant })
             let outcome = await runner.run(restart(), checkingRoles: false)
-            XCTAssertEqual(outcome, .failed(.consentRequired), "\(heard)")
+            XCTAssertEqual(outcome, .failed(.sessionEnded(heard)), "\(heard)")
             XCTAssertEqual(auth.calls, [[writeScope]], "asked for once, never again")
             let entries = await log.entries(tenantId: tenant)
-            XCTAssertEqual(entries.map(\.outcome), ["failed: consent required"])
+            XCTAssertEqual(entries.map(\.outcome), ["not sent: session ended"], "one line, saying what it was")
+            XCTAssertEqual(entries.map(\.actionId), ["device.restart"])
+            XCTAssertEqual(entries.map(\.targetId), ["dev-1"])
+            XCTAssertNil(entries.first?.requestId, "nothing reached Microsoft")
         }
         XCTAssertTrue(Answering.lock.withLock { Answering.paths.isEmpty }, "nothing sent")
-        XCTAssertEqual(ActionRunner.failure(for: .sessionEnded(.customer(nil))), .consentRequired)
+        XCTAssertEqual(ActionRunner.failure(for: .sessionEnded(.customer(nil))), .sessionEnded(.customer(nil)))
+        XCTAssertEqual(ActionRunner.failure(for: .sessionEnded(.home)), .sessionEnded(.home))
+        // A real consent refusal at the token is still consent required.
+        XCTAssertEqual(ActionRunner.failure(for: .consentRequired), .consentRequired)
+        // The role check still reads the end as it read consent required (unchanged).
         XCTAssertTrue(GraphError.sessionEnded(.home).isConsentAsBefore)
+    }
+
+    /// The new case by value: nothing was sent, so it may not have happened; the words are the
+    /// read's ended sentence for where it was heard; and the shift log's word.
+    func testTheEndsFailureSaysWhatItWas() {
+        for heard in [SessionEndHeard.home, .customer("Contoso Ltd."), .customer(nil)] {
+            let failure = ActionFailure.sessionEnded(heard)
+            XCTAssertFalse(failure.mayHaveHappened, "\(heard): nothing was sent")
+            XCTAssertEqual(failure.description, SessionStanding.endedSentence(heard: heard))
+            XCTAssertEqual(failure.sessionEndHeard, heard)
+            XCTAssertEqual(ActionRunner.word(for: .failed(failure)), "not sent: session ended")
+        }
+        XCTAssertEqual(ActionFailure.sessionEnded(.home).description, SessionStanding.endedSentence)
+        XCTAssertNil(ActionFailure.consentRequired.sessionEndHeard)
+        XCTAssertEqual(ActionRunner.word(for: .failed(.consentRequired)), "failed: consent required")
+    }
+
+    /// The role check passes (an active role), then the write's token meets the end: the
+    /// end, sent nowhere, the role check run once as before.
+    func testAWriteThatPassesTheRoleCheckThenMeetsTheEndIsSentNowhere() async {
+        let auth = EndingAuth(ending: [writeScope], heard: .home)
+        let log = InMemoryShiftLog()
+        let runner = ActionRunner(graph: graph(auth), gate: ActiveGate(active: [intuneAdmin]),
+                                  log: log, tenantId: { [tenant] in tenant })
+        let outcome = await runner.run(restart(required: [intuneAdmin]))
+        XCTAssertEqual(outcome, .failed(.sessionEnded(.home)))
+        XCTAssertEqual(auth.calls, [[writeScope]])
+        XCTAssertTrue(Answering.lock.withLock { Answering.paths.isEmpty }, "nothing sent")
+        let entries = await log.entries(tenantId: tenant)
+        XCTAssertEqual(entries.map(\.outcome), ["not sent: session ended"])
+    }
+
+    /// A resume, the person's tap after a challenge, that meets the end: the end, sent
+    /// nowhere, its token asked for once, and not a challenge, so nothing offers to resume it
+    /// again.
+    func testAResumeThatMeetsTheEndIsSentNowhereAndNotOfferedAgain() async throws {
+        let auth = EndingAuth(ending: [writeScope], heard: .customer("Contoso"))
+        let log = InMemoryShiftLog()
+        let runner = ActionRunner(graph: graph(auth), gate: CountingGate(error: ActionGateError.gateUnavailable),
+                                  log: log, tenantId: { [tenant] in tenant })
+        let challenge = try XCTUnwrap(ClaimsChallenge(json: #"{"access_token":{"acrs":{"essential":true,"value":"c1"}}}"#))
+        let outcome = await runner.resume(restart(), satisfying: challenge, confirmedAt: Date())
+        XCTAssertEqual(outcome, .failed(.sessionEnded(.customer("Contoso"))))
+        XCTAssertEqual(auth.calls, [[writeScope]], "asked for once, never again")
+        XCTAssertTrue(Answering.lock.withLock { Answering.paths.isEmpty }, "nothing sent")
+        let entries = await log.entries(tenantId: tenant)
+        XCTAssertEqual(entries.map(\.outcome), ["not sent: session ended"])
     }
 
     func testARoleCheckThatMeetsTheEndIsNotTriedAgainUntilTheOptIn() async {

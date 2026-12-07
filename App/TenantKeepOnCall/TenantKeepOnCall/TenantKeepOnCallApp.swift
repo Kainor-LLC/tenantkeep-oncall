@@ -412,7 +412,15 @@ final class AppRootModel {
         /// dropped reaches the root's own recording by value (loop task 37, review R1-1).
         nonisolated(unsafe) static var makeConnectionSession: () -> URLSession = { GraphClient.makeSession() }
 
-        init(auth: any AppSignIn, tenantId: String, home: AdminAccount) {
+        /// - sessionEnds: where Microsoft's end of a session is kept, which the session's
+        ///   Graph client reads when the ledger says a read's session has ended: the root's
+        ///   own, the one its sign-in manager keeps ends in, so both read one record (loop
+        ///   task 42c, from 42b's review). The app's one by default, for the watch's launch.
+        /// - ledger: the sessions that record counts, which the client asks whether a read's
+        ///   session still stands: the root's, so the client counts sessions as the record it
+        ///   reads does. The process's one, the app's and its sign-in manager's, by default.
+        init(auth: any AppSignIn, tenantId: String, home: AdminAccount,
+             sessionEnds: SessionEndRecord = .standard, ledger: SharedSessionLedger = .process) {
             self.auth = auth
             self.home = home
             let sessionTenant = tenantId.lowercased()
@@ -425,7 +433,7 @@ final class AppRootModel {
             self.names = UserNameResolver(auth: pinned, connection: connection)
             let graph = GraphClient(auth: pinned, connection: connection, observer: { record in
                 Task { await DiagnosticsRecorder.shared.record(GraphDiagnostics.event(for: record)) }
-            })
+            }, ledger: ledger, sessionEnds: sessionEnds)
             self.graph = graph
             self.conditionalAccess = ConditionalAccessService(graph: graph)
             self.tenantPulse = TenantPulseService(graph: graph)
@@ -919,7 +927,7 @@ final class AppRootModel {
             // tenant's shell on the old tenant's session, and keep it. A test holds the two
             // lines together.
             noteSessionAssigned(by: "switch tail", tenant: tenant)
-            liveSession = LiveSession(auth: session.auth, tenantId: tenant, home: session.home)
+            liveSession = LiveSession(auth: session.auth, tenantId: tenant, home: session.home, sessionEnds: sessionEnds, ledger: ledger)
             operatingTenantId = tenant
             Task { await settleAllWriteRoutes() }
             // A later switch committed before this tail's turn came: the session is where
@@ -1052,7 +1060,7 @@ final class AppRootModel {
         await auth.setCombinedWrites(
             WriteRoutes.startingRoute(for: tenant, beforeTheSplit: readsThroughOriginalRegistration), inTenant: tenant)
         noteSessionAssigned(by: "restore", tenant: tenant)
-        liveSession = LiveSession(auth: auth, tenantId: tenant, home: account)
+        liveSession = LiveSession(auth: auth, tenantId: tenant, home: account, sessionEnds: sessionEnds, ledger: ledger)
         // Only on the session the manager restored, while it still acts as the person: a
         // session that ended meanwhile, here or in another window, is not shown (R4-2).
         guard goLive(account, now: await auth.currentSession) else {
@@ -1165,7 +1173,7 @@ final class AppRootModel {
             updateWaiting = nil
             customersWaitingToMove = []
             noteSessionAssigned(by: "sign-in", tenant: tenant)
-            liveSession = LiveSession(auth: auth, tenantId: tenant, home: account)
+            liveSession = LiveSession(auth: auth, tenantId: tenant, home: account, sessionEnds: sessionEnds, ledger: ledger)
             // Only while the manager still acts as the person who signed in: another window
             // can sign out, or Microsoft end the session, before this one goes live (R4-2).
             guard goLive(account, now: await auth.currentSession) else {

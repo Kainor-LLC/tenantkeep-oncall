@@ -190,14 +190,42 @@ final class GraphReadOneOutcomeTests: XCTestCase {
     }
 
     /// The ledger moved while a read waits out a 429, its connection still standing, with no
-    /// answer from Microsoft kept for that session (a sign-out or an erase elsewhere):
-    /// consent required in both lines, as the error thrown says, where the client's line said
-    /// throttled (review R1-1). Microsoft's end is the next test (loop task 42b).
-    func testAReadRefusedByTheLedgerInA429sWaitIsTheSameOutcomeInBothLines() async {
-        let (client, screen) = await read(.status(429)) { _, ledger in ledger.endSession() }
-        XCTAssertEqual(client?.outcome, .consentRequired)
-        XCTAssertEqual(client?.httpStatus, 429)
-        XCTAssertEqual(screen.map(\.outcome), [.consentRequired])
+    /// answer from Microsoft kept for that session (a sign-out or an erase elsewhere): a
+    /// cancellation, as a read whose session's connection had already ended is. Each screen
+    /// says exactly what it says for that cancelled read, nothing about a permission and
+    /// nothing about Microsoft ending the session, and both lines record userCancelled, where
+    /// the screen said the organization hadn't granted a permission and both lines said
+    /// consent required (loop task 42c, Connor's "Treat as cancelled"). The window whose
+    /// ledger moved then ends its own session, so what the other window did is what shows.
+    /// Microsoft's end is the next test (42b).
+    func testAReadRefusedByTheLedgerInA429sWaitIsACancellationAsAnyCancelledReadIs() async {
+        let signOutElsewhere: @Sendable (SessionConnection, SharedSessionLedger, SessionEndRecord) -> Void = { _, ledger, _ in
+            ledger.endSession()
+        }
+        // Conditional Access.
+        let cancelledToday = await readPolicies(.status(200), endedFirst: true)
+        freshRecord()
+        let policies = await readPolicies(.status(429), duringWait: signOutElsewhere)
+        XCTAssertEqual(policies.model.errorMessage, cancelledToday.model.errorMessage, "the cancelled read's words")
+        XCTAssertNotEqual(policies.model.errorMessage,
+                          "This organization hasn't granted TenantKeep permission to read Conditional Access policies yet.")
+        XCTAssertFalse(policies.model.lastFailureWasConsent, "no permission request")
+        XCTAssertNil(policies.model.signInAgain.endHeard, "nothing said of an end Microsoft did not give")
+        XCTAssertEqual(policies.client?.outcome, .userCancelled)
+        XCTAssertEqual(policies.client?.httpStatus, 429)
+        XCTAssertEqual(policies.screen.map(\.outcome), [.userCancelled])
+
+        // Security.
+        freshRecord()
+        let incidents = await readIncidents(.status(429), duringWait: signOutElsewhere)
+        XCTAssertNotEqual(incidents.model.errorMessage,
+                          "This organization hasn't granted TenantKeep permission to read security incidents yet.")
+        XCTAssertEqual(incidents.model.errorMessage, SecurityListModel.describe(SecurityError.cancelled),
+                       "the cancelled read's words")
+        XCTAssertFalse(incidents.model.lastFailureWasConsent)
+        XCTAssertNil(incidents.model.signInAgain.endHeard)
+        XCTAssertEqual(incidents.client?.outcome, .userCancelled)
+        XCTAssertEqual(incidents.screen.map(\.outcome), [.userCancelled])
     }
 
     /// Microsoft's end heard in the ledger while a Conditional Access read waits out a 429,

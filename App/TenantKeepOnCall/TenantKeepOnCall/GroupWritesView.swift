@@ -46,6 +46,12 @@ final class PersonGroupsModel {
     private(set) var working: String?
     private(set) var note: String?
     private(set) var errorMessage: String?
+    /// A change that met Microsoft's end of the session at its token, with the line set for
+    /// it (loop task 42c).
+    private var writeEnd: WriteEnd?
+    /// Where that end was heard, while its line is the one shown: the page offers the
+    /// window's sign-in beside it, as a read that met the end does. Nil otherwise.
+    var writeEndHeard: SessionEndHeard? { writeEnd?.heard(whileShowing: errorMessage) }
     /// A change that stopped for a sign-in step, with the moment the person confirmed it:
     /// the resume is sent only within `ResumeWindow` of then (V2.1-PLAN.md, item 5, D3).
     private(set) var pendingChallenge: (action: WriteAction, pending: Pending, challenge: ClaimsChallenge, confirmedAt: Date)?
@@ -323,7 +329,10 @@ final class PersonGroupsModel {
                 errorMessage = "Microsoft wants a fresh sign-in step before changing this group."
             }
         case .failed(let failure):
+            // Microsoft's end of the session says so, as a read that met it does, with the
+            // window's sign-in beside it (loop task 42c).
             errorMessage = failure.description
+            writeEnd = WriteEnd(failure, line: errorMessage)
         }
     }
 
@@ -373,6 +382,8 @@ struct PersonGroupsView: View {
                 Section {
                     if let note = model.note { Text(note).font(.footnote) }
                     if let error = model.errorMessage { Text(error).font(.footnote).foregroundStyle(.red) }
+                    SignInAfterWriteEndButton(heard: model.writeEndHeard)
+                        .font(.footnote.weight(.medium))
                     if model.pendingChallenge != nil {
                         Button("Continue sign-in and send: " + (model.pendingChallenge?.pending.kind.title ?? "the change")) { Task { await model.continueSignIn() } }
                             .disabled(model.working != nil || model.undoing != nil)

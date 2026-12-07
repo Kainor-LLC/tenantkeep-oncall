@@ -107,6 +107,12 @@ final class GroupPageModel {
     private(set) var working = false
     private(set) var note: String?
     private(set) var errorMessage: String?
+    /// A change that met Microsoft's end of the session at its token, with the message set
+    /// for the run it stopped (loop task 42c).
+    private var writeEnd: WriteEnd?
+    /// Where that end was heard, while its message is the one shown: the page offers the
+    /// window's sign-in beside it, as a read that met the end does. Nil otherwise.
+    var writeEndHeard: SessionEndHeard? { writeEnd?.heard(whileShowing: errorMessage) }
     /// Who was not sent when a run stopped: cancelled, a sign-in step, a role to activate,
     /// or what stopped the rest (G1 R2, G2 b). Named under the message.
     private(set) var notSentNames: [String] = []
@@ -823,6 +829,11 @@ final class GroupPageModel {
                 unsent.insert(last.action, at: 0)
             case .failed(.consentRequired) where last.action.request.scopes.contains(GroupWriteScopes.device):
                 lines.append(label(for: last.action, in: review) + ": " + Self.deviceConsentLine)
+            // Microsoft ended the session at that change's token: the read's sentence, and it
+            // is named with the rest as not sent, since nothing of it was (loop task 42c).
+            case .failed(.sessionEnded(let heard)):
+                lines.append(SessionStanding.endedSentence(heard: heard))
+                unsent.insert(last.action, at: 0)
             case .failed(let failure):
                 lines.append(label(for: last.action, in: review) + ": " + failure.description)
             case .requested:
@@ -833,6 +844,7 @@ final class GroupPageModel {
                          : (run.sent.isEmpty ? Self.turnedOffLine : Self.turnedOffPartWayLine))
         }
         errorMessage = lines.isEmpty ? nil : lines.joined(separator: " ")
+        if case .failed(let failure)? = run.stoppedBy { writeEnd = WriteEnd(failure, line: errorMessage) }
         notSentNames = unsent.map { label(for: $0, in: review) }
 
         // Read again after a change, and when every change failed: a group deleted or
@@ -1242,6 +1254,8 @@ struct GroupPageView: View {
             Section {
                 if let note = model.note { Text(note).font(.footnote) }
                 if let error = model.errorMessage { Text(error).font(.footnote).foregroundStyle(.red) }
+                SignInAfterWriteEndButton(heard: model.writeEndHeard)
+                    .font(.footnote.weight(.medium))
                 if !model.notSentNames.isEmpty {
                     Text((model.pendingChallenge != nil ? "Not sent yet: " : "Not sent: ") + model.notSentNames.joined(separator: ", ") + ".")
                         .font(.footnote)

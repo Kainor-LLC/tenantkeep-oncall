@@ -322,8 +322,15 @@ public final class SessionEndRecord: @unchecked Sendable {
     /// The answer Microsoft gave for `session`, the process ledger's count, if one was heard
     /// in this process: acted on or not. A window whose session has ended reads it to tell
     /// Microsoft's end from a sign-out or an erase elsewhere (this fix's first review, R1-5).
+    ///
+    /// What is kept is read before the session is compared: reading it carries out an end
+    /// held for a session that has ended since (Q4), and that is what names its session.
+    /// Compared first, the first read after such an end gave nil (loop task 42c).
     public func answer(endingSession session: Int) -> SessionStanding? {
-        lock.withLock { heardFor == session ? stored : nil }
+        lock.withLock {
+            let kept = stored
+            return heardFor == session ? kept : nil
+        }
     }
 
     /// Where Microsoft's end was heard, when the last session to end in `ledger` was ended

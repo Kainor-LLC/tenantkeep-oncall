@@ -209,15 +209,17 @@ public enum GraphCallRefusal: Sendable, Equatable {
     /// Thrown as `GraphError.cancelled`: a read cut off while it was out (-999 in
     /// `urlErrorCode` when the URL system gave it, nothing when the task was cancelled), a
     /// request refused because its session's connection had ended (before the token was
-    /// asked for, after a wait, or at send), or a sign-in that did not finish. A write cut
+    /// asked for, after a wait, or at send), a sign-in that did not finish, or a request
+    /// whose token's session ended in the ledger with no answer from Microsoft kept for it
+    /// (a sign-out or an erase in another window, its connection still standing), which
+    /// the app treats as nothing to say: what the other window did is what shows. Until
+    /// loop task 42c that last was consent required, and a screen said a permission was
+    /// missing. A write cut
     /// off is not one: it may have reached Microsoft, so it ends as no answer (`cutOff(_:)`)
     /// and stays a transport failure with its -999.
     case cancelled
     /// Thrown as `GraphError.consentRequired`: the sign-in had no token for the request
-    /// without asking (consent or interaction required, or no account). Also a request whose
-    /// token's session ended in the ledger with no answer from Microsoft kept for it (a
-    /// sign-out or an erase in another window, its connection still standing), which is what
-    /// the sign-in says once nobody is signed in.
+    /// without asking (consent or interaction required, or no account).
     case consentRequired
     /// Thrown as `GraphError.sessionEnded`: Microsoft ended the session the request's token
     /// belongs to, heard by another request and kept in the record of the end
@@ -484,9 +486,8 @@ public final class GraphClient: Sendable {
     /// began in still stands. Once that session has ended (a sign-out, Microsoft's end, an
     /// erase, in any window), no further page goes out with its token. When Microsoft ended
     /// it the walk throws `sessionEnded`, with where the end was heard, as a token request
-    /// that met the end does (loop task 42b); otherwise `consentRequired`, which is what a
-    /// token request throws once nobody is signed in (`AuthError.noAccount`, read as
-    /// before). See `refusal(endedSession:)`. A session begun since,
+    /// that met the end does (loop task 42b); otherwise `cancelled` (loop task 42c). See
+    /// `refusal(endedSession:)`. A session begun since,
     /// even the same person's, is not the walk's. Third review W1, 2026-11-28.
     public func collection<T: Decodable & Sendable>(
         _ type: T.Type,
@@ -549,7 +550,7 @@ public final class GraphClient: Sendable {
     /// Once that session has ended (a sign-out, Microsoft's end, an erase, in any window),
     /// nothing more goes out with its token, and this throws what the walk throws between
     /// pages (Q7's review): `sessionEnded` when Microsoft ended it, otherwise
-    /// `consentRequired` (`refusal(endedSession:)`). The connection is asked first: once it has ended
+    /// `cancelled` (`refusal(endedSession:)`). The connection is asked first: once it has ended
     /// (a sign-out or a switch ends it before the ledger) this throws `cancelled`, as the
     /// send itself would (loop task 42).
     private func perform(
@@ -731,10 +732,15 @@ public final class GraphClient: Sendable {
     /// the record names nobody, and every other is home. Before loop task 42b this was
     /// `consentRequired`, and a screen said its organization had not granted a permission.
     /// Otherwise (a sign-out or an erase in another window, before this connection ends),
-    /// `consentRequired` as before, which is what the sign-in says once nobody is signed in.
+    /// `cancelled`, as a request that window's end cut off is: the screen shows no failure,
+    /// and what the other window did is what shows (Connor, 2026-12-06, loop task 42c). It
+    /// was `consentRequired`, and a screen said a permission was missing.
+    ///
+    /// Only a read ever comes here: a write is never held for a workload and never retried,
+    /// so neither check that calls this runs for one.
     private func refusal(endedSession session: Int) -> (error: GraphError, recorded: GraphCallRefusal) {
         guard let standing = sessionEnds.answer(endingSession: session), standing.endsTheSession else {
-            return (.consentRequired, .consentRequired)
+            return (.cancelled, .cancelled)
         }
         return (.sessionEnded(SessionEndHeard.from(standing, askedIn: nil, name: { _ in nil })), .tokensSessionEnded)
     }

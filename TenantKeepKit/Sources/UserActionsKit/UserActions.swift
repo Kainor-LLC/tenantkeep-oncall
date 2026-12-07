@@ -559,6 +559,14 @@ public actor UserActionsService: UserActionsProviding {
         let all: [AuthenticationMethodRef]
         do {
             all = try await methods(of: target)
+        } catch GraphError.sessionEnded(let heard) {
+            // The listing's token met Microsoft's end of the session: nothing was listed or
+            // sent, and the screen says the sign-in ended (loop task 42c). It said the
+            // connection failed and the request may have arrived, and logged nothing.
+            let ended = ActionOutcome.failed(.sessionEnded(heard))
+            await runner.log(UserActionKind.authenticationWipe.marker(for: target), outcome: ended, requestId: nil)
+            result.outcome = ended
+            return result
         } catch {
             result.outcome = .failed(.transport(status: 0))
             return result
@@ -569,7 +577,7 @@ public actor UserActionsService: UserActionsProviding {
         // 2026-11-24) every method asked for a sign-in of its own, and a cancel went on to
         // ask again for the next.
         var answered = false
-        for method in all {
+        for (index, method) in all.enumerated() {
             guard let action = method.deleteAction(for: target) else {
                 result.kept.append(method.label)
                 continue
@@ -590,6 +598,20 @@ public actor UserActionsService: UserActionsProviding {
             }
             if case .failed(.cancelled) = outcome {
                 result.outcome = result.removed.isEmpty && result.failed.isEmpty ? outcome : .failed(.incomplete(result.incompleteDetail))
+                return result
+            }
+            // Microsoft ended the session at this removal's token: nothing of it was sent, and
+            // nothing after it is asked for (loop task 42c). Before, each one after it asked
+            // for a token of its own and the outcome said only what was not removed. The
+            // outcome is the end, so the screen says so and offers the sign-in; when some
+            // went or failed before it, this one and the rest are named as not removed.
+            if case .failed(.sessionEnded) = outcome {
+                if !result.removed.isEmpty || !result.failed.isEmpty {
+                    for rest in all[index...] {
+                        if rest.deleteAction(for: target) == nil { result.kept.append(rest.label) } else { result.failed.append(rest.label) }
+                    }
+                }
+                result.outcome = outcome
                 return result
             }
             switch outcome {

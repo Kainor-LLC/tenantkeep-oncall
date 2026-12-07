@@ -1480,3 +1480,77 @@ final class GroupWritesSwitchConsentTests: XCTestCase {
         }
     }
 }
+
+// MARK: - Microsoft's end of the session, met by a change (loop task 42c, review R1-3)
+
+@MainActor
+final class GroupWriteSessionEndedTests: GroupsModuleTestCase {
+
+    /// A run stopped at its first change's token by Microsoft's end: the read's sentence on
+    /// its own (not after the member's name), the stopped change named first with the rest
+    /// as not sent, and Sign in beside the line. A later run's own outcome takes it away.
+    func testTheGroupPageSaysTheSignInEndedAndNamesEveryoneNotSent() async throws {
+        let heard = SessionEndHeard.customer("Contoso")
+        groups.outcomes[colleagueA.id] = .failed(.sessionEnded(heard))
+        let page = await openPage()
+        page.review(adding: [colleagueA, colleagueB])
+        page.reviewed(try XCTUnwrap(page.reviewing))
+        await settle { page.lastRun != nil && !page.working }
+
+        XCTAssertEqual(groups.sent, [colleagueA.id], "the rest are not sent after the end")
+        XCTAssertEqual(page.errorMessage, SessionStanding.endedSentence(heard: heard))
+        XCTAssertEqual(page.notSentNames, [nameOf(colleagueA), nameOf(colleagueB)])
+        XCTAssertEqual(page.writeEndHeard, heard)
+        XCTAssertNil(page.pendingChallenge, "nothing to resume")
+
+        groups.outcomes[colleagueA.id] = .needsActivation(eligible: [])
+        page.review(adding: [colleagueA])
+        page.reviewed(try XCTUnwrap(page.reviewing))
+        await settle { page.lastRun?.stoppedBy == .needsActivation(eligible: []) && !page.working }
+        XCTAssertTrue(page.errorMessage?.contains("Your groups role isn't active.") == true, page.errorMessage ?? "")
+        XCTAssertNil(page.writeEndHeard, "the later line takes Sign in away")
+    }
+
+    /// A real consent refusal of a person's change keeps its own line and offers no sign-in.
+    func testTheGroupPageOffersNoSignInForOtherRefusals() async throws {
+        groups.outcomes[colleagueA.id] = .failed(.consentRequired)
+        let page = await openPage()
+        page.review(adding: [colleagueA])
+        page.reviewed(try XCTUnwrap(page.reviewing))
+        await settle { page.lastRun != nil && !page.working }
+        XCTAssertEqual(page.errorMessage, nameOf(colleagueA) + ": " + ActionFailure.consentRequired.description)
+        XCTAssertNil(page.writeEndHeard)
+    }
+
+    /// A person's groups: a change that met the end says the read's sentence, with Sign in
+    /// beside it, and the next change's line takes it away.
+    func testAPersonsGroupsSayTheSignInEnded() async throws {
+        let model = PersonGroupsModel(member: GroupMember(userId: "u-jane", label: "Jane Okafor"),
+                                      provider: groups, policy: GroupWritePolicy(mode: .all))
+        await model.load()
+        var chosen: PersonGroupsModel.Pending?
+        for group in model.groups {
+            model.wantFacts(group)
+            await settle { model.decision(group, adding: false) != nil }
+            guard model.decision(group, adding: false)?.isAllowed == true else { continue }
+            model.tapped(.remove, group)
+            if let pending = model.reviewing, model.tier(pending) != .destructive { chosen = pending; break }
+            model.reviewing = nil
+        }
+        let pending = try XCTUnwrap(chosen, "a group the confirm tier covers")
+        groups.outcomes["u-jane"] = .failed(.sessionEnded(.home))
+        model.reviewed(pending)
+        await settle { model.errorMessage != nil && model.working == nil }
+        XCTAssertEqual(groups.sent, ["u-jane"])
+        XCTAssertEqual(model.errorMessage, SessionStanding.endedSentence(heard: .home))
+        XCTAssertEqual(model.writeEndHeard, .home)
+        XCTAssertNil(model.pendingChallenge)
+
+        groups.outcomes["u-jane"] = .needsActivation(eligible: [])
+        model.tapped(.remove, pending.group)
+        let again = try XCTUnwrap(model.reviewing)
+        model.reviewed(again)
+        await settle { model.errorMessage?.contains("isn't active") == true && model.working == nil }
+        XCTAssertNil(model.writeEndHeard, "the later line takes Sign in away")
+    }
+}

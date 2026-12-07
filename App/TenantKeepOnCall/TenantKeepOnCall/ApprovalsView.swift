@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthKit
 import ActionGateKit
 import ApprovalsKit
 import ManagedConfigKit
@@ -29,6 +30,15 @@ final class ApprovalsModel {
     /// An approval undone in its window: nothing was sent, so it is not shown as a success.
     private(set) var cancelled: [String: String] = [:]
     private(set) var failures: [String: String] = [:]
+    /// A decision that met Microsoft's end of the session at its token, by approval, with the
+    /// line set for it (loop task 42c).
+    private var writeEnds: [String: WriteEnd] = [:]
+
+    /// Where that end was heard, while its line is the one shown for `id`: the screen offers
+    /// the window's sign-in beside it, as a read that met the end does. Nil otherwise.
+    func writeEndHeard(for id: String) -> SessionEndHeard? {
+        writeEnds[id]?.heard(whileShowing: failures[id])
+    }
     private(set) var decided: [PendingApproval] = []
     /// Sign in again, for a list Microsoft refused with a claims challenge.
     let signInAgain = SignInAgain()
@@ -206,6 +216,9 @@ final class ApprovalsModel {
             failures[approval.id] = "Microsoft wants a fresh sign-in step. Approve this one in the Entra admin center."
         case .failed(let failure):
             if case .refused(let reason) = failure { failures[approval.id] = reason } else { failures[approval.id] = failure.description }
+            // Microsoft's end of the session says so, as a read that met it does, with the
+            // window's sign-in beside it (loop task 42c).
+            writeEnds[approval.id] = WriteEnd(failure, line: failures[approval.id])
         }
         return false
     }
@@ -297,7 +310,11 @@ struct ApprovalDetailView: View {
                 Section { Label(cancelled, systemImage: "arrow.uturn.backward.circle").foregroundStyle(.secondary) }
             }
             if let failure = model.failures[approval.id] {
-                Section { Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.footnote) }
+                Section {
+                    Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.footnote)
+                    SignInAfterWriteEndButton(heard: model.writeEndHeard(for: approval.id))
+                        .font(.footnote.weight(.medium))
+                }
             }
             if isPending {
                 Section {

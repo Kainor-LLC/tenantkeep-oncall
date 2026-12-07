@@ -261,6 +261,11 @@ public actor ApprovalsService: ApprovalsProviding {
     private var prepared: [String: (path: String, readAt: Date)] = [:]
     /// How long a stage found at sheet open is used before it is looked up again.
     static let preparedFor: TimeInterval = 120
+    /// Microsoft's end of the session, heard by the lookup when a decision sheet opened, by
+    /// request id, and when (loop task 42c). Within `preparedFor` the decision fails with it
+    /// and asks for no token again: once the end is heard the sign-in is left, and asking
+    /// again would find nobody signed in and say the object is gone.
+    private var endedAtPrepare: [String: (heard: SessionEndHeard, at: Date)] = [:]
 
     public init(graph: GraphClient, runner: ActionRunner, log: any ShiftLogging, tenantId: @escaping @Sendable () async -> String,
                 now: @escaping @Sendable () -> Date = { Date() }) {
@@ -412,6 +417,8 @@ public actor ApprovalsService: ApprovalsProviding {
         case mine(path: String)
         case nothingToDecide
         case unavailable
+        /// The lookup's token met Microsoft's end of the session (loop task 42c).
+        case ended(SessionEndHeard)
     }
 
     /// The stage or step assigned to me that is still in progress.
@@ -421,7 +428,14 @@ public actor ApprovalsService: ApprovalsProviding {
                                   template: approval.kind == .role ? "/roleManagement/directory/roleAssignmentApprovals/{id}/steps"
                                                                    : "/identityGovernance/privilegedAccess/group/assignmentApprovals/{id}/stages",
                                   scopes: [route.scope])
-        guard let stages = try? await graph.collection(StageRecord.self, from: lookup, maxPages: 1).items else { return .unavailable }
+        let stages: [StageRecord]
+        do {
+            stages = try await graph.collection(StageRecord.self, from: lookup, maxPages: 1).items
+        } catch GraphError.sessionEnded(let heard) {
+            return .ended(heard)
+        } catch {
+            return .unavailable
+        }
         guard let mine = stages.first(where: { ($0.assignedToMe ?? false) && ($0.status ?? "") == "InProgress" }) else {
             return .nothingToDecide
         }
@@ -432,11 +446,19 @@ public actor ApprovalsService: ApprovalsProviding {
         switch await lookUpStage(approval) {
         case .mine(let path):
             prepared[approval.id] = (path, now())
+            endedAtPrepare[approval.id] = nil
             return nil
         case .nothingToDecide:
             prepared[approval.id] = nil
+            endedAtPrepare[approval.id] = nil
             return .nothingToDecide
         case .unavailable:
+            return nil
+        case .ended(let heard):
+            // Kept for the decision, which says so; the sheet opens as it does when the
+            // lookup could not be read.
+            prepared[approval.id] = nil
+            endedAtPrepare[approval.id] = (heard, now())
             return nil
         }
     }
@@ -446,13 +468,21 @@ public actor ApprovalsService: ApprovalsProviding {
     /// changed meanwhile fails the write as it always could; it is never sent twice.
     public func decide(_ approval: PendingApproval, _ decision: ApprovalDecision, justification: String) async -> ActionOutcome {
         let stagePath: String
+        let endedAtOpen = endedAtPrepare.removeValue(forKey: approval.id)
         if let ready = prepared[approval.id], now().timeIntervalSince(ready.readAt) < Self.preparedFor {
             stagePath = ready.path
+        } else if let endedAtOpen, now().timeIntervalSince(endedAtOpen.at) < Self.preparedFor {
+            // Microsoft ended the session at the lookup when the sheet opened: nothing is
+            // looked up or sent, and the decision says the sign-in ended (loop task 42c).
+            return await notSent(approval, decision, justification: justification, heard: endedAtOpen.heard)
         } else {
             switch await lookUpStage(approval) {
             case .mine(let path):   stagePath = path
             case .nothingToDecide:  return .failed(.refused(reason: ApprovalsError.nothingToDecide.message))
             case .unavailable:      return .failed(.notFound)
+            // The lookup's token met Microsoft's end: nothing was sent, and the decision says
+            // the sign-in ended rather than that the object is gone (loop task 42c).
+            case .ended(let heard): return await notSent(approval, decision, justification: justification, heard: heard)
             }
         }
         prepared[approval.id] = nil
@@ -460,6 +490,21 @@ public actor ApprovalsService: ApprovalsProviding {
         let action = Self.action(approval, decision, justification: justification, stagePath: stagePath, version: route.version, scope: route.scope)
         guard let runner else { return .failed(.refused(reason: "This copy of the service only reads.")) }
         return await runner.run(action)
+    }
+
+    /// A decision stopped because Microsoft ended the session before it reached the gate:
+    /// one shift log line, "not sent: session ended", as the wipe's listing end writes, with
+    /// the approval as its target so `lastLogEntry(requestId:)` finds it (loop task 42c,
+    /// Connor 2026-12-06). Nothing is sent. The read-only copy has no runner and logs nothing.
+    private func notSent(_ approval: PendingApproval, _ decision: ApprovalDecision, justification: String,
+                         heard: SessionEndHeard) async -> ActionOutcome {
+        let ended = ActionOutcome.failed(.sessionEnded(heard))
+        guard let runner else { return ended }
+        let route = Self.route(approval)
+        let marker = Self.action(approval, decision, justification: justification, stagePath: route.base,
+                                 version: route.version, scope: route.scope)
+        await runner.log(marker, outcome: ended, requestId: nil)
+        return ended
     }
 
     static func action(_ approval: PendingApproval, _ decision: ApprovalDecision, justification: String,

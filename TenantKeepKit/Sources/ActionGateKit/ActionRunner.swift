@@ -227,6 +227,9 @@ public actor ActionRunner {
             case .refused:            return "refused"
             case .incomplete:         return "incomplete"
             case .confirmationExpired: return "not sent: confirmation expired"
+            // Stopped at its token: nothing reached Microsoft (loop task 42c). It was
+            // "failed: consent required".
+            case .sessionEnded:       return "not sent: session ended"
             }
         }
     }
@@ -234,9 +237,12 @@ public actor ActionRunner {
     static func failure(for error: GraphError) -> ActionFailure {
         switch error {
         case .consentRequired:                return .consentRequired
-        // Microsoft's end of the session, which was consent required until it had a case of
-        // its own (M4): a write fails as it did then, and is not sent again.
-        case .sessionEnded:                   return .consentRequired
+        // Microsoft's end of the session, met at the write's token, so nothing was sent. It
+        // fails as its own case, which the screen words as a read's end and the shift log
+        // records as not sent (loop task 42c); until then it was consent required (M4). Either
+        // way it is not sent again and not resumed: `send` returns it, and only a challenge
+        // can be resumed.
+        case .sessionEnded(let heard):        return .sessionEnded(heard)
         // A write's 401 is read by `classify`, from `sendUnvalidated`, and never arrives as
         // this. Were one to, it would fail as it did before the case existed, and is not sent
         // again.

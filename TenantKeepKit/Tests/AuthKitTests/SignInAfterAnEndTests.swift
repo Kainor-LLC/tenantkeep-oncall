@@ -934,6 +934,37 @@ final class SignInAfterAnEndTests: XCTestCase {
         }
     }
 
+    /// An end held while a sign-in was open, then the session ending in the ledger (a
+    /// sign-out elsewhere), then Microsoft's answer for that session asked for before
+    /// anything else reads the record: the held end is carried out with that session, as
+    /// Q4 decided, so the answer is Microsoft's end and not nil. Before loop task 42c the
+    /// session was compared before the held end was carried out, so this first read gave
+    /// nil, and a Graph read refused by the ledger then said nothing of Microsoft's end.
+    func testAHeldEndIsMicrosoftsAnswerAtTheFirstReadAfterItsSessionEnds() {
+        for standing in [SessionStanding.ended, .endedInCustomer, .disabled] {
+            let (kept, _, _) = record()
+            let ledger = SharedSessionLedger()
+            let session = ledger.ended
+            _ = ledger.ask(through: .read, interactive: true)          // a sign-in open
+            kept.hold(standing, endingSession: session, in: ledger)
+            ledger.endSession()                                         // a sign-out elsewhere
+            XCTAssertEqual(kept.answer(endingSession: session), standing, "\(standing): the first read")
+            XCTAssertEqual(kept.answer(endingSession: session), standing, "\(standing): and after")
+            XCTAssertNil(kept.answer(endingSession: session + 1), "\(standing): not a later session's")
+        }
+    }
+
+    /// While the end is still held, no session having ended since, nothing reads it: Q4's
+    /// rule stands.
+    func testAHeldEndIsNotMicrosoftsAnswerWhileItStillWaits() {
+        let (kept, _, _) = record()
+        let ledger = SharedSessionLedger()
+        _ = ledger.ask(through: .read, interactive: true)
+        kept.hold(.ended, endingSession: ledger.ended, in: ledger)
+        XCTAssertNil(kept.answer(endingSession: ledger.ended))
+        XCTAssertNil(kept.last)
+    }
+
     // MARK: - a window goes live on its manager's session (fix 5a's last review, R4-2)
 
     /// What a window goes live on: who its manager acts as and the session it signed in or

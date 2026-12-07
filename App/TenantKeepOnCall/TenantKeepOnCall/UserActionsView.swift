@@ -29,6 +29,12 @@ final class UserActionsModel {
     /// mark (Q23b review, R1-5; Q23e review, R1-4).
     private(set) var cancelled: String?
     private(set) var errorMessage: String?
+    /// An action that met Microsoft's end of the session at its token, with the line set for
+    /// it (loop task 42c).
+    private var writeEnd: WriteEnd?
+    /// Where that end was heard, while its line is the one shown: the screen offers the
+    /// window's sign-in beside it, as a read that met the end does. Nil otherwise.
+    var writeEndHeard: SessionEndHeard? { writeEnd?.heard(whileShowing: errorMessage) }
     private(set) var eligibleForActivation: [EligibleAccess] = []
     /// The action `note`, `errorMessage` and `eligibleForActivation` are about, so the
     /// leaver checklist can show them beside that step and no other.
@@ -175,6 +181,13 @@ final class UserActionsModel {
         if messageKind == kind { return errorMessage }
         if droppedStep == kind { return notSentLine(for: kind) }
         return nil
+    }
+
+    /// Where Microsoft's end was heard, when the line beside `step` is its action's write
+    /// meeting it (loop task 42c): the checklist offers the window's sign-in there.
+    func writeEndHeard(for step: LeaverStep) -> SessionEndHeard? {
+        guard let kind = step.action, messageKind == kind else { return nil }
+        return writeEndHeard
     }
 
     /// A sign-in step dropped without being sent: on leaving the app, or when another
@@ -455,6 +468,15 @@ final class UserActionsModel {
                     errorMessage = "Couldn't issue a pass. Nothing was issued."
                 }
             }
+        } catch let error as AuthError where SessionEndHeard.carried(by: error) != nil {
+            // The pass's token request met Microsoft's end of the session, so nothing was
+            // sent: the read's sentence with this screen's tail, the window's sign-in beside
+            // it, and the shift log says not sent. It fell to the line below, which says a
+            // pass may exist (loop task 42c).
+            let failure = ActionFailure.sessionEnded(SessionEndHeard.carried(by: error) ?? .home)
+            await provider.logOffGate(.issueTemporaryAccessPass, on: target, outcome: .failed(failure))
+            errorMessage = failure.description + " Nothing was issued."
+            writeEnd = WriteEnd(failure, line: errorMessage)
         } catch {
             // The connection failed with the request out: a pass may exist. Before the second
             // review (R2-22, 2026-11-24) this left no line in the shift log.
@@ -587,8 +609,17 @@ final class UserActionsModel {
             pendingChallenge = (kind, challenge, confirmedAt ?? .distantPast)
             errorMessage = Self.challengeLine
         case .failed(let failure):
-            errorMessage = failure.description
-            results[kind] = .failed(failure.description)
+            // Microsoft's end of the session says so, as a read that met it does, with the
+            // window's sign-in beside it (loop task 42c). A wipe it stopped after some
+            // methods went or failed says which, as an incomplete wipe does.
+            var line = failure.description
+            if kind == .authenticationWipe, failure.sessionEndHeard != nil, let result = wipeResult,
+               !result.removed.isEmpty || !result.failed.isEmpty {
+                line += " " + result.incompleteDetail
+            }
+            errorMessage = line
+            writeEnd = WriteEnd(failure, line: errorMessage)
+            results[kind] = .failed(line)
         }
     }
 }
@@ -643,6 +674,8 @@ struct PersonActionsView: View {
                 }
                 if let error = model.errorMessage {
                     Text(error).font(.footnote).foregroundStyle(.red)
+                    SignInAfterWriteEndButton(heard: model.writeEndHeard)
+                        .font(.footnote.weight(.medium))
                 }
                 if !model.eligibleForActivation.isEmpty, let activate {
                     Button { activate() } label: {
@@ -807,6 +840,9 @@ struct PersonActionsView: View {
                 }
                 if let error = model.error(for: step) {
                     Text(error).font(.caption).foregroundStyle(.red)
+                    SignInAfterWriteEndButton(heard: model.writeEndHeard(for: step))
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.borderless)
                 } else if control == .continueSignIn {
                     Text(UserActionsModel.challengeLine).font(.caption).foregroundStyle(.red)
                 } else if case .failed(let why) = status {
@@ -999,7 +1035,12 @@ struct LeaverDeviceRow: View {
             }
             if let note = model.note { Text(note).font(.caption).foregroundStyle(.secondary) }
             if let cancelled = model.cancelled { Text(cancelled).font(.caption).foregroundStyle(.secondary) }
-            if let error = model.errorMessage { Text(error).font(.caption).foregroundStyle(.red) }
+            if let error = model.errorMessage {
+                Text(error).font(.caption).foregroundStyle(.red)
+                SignInAfterWriteEndButton(heard: model.writeEndHeard)
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.borderless)
+            }
             if !model.eligibleForActivation.isEmpty, let activate {
                 Button { activate() } label: {
                     Label("Activate your role", systemImage: "person.badge.key").font(.caption.weight(.medium))

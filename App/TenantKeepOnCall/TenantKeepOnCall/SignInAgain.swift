@@ -7,6 +7,7 @@ import ConditionalAccessKit
 import SecurityKit
 import ApprovalsKit
 import DeviceActionsKit
+import ActionGateKit
 
 // Sign in again, for a read Microsoft refused with a claims challenge (fix 2, CAE-PLAN.md,
 // section 6). What it means and why it cannot loop is `SignInRenewal` and
@@ -273,6 +274,46 @@ struct SignInAfterEndButton: View {
 
     var body: some View {
         if signIn.endHeard != nil, let signInAfterEnd {
+            Button("Sign in") { Task { await signInAfterEnd() } }
+                .accessibilityHint("Goes to the sign-in screen, which says why, then opens Microsoft's sign-in.")
+        }
+    }
+}
+
+/// Microsoft's end of the session met by a write at its token (`ActionFailure.sessionEnded`,
+/// loop task 42c), with the line the screen set for it. A write screen keeps one beside its
+/// error line, and offers its sign-in only while that line is still the one shown, so any
+/// later line (another action, a dropped sign-in step, Not confirmed) takes the control away
+/// with it.
+struct WriteEnd: Equatable {
+    let heard: SessionEndHeard
+    let line: String
+
+    /// The end, when `failure` is Microsoft's end of the session and `line` is what the
+    /// screen shows for it. Nil for any other failure.
+    init?(_ failure: ActionFailure, line: String?) {
+        guard let heard = failure.sessionEndHeard, let line else { return nil }
+        self.heard = heard
+        self.line = line
+    }
+
+    /// Where the end was heard, while `shown` is still the line set for it.
+    func heard(whileShowing shown: String?) -> SessionEndHeard? {
+        shown == line ? heard : nil
+    }
+}
+
+/// "Sign in", beside a write that met Microsoft's end of the session at its token
+/// (`ActionFailure.sessionEnded`, loop task 42c): the same control a read that met it offers
+/// (`SignInAfterEndButton`), the window's sign-in, which says why first. Nothing was sent, and
+/// nothing here sends it again. Nothing while `heard` is nil, and nothing where the window
+/// gave no sign-in (demo).
+struct SignInAfterWriteEndButton: View {
+    let heard: SessionEndHeard?
+    @Environment(\.signInAfterSessionEnded) private var signInAfterEnd
+
+    var body: some View {
+        if heard != nil, let signInAfterEnd {
             Button("Sign in") { Task { await signInAfterEnd() } }
                 .accessibilityHint("Goes to the sign-in screen, which says why, then opens Microsoft's sign-in.")
         }

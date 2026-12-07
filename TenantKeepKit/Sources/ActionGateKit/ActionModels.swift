@@ -137,16 +137,30 @@ public enum ActionFailure: Sendable, Equatable {
     /// A resume after a sign-in step, more than `ResumeWindow.seconds` after the person
     /// confirmed the write. Nothing was sent; the write starts again from its confirmation.
     case confirmationExpired
+    /// Microsoft ended the session: the write's token request met the end
+    /// (`GraphError.sessionEnded`), with where it was heard. Nothing was sent, and it is
+    /// neither sent again nor offered to resume; the screen says the sign-in ended, as a
+    /// read that met it does, and offers the window's sign-in. Until loop task 42c it was
+    /// `consentRequired`, and the screen said a permission was missing.
+    case sessionEnded(SessionEndHeard)
 
     /// Whether the request may have been carried out although it failed: a 5xx can come
     /// back after Microsoft acted, and a connection can drop after the request left the
-    /// phone. A status Microsoft answered with below 500 is a refusal.
+    /// phone. A status Microsoft answered with below 500 is a refusal. Microsoft's end of the
+    /// session never is: it stopped the write at its token, before anything was sent.
     public var mayHaveHappened: Bool {
         switch self {
         case .serviceUnavailable:          return true
         case .transport(let status):       return status <= 0 || status >= 500
         default:                           return false
         }
+    }
+
+    /// Where Microsoft's end was heard, when this failure is that end (`sessionEnded`), for
+    /// the screen's sign-in beside it. Nil for every other failure.
+    public var sessionEndHeard: SessionEndHeard? {
+        if case .sessionEnded(let heard) = self { return heard }
+        return nil
     }
 
     public var description: String {
@@ -165,6 +179,8 @@ public enum ActionFailure: Sendable, Equatable {
         case .refused(let reason):        return reason
         case .incomplete(let detail):     return detail
         case .confirmationExpired:        return "Not sent. Your confirmation ran out after five minutes. Start the action again to confirm it."
+        // The words a read says for the same end, where it was heard (`SignInAgain.endedLine`).
+        case .sessionEnded(let heard):    return SessionStanding.endedSentence(heard: heard)
         }
     }
 }
