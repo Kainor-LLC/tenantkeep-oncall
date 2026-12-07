@@ -1,5 +1,8 @@
-LAPSlock source code license
-===========================
+TenantKeep On-Call source code license
+======================================
+
+TenantKeep On-Call was first published as LAPSlock. LAPSlock is now the name of
+its credentials module.
 
 Copyright 2026 Kainor LLC
 
@@ -14,8 +17,9 @@ permission matters: PolyForm Strict alone limits permitted purposes to
 noncommercial ones, which would not cover a for-profit company's security team
 auditing this repository -- the very audience this code is published for.
 
-LAPSlock is a trademark of Kainor LLC. No license to the trademark, trade name,
-product name, or icon is granted by these terms.
+TenantKeep, TenantKeep On-Call and LAPSlock are trademarks of Kainor LLC. No
+license to the trademarks, trade names, product names, or icons is granted by
+these terms.
 
 --------------------------------------------------------------------------------
                         PolyForm Strict License 1.0.0
@@ -123,7 +127,8 @@ ORGANIZATIONS, permission to:
   2. read, study, analyze, compile, and run it,
 
 for the purpose of security review, verification, vulnerability research, or
-evaluation of LAPSlock prior to or during use of the official LAPSlock application.
+evaluation of TenantKeep On-Call (formerly LAPSlock) prior to or during use of
+the official TenantKeep On-Call application.
 
 This additional permission does NOT grant permission to:
 
@@ -133,7 +138,7 @@ This additional permission does NOT grant permission to:
     product or service;
   - make changes or new works based on the software for any purpose other than
     the security review described above;
-  - use the LAPSlock name, trademark, or icon.
+  - use the TenantKeep or LAPSlock names, trademarks, or icons.
 
 Responsible disclosure of vulnerabilities found under this permission is
 requested, not required. See SECURITY.md.
