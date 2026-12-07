@@ -1390,6 +1390,9 @@ final class GraphClientTests: XCTestCase {
             (.noAccount, .consentRequired, .consentRequired),
             (.sessionEnded(.home), .sessionEnded(.home), .signInSessionEnded),
             (.userCancelled, .cancelled, .cancelled),
+            // Loop task 43: carried through as what it is, where it was cancelled.
+            (.differentAccount, .differentAccount, .differentAccount),
+            (.tenantMismatch, .transport(status: -1), nil),
             (.underlying("library"), .transport(status: -1), nil),
         ]
         for (refused, thrown, recorded) in cases {

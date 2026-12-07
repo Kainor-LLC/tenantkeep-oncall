@@ -109,6 +109,9 @@ public enum SignInTriageError: Error, Sendable, Equatable, SignInRenewalCarrying
     case transport(status: Int)
     case decodeFailure
     case cancelled
+    /// The sign-in answered for another account and was refused (`GraphError.differentAccount`).
+    /// Nothing was read. Recorded as a tenant mismatch; until loop task 43 it was `cancelled`.
+    case differentAccount
 
     public init(_ error: GraphError) {
         switch error {
@@ -125,6 +128,7 @@ public enum SignInTriageError: Error, Sendable, Equatable, SignInRenewalCarrying
         case .transport(let status):          self = .transport(status: status)
         case .decodeFailure:                  self = .decodeFailure
         case .cancelled:                      self = .cancelled
+        case .differentAccount:                self = .differentAccount
         }
     }
 

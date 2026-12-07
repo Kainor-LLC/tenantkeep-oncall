@@ -257,6 +257,10 @@ public actor ActionRunner {
         case .transport(let status):          return .transport(status: status)
         case .decodeFailure:                  return .transport(status: -1)
         case .cancelled:                      return .cancelled
+        // The write's sign-in answered for another account and was refused, so nothing was
+        // sent. It fails as it did before GraphClient carried it as its own case (loop task
+        // 43): cancelled, never sent again and never resumed.
+        case .differentAccount:               return .cancelled
         }
     }
 

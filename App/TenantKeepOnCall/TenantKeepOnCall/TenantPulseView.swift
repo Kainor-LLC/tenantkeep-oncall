@@ -201,6 +201,8 @@ final class TenantPulseModel {
         case .transport(let status): return GraphDiagnostics.outcome(forTransportStatus: status)
         case .decodeFailure:      return .decodeFailure
         case .cancelled:          return .userCancelled
+        // As the sign-in records it (`AppRootModel.outcome(for:)`), loop task 43.
+        case .differentAccount:   return .tenantMismatch
         }
     }
 
@@ -302,6 +304,8 @@ final class TenantPulseModel {
             return "Microsoft Graph returned something unexpected here."
         case .cancelled:
             return "Cancelled."
+        case .differentAccount:
+            return GraphError.differentAccountLine
         }
     }
 }

@@ -731,6 +731,8 @@ final class SignInTriageModel {
         case .transport(let status): return GraphDiagnostics.outcome(forTransportStatus: status)
         case .decodeFailure:      return .decodeFailure
         case .cancelled:          return .userCancelled
+        // As the sign-in records it (`AppRootModel.outcome(for:)`), loop task 43.
+        case .differentAccount:   return .tenantMismatch
         }
     }
 
@@ -758,6 +760,8 @@ final class SignInTriageModel {
             return "Microsoft Graph returned something unexpected. Try again, and let us know if it keeps happening."
         case .cancelled:
             return "Cancelled."
+        case .differentAccount:
+            return GraphError.differentAccountLine
         }
     }
 }

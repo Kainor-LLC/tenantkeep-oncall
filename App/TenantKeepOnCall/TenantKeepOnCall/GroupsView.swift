@@ -367,6 +367,8 @@ final class GroupDirectoryModel {
                 : "The request failed (HTTP \(status)). Check your connection and try again."
         case .cancelled:
             return "Cancelled."
+        case .differentAccount:
+            return GraphError.differentAccountLine
         }
     }
 }

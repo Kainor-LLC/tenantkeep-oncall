@@ -3125,6 +3125,9 @@ enum GraphDiagnostics {
         case .cancelled:                                return .userCancelled
         case .consentRequired:                          return .consentRequired
         case .signInSessionEnded, .tokensSessionEnded: return .notAuthorized
+        // The sign-in answered for another account, as the sign-in and every screen record
+        // it (`AppRootModel.outcome(for:)`), loop task 43. It was cancelled.
+        case .differentAccount:                      return .tenantMismatch
         case nil:                                    return outcome(for: record.httpStatus)
         }
     }

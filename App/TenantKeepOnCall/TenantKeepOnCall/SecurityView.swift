@@ -215,6 +215,8 @@ final class SecurityListModel {
         case .transport(let status): return GraphDiagnostics.outcome(forTransportStatus: status)
         case .decodeFailure:      return .decodeFailure
         case .cancelled:          return .userCancelled
+        // As the sign-in records it (`AppRootModel.outcome(for:)`), loop task 43.
+        case .differentAccount:   return .tenantMismatch
         }
     }
 
@@ -244,6 +246,8 @@ final class SecurityListModel {
             return "Microsoft Graph returned something the app couldn't read."
         case .cancelled:
             return "Cancelled."
+        case .differentAccount:
+            return GraphError.differentAccountLine
         }
     }
 }

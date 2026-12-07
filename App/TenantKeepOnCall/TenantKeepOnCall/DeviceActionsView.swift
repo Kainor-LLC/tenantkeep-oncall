@@ -327,6 +327,7 @@ final class DeviceActionsModel {
         case .transport(let status): return "Microsoft Graph returned an error (\(status)) reading the record."
         case .decodeFailure:   return "Microsoft Graph returned a record the app couldn't read."
         case .cancelled:       return "Cancelled."
+        case .differentAccount: return GraphError.differentAccountLine
         }
     }
 }

@@ -146,6 +146,8 @@ struct CrossTenantSources: Sendable {
             case .notAuthorized: return CrossTenantFailure.unavailable("Can't read sign-ins here: no role, or no Entra ID P1.")
             case .throttled: return CrossTenantFailure.throttled
             case .cancelled: return CancellationError()
+            // The sign-in answered for another account (loop task 43): it was cancelled here.
+            case .differentAccount: return CrossTenantFailure.unavailable(GraphError.differentAccountLine)
             default: return CrossTenantFailure.unavailable("Microsoft didn't return the sign-ins.")
             }
         }
@@ -155,6 +157,8 @@ struct CrossTenantSources: Sendable {
             case .notAuthorized: return CrossTenantFailure.unavailable("Your account can't read incidents here.")
             case .throttled: return CrossTenantFailure.throttled
             case .cancelled: return CancellationError()
+            // The sign-in answered for another account (loop task 43): it was cancelled here.
+            case .differentAccount: return CrossTenantFailure.unavailable(GraphError.differentAccountLine)
             default: return CrossTenantFailure.unavailable("Microsoft didn't return the incidents.")
             }
         }

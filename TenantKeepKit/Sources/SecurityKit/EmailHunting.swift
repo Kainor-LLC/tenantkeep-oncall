@@ -105,6 +105,10 @@ public enum HuntError: Error, Sendable, Equatable, SignInRenewalCarrying, Sessio
     case throttled
     case unavailable
     case decodeFailure
+    /// The sign-in answered for another account and was refused (`GraphError.differentAccount`).
+    /// Nothing was run. Until loop task 43 it arrived as cancelled and said Defender was not
+    /// answering.
+    case differentAccount
 
     public var message: String {
         switch self {
@@ -117,6 +121,7 @@ public enum HuntError: Error, Sendable, Equatable, SignInRenewalCarrying, Sessio
         case .throttled: return "Advanced hunting is rate limited. Wait a minute and try again."
         case .unavailable: return "Microsoft Defender isn't answering right now. Try again shortly."
         case .decodeFailure: return "Microsoft returned something unexpected."
+        case .differentAccount: return GraphError.differentAccountLine
         }
     }
 
@@ -336,6 +341,7 @@ public actor EmailHuntingService: EmailHuntingProviding {
             case .badRequest(let code):       throw HuntError.badQuery(code: code)
             case .throttled:                  throw HuntError.throttled
             case .decodeFailure:              throw HuntError.decodeFailure
+            case .differentAccount:           throw HuntError.differentAccount
             default:                          throw HuntError.unavailable
             }
         }

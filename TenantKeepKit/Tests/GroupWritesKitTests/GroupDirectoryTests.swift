@@ -425,6 +425,21 @@ final class GroupListFillTests: XCTestCase {
         XCTAssertEqual(SessionEndHeard.carried(by: GraphError.sessionEnded(.home)), .home)
     }
 
+    /// Loop task 43: a page whose sign-in answered for another account stops the fill with
+    /// what loaded, where it was cancelled, and is not asked for again: the fill never asked
+    /// a cancelled page again either, and a different account will not change by asking.
+    func testADifferentAccountStopsTheFillAndIsNotAskedAgain() async {
+        let pages = Pages(total: 15, size: 5)
+        pages.failures[5] = [.differentAccount]
+        let seen = Seen()
+        let outcome = await GroupListFill.run(sleep: { _ in }, page: { try pages.page($0) }, onPage: { added, _ in seen.add(added) })
+        XCTAssertEqual(outcome, .failed(.differentAccount, next: URL(string: "https://graph.microsoft.com/p/5")))
+        XCTAssertEqual(seen.items, Array(0..<5))
+        XCTAssertEqual(pages.asked.filter { $0?.absoluteString.hasSuffix("/p/5") == true }.count, 1, "asked for once")
+        XCTAssertNil(GraphError.differentAccount.fillRetryProblem)
+        XCTAssertFalse(GraphError.differentAccount.refusesTheLink)
+    }
+
     func testARefusedLinkLeavesNothingToCarryOnFrom() async {
         let pages = Pages(total: 15, size: 5)
         pages.failures[5] = [.badRequest(code: "Directory_ExpiredPageToken")]

@@ -150,6 +150,13 @@ public enum GraphError: Error, Sendable, Equatable, SignInRenewalCarrying, Sessi
     case transport(status: Int)
     case decodeFailure
     case cancelled
+    /// The sign-in answered for an account other than the one asked for
+    /// (`AuthError.differentAccount`): the identity guard refused the answer and removed that
+    /// account, and nothing was sent. Recorded as a tenant mismatch, as the sign-in, the
+    /// device list, the device page and an activation record it. Until loop task 43 this was
+    /// `cancelled`, so a module recorded the guard's refusal as a closed prompt. Never sent
+    /// again: like `cancelled`, a write that meets it fails as cancelled.
+    case differentAccount
 
     public var signInRenewal: SignInRenewal? {
         if case .signInRenewal(let renewal) = self { return renewal }
@@ -160,6 +167,15 @@ public enum GraphError: Error, Sendable, Equatable, SignInRenewalCarrying, Sessi
         if case .sessionEnded(let heard) = self { return heard }
         return nil
     }
+}
+
+extension GraphError {
+    /// What a module's screen says for `differentAccount`. The words the device page already
+    /// says when the BitLocker key list's sign-in answered for another account
+    /// (`DeviceDetailModel.describeBitLockerList`), so no screen says a refusal was cancelled
+    /// (loop task 43: Security, Conditional Access, Tenant Pulse, People and the device
+    /// actions record said "Cancelled.").
+    public static let differentAccountLine = "Microsoft answered for a different account than yours, so TenantKeep didn't use the answer."
 }
 
 /// What the app layer may learn about a call. Typed fields only, by construction.
@@ -231,6 +247,9 @@ public enum GraphCallRefusal: Sendable, Equatable {
     case tokensSessionEnded
     /// Thrown as `GraphError.sessionEnded`: the sign-in met Microsoft's end of the session.
     case signInSessionEnded
+    /// Thrown as `GraphError.differentAccount`: the sign-in answered for another account and
+    /// the identity guard refused it (loop task 43; it was `cancelled`).
+    case differentAccount
 
     /// What the sign-in's refusal, as `token(for:)` throws it, is in the record. Nil for a
     /// failure the record has no more to say about than a nil status (a tenant mismatch, the
@@ -240,6 +259,7 @@ public enum GraphCallRefusal: Sendable, Equatable {
         case .cancelled:       return .cancelled
         case .consentRequired: return .consentRequired
         case .sessionEnded:    return .signInSessionEnded
+        case .differentAccount: return .differentAccount
         default:               return nil
         }
     }
@@ -759,10 +779,13 @@ public final class GraphClient: Sendable {
             // screen says the sign-in ended rather than that a permission is missing (M4).
             case .sessionEnded(let heard):
                 throw GraphError.sessionEnded(heard)
-            case .userCancelled, .differentAccount:
-                // A different person signed in at the prompt. Their session was discarded
-                // and nothing was sent, which is what a cancelled request means here.
+            case .userCancelled:
                 throw GraphError.cancelled
+            // A different person signed in at the prompt. Their session was discarded and
+            // nothing was sent. Carried through as what it is, so every module records the
+            // guard's refusal as the sign-in does (loop task 43); it was `cancelled`.
+            case .differentAccount:
+                throw GraphError.differentAccount
             case .tenantMismatch, .underlying:
                 throw GraphError.transport(status: -1)
             }
