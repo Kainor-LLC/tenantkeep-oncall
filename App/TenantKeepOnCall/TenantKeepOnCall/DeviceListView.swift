@@ -116,6 +116,20 @@ final class DeviceListModel {
         return "The refresh didn't finish, so this is the list from before it. The top of the list says why."
     }
 
+    /// What the end of the list says, with nothing typed, when the list stopped short and
+    /// there is no Load more: after a refresh over a partly loaded list was cut off, there
+    /// are no more pages to load and only a pull to refresh reads the rest (loop 38's review,
+    /// C4). Without it the list looked whole. Nil for a whole list, while loading, and where
+    /// the end of the list offers Load more or says something else.
+    var partialListEndNote: String? {
+        guard case .incomplete = fill, !hasMore, query.isEmpty, !isFilling else { return nil }
+        return Self.pullToRefreshNote
+    }
+
+    /// How the rest of a list that stopped short with no more pages is read: the end of the
+    /// list and the no-match line say the same.
+    static let pullToRefreshNote = "Not every device is loaded. Pull down on the list to refresh it and load every device."
+
     /// Where the background fill has got to. Drives every "still loading" indicator, and
     /// the search empty state reads it to avoid the lie this exists to fix, "no devices
     /// match" while half the tenant has not arrived yet.
@@ -642,13 +656,13 @@ final class DeviceListModel {
     /// rest can be read. "Clear the search and load more" only where clearing the search
     /// shows Load more (loop task 38). After a refresh of a partly loaded list stopped, there
     /// are no more pages to load and only a pull to refresh reads the rest; after a failure,
-    /// the line above the devices says why loading stopped, with what to do, and the end of
+    /// the line above the devices says what went wrong, with what to do, and the end of
     /// the list says that in place of Load more. Nil outside `incomplete`.
     var noMatchNote: String? {
         guard case .incomplete = fill else { return nil }
         if isLookingUp { return "Asking Intune directly for an exact match." }
-        if !hasMore { return "Not every device is loaded. Pull down on the list to refresh it and load every device." }
-        if problemOverRows != nil { return "Not every device is loaded. The top of the list says why loading stopped." }
+        if !hasMore { return Self.pullToRefreshNote }
+        if problemOverRows != nil { return "Not every device is loaded. The top of the list says what went wrong." }
         return "Not every device is loaded yet. Clear the search and load more, then search again."
     }
 
@@ -1176,6 +1190,15 @@ struct DeviceListView: View {
 
         if model.hasMore && model.query.isEmpty {
             loadMoreRow
+        } else if let note = model.partialListEndNote {
+            // The list stopped short with no Load more: said at its end, so it does not look
+            // whole. A plain line, read by VoiceOver as it reads the other end-of-list lines.
+            Text(note)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .listRowSeparator(.hidden)
         }
     }
 

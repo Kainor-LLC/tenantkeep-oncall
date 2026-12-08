@@ -802,7 +802,7 @@ final class DeviceListCancelledReadTests: XCTestCase {
         model.query = "zzz"
         XCTAssertEqual(model.problemPlace, .aboveRows)
         XCTAssertEqual(model.noMatchNote,
-                       "Not every device is loaded. The top of the list says why loading stopped.")
+                       "Not every device is loaded. The top of the list says what went wrong.")
         XCTAssertEqual(model.partialSearchNote, Self.partlyLoaded)
     }
 
