@@ -1,0 +1,24 @@
+import Foundation
+
+/// What the iPhone's Activate form and the Mac's Roles view both say, written once so the
+/// two cannot drift (L1, Connor 2026-12-07: everything matches the iPhone, the main
+/// product). The iPhone's `PrivilegedFailure` and `MenuBarActivation` read these.
+public enum ActivationLines {
+    /// The title when the organization has made nothing eligible: a fact about the tenant,
+    /// not an apology. The Mac said "Nothing eligible to activate." until L1.
+    public static let nothingToActivateTitle = "Nothing to activate"
+
+    /// Under the title: what it usually means, and who can change it.
+    public static let nothingToActivateExplanation = "Your organization has not made any roles or groups eligible for you to activate. If you should be able to read local administrator passwords, ask an Entra administrator to assign the Cloud Device Administrator role, either permanently, or as eligible so you can activate it here."
+
+    /// An activation cut off before Microsoft answered. It may have arrived, so this does
+    /// not say nothing was activated, and nothing sends it again (loop task 37). The Mac
+    /// worded it differently until L1.
+    public static let activationCutOff = "The request was cut off before Microsoft answered, so TenantKeep can't tell whether it was activated. Microsoft may have received it. Check My roles in Privileged Identity Management, in the Microsoft Entra admin center, before you try again."
+
+    /// An activation stopped before it was sent, as when the session ended first (C3).
+    public static let activationNotSent = "TenantKeep stopped before sending the activation, so Microsoft did not receive it. Nothing was activated."
+
+    /// The first read of what can be activated cut off before Microsoft answered (C3).
+    public static let readInterrupted = "Checking what you can activate was cut off before Microsoft answered, so TenantKeep doesn't know yet. Try again."
+}

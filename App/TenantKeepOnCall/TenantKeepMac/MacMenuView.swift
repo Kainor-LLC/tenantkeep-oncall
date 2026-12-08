@@ -219,8 +219,11 @@ struct MacRolesView: View {
                 if error == MenuBarActivation.interruptedReadLine {
                     Button("Try again") { Task { await model.loadRoles() } }
                 }
-            } else if model.eligible.isEmpty {
-                Text("Nothing eligible to activate.").font(.caption).foregroundStyle(.secondary)
+            } else if model.roles.saysNothingToActivate {
+                // The iPhone's words for a check that found nothing (L1).
+                Text(ActivationLines.nothingToActivateTitle).font(.caption.weight(.semibold))
+                Text(ActivationLines.nothingToActivateExplanation).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             ForEach(model.eligible, id: \.id) { access in
                 Button {

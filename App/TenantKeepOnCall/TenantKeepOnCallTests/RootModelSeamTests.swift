@@ -1757,13 +1757,42 @@ final class PrivilegedAccessAfterTheEndOnTheRootTests: RootModelSeamTestCase {
         let status = await root.recheckPrivilegedRequest("r1", for: role)
         XCTAssertEqual(status, .failure(.cancelled))
 
-        // What the form then says: a first read cut off says it was interrupted, not an empty
-        // form (C3); Activate says it was not sent.
+        // What the form then says when the window has heard no end from Microsoft: a first
+        // read cut off says it was interrupted, not an empty form (C3); Activate says it was
+        // not sent. On a device this connection ends only at sign-out, which puts "Signing
+        // out…" in place of the shell in the same turn, or with a new session, which rebuilds
+        // it (L1). After Microsoft's end: `testTheFormsReadStoppedAfterMicrosoftsEndSaysTheEnd`.
         let state = ActivateFormState()
+        state.signInAgain.windowEnd = { nil }
         await state.load(ActivateFormReads(eligible: { await self.root.loadEligibleAccess() }, policy: { _ in .unknown }),
                          defaultJustification: "On-call work")
         XCTAssertEqual(state.failure, PrivilegedFailure.readInterrupted)
         XCTAssertEqual(PrivilegedFailure(.notSent).explanation, PrivilegedFailure.activationNotSentLine)
+    }
+
+    /// L1, item 4: the same read after the window heard Microsoft's end, with nobody signed
+    /// in since, says the end with Sign in, as the iPhone does when the session ends
+    /// elsewhere, not that the check was cut off before Microsoft answered, with a Try again
+    /// that could not succeed. Nothing is sent.
+    func testTheFormsReadStoppedAfterMicrosoftsEndSaysTheEnd() async throws {
+        makeRoot(registeredBy: nil)
+        let withObjectId = AdminAccount(id: person.id, tenantId: home, username: person.username, objectId: "oid-1")
+        await restored(as: withObjectId)
+        let session = try XCTUnwrap(root.liveSession)
+        session.connection.end()
+
+        let state = ActivateFormState()
+        state.signInAgain.windowEnd = { .customer("Contoso") }
+        await state.load(ActivateFormReads(eligible: { await self.root.loadEligibleAccess() }, policy: { _ in .unknown }),
+                         defaultJustification: "On-call work")
+        let failure = try XCTUnwrap(state.failure)
+        XCTAssertEqual(failure, PrivilegedFailure(.sessionEnded(scopes: PrivilegedAccessGraph.readScopes, heard: .customer("Contoso"))))
+        XCTAssertEqual(failure.title, "Microsoft ended your sign-in")
+        XCTAssertEqual(failure.explanation, SessionStanding.endedSentence(heard: .customer("Contoso")))
+        XCTAssertFalse(failure.isReadInterrupted)
+        XCTAssertTrue(state.offersSignInAfterEnd, "Sign in, not Try again")
+        XCTAssertFalse(state.canActivate)
+        XCTAssertEqual(state.phase, .ready)
     }
 
     /// The URL system's code reaches the activation's event, through the root's own

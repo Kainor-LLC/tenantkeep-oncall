@@ -21,6 +21,8 @@ private final class CutOffGraph: URLProtocol {
     enum Answer {
         case body(String)
         case fail(URLError.Code)
+        /// An answer with this status and an empty JSON body.
+        case status(Int)
     }
     nonisolated(unsafe) static var answers: [String: [Answer]] = [:]
     nonisolated(unsafe) static var methods: [String] = []
@@ -44,6 +46,8 @@ private final class CutOffGraph: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(code))
         case .body(let body)?:
             reply(200, body)
+        case .status(let status)?:
+            reply(status, "{}")
         case nil:
             reply(500, "{}")
         }
@@ -220,6 +224,7 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
     func testAFirstReadOfWhatCanBeActivatedCutOffSaysItWasInterrupted() async throws {
         CutOffGraph.reset(["filterByCurrentUser": [.fail(.cancelled), .fail(.cancelled)]])
         let state = ActivateFormState()
+        state.signInAgain.windowEnd = { nil }
         await state.load(reads, defaultJustification: "On-call work")
         let failure = try XCTUnwrap(state.failure)
         XCTAssertEqual(failure, PrivilegedFailure.readInterrupted)
@@ -244,11 +249,38 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         XCTAssertTrue(state.hasLoaded)
     }
 
+    /// L1, item 4: a read cut off after the window heard Microsoft's end, with nobody signed
+    /// in since, says the end with Sign in, not that the check was cut off with a Try again
+    /// that could not succeed. With an earlier list, the list stays and Activate is off.
+    func testAReadCutOffAfterMicrosoftsEndSaysTheEnd() async throws {
+        let state = ActivateFormState()
+        var heard: SessionEndHeard?
+        state.signInAgain.windowEnd = { heard }
+        CutOffGraph.reset(["filterByCurrentUser": [.body(roleList), .body(roleList)]])
+        await state.load(reads, defaultJustification: "On-call work")
+        XCTAssertEqual(state.eligible.map(\.id), ["s1"])
+        XCTAssertTrue(state.canActivate)
+
+        heard = .home
+        CutOffGraph.reset(["filterByCurrentUser": [.fail(.cancelled), .fail(.cancelled)]])
+        await state.load(reads, defaultJustification: "On-call work")
+        let failure = try XCTUnwrap(state.failure)
+        XCTAssertEqual(failure, PrivilegedFailure(.sessionEnded(scopes: PrivilegedAccessGraph.readScopes, heard: .home)))
+        XCTAssertEqual(failure.explanation, SessionStanding.endedSentence(heard: .home))
+        XCTAssertNotEqual(failure, PrivilegedFailure.readInterrupted)
+        XCTAssertTrue(state.offersSignInAfterEnd)
+        XCTAssertEqual(state.eligible.map(\.id), ["s1"], "what was read stays")
+        XCTAssertFalse(state.canActivate, "Activate off beside the end")
+        XCTAssertEqual(state.phase, .ready)
+        XCTAssertEqual(CutOffGraph.posts, 0)
+    }
+
     /// C3: one surface cut off and the other empty is not "Nothing to activate".
     func testAFirstReadWithOneSurfaceCutOffAndTheOtherEmptySaysItWasInterrupted() async {
         CutOffGraph.reset(["roleEligibilitySchedules": [.fail(.cancelled)],
                            "group/eligibilitySchedules": [.body(#"{"value":[]}"#)]])
         let state = ActivateFormState()
+        state.signInAgain.windowEnd = { nil }
         await state.load(reads, defaultJustification: "On-call work")
         XCTAssertEqual(state.failure, PrivilegedFailure.readInterrupted)
     }
@@ -409,17 +441,246 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
     }
 
     /// C3b: the glance's line keeps its order. Microsoft's end first, then approvals that
-    /// could not be read, then an interrupted check.
+    /// could not be read, then what the check of what can be activated says. L1: both of the
+    /// last two when both apply, where the approvals line used to hide the other.
     func testTheGlanceLineOrder() {
-        XCTAssertEqual(WatchHandlers.glanceProblem(failures: [], approvalsRead: true, eligibleInterrupted: true, windowEnd: { nil }),
-                       WatchHandlers.glanceEligibleInterruptedLine)
-        XCTAssertEqual(WatchHandlers.glanceProblem(failures: [], approvalsRead: false, eligibleInterrupted: true, windowEnd: { nil }),
+        let interrupted = WatchHandlers.glanceEligibleInterruptedLine
+        XCTAssertEqual(WatchHandlers.glanceProblem(failures: [], approvalsRead: true, eligibleLine: interrupted, windowEnd: { nil }),
+                       interrupted)
+        XCTAssertEqual(WatchHandlers.glanceProblem(failures: [], approvalsRead: false, eligibleLine: interrupted, windowEnd: { nil }),
+                       "Couldn't read PIM approvals. " + interrupted)
+        XCTAssertEqual(WatchHandlers.glanceProblem(failures: [], approvalsRead: false, windowEnd: { nil }),
                        "Couldn't read PIM approvals.")
         XCTAssertEqual(WatchHandlers.glanceProblem(failures: [PrivilegedAccessError.sessionEnded(scopes: ["x"], heard: .home)],
-                                                   approvalsRead: true, eligibleInterrupted: true, windowEnd: { nil }),
+                                                   approvalsRead: true, eligibleLine: interrupted, windowEnd: { nil }),
                        WatchHandlers.endedLine(.home, so: nil))
         XCTAssertNil(WatchHandlers.glanceProblem(failures: [], approvalsRead: true, windowEnd: { nil }))
     }
+
+    // MARK: - the watch matches the iPhone (L1)
+
+    /// The live watch handlers over a service whose connection the test can end, and a
+    /// window end the test sets, as the app's window hears Microsoft's end.
+    private func liveWatch(connection: SessionConnection, windowEnd: WindowEndBox) -> WatchConnector.Handlers {
+        let auth = TokenAuth()
+        let graph = GraphClient(auth: auth, session: CutOffGraph.session(), retryPolicy: .none)
+        return WatchHandlers.live(
+            graph: graph, privileged: PrivilegedAccessService(auth: auth, connection: connection), tenant: "contoso.com",
+            approvals: NoApprovals(), tenantPulse: TenantPulseService(graph: graph), security: SecurityService(graph: graph),
+            activationEnabled: true, windowEnd: { windowEnd.heard })
+    }
+
+    private var bothListed: [String: [CutOffGraph.Answer]] {
+        ["roleEligibilitySchedules": [.body(roleList)], "group/eligibilitySchedules": [.body(#"{"value":[]}"#)]]
+    }
+
+    private let bothEmpty: [String: [CutOffGraph.Answer]] = [
+        "roleEligibilitySchedules": [.body(#"{"value":[]}"#)], "group/eligibilitySchedules": [.body(#"{"value":[]}"#)]]
+
+    /// L1, item 1: once Microsoft has ended the session (the connection ended, the window has
+    /// heard the end), the glance offers nothing to activate and says the end, never "Update
+    /// now to try again", and an activation from a screen already open sends nothing.
+    func testAfterMicrosoftsEndTheWatchOffersNothingToActivateAndSaysTheEnd() async {
+        let windowEnd = WindowEndBox()
+        let connection = SessionConnection(CutOffGraph.session())
+        let handlers = liveWatch(connection: connection, windowEnd: windowEnd)
+
+        CutOffGraph.reset(bothListed)
+        let listed = await handlers.glance()
+        XCTAssertEqual(listed.eligible.map(\.id), ["s1"])
+
+        connection.end()
+        windowEnd.heard = .home
+        let ended = await handlers.glance()
+        XCTAssertEqual(ended.eligible.map(\.id), [], "Activate off, as the iPhone's form disables it")
+        XCTAssertEqual(ended.problem, "Microsoft ended your sign-in. Open TenantKeep on your iPhone to sign in again.")
+
+        let reply = await handlers.activate("s1", "On-call work", 1)
+        XCTAssertEqual(reply.outcome, .failed)
+        XCTAssertEqual(reply.message, WatchHandlers.endedLine(.home))
+        XCTAssertEqual(CutOffGraph.posts, 0, "nothing sent")
+    }
+
+    /// L1, item 1: a first glance over an ended connection, with the window's end heard and no
+    /// other read reporting it, says the end, not that the check was cut off.
+    func testAFirstGlanceAfterMicrosoftsEndDoesNotSayUpdateNowToTryAgain() async {
+        let windowEnd = WindowEndBox()
+        windowEnd.heard = .customer("Contoso")
+        let connection = SessionConnection(CutOffGraph.session())
+        connection.end()
+        let handlers = liveWatch(connection: connection, windowEnd: windowEnd)
+        CutOffGraph.reset(bothListed)
+        let first = await handlers.glance()
+        XCTAssertEqual(first.eligible.map(\.id), [])
+        XCTAssertEqual(first.problem, WatchHandlers.endedLine(.customer("Contoso"), so: nil))
+        XCTAssertFalse(first.problem?.contains("Update now") ?? true)
+    }
+
+    /// L1, item 1: a real cut-off with no end heard still says it was interrupted.
+    func testACutOffWithNoEndHeardStillSaysInterrupted() async {
+        let handlers = liveWatch(connection: SessionConnection(CutOffGraph.session()), windowEnd: WindowEndBox())
+        CutOffGraph.reset(bothCutOff)
+        let first = await handlers.glance()
+        XCTAssertEqual(first.problem, WatchHandlers.glanceEligibleInterruptedLine)
+    }
+
+    /// L1, item 2: a dropped connection over a list already read keeps the list, and
+    /// Activate, and says what failed, as the iPhone and the Mac do; a cut-off read after it
+    /// keeps both; an answer clears the line.
+    func testADroppedReadOverAListKeepsTheListAndSaysSo() async {
+        let handlers = liveWatch()
+        CutOffGraph.reset(bothListed)
+        let listed = await handlers.glance()
+        XCTAssertEqual(listed.eligible.map(\.id), ["s1"])
+
+        CutOffGraph.reset(["roleEligibilitySchedules": [.fail(.networkConnectionLost)], "group/eligibilitySchedules": [.fail(.networkConnectionLost)]])
+        let dropped = await handlers.glance()
+        XCTAssertEqual(dropped.eligible.map(\.id), ["s1"], "kept, where it used to be emptied")
+        XCTAssertEqual(dropped.problem, "Couldn't reach Microsoft to check what you can activate. Update now to try again.")
+
+        CutOffGraph.reset(bothCutOff)
+        let cutOff = await handlers.glance()
+        XCTAssertEqual(cutOff.eligible.map(\.id), ["s1"])
+        XCTAssertEqual(cutOff.problem, dropped.problem, "a cut-off read changes nothing said")
+
+        CutOffGraph.reset(bothListed)
+        let again = await handlers.glance()
+        XCTAssertEqual(again.eligible.map(\.id), ["s1"])
+        XCTAssertNil(again.problem)
+    }
+
+    /// L1, item 2: a server error on a first read says so, with nothing listed, and not as
+    /// nothing eligible.
+    func testAServerErrorOnAFirstReadSaysSo() async {
+        let handlers = liveWatch()
+        // Nothing answers the eligibility paths: each gets an empty 500.
+        CutOffGraph.reset()
+        let first = await handlers.glance()
+        XCTAssertEqual(first.eligible.map(\.id), [])
+        XCTAssertEqual(first.problem, "Microsoft refused to list what you can activate (HTTP 500). Try again shortly; if it persists, send a diagnostics report from Settings on your iPhone.")
+    }
+
+    /// L1, item 2: an activation from the wrist whose read of what can be activated failed
+    /// other than by being cut off says the check failed, never "That access is no longer
+    /// eligible", and sends nothing. Nothing eligible is an answer, and still says that.
+    func testTheWatchNeverSaysNoLongerEligibleForAFailedRead() async {
+        let handlers = liveWatch()
+        CutOffGraph.reset(["roleEligibilitySchedules": [.fail(.networkConnectionLost)], "group/eligibilitySchedules": [.fail(.networkConnectionLost)]])
+        let dropped = await handlers.activate("s1", "On-call work", 1)
+        XCTAssertEqual(dropped.outcome, .failed)
+        XCTAssertEqual(dropped.message, "Couldn't check what you can activate, so nothing was activated. Try again.")
+
+        CutOffGraph.reset()
+        let served = await handlers.activate("s1", "On-call work", 1)
+        XCTAssertEqual(served.message, WatchHandlers.eligibleReadFailedMessage, "a server error too")
+        XCTAssertEqual(CutOffGraph.posts, 0)
+
+        CutOffGraph.reset(bothEmpty)
+        let none = await handlers.activate("s1", "On-call work", 1)
+        XCTAssertEqual(none.message, "That access is no longer eligible.")
+    }
+
+    /// L1: nothing eligible after a list empties the list the wrist would activate from, so
+    /// an activation reads again rather than sending a role the last answer no longer held.
+    func testNothingEligibleAfterAListIsAnAnswer() async {
+        let handlers = liveWatch()
+        CutOffGraph.reset(bothListed)
+        _ = await handlers.glance()
+        CutOffGraph.reset(bothEmpty)
+        let empty = await handlers.glance()
+        XCTAssertEqual(empty.eligible.map(\.id), [])
+        XCTAssertNil(empty.problem)
+
+        CutOffGraph.reset(bothEmpty)
+        let reply = await handlers.activate("s1", "On-call work", 1)
+        XCTAssertEqual(reply.message, "That access is no longer eligible.")
+        XCTAssertEqual(CutOffGraph.posts, 0)
+    }
+
+    /// L1, item 3: a failure belongs to the read that names it, even when two reads answer
+    /// with the same type, which the old way, by answer type, could not tell apart.
+    func testAGlanceFailureBelongsToTheReadThatNamesIt() async {
+        struct Refused: Error {}
+        let role = self.role
+        let failed = WatchHandlers.GlanceFailures()
+        let approvals: [EligibleAccess]? = await failed.read(.approvals) { throw Refused() }
+        let eligible: [EligibleAccess]? = await failed.read(.eligible) { [role] }
+        XCTAssertNil(approvals)
+        XCTAssertEqual(eligible?.map(\.id), ["s1"])
+        XCTAssertNil(failed.failure(of: .eligible), "the eligibility read answered")
+        XCTAssertTrue(failed.failure(of: .approvals) is Refused)
+        XCTAssertEqual(failed.all.count, 1)
+    }
+
+    func testTheWatchsNewWordsFollowTheRules() {
+        let lines = [WatchHandlers.eligibleReadFailedMessage]
+            + [PrivilegedAccessError.transport, .serviceError(status: 503, code: nil), .decodeFailure, .consentRequired, .notAuthorized]
+                .map { WatchHandlers.glanceEligibleFailedLine($0) }
+        XCTAssertEqual(lines.count, 6)
+        for line in lines {
+            XCTAssertFalse(line.contains("\u{2014}"), "no em dash: " + line)
+            XCTAssertFalse(line.contains("!"), "no exclamation mark: " + line)
+            XCTAssertFalse(line.contains("no longer eligible"), line)
+        }
+    }
+
+    /// L1's review, R1-2: a refusal (403, not authorized) over a list already read keeps the
+    /// list and says so, as a dropped connection does, when the window has heard no end.
+    func testARefusedReadOverAListKeepsTheListAndSaysSo() async {
+        let windowEnd = WindowEndBox()
+        let handlers = liveWatch(connection: SessionConnection(CutOffGraph.session()), windowEnd: windowEnd)
+        CutOffGraph.reset(bothListed)
+        let listed = await handlers.glance()
+        XCTAssertEqual(listed.eligible.map(\.id), ["s1"])
+
+        CutOffGraph.reset(bothRefused)
+        let refused = await handlers.glance()
+        XCTAssertEqual(refused.eligible.map(\.id), ["s1"], "kept, as the iPhone and the Mac keep theirs")
+        XCTAssertEqual(refused.problem, "Microsoft refused to list what you can activate. The permissions may not be approved for your organization; they need an Entra administrator.")
+    }
+
+    /// L1's review, R1-2: the same refusal after the window heard Microsoft's end says the
+    /// end and lists nothing, since a read finds nobody signed in that way.
+    func testARefusedReadAfterMicrosoftsEndSaysTheEndAndListsNothing() async {
+        let windowEnd = WindowEndBox()
+        let handlers = liveWatch(connection: SessionConnection(CutOffGraph.session()), windowEnd: windowEnd)
+        CutOffGraph.reset(bothListed)
+        _ = await handlers.glance()
+
+        windowEnd.heard = .home
+        CutOffGraph.reset(bothRefused)
+        let ended = await handlers.glance()
+        XCTAssertEqual(ended.eligible.map(\.id), [])
+        XCTAssertEqual(ended.problem, WatchHandlers.endedLine(.home, so: nil))
+    }
+
+    /// L1's review, R1-2: a read whose token needs consent says so, over a list or on a
+    /// first glance, rather than keeping the list in silence or reading as nothing eligible.
+    func testAReadThatNeedsConsentSaysSo() async {
+        let auth = ConsentAuth()
+        let graph = GraphClient(auth: auth, session: CutOffGraph.session(), retryPolicy: .none)
+        let handlers = WatchHandlers.live(
+            graph: graph, privileged: PrivilegedAccessService(auth: auth, session: CutOffGraph.session()), tenant: "contoso.com",
+            approvals: NoApprovals(), tenantPulse: TenantPulseService(graph: graph), security: SecurityService(graph: graph),
+            activationEnabled: true, windowEnd: { nil })
+        let line = "TenantKeep hasn't been granted permission to check what you can activate in this organization. Open Privileged Access on your iPhone."
+
+        auth.refuses = true
+        let first = await handlers.glance()
+        XCTAssertEqual(first.eligible.map(\.id), [])
+        XCTAssertEqual(first.problem, line)
+
+        auth.refuses = false
+        CutOffGraph.reset(bothListed)
+        _ = await handlers.glance()
+        auth.refuses = true
+        let refused = await handlers.glance()
+        XCTAssertEqual(refused.eligible.map(\.id), ["s1"])
+        XCTAssertEqual(refused.problem, line)
+    }
+
+    private let bothRefused: [String: [CutOffGraph.Answer]] = [
+        "roleEligibilitySchedules": [.status(403)], "group/eligibilitySchedules": [.status(403)]]
 
     /// C3: an activation stopped before it was sent says so on the wrist.
     func testTheWatchSaysAnActivationThatWasNotSentWasNotActivated() {
@@ -446,6 +707,31 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         let dropped = WatchHandlers.activationFailed(PrivilegedAccessError.transport, name: "Reports Reader")
         XCTAssertEqual(dropped.message, "Couldn't activate Reports Reader. Your policy may need a ticket number; use your iPhone.", "as before")
     }
+}
+
+/// Where the window heard Microsoft's end, set by a test.
+@MainActor
+private final class WindowEndBox {
+    var heard: SessionEndHeard?
+}
+
+/// Gives a token for anything until it refuses, then says consent is required, as a silent
+/// request for a scope nobody has consented to does.
+private final class ConsentAuth: AuthManaging, @unchecked Sendable {
+    private let lock = NSLock()
+    private var refusing = false
+    var refuses: Bool {
+        get { lock.withLock { refusing } }
+        set { lock.withLock { refusing = newValue } }
+    }
+    let account = TokenAuth().account
+    var currentAccount: AdminAccount? { get async { account } }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        if refuses { throw AuthError.consentRequired }
+        return "token"
+    }
+    func signIn() async throws -> AdminAccount { account }
+    func signOut(account: AdminAccount) async throws {}
 }
 
 /// No approvals to read.

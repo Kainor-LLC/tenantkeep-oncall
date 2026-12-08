@@ -122,6 +122,50 @@ final class MenuBarRolesTests: XCTestCase {
         XCTAssertEqual(roles.line, MenuBarActivation.interruptedReadLine)
     }
 
+    /// L1: the view says there is nothing to activate, in the iPhone's words, exactly when a
+    /// check found nothing and nothing else is said: after the empty check, and after a
+    /// cut-off read over it; never before a read has spoken, under a failure's line, or over
+    /// a list.
+    func testTheViewSaysNothingToActivateOnlyAfterACheckThatFoundNothing() async {
+        var roles = MenuBarRoles()
+        XCTAssertFalse(roles.saysNothingToActivate, "nothing read yet")
+
+        roles.failed(await cutOffRead(), signInLine: noSignInLine)
+        XCTAssertFalse(roles.saysNothingToActivate, "a first check cut off says it was interrupted")
+
+        roles.failed(PrivilegedAccessError.noEligibleAccess, signInLine: noSignInLine)
+        XCTAssertTrue(roles.saysNothingToActivate)
+        roles.failed(await cutOffRead(), signInLine: noSignInLine)
+        XCTAssertTrue(roles.saysNothingToActivate, "kept over a cut-off read, as the iPhone keeps it")
+
+        roles.failed(PrivilegedAccessError.transport, signInLine: noSignInLine)
+        XCTAssertFalse(roles.saysNothingToActivate, "a failure says its own line")
+
+        roles.answered([role])
+        XCTAssertFalse(roles.saysNothingToActivate)
+
+        roles.notRead(line: nil)
+        XCTAssertFalse(roles.saysNothingToActivate, "a read not made says nothing is eligible")
+    }
+
+    /// L1: the Mac's words for a check that found nothing are the iPhone's.
+    func testTheNothingToActivateWordsAreTheIPhones() {
+        XCTAssertEqual(ActivationLines.nothingToActivateTitle, "Nothing to activate")
+        XCTAssertEqual(ActivationLines.nothingToActivateExplanation, "Your organization has not made any roles or groups eligible for you to activate. If you should be able to read local administrator passwords, ask an Entra administrator to assign the Cloud Device Administrator role, either permanently, or as eligible so you can activate it here.")
+        for line in [ActivationLines.nothingToActivateTitle, ActivationLines.nothingToActivateExplanation,
+                     ActivationLines.activationCutOff, ActivationLines.activationNotSent, ActivationLines.readInterrupted] {
+            XCTAssertFalse(line.contains("\u{2014}"), "no em dash: " + line)
+            XCTAssertFalse(line.contains("!"), "no exclamation mark: " + line)
+        }
+    }
+
+    /// L1: with the cut-off case gone, a cut-off error handed to `eligibleReadLine` directly
+    /// gets the plain failure line; the Roles view never hands it one.
+    func testEligibleReadLineHasNoCutOffCase() async {
+        let error = await cutOffRead()
+        XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: error), "Couldn't read eligible roles.")
+    }
+
     func testTheInterruptedLineFollowsTheRules() {
         let line = MenuBarActivation.interruptedReadLine
         XCTAssertFalse(line.contains("\u{2014}"), "no em dash")

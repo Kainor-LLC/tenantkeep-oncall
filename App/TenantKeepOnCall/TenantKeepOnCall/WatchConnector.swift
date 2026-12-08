@@ -308,6 +308,36 @@ enum WatchHandlers {
     /// Microsoft answered (C3).
     static let eligibleReadInterruptedMessage = "Reading what you can activate was interrupted before Microsoft answered, so nothing was activated. Try again."
 
+    /// An activation from the wrist whose read of what can be activated failed other than by
+    /// being cut off (a dropped connection, a server error): not "That access is no longer
+    /// eligible", which would be a guess (L1). Nothing was sent.
+    static let eligibleReadFailedMessage = "Couldn't check what you can activate, so nothing was activated. Try again."
+
+    /// The glance's line when a read of what can be activated failed other than by being cut
+    /// off: a dropped connection, a server error, an answer that could not be read, a claims
+    /// challenge, or a refusal (consent required, not authorized). The list already read
+    /// stays, as the iPhone's form and the Mac keep theirs (L1); until L1 the wrist emptied
+    /// it and said nothing. A refusal is also how a read finds nobody signed in after an end
+    /// (`followsAnEnd`): when the window heard one, the glance says the end in place of this
+    /// line and lists nothing (`glanceProblem`), so these lines show only when no end was
+    /// heard (L1's review, R1-2).
+    static func glanceEligibleFailedLine(_ error: Error) -> String {
+        switch error as? PrivilegedAccessError {
+        case .transport?:
+            return "Couldn't reach Microsoft to check what you can activate. Update now to try again."
+        case .signInRenewal?:
+            return "Checking what you can activate needs a fresh sign-in. Open Privileged Access on your iPhone."
+        case .serviceError(let status, _)?:
+            return "Microsoft refused to list what you can activate (HTTP " + String(status) + "). Try again shortly; if it persists, send a diagnostics report from Settings on your iPhone."
+        case .consentRequired?:
+            return "TenantKeep hasn't been granted permission to check what you can activate in this organization. Open Privileged Access on your iPhone."
+        case .notAuthorized?:
+            return "Microsoft refused to list what you can activate. The permissions may not be approved for your organization; they need an Entra administrator."
+        default:
+            return "Couldn't check what you can activate. Update now to try again."
+        }
+    }
+
     static let privilegedAccessOffMessage = "Your organization has turned off Privileged Access in TenantKeep."
 
     /// Approve from the wrist under strict: not sent (V2.1-PLAN.md, item 5, D4).
@@ -377,29 +407,40 @@ enum WatchHandlers {
         /// the wrist does not read the list again first.
         var pending: [PendingApproval] = []
         var eligible: [EligibleAccess] = []
-        /// What the glance listed as eligible last, nil until a read of it has spoken.
+        /// What the glance listed as eligible last, nil until a read of it has spoken:
+        /// answered, found nothing, or failed other than by being cut off.
         private var eligibleShown: [EligibleAccess]?
+        /// What the glance said about that read last, nil for nothing.
+        private var eligibleSaid: String?
 
-        /// What the glance lists as eligible after its read, nil when it was not read, and
-        /// whether to say that read was interrupted, as the iPhone's Activate form does (C3b):
-        /// a read cut off before Microsoft answered keeps what the glance listed before, and
-        /// one with nothing before it says it was interrupted rather than show an empty list.
-        /// Until C3b a cut-off read took Activate off the wrist even with a list known.
-        func glanceEligible(after read: Result<[EligibleAccess], Error>?) -> (list: [EligibleAccess], interrupted: Bool) {
+        /// What the glance lists as eligible after its read, and what it says about it, kept
+        /// as the iPhone's Activate form keeps its own (C3b, L1). Not read: nothing listed or
+        /// said. Answered: the list. Nothing eligible: an empty list, which is an answer. Any
+        /// other failure keeps the list already read and says what failed. A read cut off
+        /// before Microsoft answered changes nothing said, and with nothing said before it
+        /// says it was interrupted rather than show an empty list. Until C3b a cut-off read
+        /// took Activate off the wrist even with a list known; until L1 any other failure
+        /// emptied the list and said nothing.
+        func glanceEligible(after read: Result<[EligibleAccess], Error>?) -> (list: [EligibleAccess], line: String?) {
             switch read {
             case nil:
                 eligibleShown = nil
-                return ([], false)
+                eligibleSaid = nil
             case .success(let list)?:
                 eligible = list
                 eligibleShown = list
-                return (list, false)
+                eligibleSaid = nil
             case .failure(let error)? where (error as? PrivilegedAccessError) == .cancelled:
-                return (eligibleShown ?? [], eligibleShown == nil)
-            case .failure?:
+                guard eligibleShown != nil else { return ([], glanceEligibleInterruptedLine) }
+            case .failure(let error)? where (error as? PrivilegedAccessError) == .noEligibleAccess:
+                eligible = []
                 eligibleShown = []
-                return ([], false)
+                eligibleSaid = nil
+            case .failure(let error)?:
+                eligibleShown = eligibleShown ?? []
+                eligibleSaid = glanceEligibleFailedLine(error)
             }
+            return (eligibleShown ?? [], eligibleSaid)
         }
 
         func expiringItems(_ read: () async throws -> [ExpiringItem]) async -> [ExpiringItem]? {
@@ -431,13 +472,13 @@ enum WatchHandlers {
                 let privilegedOff = privilegedAccessOff
                 // What each read failed with, for the glance's line (W1).
                 let failed = GlanceFailures()
-                async let overviews = failed.read { try await tenantPulse.healthOverviews() }
-                async let expiring = memory.expiringItems { try await failed.passing { try await tenantPulse.expiringItems() } }
-                async let score = failed.read { try await tenantPulse.secureScore(snapshots: 1) }
-                async let incidents = failed.read { try await security.incidentStatuses(highOnly: false) }
-                async let pending: [PendingApproval]? = privilegedOff ? [] : (failed.read { try await approvals.pending() })
-                async let roles: [ActiveRole]? = privilegedOff ? nil : (failed.read { try await gate.activeRoles() })
-                async let eligible = activationEnabled && !privilegedOff ? (failed.read { try await privileged.eligibleAccess() }) : nil
+                async let overviews = failed.read(.serviceHealth) { try await tenantPulse.healthOverviews() }
+                async let expiring = memory.expiringItems { try await failed.passing(.expiring) { try await tenantPulse.expiringItems() } }
+                async let score = failed.read(.secureScore) { try await tenantPulse.secureScore(snapshots: 1) }
+                async let incidents = failed.read(.incidents) { try await security.incidentStatuses(highOnly: false) }
+                async let pending: [PendingApproval]? = privilegedOff ? [] : (failed.read(.approvals) { try await approvals.pending() })
+                async let roles: [ActiveRole]? = privilegedOff ? nil : (failed.read(.activeRoles) { try await gate.activeRoles() })
+                async let eligible = activationEnabled && !privilegedOff ? (failed.read(.eligible) { try await privileged.eligibleAccess() }) : nil
                 let horizon = Date().addingTimeInterval(30 * 86_400)
                 let latest = await score??.latest
                 let percent = latest.flatMap { s -> Int? in
@@ -451,9 +492,13 @@ enum WatchHandlers {
                 if let answer = await eligible {
                     eligibleRead = .success(answer)
                 } else {
-                    eligibleRead = failed.failure(answering: [EligibleAccess].self).map { .failure($0) }
+                    eligibleRead = failed.failure(of: .eligible).map { .failure($0) }
                 }
                 let eligibleList = memory.glanceEligible(after: eligibleRead)
+                // Microsoft's end: nothing offered to activate, as the iPhone's form disables
+                // Activate once it has heard the end (L1). The list is kept for the session's
+                // memory; a new sign-in builds new handlers.
+                let ended = glanceEnd(failures: failed.all, windowEnd: windowEnd) != nil
                 return WatchGlance(
                     updatedAt: Date(), tenant: tenant, isDemo: false,
                     health: .init(degradedServices: await overviews?.filter { !$0.isOperational }.count,
@@ -461,14 +506,14 @@ enum WatchHandlers {
                                   expiringSoon: await expiring?.filter { $0.expiresAt <= horizon }.count,
                                   secureScorePercent: percent),
                     activeRoles: (await roles ?? []).map { .init(name: $0.name, endsAt: $0.endsAt) },
-                    eligible: eligibleList.list.map { access in
+                    eligible: ended ? [] : eligibleList.list.map { access in
                         var isGroup = false
                         if case .group = access.kind { isGroup = true }
                         return .init(id: access.id, name: access.displayName ?? "Eligible access", isGroup: isGroup)
                     },
                     approvals: (pendingList ?? []).map(summary),
                     problem: glanceProblem(failures: failed.all, approvalsRead: pendingList != nil,
-                                           eligibleInterrupted: eligibleList.interrupted, windowEnd: windowEnd))
+                                           eligibleLine: eligibleList.line, windowEnd: windowEnd))
             },
             decide: { id, approve, reason in
                 let reply = await decide(approvals, id: id, approve: approve, reason: reason, known: memory.pending)
@@ -482,6 +527,12 @@ enum WatchHandlers {
                 guard activationEnabled else {
                     return WatchReply(outcome: .failed, message: "Turn on role activation in Settings on your iPhone, under Actions and Permissions, first.")
                 }
+                // Microsoft ended the session and nobody has signed in since: nothing is sent,
+                // as the iPhone's form disables Activate once it has heard the end (L1). The
+                // glance offers nothing to activate then; this is for a screen already open.
+                if let heard = windowEnd() {
+                    return WatchReply(outcome: .failed, message: endedLine(heard))
+                }
                 var known = memory.eligible.first(where: { $0.id == id })
                 if known == nil {
                     do {
@@ -490,8 +541,13 @@ enum WatchHandlers {
                         // Cut off before Microsoft answered: not "no longer eligible", which
                         // would be a guess (C3). Nothing was sent.
                         return WatchReply(outcome: .failed, message: eligibleReadInterruptedMessage)
+                    } catch PrivilegedAccessError.noEligibleAccess {
+                        // Answered: nothing is eligible, so this access no longer is.
+                    } catch PrivilegedAccessError.sessionEnded(_, let heard) {
+                        return WatchReply(outcome: .failed, message: endedLine(heard))
                     } catch {
-                        // Any other failure says what it said before.
+                        // Failed: not known, so not "no longer eligible" (L1). Nothing was sent.
+                        return WatchReply(outcome: .failed, message: eligibleReadFailedMessage)
                     }
                 }
                 guard let access = known else {
@@ -557,17 +613,25 @@ enum WatchHandlers {
     /// The glance's line. Microsoft's end of the session, heard by one of its reads, or by
     /// the window when a read failed as one after an end does: the ended line, in place of
     /// "Couldn't read PIM approvals." or a count gone missing with nothing said (W1).
-    /// Otherwise what it always said: the approvals line when they could not be read. Then,
-    /// when the first read of what can be activated was cut off, that it was interrupted, as
-    /// the iPhone's form says under Check Interrupted (C3b).
+    /// Otherwise the approvals line when they could not be read, then `eligibleLine`, what
+    /// the glance says about its read of what can be activated (`Memory.glanceEligible`):
+    /// that a first read was interrupted, as the iPhone's form says under Check Interrupted
+    /// (C3b), or what failed (L1). Both, when both apply: until L1 the approvals line hid
+    /// the other.
     @MainActor
-    static func glanceProblem(failures: [Error], approvalsRead: Bool, eligibleInterrupted: Bool = false,
+    static func glanceProblem(failures: [Error], approvalsRead: Bool, eligibleLine: String? = nil,
                               windowEnd: @MainActor () -> SessionEndHeard?) -> String? {
-        let heard = failures.lazy.compactMap(endHeard(by:)).first
+        if let heard = glanceEnd(failures: failures, windowEnd: windowEnd) { return endedLine(heard, so: nil) }
+        let lines = [approvalsRead ? nil : "Couldn't read PIM approvals.", eligibleLine].compactMap { $0 }
+        return lines.isEmpty ? nil : lines.joined(separator: " ")
+    }
+
+    /// Where Microsoft's end of the session was heard, when the glance's reads met it: by one
+    /// of them, or by the window when a read failed as one after an end does. Nil otherwise.
+    @MainActor
+    static func glanceEnd(failures: [Error], windowEnd: @MainActor () -> SessionEndHeard?) -> SessionEndHeard? {
+        failures.lazy.compactMap(endHeard(by:)).first
             ?? (failures.contains(where: followsAnEnd) ? windowEnd() : nil)
-        if let heard { return endedLine(heard, so: nil) }
-        if !approvalsRead { return "Couldn't read PIM approvals." }
-        return eligibleInterrupted ? glanceEligibleInterruptedLine : nil
     }
 
     /// The glance's line when its first read of what can be activated was cut off before
@@ -583,11 +647,21 @@ enum WatchHandlers {
 
     /// A glance read that found nobody signed in after an end: consent required, as the
     /// modules hand it on (`SignInAgain.followsAnEnd`), or Privileged Access's refusal for no
-    /// account (`PrivilegedAccessService.attemptList`).
+    /// account (`PrivilegedAccessService.attemptList`). Or Privileged Access's read stopped
+    /// because the session's connection had ended (`PrivilegedAccessService.ensureOpen`),
+    /// which is the end when the window heard one (L1): a first glance then said the check
+    /// was cut off, "Update now to try again", which could not succeed.
     @MainActor
     private static func followsAnEnd(_ error: Error) -> Bool {
-        if let pim = error as? PrivilegedAccessError { return pim == .consentRequired || pim == .notAuthorized }
+        if let pim = error as? PrivilegedAccessError { return pim == .consentRequired || pim == .notAuthorized || pim == .cancelled }
         return SignInAgain.followsAnEnd(error)
+    }
+
+    /// Which of the glance's reads a failure belongs to, named by the read itself (L1). Until
+    /// L1 a failure was found by the type of its read's answer, which held only while no two
+    /// reads answered with the same type (C3b's review, R1-3).
+    enum GlanceRead: Hashable, Sendable {
+        case serviceHealth, expiring, secureScore, incidents, approvals, activeRoles, eligible
     }
 
     /// What the glance's reads failed with, kept while they run together (W1).
@@ -595,30 +669,29 @@ enum WatchHandlers {
         nonisolated deinit {} // DeinitPathTests
         private let lock = NSLock()
         private var kept: [Error] = []
-        /// Each failure by the type of answer its read was for. The glance's reads each
-        /// answer with a type of their own, so this tells whose failure it was (C3b).
-        private var byAnswer: [ObjectIdentifier: Error] = [:]
+        /// Each failure by the read it belongs to.
+        private var byRead: [GlanceRead: Error] = [:]
 
         var all: [Error] { lock.withLock { kept } }
 
-        /// The failure of the read that answers with a `T`, nil when none failed.
-        func failure<T>(answering: T.Type) -> Error? {
-            lock.withLock { byAnswer[ObjectIdentifier(T.self)] }
+        /// The failure of `read`, nil when it did not fail.
+        func failure(of read: GlanceRead) -> Error? {
+            lock.withLock { byRead[read] }
         }
 
-        /// `body`'s answer, or nil when it failed, which is kept.
-        func read<T>(_ body: () async throws -> T) async -> T? {
-            try? await passing(body)
+        /// `body`'s answer, or nil when it failed, which is kept as `which`'s.
+        func read<T>(_ which: GlanceRead, _ body: () async throws -> T) async -> T? {
+            try? await passing(which, body)
         }
 
-        /// `body`'s answer, its failure kept and thrown on.
-        func passing<T>(_ body: () async throws -> T) async throws -> T {
+        /// `body`'s answer, its failure kept as `which`'s and thrown on.
+        func passing<T>(_ which: GlanceRead, _ body: () async throws -> T) async throws -> T {
             do {
                 return try await body()
             } catch {
                 lock.withLock {
                     kept.append(error)
-                    byAnswer[ObjectIdentifier(T.self)] = error
+                    byRead[which] = error
                 }
                 throw error
             }

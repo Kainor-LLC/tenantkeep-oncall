@@ -725,6 +725,15 @@ final class ActivateFormState {
             phase = .ready
             if let only = selected { await loadPolicy(for: only, using: reads.policy) }
         case .failure(.cancelled):
+            if phase == .loading, let heard = signInAgain.windowEnd() {
+                // Stopped, or cut off, after the window heard Microsoft's end with nobody
+                // signed in since: no read can succeed, so not "cut off before Microsoft
+                // answered ... Try again". The end, with Sign in, as when the read finds
+                // nobody signed in (W1) and as the watch says it (L1).
+                failure = PrivilegedFailure(endedBefore ?? .sessionEnded(scopes: PrivilegedAccessGraph.readScopes, heard: heard))
+                phase = .ready
+                break
+            }
             // Cut off, or refused because the session ended. The form goes back to what it
             // said, as for a load the screen cancelled, unless Activate has spoken since, and
             // the next visit reads again (loop task 37). Never left saying it is checking. A
@@ -850,10 +859,10 @@ struct PrivilegedFailure: Equatable {
     static let activationStillRefusedLine = "TenantKeep asked Microsoft for a new sign-in and sent the activation once more, and Microsoft still asked for one, so TenantKeep stopped. Nothing was activated. Sign out and sign in again, or ask an administrator."
 
     /// Activate stopped before it was sent, as when the session ended first (C3).
-    static let activationNotSentLine = "TenantKeep stopped before sending the activation, so Microsoft did not receive it. Nothing was activated."
+    static let activationNotSentLine = ActivationLines.activationNotSent
 
     /// The first read of what can be activated cut off before Microsoft answered (C3).
-    static let readInterruptedLine = "Checking what you can activate was cut off before Microsoft answered, so TenantKeep doesn't know yet. Try again."
+    static let readInterruptedLine = ActivationLines.readInterrupted
 
     /// The first read of what can be activated, cut off: said as interrupted, with Try again,
     /// never as an empty form (C3).
@@ -861,8 +870,9 @@ struct PrivilegedFailure: Equatable {
         PrivilegedFailure(title: "The check was interrupted", explanation: readInterruptedLine, isReadInterrupted: true)
     }
 
-    /// Activate's request cut off before Microsoft answered (loop task 37).
-    static let activationCutOffLine = "The request was cut off before Microsoft answered, so TenantKeep can't tell whether it was activated. Microsoft may have received it. Check My roles in Privileged Identity Management, in the Microsoft Entra admin center, before you try again."
+    /// Activate's request cut off before Microsoft answered (loop task 37). The Mac says
+    /// the same, from `ActivationLines` (L1).
+    static let activationCutOffLine = ActivationLines.activationCutOff
 
     /// Why the sign-in Activate needed did not finish. Each says nothing was activated.
     static func activationSignIn(_ error: AuthError) -> String {
@@ -953,13 +963,9 @@ struct PrivilegedFailure: Equatable {
         case .noEligibleAccess:
             // Not an apology. This usually means their access is permanent rather than
             // PIM-managed, which is a fact about the tenant and not a problem.
-            title = "Nothing to activate"
-            explanation = """
-                Your organization has not made any roles or groups eligible for you to \
-                activate. If you should be able to read local administrator passwords, ask \
-                an Entra administrator to assign the Cloud Device Administrator role, \
-                either permanently, or as eligible so you can activate it here.
-                """
+            // The Mac says the same, from `ActivationLines` (L1).
+            title = ActivationLines.nothingToActivateTitle
+            explanation = ActivationLines.nothingToActivateExplanation
         case .consentRequired:
             title = "Permission not granted yet"
             explanation = "TenantKeep hasn't been granted permission in this organization yet. Consent is granted per organization, so signing in somewhere new needs it again. If Microsoft refuses, these are directory permissions and need an Entra administrator to approve them; an Intune Administrator cannot."

@@ -87,17 +87,18 @@ public enum MenuBarActivation {
     }
 
     /// An activation cut off before Microsoft answered. It may have arrived, so this does
-    /// not say nothing was activated, and nothing sends it again (loop task 37).
-    static let cutOffLine = "The activation was interrupted before Microsoft answered, so TenantKeep can't tell whether it was activated. Check My roles in Privileged Identity Management before you activate again."
+    /// not say nothing was activated, and nothing sends it again (loop task 37). The
+    /// iPhone's words since L1.
+    static let cutOffLine = ActivationLines.activationCutOff
 
     /// An activation stopped before it was sent, as when the session ended first. Nothing
     /// reached Microsoft, so this says so (C3).
-    static let notSentLine = "TenantKeep stopped before sending the activation, so Microsoft did not receive it. Nothing was activated."
+    static let notSentLine = ActivationLines.activationNotSent
 
     /// A first read of the eligible roles cut off before Microsoft answered: not "Nothing
-    /// eligible to activate.", which would be a guess (C3). The Roles view offers Try again
-    /// under it. The iPhone's words for the same state (C3b).
-    public static let interruptedReadLine = "Checking what you can activate was cut off before Microsoft answered, so TenantKeep doesn't know yet. Try again."
+    /// to activate", which would be a guess (C3). The Roles view offers Try again under it.
+    /// The iPhone's words for the same state (C3b).
+    public static let interruptedReadLine = ActivationLines.readInterrupted
 
     static let ticketNumberLine = "Couldn't activate. Your policy may need a ticket number; use the iPhone or iPad app for that."
 
@@ -105,18 +106,13 @@ public enum MenuBarActivation {
     /// there is nothing to say: nothing eligible is a list with nothing in it. A read's
     /// claims challenge is not here: the view offers Sign in again for it
     /// (`SignInRenewalOffer`). Until fix 6 every failure said to turn on role activation on
-    /// the phone, a refused refresh included (fix 3's last review, R2-3).
-    ///
-    /// `listed` is whether the view already lists eligible roles from an earlier read.
-    public static func eligibleReadLine(for error: Error, listed: Bool = false) -> String? {
+    /// the phone, a refused refresh included (fix 3's last review, R2-3). A read cut off
+    /// never reaches here: `MenuBarRoles.failed` keeps what was said for it (C3b), so the
+    /// `listed` parameter and the cut-off case it served are gone (L1).
+    public static func eligibleReadLine(for error: Error) -> String? {
         switch error as? PrivilegedAccessError {
         case .noEligibleAccess?:
             return nil
-        // Cut off, or refused because the session ended: nothing to say over a list already
-        // read (loop task 37). With nothing listed, the empty list would say there is nothing
-        // eligible, so it says the read was interrupted (C3).
-        case .cancelled?:
-            return listed ? nil : interruptedReadLine
         case .sessionEnded(_, let heard)?:
             return SessionStanding.endedSentence(heard: heard)
         case .consentRequired?:
@@ -149,6 +145,12 @@ public struct MenuBarRoles: Equatable, Sendable {
     public private(set) var hasSpoken = false
 
     public init() {}
+
+    /// Whether the view says there is nothing to activate, in the iPhone's words
+    /// (`ActivationLines.nothingToActivateTitle`): a read found nothing eligible and nothing
+    /// else is said. Never before a read has spoken, so a view with nothing read yet does not
+    /// claim nothing is eligible (L1).
+    public var saysNothingToActivate: Bool { hasSpoken && eligible.isEmpty && line == nil }
 
     /// The read was not made: the organization turned it off, or there is nothing to read
     /// from. `line` says why, or nil.

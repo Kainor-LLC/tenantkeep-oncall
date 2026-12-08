@@ -148,6 +148,20 @@ final class ApprovalLookupOutcomeTests: XCTestCase {
                        "Microsoft Entra couldn't show this request's approval just now, so your decision wasn't sent. Try again shortly.")
     }
 
+    /// L1, from C5's review R1-2: a status below 500 that Graph's client has no case for may
+    /// be a lasting refusal, so the line names the status and does not call it temporary.
+    func testALookupAnsweredWithAnUnexpectedStatusDoesNotSayTryAgainShortly() async {
+        for status in [418, 409, 451] {
+            let outcome = await decide(answering: .init(status: status))
+            let line = "Microsoft Entra answered with an error TenantKeep didn't expect (HTTP " + String(status) + ") when it read this request's approval, so your decision wasn't sent. If it happens again, send a diagnostics report from Settings."
+            XCTAssertEqual(outcome, .failed(.refused(reason: line)), "\(status)")
+            XCTAssertFalse(line.contains("just now"))
+            XCTAssertFalse(line.contains("shortly"))
+            XCTAssertFalse(line.contains("\u{2014}"), "no em dash")
+            XCTAssertEqual(StageStub.sent, ["GET"], "not retried")
+        }
+    }
+
     func testALookupCutOffOnTheNetworkSaysTheDecisionWasntSent() async {
         let outcome = await decide(answering: nil)
         XCTAssertEqual(outcome, .failed(.refused(reason: ApprovalsService.lookupCutOffLine)))

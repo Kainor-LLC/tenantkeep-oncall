@@ -241,6 +241,8 @@ final class PrivilegedAccessCutOffTests: XCTestCase {
         let cutOff = await MenuBarActivation.activate(role, justification: "INC-1", duration: "PT1H", through: service,
                                                       signIn: {}, check: { .go })
         XCTAssertEqual(cutOff, MenuBarActivation.cutOffLine)
+        // The iPhone's words since L1, word for word.
+        XCTAssertEqual(cutOff, "The request was cut off before Microsoft answered, so TenantKeep can't tell whether it was activated. Microsoft may have received it. Check My roles in Privileged Identity Management, in the Microsoft Entra admin center, before you try again.")
         XCTAssertTrue(cutOff.contains("can't tell whether it was activated"))
         XCTAssertFalse(cutOff.contains("Nothing was activated"))
         XCTAssertEqual(posts, 1, "not sent again")
@@ -259,9 +261,17 @@ final class PrivilegedAccessCutOffTests: XCTestCase {
             _ = try await service.eligibleAccess()
             XCTFail("cut off")
         } catch {
-            XCTAssertNil(MenuBarActivation.eligibleReadLine(for: error, listed: true))
+            // Through the Roles view's own state, the one path a cut-off read takes (L1:
+            // `eligibleReadLine` no longer has a case for it).
+            var listed = MenuBarRoles()
+            listed.answered([role])
+            listed.failed(error) { nil }
+            XCTAssertNil(listed.line)
+            XCTAssertEqual(listed.eligible.map(\.id), [role.id], "what was read stays")
             // With nothing listed yet, it says the read was interrupted (C3).
-            XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: error), MenuBarActivation.interruptedReadLine)
+            var empty = MenuBarRoles()
+            empty.failed(error) { nil }
+            XCTAssertEqual(empty.line, MenuBarActivation.interruptedReadLine)
         }
         CutOffProtocol.failures = ["filterByCurrentUser": .networkConnectionLost]
         do {

@@ -447,6 +447,12 @@ public actor ApprovalsService: ApprovalsProviding {
     public static let lookupFailedLine = "Microsoft Entra couldn't show this request's approval just now, so your decision wasn't sent. Try again shortly."
     /// What a lookup the connection cut off says, for the same reason (loop task C5, 19d).
     public static let lookupCutOffLine = "The connection failed before TenantKeep could read this request's approval, so your decision wasn't sent. Try again."
+    /// What a lookup answered with a status below 500 that Graph's client has no case for
+    /// (418, say) says. Such a refusal may last, so this does not say "just now" or "try
+    /// again shortly" (L1, from C5's review R1-2). Only the lookup went out.
+    public static func lookupUnexpectedLine(status: Int) -> String {
+        "Microsoft Entra answered with an error TenantKeep didn't expect (HTTP " + String(status) + ") when it read this request's approval, so your decision wasn't sent. If it happens again, send a diagnostics report from Settings."
+    }
 
     /// What a failed stage lookup met, as the decision's outcome (loop task 43b). Nothing was
     /// sent and nothing is retried. Read as `ActionRunner` reads the same errors on a write,
@@ -455,7 +461,9 @@ public actor ApprovalsService: ApprovalsProviding {
     /// read whose reason Microsoft does not give (`lookupRefusedLine`, C5 19e); and a server
     /// error, an unreadable answer or a cut-off connection says the decision wasn't sent
     /// (`lookupFailedLine`, `lookupCutOffLine`, C5 19d), never a write's "may not have been
-    /// carried out". Those three are `refused`, whose reason every screen shows as it is.
+    /// carried out"; and a status below 500 with no case of its own says so without calling
+    /// it temporary (`lookupUnexpectedLine`, L1). Those are `refused`, whose reason every
+    /// screen shows as it is.
     static func lookupOutcome(_ error: Error) -> ActionOutcome {
         guard let error = error as? GraphError else { return .failed(.refused(reason: lookupCutOffLine)) }
         switch error {
@@ -465,7 +473,7 @@ public actor ApprovalsService: ApprovalsProviding {
         case .signInRenewal(let renewal):     return .challenged(renewal.challenge)
         case .throttled(let retryAfter):      return .failed(.throttled(retryAfter: retryAfter))
         case .serviceUnavailable:             return .failed(.refused(reason: lookupFailedLine))
-        case .transport(let status):          return .failed(.refused(reason: status > 0 ? lookupFailedLine : lookupCutOffLine))
+        case .transport(let status):          return .failed(.refused(reason: status > 0 ? lookupUnexpectedLine(status: status) : lookupCutOffLine))
         case .decodeFailure:                  return .failed(.refused(reason: lookupFailedLine))
         case .badRequest(let code):           return .failed(.badRequest(code: code))
         case .cancelled:                      return .failed(.cancelled)

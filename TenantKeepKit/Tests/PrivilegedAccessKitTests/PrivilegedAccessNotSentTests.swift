@@ -173,10 +173,15 @@ final class PrivilegedAccessNotSentTests: XCTestCase {
             _ = try await service.eligibleAccess()
             XCTFail("cut off")
         } catch {
-            XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: error),
+            // Through the Roles view's own state, the one path a cut-off read takes (L1).
+            var roles = MenuBarRoles()
+            roles.failed(error) { nil }
+            XCTAssertEqual(roles.line,
                            "Checking what you can activate was cut off before Microsoft answered, so TenantKeep doesn't know yet. Try again.")
-            XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: error, listed: false), MenuBarActivation.interruptedReadLine)
-            XCTAssertNil(MenuBarActivation.eligibleReadLine(for: error, listed: true), "over a list already read, nothing")
+            XCTAssertFalse(roles.saysNothingToActivate, "never nothing to activate for a check that did not answer")
+            roles.answered([role])
+            roles.failed(error) { nil }
+            XCTAssertNil(roles.line, "over a list already read, nothing")
         }
     }
 

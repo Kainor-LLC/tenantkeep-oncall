@@ -431,9 +431,9 @@ final class AppWiringTests: XCTestCase {
                             guard !privilegedAccessOff else {
             """), "activation refused first")
         // Each read's failure is kept for the glance's line since W1 (`GlanceFailures`).
-        XCTAssertTrue(watch.contains("async let pending: [PendingApproval]? = privilegedOff ? [] : (failed.read { try await approvals.pending() })"))
-        XCTAssertTrue(watch.contains("async let roles: [ActiveRole]? = privilegedOff ? nil : (failed.read { try await gate.activeRoles() })"))
-        XCTAssertTrue(watch.contains("async let eligible = activationEnabled && !privilegedOff ? (failed.read { try await privileged.eligibleAccess() }) : nil"))
+        XCTAssertTrue(watch.contains("async let pending: [PendingApproval]? = privilegedOff ? [] : (failed.read(.approvals) { try await approvals.pending() })"))
+        XCTAssertTrue(watch.contains("async let roles: [ActiveRole]? = privilegedOff ? nil : (failed.read(.activeRoles) { try await gate.activeRoles() })"))
+        XCTAssertTrue(watch.contains("async let eligible = activationEnabled && !privilegedOff ? (failed.read(.eligible) { try await privileged.eligibleAccess() }) : nil"))
 
         let app = try appSource("TenantKeepOnCallApp.swift")
         XCTAssertEqual(app.components(separatedBy: "privilegedSheet: AppModule.privilegedAccess.isEnabled ? {").count - 1, 3,
