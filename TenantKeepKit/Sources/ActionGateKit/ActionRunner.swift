@@ -184,7 +184,10 @@ public actor ActionRunner {
             }
             return .failed(.consentRequired)
         case 403:
-            return .notAuthorized(eligible: await gate.eligibleAccess())
+            // Whether the read of what could be activated was answered goes with it, so a
+            // read cut off or failed is not said as nothing eligible (L5).
+            let read = await gate.readEligibleAccess()
+            return .notAuthorized(eligible: read.eligible, eligibleRead: read.read)
         case 400:
             if let message = Self.errorMessage(response.data),
                let challenge = ClaimsChallenge.parse(graphErrorMessage: message) {

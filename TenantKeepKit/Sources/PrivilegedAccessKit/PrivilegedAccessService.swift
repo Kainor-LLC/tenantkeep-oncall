@@ -71,7 +71,8 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
     /// A failure on ONE surface does not fail the whole call. A tenant may use PIM for
     /// Groups and not roles, or the reverse, and one of the two scopes may be unconsented
     /// while the other is fine. Returning what we could read beats returning nothing, 
-    /// except when both fail, which is a real error and is thrown.
+    /// except when both fail, which is a real error and is thrown, and when one fails and the
+    /// other reads empty, where what the failed one holds is not known and its error is thrown.
     public func eligibleAccess() async throws -> [EligibleAccess] {
         async let rolesResult = attemptList(.roles)
         async let groupsResult = attemptList(.groups)
@@ -96,6 +97,15 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
                 // cut-off one holds is not known (C3).
                 if case .failure(.cancelled) = roles { throw PrivilegedAccessError.cancelled }
                 if case .failure(.cancelled) = groups { throw PrivilegedAccessError.cancelled }
+                // Nor is one surface failed and the other empty (L5). Consent required is the
+                // one failure that is an answer: that surface is not approved here, so nothing
+                // is eligible through it.
+                for result in [roles, groups] {
+                    if case .failure(let error) = result {
+                        if case .consentRequired = error { continue }
+                        throw error
+                    }
+                }
                 throw PrivilegedAccessError.noEligibleAccess
             }
             return combined

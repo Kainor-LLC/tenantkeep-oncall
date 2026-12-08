@@ -36,6 +36,15 @@ final class UserActionsModel {
     /// window's sign-in beside it, as a read that met the end does. Nil otherwise.
     var writeEndHeard: SessionEndHeard? { writeEnd?.heard(whileShowing: errorMessage) }
     private(set) var eligibleForActivation: [EligibleAccess] = []
+    /// An action Microsoft refused while the roles that could be activated were not read,
+    /// with the line set for it (L5).
+    private var unreadRoles: (kind: UserActionKind, line: String)?
+    /// The action Try again starts again, from its confirmation, while that line is the one
+    /// shown. Nil otherwise.
+    var tryAgainKind: UserActionKind? {
+        guard let unreadRoles, unreadRoles.line == errorMessage, messageKind == unreadRoles.kind else { return nil }
+        return unreadRoles.kind
+    }
     /// The action `note`, `errorMessage` and `eligibleForActivation` are about, so the
     /// leaver checklist can show them beside that step and no other.
     private(set) var messageKind: UserActionKind?
@@ -266,6 +275,14 @@ final class UserActionsModel {
             devices: deviceOutcomes.sorted { $0.key < $1.key }.map { ($0.key, $0.value.words) },
             at: Date(),
             skippedDetail: skippedDetail)
+    }
+
+    /// Try again, after Microsoft refused an action whose activatable roles were not read:
+    /// the action starts again exactly as a tap on its row does, through its confirmation,
+    /// the role check and every other step (L5). Nothing is sent from here.
+    func tryAgain() {
+        guard let kind = tryAgainKind else { return }
+        tapped(kind)
     }
 
     func tapped(_ kind: UserActionKind) {
@@ -621,11 +638,18 @@ final class UserActionsModel {
             eligibleForActivation = eligible
             errorMessage = "Your role for this isn't active. Activate it, then try again."
             results[kind] = .failed("role not active")
-        case .notAuthorized(let eligible):
+        case .notAuthorized(let eligible, let read):
             eligibleForActivation = eligible
-            errorMessage = eligible.isEmpty
-                ? "Your account can't do this to this person. Admins can only be changed by a higher role."
-                : "Your account can't do this yet. Activate an eligible role, then try again."
+            if eligible.isEmpty, let line = read.refusedLine {
+                // The roles that could be activated were not read, so nobody knows yet
+                // whether the account can do this: said so, with Try again (L5).
+                errorMessage = line
+                unreadRoles = (kind, line)
+            } else {
+                errorMessage = eligible.isEmpty
+                    ? "Your account can't do this to this person. Admins can only be changed by a higher role."
+                    : "Your account can't do this yet. Activate an eligible role, then try again."
+            }
             results[kind] = .failed("not authorized")
         case .challenged(let challenge):
             // Skipped, or the app left, while the write was out: the sign-in step is dropped,
@@ -710,6 +734,13 @@ struct PersonActionsView: View {
                     Text(error).font(.footnote).foregroundStyle(.red)
                     SignInAfterWriteEndButton(heard: model.writeEndHeard)
                         .font(.footnote.weight(.medium))
+                    if let kind = model.tryAgainKind {
+                        Button { model.tryAgain() } label: {
+                            Label("Try again", systemImage: "arrow.clockwise").font(.footnote.weight(.medium))
+                        }
+                        .disabled(model.working != nil || model.undoing != nil)
+                        .accessibilityLabel("Try again: " + kind.title)
+                    }
                 }
                 if !model.eligibleForActivation.isEmpty, let activate {
                     Button { activate() } label: {
@@ -1074,6 +1105,13 @@ struct LeaverDeviceRow: View {
                 SignInAfterWriteEndButton(heard: model.writeEndHeard)
                     .font(.caption.weight(.medium))
                     .buttonStyle(.borderless)
+                if let kind = model.tryAgainKind {
+                    Button("Try again") { model.tryAgain() }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .disabled(model.working != nil || model.undoing != nil)
+                        .accessibilityLabel("Try again: " + kind.title + " " + device.label)
+                }
             }
             if !model.eligibleForActivation.isEmpty, let activate {
                 Button { activate() } label: {

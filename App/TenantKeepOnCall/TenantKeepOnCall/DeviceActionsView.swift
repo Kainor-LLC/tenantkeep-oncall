@@ -44,6 +44,15 @@ final class DeviceActionsModel {
     /// window's sign-in beside it, as a read that met the end does. Nil otherwise.
     var writeEndHeard: SessionEndHeard? { writeEnd?.heard(whileShowing: errorMessage) }
     private(set) var eligibleForActivation: [EligibleAccess] = []
+    /// An action Microsoft refused while the roles that could be activated were not read,
+    /// with the line set for it (L5).
+    private var unreadRoles: (kind: DeviceActionKind, line: String)?
+    /// The action Try again starts again, from its confirmation, while that line is the one
+    /// shown. Nil otherwise.
+    var tryAgainKind: DeviceActionKind? {
+        guard let unreadRoles, unreadRoles.line == errorMessage else { return nil }
+        return unreadRoles.kind
+    }
     /// A write that stopped for a sign-in step, with the moment the person confirmed it:
     /// the resume is sent only within `ResumeWindow` of then (V2.1-PLAN.md, item 5, D3).
     private(set) var pendingChallenge: (kind: DeviceActionKind, challenge: ClaimsChallenge, confirmedAt: Date)?
@@ -208,6 +217,15 @@ final class DeviceActionsModel {
         Task { await countdown.sendNow() }
     }
 
+    /// Try again, after Microsoft refused an action whose activatable roles were not read:
+    /// the action starts again exactly as a tap on its row does, through its tier's
+    /// confirmation, the role check and every other step (L5). Sync, whose tap is its
+    /// confirmation, is sent as the row's tap sends it; nothing else is sent from here.
+    func tryAgain() {
+        guard let kind = tryAgainKind else { return }
+        tapped(kind)
+    }
+
     /// Ten seconds, or longer in a DEBUG build launched with `-TenantKeepUndoSeconds N` so a
     /// slow automated pass can act inside the window. Never shorter than ten.
     static var undoSeconds: Int {
@@ -283,11 +301,18 @@ final class DeviceActionsModel {
         case .needsActivation(let eligible):
             eligibleForActivation = eligible
             errorMessage = "Your role for this isn't active. Activate it, then try again."
-        case .notAuthorized(let eligible):
+        case .notAuthorized(let eligible, let read):
             eligibleForActivation = eligible
-            errorMessage = eligible.isEmpty
-                ? "Your account can't do this. It needs a role such as Intune Administrator."
-                : "Your account can't do this yet. Activate an eligible role, then try again."
+            if eligible.isEmpty, let line = read.refusedLine {
+                // The roles that could be activated were not read, so nobody knows yet
+                // whether the account can do this: said so, with Try again (L5).
+                errorMessage = line
+                unreadRoles = (kind, line)
+            } else {
+                errorMessage = eligible.isEmpty
+                    ? "Your account can't do this. It needs a role such as Intune Administrator."
+                    : "Your account can't do this yet. Activate an eligible role, then try again."
+            }
         case .challenged:
             break
         case .failed(let failure):
@@ -428,6 +453,16 @@ struct DeviceActionsSections: View {
                 Text(error).font(.footnote).foregroundStyle(.red)
                 SignInAfterWriteEndButton(heard: model.writeEndHeard)
                     .font(.footnote.weight(.medium))
+                if let kind = model.tryAgainKind {
+                    Button {
+                        model.tryAgain()
+                    } label: {
+                        Label("Try again", systemImage: "arrow.clockwise")
+                            .font(.footnote.weight(.medium))
+                    }
+                    .disabled(model.working != nil || model.undoing != nil)
+                    .accessibilityLabel("Try again: " + kind.title)
+                }
             }
             if !model.eligibleForActivation.isEmpty, let activate {
                 Button {

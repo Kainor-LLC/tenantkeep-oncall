@@ -208,6 +208,39 @@ final class PrivilegedAccessServiceTests: XCTestCase {
         }
     }
 
+    /// One surface failed and the other empty: what the failed one holds is not known, so
+    /// its error is thrown, not "nothing eligible" (L5). Not approved is an answer.
+    func test_oneSurfaceFailedAndTheOtherEmptyThrowsTheFailure() async {
+        let empty = StubProtocol.Reply(status: 200, body: #"{"value":[]}"#)
+        let cases: [(roles: StubProtocol.Reply, groups: StubProtocol.Reply, expected: PrivilegedAccessError)] = [
+            (.init(status: 503, body: "{}"), empty, .serviceError(status: 503, code: nil)),
+            (empty, .init(status: 503, body: "{}"), .serviceError(status: 503, code: nil)),
+            (.init(status: 403, body: "{}"), empty, .notAuthorized),
+            (empty, .init(status: 200, body: "not json"), .decodeFailure),
+        ]
+        for c in cases {
+            StubProtocol.reset()
+            StubProtocol.replies = ["roleEligibilitySchedules": [c.roles], "privilegedAccess/group/eligibilitySchedules": [c.groups]]
+            do {
+                _ = try await service.eligibleAccess()
+                XCTFail("expected \(c.expected)")
+            } catch {
+                XCTAssertEqual(error as? PrivilegedAccessError, c.expected)
+            }
+        }
+    }
+
+    func test_oneSurfaceNotApprovedAndTheOtherEmptyIsNothingEligible() async {
+        auth.failures = [PrivilegedAccessGraph.roleReadScope: .interactionRequired]
+        StubProtocol.replies = ["privilegedAccess/group/eligibilitySchedules": [.init(status: 200, body: #"{"value":[]}"#)]]
+        do {
+            _ = try await service.eligibleAccess()
+            XCTFail("expected noEligibleAccess")
+        } catch {
+            XCTAssertEqual(error as? PrivilegedAccessError, .noEligibleAccess)
+        }
+    }
+
     func test_readingEligibilityNeverPromptsTheUser() async throws {
         // A consent prompt here would appear before the user has asked to activate
         // anything, which is the wrong moment.

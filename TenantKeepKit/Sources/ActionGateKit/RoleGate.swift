@@ -17,6 +17,55 @@ public protocol RoleGateChecking: Sendable {
     func activeRoleTemplateIds() async throws -> Set<String>
     /// What the person could activate. Empty when nothing, or when PIM is not opted in.
     func eligibleAccess() async -> [EligibleAccess]
+    /// The same read, saying whether it was answered (L5). A read cut off or failed is
+    /// not "nothing eligible", which `eligibleAccess()` cannot tell apart.
+    func readEligibleAccess() async -> EligibleAccessRead
+}
+
+extension RoleGateChecking {
+    /// A gate that cannot fail its read answers with what `eligibleAccess()` returns.
+    public func readEligibleAccess() async -> EligibleAccessRead {
+        .answered(await eligibleAccess())
+    }
+}
+
+/// Whether the read of what the person could activate was answered (L5).
+public enum EligibleRead: Sendable, Equatable {
+    /// Microsoft answered, with the list or with nothing eligible. Also a tenant that has
+    /// not opted in to PIM: the app offers no activation there, as before.
+    case answered
+    /// Cut off before Microsoft answered: what is eligible is not known.
+    case cutOff
+    /// Failed for another reason (the network, a server error, a refusal): not known either.
+    case failed
+
+    /// What the device and person action screens say when Microsoft refused a write and
+    /// this read was not answered, beside Try again: not that the account cannot do this,
+    /// which nobody knows yet. Nil when answered, where each screen keeps its own line.
+    public var refusedLine: String? {
+        switch self {
+        case .answered: return nil
+        case .cutOff:   return "Microsoft refused this request. Checking which roles you could activate was cut off before Microsoft answered, so TenantKeep doesn't know yet whether one would allow it. Try again."
+        case .failed:   return "Microsoft refused this request. TenantKeep couldn't check which roles you could activate, so it doesn't know whether one would allow it. Try again."
+        }
+    }
+}
+
+/// The eligible access a read found, and whether the read was answered at all.
+public struct EligibleAccessRead: Sendable, Equatable {
+    public let eligible: [EligibleAccess]
+    public let read: EligibleRead
+
+    public init(eligible: [EligibleAccess], read: EligibleRead) {
+        self.eligible = eligible
+        self.read = read
+    }
+
+    public static func answered(_ eligible: [EligibleAccess]) -> EligibleAccessRead {
+        EligibleAccessRead(eligible: eligible, read: .answered)
+    }
+    public static let cutOff = EligibleAccessRead(eligible: [], read: .cutOff)
+    public static let failed = EligibleAccessRead(eligible: [], read: .failed)
 }
 
 /// Live: the current person's role assignment schedule instances, which is exactly their
@@ -76,7 +125,32 @@ public struct GraphRoleGate: RoleGateChecking {
     }
 
     public func eligibleAccess() async -> [EligibleAccess] {
-        (try? await privileged.eligibleAccess()) ?? []
+        await readEligibleAccess().eligible
+    }
+
+    /// `PrivilegedAccessService` throws `noEligibleAccess` for an answered empty list, and
+    /// `consentRequired` where PIM is not opted in: both are answers, nothing eligible. A
+    /// read cut off, or one that failed for any other reason, is not, and the screen says so
+    /// instead of saying the account cannot do this (L5). Until L5 every failure read as
+    /// nothing eligible.
+    public func readEligibleAccess() async -> EligibleAccessRead {
+        do {
+            return .answered(try await privileged.eligibleAccess())
+        } catch let error as PrivilegedAccessError {
+            switch error {
+            case .noEligibleAccess, .consentRequired: return .answered([])
+            case .cancelled:                          return .cutOff
+            default:                                  return .failed
+            }
+        } catch is CancellationError {
+            return .cutOff
+        } catch let error as GraphError where error == .cancelled {
+            return .cutOff
+        } catch let error as URLError where error.code == .cancelled {
+            return .cutOff
+        } catch {
+            return .failed
+        }
     }
 
     /// The person's roles active right now, by name, with when each ends (nil for a

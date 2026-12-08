@@ -107,8 +107,9 @@ public enum ActionOutcome: Sendable, Equatable {
     /// Before any call: a required role is eligible but not active. Offer activation.
     case needsActivation(eligible: [EligibleAccess])
     /// Graph answered 403. The eligible access, if any, so the screen can offer activation
-    /// instead of a bare error.
-    case notAuthorized(eligible: [EligibleAccess])
+    /// instead of a bare error, and whether that read was answered: one cut off or failed
+    /// is said with Try again, not as the account being unable to do this (L5).
+    case notAuthorized(eligible: [EligibleAccess], eligibleRead: EligibleRead = .answered)
     /// Graph wants another sign-in step (MFA, an authentication context). The person taps
     /// to continue; the runner never does this on its own.
     case challenged(ClaimsChallenge)
