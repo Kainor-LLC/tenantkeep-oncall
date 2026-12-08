@@ -102,6 +102,10 @@ private struct OtherAccountPassIssuer: TemporaryAccessPassIssuing {
 @MainActor
 final class ApprovalLookupAndDifferentAccountTests: XCTestCase {
 
+    /// The watch's decision reads the organization's settings: Privileged Access off or the
+    /// strict level would answer before the lookup these tests are about (T1).
+    override func setUp() async throws { await resetManagedConfiguration() }
+
     private let tenant = "4470dc21-a4b7-4729-a232-56d4c0eedf73"
     private let device = DeviceActionTarget(managedDeviceId: "dev-1", deviceName: "LT-FIELD-207", platform: .windows)
     private let person = UserActionTarget(userId: "u-jane", userPrincipalName: "jane.okafor@demo.example")

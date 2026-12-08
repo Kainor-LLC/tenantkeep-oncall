@@ -204,8 +204,8 @@ final class WindowSessionEndTests: XCTestCase {
     private var failure: Failure!
     private var process: TestProcess!
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        await resetManagedConfiguration()
         failure = Failure()
         process = TestProcess()
     }

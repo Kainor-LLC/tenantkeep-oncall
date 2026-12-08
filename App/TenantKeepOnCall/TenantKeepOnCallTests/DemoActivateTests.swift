@@ -17,10 +17,12 @@ import WatchBridgeKit
 final class DemoActivateTests: XCTestCase {
     private var windows: [UIWindow] = []
 
+    override func setUp() async throws { await resetManagedConfiguration() }
+
     override func tearDown() async throws {
         windows.forEach { $0.isHidden = true }
         windows = []
-        UserDefaults.standard.removeObject(forKey: ManagedConfiguration.userDefaultsKey)
+        await resetManagedConfiguration()
     }
 
     private func reads(_ view: PrivilegedAccessView) -> ActivateFormReads {

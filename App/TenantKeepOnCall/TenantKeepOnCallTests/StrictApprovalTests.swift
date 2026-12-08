@@ -99,6 +99,7 @@ final class StrictApprovalTests: XCTestCase {
 
     override func setUp() async throws {
         try await super.setUp()
+        await resetManagedConfiguration()
         ApprovalGraph.reset()
         log = InMemoryShiftLog()
         faceID = FaceID()
@@ -111,7 +112,7 @@ final class StrictApprovalTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        UserDefaults.standard.removeObject(forKey: ManagedConfiguration.userDefaultsKey)
+        await resetManagedConfiguration()
         await PendingActions.shared.cancelAll()
         try await super.tearDown()
     }
@@ -347,10 +348,9 @@ final class StrictWatchApprovalTests: XCTestCase {
                                           requesterUPN: "sam@example.com", target: "Global Reader", justification: "Ticket",
                                           ticket: nil, requested: Date(), start: nil, duration: "PT1H")
 
-    override func tearDown() {
-        UserDefaults.standard.removeObject(forKey: ManagedConfiguration.userDefaultsKey)
-        super.tearDown()
-    }
+    override func setUp() async throws { await resetManagedConfiguration() }
+
+    override func tearDown() async throws { await resetManagedConfiguration() }
 
     private func strict() {
         UserDefaults.standard.set(["confirmation.level": "strict"], forKey: ManagedConfiguration.userDefaultsKey)

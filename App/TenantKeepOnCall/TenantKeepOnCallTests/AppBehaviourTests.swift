@@ -32,10 +32,9 @@ final class WatchPrivilegedAccessTests: XCTestCase {
                                           requesterUPN: "sam@example.com", target: "Global Reader", justification: "Ticket",
                                           ticket: nil, requested: Date(), start: nil, duration: "PT1H")
 
-    override func tearDown() {
-        UserDefaults.standard.removeObject(forKey: ManagedConfiguration.userDefaultsKey)
-        super.tearDown()
-    }
+    override func setUp() async throws { await resetManagedConfiguration() }
+
+    override func tearDown() async throws { await resetManagedConfiguration() }
 
     /// R2-3: an organization that turned Privileged Access off gets no decision from the wrist.
     func testADecisionIsRefusedBeforeAnythingIsSentWhenPrivilegedAccessIsOff() async {

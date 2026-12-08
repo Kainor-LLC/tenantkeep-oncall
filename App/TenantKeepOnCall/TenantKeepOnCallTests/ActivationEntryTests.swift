@@ -435,6 +435,7 @@ final class ActivateColumnTitleTests: XCTestCase {
     private var keptModule: AppModule?
 
     override func setUp() async throws {
+        await resetManagedConfiguration()
         keptModule = AppModule.lastUsed
         AppModule.lastUsed = .privilegedAccess
     }

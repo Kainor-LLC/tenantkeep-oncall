@@ -21,6 +21,8 @@ import UserActionsKit
 final class ListNotesTests: XCTestCase {
     private var windows: [UIWindow] = []
 
+    override func setUp() async throws { await resetManagedConfiguration() }
+
     override func tearDown() async throws {
         windows.forEach { $0.isHidden = true }
         windows = []
@@ -111,17 +113,33 @@ final class ListNotesTests: XCTestCase {
         func reset() async {}
     }
 
+    /// Waits until a device list has read the whole tenant, for up to three seconds.
+    private func filled(_ list: DeviceListModel) async {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while list.fill != .complete, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(list.fill, .complete)
+    }
+
     private func devicesWithShortcuts() async throws -> DeviceListModel {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "ListNotesTests"))
         defaults.removePersistentDomain(forName: "ListNotesTests")
         let store = DeviceShortcutStore(defaults: defaults)
         let inventory = DemoInventoryProvider(latency: .zero)
         let devices = DeviceListModel(inventory: inventory, shortcutStore: store, tenantId: "t")
+        // A load returns at its first page and the rest pages in behind it, over the one
+        // inventory both lists share. Each list is waited for to the end, so the devices pinned
+        // are the same on every run and the second list holds them all when it is read: before,
+        // the first list's fill sometimes merged a later page before the pins were picked, and
+        // the second list was read with only its first page.
         await devices.load()
+        await filled(devices)
         for device in devices.devices.prefix(2) { devices.toggleFavourite(device) }
         for device in devices.devices.dropFirst(2).prefix(2) { store.recordVisit(device.id, tenantId: "t") }
         let again = DeviceListModel(inventory: inventory, shortcutStore: store, tenantId: "t")
         await again.load()
+        await filled(again)
         XCTAssertEqual(again.favouriteDevices.count, 2)
         XCTAssertEqual(again.recentDevices.count, 2)
         return again
@@ -360,11 +378,14 @@ final class ListNotesTests: XCTestCase {
         let store = DeviceShortcutStore(defaults: defaults)
         let inventory = DemoInventoryProvider(latency: .zero)
         let first = DeviceListModel(inventory: inventory, shortcutStore: store, tenantId: "t")
+        // Each list read to the end, as in `devicesWithShortcuts`.
         await first.load()
+        await filled(first)
         for device in first.devices.prefix(pinned) { first.toggleFavourite(device) }
         for device in first.devices.dropFirst(pinned).prefix(recent) { store.recordVisit(device.id, tenantId: "t") }
         let model = DeviceListModel(inventory: inventory, shortcutStore: store, tenantId: "t")
         await model.load()
+        await filled(model)
         XCTAssertEqual(model.favouriteDevices.count, pinned)
         XCTAssertEqual(model.recentDevices.count, recent)
         return model

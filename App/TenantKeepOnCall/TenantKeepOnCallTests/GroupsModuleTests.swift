@@ -198,6 +198,7 @@ class GroupsModuleTestCase: XCTestCase {
     fileprivate var writesOn = true
 
     override func setUp() async throws {
+        await resetManagedConfiguration()
         clock = TestClock()
         groups = StandInGroups(clock: clock)
         faceID = FaceID()
@@ -205,7 +206,7 @@ class GroupsModuleTestCase: XCTestCase {
     }
 
     override func tearDown() async throws {
-        UserDefaults.standard.removeObject(forKey: ManagedConfiguration.userDefaultsKey)
+        await resetManagedConfiguration()
     }
 
     /// A group's page over the stand-in, read. The demo's helpdesk group by default, whose

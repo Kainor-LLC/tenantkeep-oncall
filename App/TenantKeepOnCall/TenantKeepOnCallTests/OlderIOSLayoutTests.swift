@@ -24,6 +24,7 @@ final class OlderIOSLayoutTests: XCTestCase {
     private var keptPreset: String?
 
     override func setUp() async throws {
+        await resetManagedConfiguration()
         keptModule = AppModule.lastUsed
         keptPreset = UserDefaults.standard.string(forKey: ListWidthPreset.key)
         AppModule.lastUsed = .tenantPulse

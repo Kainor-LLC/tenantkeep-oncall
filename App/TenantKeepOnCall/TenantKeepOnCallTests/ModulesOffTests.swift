@@ -31,13 +31,15 @@ final class ModulesOffTests: XCTestCase {
     private var windows: [UIWindow] = []
     private var kept: AppModule?
 
-    override func setUp() async throws { kept = AppModule.lastUsed }
+    override func setUp() async throws {
+        await resetManagedConfiguration()
+        kept = AppModule.lastUsed
+    }
 
     override func tearDown() async throws {
         windows.forEach { $0.isHidden = true }
         windows = []
-        UserDefaults.standard.removeObject(forKey: ManagedConfiguration.userDefaultsKey)
-        await settle { !ManagedConfigStore.shared.config.isManaged }
+        await resetManagedConfiguration()
         AppModule.lastUsed = kept
     }
 

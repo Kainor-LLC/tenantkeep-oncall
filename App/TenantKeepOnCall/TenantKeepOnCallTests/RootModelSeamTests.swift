@@ -2003,6 +2003,7 @@ final class SessionReplacedUnderTheScreensTests: RootModelSeamTestCase {
         connectionBefore = AppRootModel.LiveSession.makeConnectionSession
         AppRootModel.LiveSession.makeConnectionSession = { HeldGraph.session() }
         HeldGraph.reset(holding: true)
+        await resetManagedConfiguration()
         lastUsedBefore = AppModule.lastUsed
     }
 
