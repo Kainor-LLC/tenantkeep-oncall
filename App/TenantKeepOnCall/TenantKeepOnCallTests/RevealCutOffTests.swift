@@ -361,23 +361,24 @@ final class RevealCutOffTests: XCTestCase {
     /// The sign-in's own refusals, met before a reveal's request is sent, are recorded by what
     /// they were, as the device list records them, and keep their lines.
     func testASignInRefusalIsRecordedByWhatItWas() async {
-        let cases: [(Path, AuthError)] = [
-            (.windowsPassword, .userCancelled), (.bitLocker, .consentRequired),
-            (.fileVault, .tenantMismatch), (.bitLocker, .interactionRequired),
+        let cases: [(Path, AuthError, DiagnosticOutcome)] = [
+            (.windowsPassword, .userCancelled, .userCancelled), (.bitLocker, .consentRequired, .consentRequired),
+            (.fileVault, .tenantMismatch, .tenantMismatch), (.bitLocker, .interactionRequired, .notAuthorized),
         ]
-        // In words, not from the functions that make them (loop 34's review, R1-2).
+        // Outcomes and lines in literals, not from the functions that make them (loop 34's
+        // review, R1-2).
         let expected: [String] = [
             "The Microsoft prompt was closed, so the password wasn't shown.",
             "Microsoft didn't grant TenantKeep permission to read recovery keys in this organization, so the key wasn't shown. An administrator may need to approve it.",
             "Microsoft answered for a different organization than this one, so TenantKeep didn't use the answer.",
             "TenantKeep couldn't show Microsoft's sign-in for the recovery key, so the key wasn't shown. Try again.",
         ]
-        for ((path, error), words) in zip(cases, expected) {
+        for ((path, error, outcome), words) in zip(cases, expected) {
             let run = screen(path, error: error)
             let before = await recordedSoFar()
             await tap(path, on: run.screen)
             let outcomes = await reveals(after: before)
-            XCTAssertEqual(outcomes, [AppRootModel.outcome(for: error)], "\(path) \(error)")
+            XCTAssertEqual(outcomes, [outcome], "\(path) \(error)")
             XCTAssertNotEqual(outcomes, [.unknown], "\(path) \(error)")
             XCTAssertEqual(line(path, run.screen), words, "\(path) \(error)")
         }

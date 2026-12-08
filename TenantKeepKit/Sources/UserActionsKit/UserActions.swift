@@ -586,11 +586,18 @@ public actor UserActionsService: UserActionsProviding {
             if let challenge, !answered {
                 outcome = await runner.resume(action, satisfying: challenge, confirmedAt: confirmedAt)
                 switch outcome {
-                // A sign-in that answered for another account answered nothing for this
-                // person (loop task 43b); the change stops below either way.
-                case .failed(.cancelled), .failed(.differentAccount), .challenged: break
+                case .failed(.cancelled), .challenged: break
                 case .failed(.confirmationExpired):
                     // Ran out during the sign-in: nothing was sent, and nothing after it is.
+                    result.outcome = outcome
+                    return result
+                case .failed(.differentAccount):
+                    // The sign-in answered for another account (loop task 43b): a refusal of
+                    // this removal at its token, nothing of it sent, and not a cancellation.
+                    // Read as cancelled, the outcome said "Cancelled.". The change stops, since
+                    // the next removal would open the resumed sign-in again. Only this resumed
+                    // first removal can prompt, so nothing has gone or failed before it, and
+                    // the outcome names nothing as not removed (MASTER-TODO "After 2.1" 19c).
                     result.outcome = outcome
                     return result
                 default: answered = true
@@ -607,13 +614,7 @@ public actor UserActionsService: UserActionsProviding {
             // for a token of its own and the outcome said only what was not removed. The
             // outcome is the end, so the screen says so and offers the sign-in; when some
             // went or failed before it, this one and the rest are named as not removed.
-            //
-            // A sign-in that answered for another account stops it the same way (loop task
-            // 43b): a refusal of this removal at its token, nothing of it sent, not a
-            // cancellation. Read as cancelled, the outcome said "Cancelled." or only what was
-            // not removed. It stops rather than going on as one method's refusal does, since
-            // the next removal would open the resumed sign-in again.
-            if case .failed(let failure) = outcome, failure.sessionEndHeard != nil || failure == .differentAccount {
+            if case .failed(let failure) = outcome, failure.sessionEndHeard != nil {
                 if !result.removed.isEmpty || !result.failed.isEmpty {
                     for rest in all[index...] {
                         if rest.deleteAction(for: target) == nil { result.kept.append(rest.label) } else { result.failed.append(rest.label) }

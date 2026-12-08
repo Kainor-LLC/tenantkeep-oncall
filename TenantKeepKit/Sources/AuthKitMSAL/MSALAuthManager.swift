@@ -1326,7 +1326,10 @@ public actor MSALAuthManager: AuthManaging {
     /// passes a plain network failure up as the `NSURLErrorDomain` error itself, and one it
     /// wrapped carries it as an underlying error (`AuthFailureDetail.urlErrorCode(of:)`, a
     /// number only).
-    private static func detail(from error: Error?, step: AuthStep) -> AuthFailureDetail {
+    ///
+    /// Internal rather than private only so the app's tests can run it (`@testable`,
+    /// `MSALFailureDetailTests`); nothing outside this file calls it.
+    static func detail(from error: Error?, step: AuthStep) -> AuthFailureDetail {
         guard let error = error as NSError?, error.domain == MSALErrorDomain else {
             return AuthFailureDetail(step: step, urlErrorCode: AuthFailureDetail.urlErrorCode(of: error))
         }

@@ -619,10 +619,11 @@ final class UserActionsModel {
         case .failed(let failure):
             // Microsoft's end of the session says so, as a read that met it does, with the
             // window's sign-in beside it (loop task 42c). A wipe it stopped after some
-            // methods went or failed says which, as an incomplete wipe does; so does one a
-            // sign-in that answered for another account stopped (loop task 43b).
+            // methods went or failed says which, as an incomplete wipe does. One a sign-in
+            // that answered for another account stopped never has: only the resumed first
+            // removal can prompt (loop task 43b; MASTER-TODO "After 2.1" 19c).
             var line = failure.description
-            if kind == .authenticationWipe, failure.sessionEndHeard != nil || failure == .differentAccount, let result = wipeResult,
+            if kind == .authenticationWipe, failure.sessionEndHeard != nil, let result = wipeResult,
                !result.removed.isEmpty || !result.failed.isEmpty {
                 line += " " + result.incompleteDetail
             }
