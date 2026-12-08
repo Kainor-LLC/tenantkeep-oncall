@@ -136,6 +136,13 @@ final class MacModel {
     /// Counts the sessions this model has let go of. A read still out when one ends puts
     /// nothing of it back on screen.
     @ObservationIgnored private var generation = 0
+    /// The signed-in session's one connection, which its device inventory, Graph client and
+    /// Privileged Access service send through (`MenuBarLiveConnection`). One let go of is
+    /// ended, by `forgetSession()` or by a new session in its place, as the iPhone ends
+    /// `LiveSession`'s (L4). Nil in demo and signed out.
+    @ObservationIgnored private var live: MenuBarLiveConnection? {
+        didSet { if let old = oldValue, old !== live { old.end() } }
+    }
     /// The session's device list, and where Try again carries on from (Q17).
     @ObservationIgnored private var deviceList: MenuBarDeviceList?
     @ObservationIgnored private var pulse: (any TenantPulseProviding)?
@@ -218,6 +225,21 @@ final class MacModel {
         account = AdminAccount(id: "demo", tenantId: "demo", username: "demo@demo.example", objectId: "demo")
         deviceList = MenuBarDeviceList(inventory: inventory)
         demoPrivileged = privileged
+    }
+
+    /// TenantKeepMacTests only: a live session whose readers `useSession` makes on
+    /// `connection` with `auth`, as `goLive` does, with no sign-in manager, so a sign-out
+    /// removes nobody's sign-in. Nothing is read until a test asks.
+    init(liveConnection connection: MenuBarLiveConnection, auth readers: any AuthManaging, account signed: AdminAccount) {
+        mode = .live
+        account = signed
+        useSession(connection, auth: readers)
+    }
+
+    /// TenantKeepMacTests only: the read of which app serves role activation, as an
+    /// activation makes it, without the session check an activation needs first.
+    func settleActivationRouteForTests() async {
+        await settleActivationRoute()
     }
 
     /// TenantKeepMacTests only: what `signIn()` asks in place of the sign-in manager.
@@ -374,8 +396,11 @@ final class MacModel {
         mode = .signedOut
         account = nil
         activationRouteSettled = false
-        // The device cache goes with the session, as on the iPhone (DeviceInventoryProviding,
-        // spec section 7): the list let go of here empties its inventory first (C1).
+        // The session's connection ends, after its inventory is closed, so nothing of the
+        // session is sent from here on (L4). Then the device cache goes with the session, as
+        // on the iPhone (DeviceInventoryProviding, spec section 7): the list let go of here
+        // empties its inventory (C1).
+        live = nil
         if let ending = deviceList { Task { await ending.endSession() } }
         deviceList = nil
         pulse = nil
@@ -446,6 +471,10 @@ final class MacModel {
     }
 
     func enterDemo() {
+        // A failed sign-in's line and its approval link are not left showing in demo (C12
+        // review, R1-1).
+        message = nil
+        live = nil
         mode = .demo
         account = AdminAccount(id: "demo", tenantId: "demo", username: "demo@demo.example", objectId: "demo")
         deviceList = MenuBarDeviceList(inventory: DemoInventoryProvider(latency: .milliseconds(200), pageSize: 200))
@@ -474,12 +503,21 @@ final class MacModel {
         signInOffers = [:]
         signInNotes = [:]
         // A thousand a page: a 20,000-device tenant in 20 requests.
-        deviceList = MenuBarDeviceList(inventory: DeviceInventoryService(auth: auth, pageSize: 1000))
-        pulse = TenantPulseService(graph: GraphClient(auth: auth))
-        privileged = PrivilegedAccessService(auth: auth)
-        demoPrivileged = nil
+        useSession(MenuBarLiveConnection(auth: auth, pageSize: 1000), auth: auth)
         startStatusRefresh()
         Task { await refreshAll() }
+    }
+
+    /// The signed-in session's readers, every one on `connection`: the device list, Tenant
+    /// Pulse and the approval read through its Graph client, and Privileged Access, so the
+    /// session's end stops them all (L4). The one place they are made, for `goLive` and for
+    /// TenantKeepMacTests, so a test runs the wiring the app runs (L4 review, R1-1).
+    private func useSession(_ connection: MenuBarLiveConnection, auth readers: any AuthManaging) {
+        live = connection
+        deviceList = MenuBarDeviceList(inventory: connection.inventory)
+        pulse = TenantPulseService(graph: connection.graph)
+        privileged = PrivilegedAccessService(auth: readers, connection: connection.connection)
+        demoPrivileged = nil
     }
 
     private func startStatusRefresh() {
@@ -674,10 +712,13 @@ final class MacModel {
     /// narrower, and the combined one only when that alone is. A record that cannot be
     /// read changes nothing and is read again at the next activation.
     private func settleActivationRoute() async {
-        guard !activationRouteSettled, mode == .live, let auth, let tenant = account?.tenantId else { return }
-        let approved = await ApprovalProbe(graph: GraphClient(auth: auth)).approvedScopes(for: [.roleActivation, .actions])
+        // Read through the session's own Graph client, so the session's end stops it (L4).
+        guard !activationRouteSettled, mode == .live, let tenant = account?.tenantId,
+              let graph = live?.graph else { return }
+        let approved = await ApprovalProbe(graph: graph).approvedScopes(for: [.roleActivation, .actions])
         // The answer is for the person and the organization it was read for.
         guard mode == .live, account?.tenantId == tenant else { return }
+        guard let auth else { return }
         switch ApprovalProbe.choose(for: .roleActivation, approved: approved) {
         case .some(.actions): await auth.setCombinedWrites([.roleActivation], inTenant: tenant)
         case .some:           await auth.setCombinedWrites([], inTenant: tenant)

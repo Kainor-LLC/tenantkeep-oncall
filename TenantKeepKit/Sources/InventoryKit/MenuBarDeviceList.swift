@@ -162,6 +162,42 @@ public final class MenuBarDeviceList {
     public static let serialNote = "Not every device is loaded, so a device with this serial number may not be in the list yet. Load the rest to search every serial number."
 }
 
+/// The Mac menu bar app's signed-in session's one connection, with the device inventory and
+/// the Graph client read through it. The Graph client serves Tenant Pulse and the approval
+/// read, and the Mac's Privileged Access service is made on `connection` too, so the
+/// session's end stops all of them, as `LiveSession.end()` does on the iPhone. Here rather
+/// than in the Mac app, so a package test runs the end (L4).
+///
+/// Until L4 the Mac made a URLSession for each reader and never ended any of them, so a read
+/// or a 429 retry of a session that had ended could still be sent after a sign-out.
+public final class MenuBarLiveConnection: Sendable {
+    /// The session's one connection. Every reader of the session sends through it.
+    public let connection: SessionConnection
+    /// The session's device inventory, on `connection`.
+    public let inventory: DeviceInventoryService
+    /// The session's Graph client, on `connection`: the one the Mac's Tenant Pulse and its
+    /// approval read use, so neither makes a client of its own (L4 review, R1-1).
+    public let graph: GraphClient
+
+    /// `connection` is the app's own in the app; a test passes one over a stub.
+    public init(auth: any AuthManaging, pageSize: Int,
+                connection: SessionConnection = SessionConnection(GraphClient.makeSession())) {
+        self.connection = connection
+        self.inventory = DeviceInventoryService(auth: auth, pageSize: pageSize, connection: connection)
+        self.graph = GraphClient(auth: auth, connection: connection)
+    }
+
+    /// The session has ended: the inventory is closed first, so its walk ends as a stop
+    /// rather than as a cut-off it asks again, then the connection ends, which refuses every
+    /// request from then on and cancels those still out. In that order, as on the iPhone
+    /// (loop tasks 33 and 35). Safe to call more than once and from any thread. The
+    /// inventory's cache is emptied by `MenuBarDeviceList.endSession()`.
+    public func end() {
+        inventory.close()
+        connection.end()
+    }
+}
+
 /// The Mac menu bar app's one device read at a time, and what a second request for one
 /// does while it runs. Here rather than in the Mac app, which has no test bundle, so a test
 /// runs it (Q23).
@@ -239,7 +275,7 @@ public enum MenuBarStatusRead {
 ///
 /// The line is `SignInFailureLine.mac(for:kept:)`'s. The link is offered when the line is
 /// about the organization's approval: an approval the error names, or a decline the kept
-/// detail names, by the same rules that line reads them, and only for the states the
+/// detail names, as `SignInFailureLine.macFailure(for:kept:)` decides it with the line, and only for the states the
 /// iPhone's banner offers its link for (`ConsentState.actionLabel`). It is the read
 /// registration's link at `organizations`, `AdminConsentLink.url(registration: .read)`, as
 /// on the iPhone's sign-in screen, where no tenant is known yet.
@@ -259,21 +295,10 @@ public struct MenuBarSignInFailure: Equatable, Sendable {
     /// manager kept for it (`lastAuthFailure`). Nil when nothing is to be said, as after a
     /// cancel.
     public static func after(_ error: Error, kept: AuthFailureDetail?) -> MenuBarSignInFailure? {
-        guard let line = SignInFailureLine.mac(for: error, kept: kept) else { return nil }
-        return MenuBarSignInFailure(line: line, approvalLink: offersApproval(error, kept: kept)
+        // The line and the state it is about come from one decision, so the link cannot be
+        // offered beside a line that is not about the approval (C12 review, R1-3).
+        guard let failure = SignInFailureLine.macFailure(for: error, kept: kept) else { return nil }
+        return MenuBarSignInFailure(line: failure.line, approvalLink: failure.consent?.actionLabel != nil
                                     ? AdminConsentLink.url(registration: .read) : nil)
-    }
-
-    private static func offersApproval(_ error: Error, kept: AuthFailureDetail?) -> Bool {
-        guard let error = error as? AuthError else { return false }
-        let state: ConsentState?
-        if let named = ConsentDiagnostics.state(from: error), named != .granted {
-            state = named
-        } else if SignInFailureLine.wasDeclined(error, kept: kept) {
-            state = .declined
-        } else {
-            state = nil
-        }
-        return state?.actionLabel != nil
     }
 }

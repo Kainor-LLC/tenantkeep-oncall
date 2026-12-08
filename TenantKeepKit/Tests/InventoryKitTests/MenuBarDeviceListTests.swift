@@ -509,3 +509,131 @@ final class MenuBarSignInFailureTests: XCTestCase {
         XCTAssertNil(MenuBarSignInFailure.after(AuthError.userCancelled, kept: nil))
     }
 }
+
+// L4: the Mac's session ends its one connection, as the iPhone's `LiveSession.end()` does.
+// `MacModel` sends the device inventory, the Graph client and Privileged Access through
+// `MenuBarLiveConnection.connection` and calls `end()` when the session is let go of. A real
+// URLSession, really invalidated, with requests answered by a stub that counts them.
+
+/// Answers every request with 200 and an empty list, and counts those for the running test.
+private final class LiveConnectionStub: URLProtocol, @unchecked Sendable {
+    static let lock = NSLock()
+    nonisolated(unsafe) static var sent = 0
+    nonisolated(unsafe) static var counting: String?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.withLock {
+            if let marker = Self.counting, request.allHTTPHeaderFields?["Authorization"]?.contains(marker) == true { Self.sent += 1 }
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{\"value\":[]}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    static func reset(counting marker: String) { lock.withLock { sent = 0; counting = marker } }
+    static var count: Int { lock.withLock { sent } }
+
+    static func connection() -> SessionConnection {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [LiveConnectionStub.self]
+        return SessionConnection(URLSession(configuration: cfg))
+    }
+}
+
+/// Signed in as one person, with a token that names the running test.
+private struct LiveConnectionAuth: AuthManaging {
+    let token: String
+    var currentAccount: AdminAccount? { get async { AdminAccount(id: "a.t", tenantId: "t", username: "admin@example.com") } }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { token }
+    func signIn() async throws -> AdminAccount { throw AuthError.userCancelled }
+    func signOut(account: AdminAccount) async throws {}
+}
+
+final class MenuBarLiveConnectionTests: XCTestCase {
+
+    private let marker = UUID().uuidString
+
+    override func setUp() {
+        super.setUp()
+        LiveConnectionStub.reset(counting: marker)
+    }
+
+    func testTheSessionsEndRefusesEveryReaderAndSendsNothing() async throws {
+        let auth = LiveConnectionAuth(token: marker)
+        let live = MenuBarLiveConnection(auth: auth, pageSize: 5, connection: LiveConnectionStub.connection())
+        // The session's own Graph client, the one the Mac's Tenant Pulse and approval read use.
+        let graph = live.graph
+        let read = GraphRequest(path: "/admin/serviceAnnouncement/healthOverviews", scopes: ["ServiceHealth.Read.All"])
+
+        // Open, both readers send through the one connection.
+        _ = try await live.inventory.loadFirstPage()
+        _ = try await graph.send(read)
+        XCTAssertEqual(LiveConnectionStub.count, 2)
+
+        live.end()
+
+        XCTAssertTrue(live.connection.hasEnded)
+        do {
+            _ = try await live.connection.data(for: URLRequest(url: URL(string: "https://graph.microsoft.com/v1.0/organization")!))
+            XCTFail("an ended connection sends nothing")
+        } catch {
+            XCTAssertTrue(error is SessionConnectionEnded, "\(error)")
+        }
+        do {
+            _ = try await live.inventory.loadFirstPage()
+            XCTFail("the inventory of a session that ended reads nothing")
+        } catch {
+            XCTAssertTrue(error is InventoryClosed, "\(error)")
+        }
+        do {
+            _ = try await graph.send(read)
+            XCTFail("the Graph client of a session that ended sends nothing")
+        } catch {
+            XCTAssertEqual(error as? GraphError, .cancelled, "\(error)")
+        }
+        XCTAssertEqual(LiveConnectionStub.count, 2, "a request was sent after the session's end")
+
+        // A second end changes nothing.
+        live.end()
+        XCTAssertTrue(live.connection.hasEnded)
+    }
+}
+
+// C12 review, R1-3: the Mac's line and its approval link come from one decision.
+final class MenuBarSignInFailureOneDecisionTests: XCTestCase {
+
+    func testTheLinkIsOfferedExactlyWhenTheLineIsAboutAnApprovalThatOffersOne() {
+        let signInDecline = AuthFailureDetail(step: .signIn, aadErrorCode: "AADSTS65004", oauthError: "access_denied")
+        let otherStep = AuthFailureDetail(step: .tokenSilent, aadErrorCode: "AADSTS65004")
+        let cases: [(Error, AuthFailureDetail?)] = [
+            (AuthError.consentRequired, nil),
+            (AuthError.underlying("AADSTS65001: not consented"), nil),
+            (AuthError.underlying("AADSTS65004: declined"), nil),
+            (AuthError.underlying("Authorization_RequestDenied"), nil),
+            (AuthError.userCancelled, signInDecline),
+            (AuthError.userCancelled, otherStep),
+            (AuthError.underlying("MSAL error -50000"), signInDecline),
+            (AuthError.underlying("MSAL error -50000"), otherStep),
+            (AuthError.tenantMismatch, nil),
+            (AuthError.noAccount, nil),
+            (AuthError.interactionRequired, nil),
+            (URLError(.notConnectedToInternet), nil),
+        ]
+        for (error, kept) in cases {
+            let decided = SignInFailureLine.macFailure(for: error, kept: kept)
+            let shown = MenuBarSignInFailure.after(error, kept: kept)
+            XCTAssertEqual(shown?.line, decided?.line, "\(error)")
+            XCTAssertEqual(shown?.line, SignInFailureLine.mac(for: error, kept: kept), "\(error)")
+            if let state = decided?.consent {
+                XCTAssertEqual(decided?.line, SignInFailureLine.macConsent(state), "\(error)")
+            }
+            XCTAssertEqual(shown?.approvalLink != nil, decided?.consent?.actionLabel != nil, "\(error)")
+        }
+    }
+}

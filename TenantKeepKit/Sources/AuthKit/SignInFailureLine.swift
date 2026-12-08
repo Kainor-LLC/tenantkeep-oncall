@@ -79,22 +79,31 @@ public enum SignInFailureLine {
     /// iPhone's line or banner for it, in the iPhone's order: an approval the error names,
     /// then a decline the detail names, then the error.
     public static func mac(for error: Error, kept detail: AuthFailureDetail? = nil) -> String? {
-        guard let error = error as? AuthError else { return didNotComplete }
+        macFailure(for: error, kept: detail)?.line
+    }
+
+    /// `mac(for:kept:)`'s line, with the approval state it is about when it is one: an
+    /// approval the error names or a decline the detail names, nil for any other line. The
+    /// one place that decides both, so the Mac's approval link (`MenuBarSignInFailure`) is
+    /// offered by the rule that chose the line (C12 review, R1-3).
+    public static func macFailure(for error: Error, kept detail: AuthFailureDetail? = nil)
+        -> (line: String, consent: ConsentState?)? {
+        guard let error = error as? AuthError else { return (didNotComplete, nil) }
         if let state = ConsentDiagnostics.state(from: error), state != .granted {
-            return macConsent(state)
+            return (macConsent(state), state)
         }
         if wasDeclined(error, kept: detail) {
-            return macConsent(.declined)
+            return (macConsent(.declined), .declined)
         }
         switch error {
         case .userCancelled:
             return nil
         case .tenantMismatch:
-            return differentOrganization
+            return (differentOrganization, nil)
         case .noAccount:
-            return overtaken(on: .mac)
+            return (overtaken(on: .mac), nil)
         case .interactionRequired, .consentRequired, .sessionEnded, .differentAccount, .underlying:
-            return didNotComplete
+            return (didNotComplete, nil)
         }
     }
 }

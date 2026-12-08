@@ -57,6 +57,47 @@ private actor ScriptedEligibleAccess: PrivilegedAccessProviding {
     }
 }
 
+/// Signed in as one person. The tests that use it send nothing before the session ends.
+private actor SignedInAuth: AuthManaging {
+    var currentAccount: AdminAccount? { AdminAccount(id: "a.t", tenantId: "t", username: "admin@example.com") }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { "t" }
+    func signIn() async throws -> AdminAccount { throw AuthError.userCancelled }
+    func signOut(account: AdminAccount) async throws {}
+}
+
+/// Signed in as one person, refusing every token and counting the asks. A reader on a
+/// connection that has ended refuses before it asks; one on a URLSession of its own asks,
+/// and is refused here, so it sends nothing either.
+private actor TokenCountingAuth: AuthManaging {
+    private(set) var asked = 0
+    var currentAccount: AdminAccount? { AdminAccount(id: "a.t", tenantId: "t", username: "admin@example.com") }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        asked += 1
+        throw AuthError.interactionRequired
+    }
+    func signIn() async throws -> AdminAccount { throw AuthError.userCancelled }
+    func signOut(account: AdminAccount) async throws {}
+}
+
+/// Answers every request on this Mac with 500, so nothing a test asks reaches Microsoft,
+/// even when the wiring under test is broken and a request is created.
+private final class LocalOnly: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+
+    nonisolated static func session() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [LocalOnly.self]
+        return URLSession(configuration: cfg)
+    }
+}
+
 private let helpdesk = EligibleAccess(
     id: "schedule-1",
     kind: .directoryRole(roleDefinitionId: "729827e3-9c14-49f7-bb1b-9608f156bbb8", directoryScopeId: "/"),
@@ -96,6 +137,121 @@ final class MacModelWiringTests: XCTestCase {
             cached = try await inventory.cachedDevices()
         }
         XCTAssertTrue(cached.isEmpty, "the sign-out left the inventory's cache of the tenant's devices in memory")
+    }
+
+    // MARK: L4, the session's connection ends with the session
+
+    private func liveModel(auth: any AuthManaging = SignedInAuth()) -> (MacModel, MenuBarLiveConnection) {
+        let connection = MenuBarLiveConnection(auth: auth, pageSize: 5,
+                                               connection: SessionConnection(LocalOnly.session()))
+        let account = AdminAccount(id: "a.t", tenantId: "t", username: "admin@example.com")
+        return (MacModel(liveConnection: connection, auth: auth, account: account), connection)
+    }
+
+    private func assertRefused(_ live: MenuBarLiveConnection, file: StaticString = #filePath, line: UInt = #line) async {
+        XCTAssertTrue(live.connection.hasEnded, "the session's connection was left open", file: file, line: line)
+        do {
+            _ = try await live.connection.data(for: URLRequest(url: URL(string: "https://graph.microsoft.com/v1.0/organization")!))
+            XCTFail("a request after the session's end was sent", file: file, line: line)
+        } catch {
+            XCTAssertTrue(error is SessionConnectionEnded, "\(error)", file: file, line: line)
+        }
+        do {
+            _ = try await live.inventory.loadFirstPage()
+            XCTFail("the inventory of a session that ended read", file: file, line: line)
+        } catch {
+            XCTAssertTrue(error is InventoryClosed, "\(error)", file: file, line: line)
+        }
+    }
+
+    func testSignOutEndsTheSessionsConnection() async {
+        let (model, live) = liveModel()
+        XCTAssertEqual(model.mode, .live)
+        XCTAssertFalse(live.connection.hasEnded)
+
+        await model.signOut()
+
+        XCTAssertEqual(model.mode, .signedOut)
+        await assertRefused(live)
+    }
+
+    func testTheDemoInPlaceOfALiveSessionEndsItsConnection() async {
+        let (model, live) = liveModel()
+
+        model.enterDemo()
+
+        XCTAssertEqual(model.mode, .demo)
+        await assertRefused(live)
+        await model.signOut()
+    }
+
+    // L4 review, R1-1: Tenant Pulse, Privileged Access and the approval read are the
+    // session's, made where `goLive` makes them (`useSession`). With the connection ended and
+    // the model still live, as at the moment of a sign-out, each read is refused by the
+    // connection before a token is asked. A reader built on a URLSession of its own asks the
+    // sign-in for a token instead, which the stand-in refuses, so nothing is sent either way.
+
+    func testTenantPulseReadsThroughTheSessionsConnection() async {
+        let auth = TokenCountingAuth()
+        let (model, live) = liveModel(auth: auth)
+        live.end()
+
+        let watch = GraphCallWatch()
+        await watch.watching { await model.loadPulse() }
+
+        let asked = await auth.asked
+        XCTAssertEqual(asked, 0, "Tenant Pulse asked for a token after its session's connection ended")
+        XCTAssertTrue(watch.calls.contains { $0.template == "/admin/serviceAnnouncement/healthOverviews" && $0.cancelled },
+                      "Tenant Pulse's read was not refused by the session's connection: \(watch.calls)")
+        XCTAssertTrue(watch.calls.allSatisfy(\.cancelled), "\(watch.calls)")
+        await model.signOut()
+    }
+
+    func testPrivilegedAccessReadsThroughTheSessionsConnection() async {
+        let auth = TokenCountingAuth()
+        let (model, live) = liveModel(auth: auth)
+        live.end()
+
+        await model.loadRoles()
+
+        let asked = await auth.asked
+        XCTAssertEqual(asked, 0, "Privileged Access asked for a token after its session's connection ended")
+        // Refused by the ended connection: a read cut off, not a permission to grant.
+        XCTAssertEqual(model.rolesError, MenuBarActivation.interruptedReadLine)
+        await model.signOut()
+    }
+
+    func testTheApprovalReadGoesThroughTheSessionsConnection() async {
+        let auth = TokenCountingAuth()
+        let (model, live) = liveModel(auth: auth)
+        live.end()
+
+        let watch = GraphCallWatch()
+        await watch.watching { await model.settleActivationRouteForTests() }
+
+        let asked = await auth.asked
+        XCTAssertEqual(asked, 0, "the approval read asked for a token after its session's connection ended")
+        XCTAssertEqual(watch.calls.map(\.template), ["/servicePrincipals"],
+                       "the approval read was not made through the session's Graph client")
+        XCTAssertTrue(watch.calls.allSatisfy(\.cancelled), "\(watch.calls)")
+        await model.signOut()
+    }
+
+    // MARK: C12 review R1-1, the demo shows no failed sign-in's line
+
+    func testTheDemoClearsAFailedSignInsLineAndItsApprovalLink() async {
+        let model = MacModel(demoInventory: DemoInventoryProvider(latency: .zero), privileged: ScriptedEligibleAccess([]))
+        await model.signOut()
+        model.signInStandIn = FailingSignIn(AuthError.consentRequired, kept: nil)
+        await model.signIn()
+        XCTAssertNotNil(model.message)
+        XCTAssertNotNil(model.approvalLink)
+
+        model.enterDemo()
+
+        XCTAssertNil(model.message)
+        XCTAssertNil(model.approvalLink)
+        await model.signOut()
     }
 
     // MARK: C9, the sign-in failure line reads the kept detail
