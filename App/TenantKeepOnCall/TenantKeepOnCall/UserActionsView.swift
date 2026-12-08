@@ -485,12 +485,14 @@ final class UserActionsModel {
                     errorMessage = "Couldn't issue a pass. Nothing was issued."
                 }
             }
-        } catch let error as AuthError where SessionEndHeard.carried(by: error) != nil {
+        } catch let error as AuthError where signInAgain.endHeard(after: error) != nil {
             // The pass's token request met Microsoft's end of the session, so nothing was
             // sent: the read's sentence with this screen's tail, the window's sign-in beside
             // it, and the shift log says not sent. It fell to the line below, which says a
-            // pass may exist (loop task 42c).
-            let failure = ActionFailure.sessionEnded(SessionEndHeard.carried(by: error) ?? .home)
+            // pass may exist (loop task 42c). After an end heard elsewhere in the process the
+            // request finds nobody signed in (`noAccount`) or is read as consent required,
+            // and says the same end, not a missing permission (L9b, C6's R1-3).
+            let failure = ActionFailure.sessionEnded(signInAgain.endHeard(after: error) ?? .home)
             await provider.logOffGate(.issueTemporaryAccessPass, on: target, outcome: .failed(failure))
             errorMessage = failure.description + " Nothing was issued."
             writeEnd = WriteEnd(failure, line: errorMessage)
@@ -525,13 +527,21 @@ final class UserActionsModel {
     /// screen's line. Read as the Graph client reads the same refusals: a closed prompt is
     /// cancelled; no consent, no account and a silent request that needed a prompt are
     /// consent required; the rest are refused before sending. None of them sent anything.
+    /// `noAccount` and `consentRequired` reach this only when no end has been heard: after
+    /// one, the catch for the end takes them first (L9b).
     static func passRefusedAtSignIn(_ error: AuthError) -> (failure: ActionFailure, line: String) {
         switch error {
         case .userCancelled:
             return (.cancelled, "Cancelled. Nothing was issued.")
         case .consentRequired, .interactionRequired, .noAccount:
             return (.consentRequired, "This organization hasn't granted permission to issue a Temporary Access Pass. Nothing was issued.")
-        case .tenantMismatch, .underlying, .sessionEnded, .differentAccount:
+        case .tenantMismatch, .underlying:
+            return (.refused(reason: "The sign-in for the pass failed before anything was sent."),
+                    "Couldn't issue a pass: the sign-in failed before anything was sent. Nothing was issued.")
+        case .sessionEnded, .differentAccount:
+            // Unreachable from `issuePass`: the end and a different account each have their
+            // own catch above the one that asks this. Kept so the switch stays exhaustive,
+            // with the line that is true if one ever arrived (C6's R1-5).
             return (.refused(reason: "The sign-in for the pass failed before anything was sent."),
                     "Couldn't issue a pass: the sign-in failed before anything was sent. Nothing was issued.")
         }
