@@ -209,17 +209,29 @@ public struct GraphCallRecord: Sendable, Equatable {
     /// the read can name the call it is the outcome of and the call's own line can point at
     /// it (`GraphCallWatch`, C2). Nil for a record made by hand.
     public let callId: Int?
+    /// True when the call ended at its request for a token, so nothing was sent to Graph,
+    /// whatever the refusal: a prompt the person cancelled, or a task cut off while it
+    /// waited for the sign-in, is `cancelled` as a send cut off is, and only this says it
+    /// was never sent (C2's first review, R1-4; L6). False for a record made by hand.
+    public let endedAtTokenRequest: Bool
 
     /// True when the call ended as `GraphError.cancelled` (`GraphCallRefusal.cancelled`).
     public var cancelled: Bool { refusal == .cancelled }
 
-    /// True when the sign-in refused the call's token, or its request for one failed, so
-    /// nothing was sent to Graph.
+    /// True when the sign-in refused the call's token, or its request for one failed or was
+    /// cancelled, so nothing was sent to Graph.
     public var refusedBySignIn: Bool {
+        if endedAtTokenRequest { return true }
         switch refusal {
         case .consentRequired, .signInSessionEnded, .differentAccount, .signInFailed: return true
         case .cancelled, .tokensSessionEnded, nil: return false
         }
+    }
+
+    /// True when the call was refused because Microsoft ended its session: heard by the
+    /// sign-in, or kept in the record of the end and found in the ledger.
+    public var refusedForEndedSession: Bool {
+        refusal == .signInSessionEnded || refusal == .tokensSessionEnded
     }
 
     /// True when the call ended on a 2xx answer that the client handed back: what a read
@@ -230,7 +242,8 @@ public struct GraphCallRecord: Sendable, Equatable {
 
     public init(template: String, version: GraphAPIVersion, method: GraphRequest.Method,
                 httpStatus: Int?, durationMs: Int, retries: Int, urlErrorCode: Int? = nil,
-                refusal: GraphCallRefusal? = nil, requestId: String? = nil, callId: Int? = nil) {
+                refusal: GraphCallRefusal? = nil, requestId: String? = nil, callId: Int? = nil,
+                endedAtTokenRequest: Bool = false) {
         self.template = template
         self.version = version
         self.method = method
@@ -241,6 +254,7 @@ public struct GraphCallRecord: Sendable, Equatable {
         self.refusal = refusal
         self.requestId = requestId
         self.callId = callId
+        self.endedAtTokenRequest = endedAtTokenRequest
     }
 }
 
@@ -269,6 +283,16 @@ public final class GraphCallWatch: @unchecked Sendable {
     public func watching<T>(isolation: isolated (any Actor)? = #isolation,
                             _ body: () async throws -> T) async rethrows -> T {
         try await Self.$current.withValue(self, operation: body, isolation: isolation)
+    }
+
+    /// Runs `body` outside any watch: calls made within it, and in tasks it starts, are kept
+    /// by no watch, though the client's observer still records each. For reads beside a
+    /// watched read whose failure is not that read's: Tenant Pulse's Expiring card's extras,
+    /// which fail quietly, so a call of theirs is never named as the call the card failed
+    /// on (C2's second and third reviews, R2-2 and R3-2; L6).
+    public static func unwatched<T>(isolation: isolated (any Actor)? = #isolation,
+                                    _ body: () async throws -> T) async rethrows -> T {
+        try await $current.withValue(nil, operation: body, isolation: isolation)
     }
 
     func add(_ record: GraphCallRecord) {
@@ -337,6 +361,30 @@ public final class GraphCallWatch: @unchecked Sendable {
             $0.httpStatus == last.httpStatus && $0.urlErrorCode == last.urlErrorCode && $0.refusal == last.refusal
         }
         return same ? last : nil
+    }
+
+    /// The calls behind a read that failed because Microsoft ended its session, its calls
+    /// side by side. Only the first token request refused hears the end; a read beside it
+    /// is refused for the same ended session another way (kept in the record of the end and
+    /// found in the ledger), or finds nobody signed in, which the client records as consent
+    /// required. Each is the one ended session, so the read's line names every one of them
+    /// and no line of their own says consent required while the screen says the sign-in
+    /// ended (C2's third review, R3-1 and R3-3; L6).
+    ///
+    /// `call` is the one the line carries: the last call the sign-in refused with Microsoft's
+    /// end, otherwise the last refused for the ended session, otherwise the last that found
+    /// nobody signed in (a read of the card's that heard the end outside this watch). `others`
+    /// are the rest of those, in the order they ended. A call that met anything else (a 403,
+    /// a dropped connection, a cancellation) is not the end and keeps its own line. Nil when
+    /// no call was refused in any of those ways.
+    public func callsBehindAnEndedSession() -> (call: GraphCallRecord, others: [GraphCallRecord])? {
+        var ended = calls.filter { $0.refusedForEndedSession || $0.refusal == .consentRequired }
+        let index = ended.lastIndex { $0.refusal == .signInSessionEnded }
+            ?? ended.lastIndex { $0.refusal == .tokensSessionEnded }
+            ?? ended.indices.last
+        guard let index else { return nil }
+        let call = ended.remove(at: index)
+        return (call, ended)
     }
 }
 
@@ -751,6 +799,9 @@ public final class GraphClient: Sendable {
         // Set where the client ends the call itself and the thrown error alone would not say
         // why, for the record.
         var refusal: GraphCallRefusal?
+        // Set when the call ends at its request for a token, so the record says it was
+        // never sent, a cancelled prompt included (L6).
+        var atTokenRequest = false
 
         do {
             // The session this client's connection belongs to has ended: nothing is asked of
@@ -768,6 +819,7 @@ public final class GraphClient: Sendable {
                         try await self.token(for: request)
                     }
                 } catch let error as GraphError {
+                    atTokenRequest = true
                     refusal = GraphCallRefusal.ofSignIn(error)
                     if refusal == .signInFailed { lastURLErrorCode = note.urlErrorCode }
                     throw error
@@ -910,7 +962,8 @@ public final class GraphClient: Sendable {
             }
         } catch let error as GraphError {
             record(request, status: lastStatus, started: started, retries: retries, urlErrorCode: lastURLErrorCode,
-                   refusal: refusal ?? (error == .cancelled ? .cancelled : nil), requestId: lastRequestId)
+                   refusal: refusal ?? (error == .cancelled ? .cancelled : nil), requestId: lastRequestId,
+                   endedAtTokenRequest: atTokenRequest)
             throw error
         } catch {
             // Only the injected sleep can throw anything else, and it throws on cancellation.
@@ -980,7 +1033,8 @@ public final class GraphClient: Sendable {
     /// nil when nobody keeps the record.
     @discardableResult
     private func record(_ request: GraphRequest, status: Int?, started: Date, retries: Int, urlErrorCode: Int? = nil,
-                        refusal: GraphCallRefusal? = nil, requestId: String? = nil) -> Int? {
+                        refusal: GraphCallRefusal? = nil, requestId: String? = nil,
+                        endedAtTokenRequest: Bool = false) -> Int? {
         let watch = GraphCallWatch.current
         guard observer != nil || watch != nil else { return nil }
         let record = GraphCallRecord(
@@ -993,7 +1047,8 @@ public final class GraphClient: Sendable {
             urlErrorCode: urlErrorCode,
             refusal: refusal,
             requestId: requestId,
-            callId: GraphCallNumbers.shared.next())
+            callId: GraphCallNumbers.shared.next(),
+            endedAtTokenRequest: endedAtTokenRequest)
         watch?.add(record)
         observer?(record)
         return record.callId

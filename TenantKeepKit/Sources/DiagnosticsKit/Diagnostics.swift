@@ -157,6 +157,13 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
     /// On a screen's line for a read: the number of the client's call this line is the
     /// outcome of. That call's own line is listed under this one and is not counted.
     public let outcomeOfGraphCall: Int?
+    /// On a screen's line for a read whose one failure was more than one call: the numbers
+    /// of the other calls it is the outcome of, listed under it as `outcomeOfGraphCall`'s is
+    /// and counted nowhere. The line carries `outcomeOfGraphCall`'s status, code and request
+    /// id, never these. Nil when there are none, and never set without `outcomeOfGraphCall`.
+    /// A session Microsoft ended, heard by one of a card's reads while the read beside it
+    /// found nobody signed in (L6).
+    public let outcomeOfOtherGraphCalls: [Int]?
     /// False when the call was never sent to Graph: the sign-in refused its token, or its
     /// request for one failed. Nil otherwise. Said as `sent=no`.
     public let sentToGraph: Bool?
@@ -178,6 +185,7 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         urlErrorCode: Int? = nil,
         graphCallId: Int? = nil,
         outcomeOfGraphCall: Int? = nil,
+        outcomeOfOtherGraphCalls: [Int] = [],
         sentToGraph: Bool? = nil
     ) {
         self.id = UUID()
@@ -203,6 +211,8 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         self.urlErrorCode = urlErrorCode.flatMap { Self.urlErrorCodeRange.contains($0) ? $0 : nil }
         self.graphCallId = graphCallId
         self.outcomeOfGraphCall = outcomeOfGraphCall
+        let others = outcomeOfOtherGraphCalls.filter { $0 != outcomeOfGraphCall }
+        self.outcomeOfOtherGraphCalls = outcomeOfGraphCall == nil || others.isEmpty ? nil : others
         // Only ever said when it was not sent.
         self.sentToGraph = sentToGraph == false ? false : nil
     }
@@ -227,6 +237,12 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
             }
         }
         return code.flatMap { urlErrorCodeRange.contains($0) ? $0 : nil }
+    }
+
+    /// Every client call this line is the outcome of: `outcomeOfGraphCall`, then
+    /// `outcomeOfOtherGraphCalls`.
+    var namedGraphCalls: [Int] {
+        (outcomeOfGraphCall.map { [$0] } ?? []) + (outcomeOfOtherGraphCalls ?? [])
     }
 
     /// A copy carrying a Graph request id, with `id` and `timestamp` preserved.
@@ -354,7 +370,7 @@ public actor DiagnosticsRecorder {
         }
         // A screen's line for a call whose own line is already here takes it out of the
         // rings and lists it under itself; otherwise it waits for it.
-        if let call = event.outcomeOfGraphCall {
+        for call in event.namedGraphCalls {
             if let index = failures.firstIndex(where: { $0.event.graphCallId == call }) {
                 callsOf[event.id, default: []].append(failures.remove(at: index).event)
             } else if let index = successes.firstIndex(where: { $0.event.graphCallId == call }) {
@@ -384,7 +400,7 @@ public actor DiagnosticsRecorder {
     private func forget(_ events: [DiagnosticEvent]) {
         for event in events {
             callsOf[event.id] = nil
-            if let call = event.outcomeOfGraphCall, claimedBy[call] == event.id { claimedBy[call] = nil }
+            for call in event.namedGraphCalls where claimedBy[call] == event.id { claimedBy[call] = nil }
         }
     }
 

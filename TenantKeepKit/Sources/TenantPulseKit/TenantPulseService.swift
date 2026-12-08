@@ -159,7 +159,11 @@ public actor TenantPulseService: TenantPulseProviding {
         // tenant without Intune has no push certificate, and that is not an error. All
         // four start together; the extras used to wait for every page of the walk. When
         // the registrations fail, the extras are cancelled and awaited as this returns, so
-        // `heard` holds any end one of them met.
+        // `heard` holds any end one of them met. The extras' calls are kept by no watch
+        // (`GraphCallWatch.unwatched`): the card's line is the registrations', so a call of
+        // an extra is never named as the one the card failed on, its request id never
+        // carried, and an extra's quiet failure never leaves the card's call unnamed beside
+        // it (C2's reviews, R2-2 and R3-2; L6). Each still has its own line.
         async let saml = samlCertificates(noting: heard)
         async let push = applePushCertificate(noting: heard)
         async let vpp = vppTokens(noting: heard)
@@ -238,7 +242,9 @@ public actor TenantPulseService: TenantPulseProviding {
             headers: ["ConsistencyLevel": "eventual"],
             scopes: [TenantPulseScopes.applications])
         let graph = self.graph
-        guard let page = try? await heard.noting({ try await graph.collection(ServicePrincipalRecord.self, from: request, maxPages: 5) }) else { return [] }
+        guard let page = try? await GraphCallWatch.unwatched({
+            try await heard.noting({ try await graph.collection(ServicePrincipalRecord.self, from: request, maxPages: 5) })
+        }) else { return [] }
         return page.items.flatMap { principal -> [ExpiringItem] in
             let owner = principal.displayName ?? principal.id
             // One certificate appears twice on a SAML app, as Sign and Verify. One row.
@@ -269,7 +275,9 @@ public actor TenantPulseService: TenantPulseProviding {
     private func applePushCertificate(noting heard: HeardEnd) async -> [ExpiringItem] {
         let request = GraphRequest(path: Self.applePushCertificatePath, scopes: [TenantPulseScopes.deviceConfig])
         let graph = self.graph
-        guard let certificate = try? await heard.noting({ try await graph.decode(ApplePushCertificate.self, from: request) }),
+        guard let certificate = try? await GraphCallWatch.unwatched({
+                  try await heard.noting({ try await graph.decode(ApplePushCertificate.self, from: request) })
+              }),
               let end = certificate.expirationDateTime
         else { return [] }
         return [ExpiringItem(
@@ -302,7 +310,9 @@ public actor TenantPulseService: TenantPulseProviding {
             query: [URLQueryItem(name: "$select", value: Self.vppTokenFields)],
             scopes: [TenantPulseScopes.deviceConfig])
         let graph = self.graph
-        guard let page = try? await heard.noting({ try await graph.collection(VppToken.self, from: request, maxPages: 2) }) else { return [] }
+        guard let page = try? await GraphCallWatch.unwatched({
+            try await heard.noting({ try await graph.collection(VppToken.self, from: request, maxPages: 2) })
+        }) else { return [] }
         return page.items.compactMap { token in
             guard let end = token.expirationDateTime else { return nil }
             return ExpiringItem(

@@ -89,6 +89,49 @@ private final class OneReadHearsTheEnd: AuthManaging, @unchecked Sendable {
     func signOut(account: AdminAccount) async throws {}
 }
 
+/// Set once, read from any task.
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
+}
+
+/// The first token request hears Microsoft's end, but only once the other read, which is
+/// handed a token, has been refused by Graph, so which read meets which does not depend on
+/// a race (L6, R3-3).
+private final class HearsTheEndOnceTheOtherIsRefused: AuthManaging, @unchecked Sendable {
+    private let lock = NSLock()
+    private var told = false
+    let refused: Flag
+    init(refused: Flag) { self.refused = refused }
+    var currentAccount: AdminAccount? { get async { nil } }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        let hears = lock.withLock {
+            guard !told else { return false }
+            told = true
+            return true
+        }
+        guard hears else { return "token" }
+        for _ in 0..<1000 where !refused.isSet {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        throw AuthError.sessionEnded(.home)
+    }
+    func signIn() async throws -> AdminAccount { throw AuthError.noAccount }
+    func signOut(account: AdminAccount) async throws {}
+}
+
+/// Tenant Pulse with the Expiring card read through Graph, its extras beside it, and the
+/// other three refused as cancelled without a call.
+private struct ExpiringThroughGraph: TenantPulseProviding {
+    let service: TenantPulseService
+    func health() async throws -> ServiceHealthReport { throw TenantPulseError.cancelled }
+    func messages() async throws -> [ServiceMessage] { throw TenantPulseError.cancelled }
+    func expiringItems() async throws -> [ExpiringItem] { try await service.expiringItems() }
+    func secureScore() async throws -> SecureScoreSummary? { throw TenantPulseError.cancelled }
+}
+
 /// Tenant Pulse with the Service Health card read through Graph, its two reads side by side,
 /// and the other three refused as cancelled without a call.
 private struct HealthThroughGraph: TenantPulseProviding {
@@ -505,47 +548,142 @@ final class GraphCallRecordTests: XCTestCase {
     }
 
     /// The session ended, heard by one of the card's two reads, whichever asked first; the
-    /// other found nobody signed in. The load's line is the end, said as not sent, with the
-    /// call that heard it under it; the other read's consent required is a failure of its
-    /// own. The load's line carried no call, and both calls were counted beside it: three
-    /// failures for one ended session.
-    func testTheHealthCardsEndedSessionNamesTheReadThatHeardIt() async {
+    /// other found nobody signed in. One failure: the load's line is the end, said as not
+    /// sent, and both reads are listed under it, the line carrying the one that heard the
+    /// end. The other read's line said consent required, a failure of its own, while the
+    /// screen said the sign-in ended (C2's third review, R3-1; L6).
+    func testTheHealthCardsEndedSessionIsOneFailureNamingBothReads() async {
         for _ in 0..<3 {
             await DiagnosticsRecorder.shared.clear()
             await readHealth(graph(.status(200, headers: [:], body: #"{"value":[]}"#),
                                    auth: OneReadHearsTheEnd(at: TenantPulseScopes.health)))
-            let (lines, events, screen, call) = await healthReport(count: 2)
-            guard let screen, let call else { return XCTFail(lines.joined(separator: "\n")) }
-            let other = events.first { $0.graphCallId != nil }
-            guard let other else { return XCTFail(lines.joined(separator: "\n")) }
-            XCTAssertEqual(Set([call.endpointTemplate, other.endpointTemplate]), [Self.overviews, Self.issues])
-            // The recorder lists failures newest first; the other read's line is recorded
-            // from a task of its own, so it may come before or after the load's.
-            let newestFirst = events.reversed().map(\.id)
-            let screenFirst = newestFirst.first == screen.id
-            let screenSummary = "graphRead  notAuthorized  sent=no  endpoint=" + Self.pulse + "  newest=" + time(screen)
-            let otherSummary = "graphRead  consentRequired  sent=no  endpoint=" + (other.endpointTemplate ?? "")
-                + "  newest=" + time(other)
-            let screenEntry = [
-                "graphRead  notAuthorized  sent=no  endpoint=" + Self.pulse + "  ms=" + String(screen.durationMs ?? -1),
-                "graphRead  call-for=@  sent=no  endpoint=" + (call.endpointTemplate ?? "") + "  ms=" + String(call.durationMs ?? -1),
-            ]
-            let otherEntry = "graphRead  consentRequired  sent=no  endpoint=" + (other.endpointTemplate ?? "")
-                + "  ms=" + String(other.durationMs ?? -1)
-            func screenLines(_ marker: String) -> [String] {
-                ["[" + marker + "] " + time(screen) + "  " + screenEntry[0],
-                 "[>" + marker + "] " + time(call) + "  " + screenEntry[1].replacingOccurrences(of: "@", with: marker)]
+            var screen: DiagnosticEvent?
+            var under: [DiagnosticEvent] = []
+            for _ in 0..<200 {
+                screen = await DiagnosticsRecorder.shared.recentEvents().first { $0.outcomeOfGraphCall != nil }
+                if let screen { under = await DiagnosticsRecorder.shared.calls(under: screen.id) }
+                if under.count == 2 { break }
+                try? await Task.sleep(for: .milliseconds(10))
             }
-            let otherLine: (String) -> String = { "[" + $0 + "] " + self.time(other) + "  " + otherEntry }
-            let expected = [
-                "== Failure summary: 2 failures of 2 kinds, most frequent first ==",
-                "[G1] 1x  " + (screenFirst ? screenSummary : otherSummary),
-                "[G2] 1x  " + (screenFirst ? otherSummary : screenSummary),
+            let (lines, _, _) = await report()
+            guard let screen else { return XCTFail(lines.joined(separator: "\n")) }
+            XCTAssertEqual(under.count, 2, lines.joined(separator: "\n"))
+            XCTAssertEqual(Set(under.map(\.endpointTemplate)), [Self.overviews, Self.issues])
+            XCTAssertEqual(under.filter { $0.outcome == .notAuthorized }.count, 1, "the read that heard the end")
+            XCTAssertEqual(under.filter { $0.outcome == .consentRequired }.count, 1, "the read beside it")
+            XCTAssertEqual(screen.outcomeOfGraphCall, under.first { $0.outcome == .notAuthorized }?.graphCallId,
+                           "the line carries the read that heard the end")
+            XCTAssertEqual(lines, [
+                "== Failure summary: 1 failure of 1 kind, most frequent first ==",
+                "[G1] 1x  graphRead  notAuthorized  sent=no  endpoint=" + Self.pulse + "  newest=" + time(screen),
                 "",
-                "== Recent events: 2 failures of max 150, 0 successes of max 50 ==",
+                "== Recent events: 1 failures of max 150, 0 successes of max 50 ==",
                 "== Failures, newest first ==",
-            ] + (screenFirst ? screenLines("F1") + [otherLine("F2")] : [otherLine("F1")] + screenLines("F2"))
-            XCTAssertEqual(lines, expected)
+                "[F1] " + time(screen) + "  graphRead  notAuthorized  sent=no  endpoint=" + Self.pulse
+                    + "  ms=" + String(screen.durationMs ?? -1),
+            ] + under.map {
+                "[>F1] " + time($0) + "  graphRead  call-for=F1  sent=no  endpoint=" + ($0.endpointTemplate ?? "")
+                    + "  ms=" + String($0.durationMs ?? -1)
+            })
         }
+    }
+
+    /// One read heard the end and the other was answered with a 403. The load's line is the
+    /// end, with the read that heard it under it; the 403 is a failure of its own, with its
+    /// status and request id. Both record as not authorized, and the line named no call
+    /// (C2's third review, R3-3; L6).
+    func testTheHealthCardsEndBesideA403NamesTheReadThatHeardIt() async {
+        let forbiddenId = "12121212-3434-5656-7878-909090909090"
+        RecordedGraph.lock.withLock { RecordedGraph.answer = .status(403, headers: ["request-id": forbiddenId], body: "{}") }
+        let refused = Flag()
+        let sessionEnds = SessionEndRecord(defaults: UserDefaults(suiteName: sessionEndsSuite)!)
+        let client = GraphClient(auth: HearsTheEndOnceTheOtherIsRefused(refused: refused),
+                                 connection: SessionConnection(RecordedGraph.session()),
+                                 observer: { record in
+                                     if record.httpStatus == 403 { refused.set() }
+                                     Task { await DiagnosticsRecorder.shared.record(GraphDiagnostics.event(for: record)) }
+                                 },
+                                 sleep: { _ in }, jitter: { _ in 0 }, ledger: SharedSessionLedger(), sessionEnds: sessionEnds)
+        await readHealth(client)
+        let (lines, events, screen, call) = await healthReport(count: 2)
+        guard let screen, let call else { return XCTFail(lines.joined(separator: "\n")) }
+        let forbidden = events.first { $0.graphCallId != nil }
+        guard let forbidden else { return XCTFail(lines.joined(separator: "\n")) }
+        XCTAssertEqual(Set([call.endpointTemplate, forbidden.endpointTemplate]), [Self.overviews, Self.issues])
+        let screenFirst = events.reversed().first?.id == screen.id
+        let screenSummary = "graphRead  notAuthorized  sent=no  endpoint=" + Self.pulse + "  newest=" + time(screen)
+        let forbiddenSummary = "graphRead  notAuthorized  http=403  endpoint=" + (forbidden.endpointTemplate ?? "")
+            + "  newest=" + time(forbidden)
+        func screenLines(_ marker: String) -> [String] {
+            ["[" + marker + "] " + time(screen) + "  graphRead  notAuthorized  sent=no  endpoint=" + Self.pulse
+                + "  ms=" + String(screen.durationMs ?? -1),
+             "[>" + marker + "] " + time(call) + "  graphRead  call-for=" + marker + "  sent=no  endpoint="
+                + (call.endpointTemplate ?? "") + "  ms=" + String(call.durationMs ?? -1)]
+        }
+        let forbiddenLine: (String) -> String = {
+            "[" + $0 + "] " + self.time(forbidden) + "  graphRead  notAuthorized  http=403  endpoint="
+                + (forbidden.endpointTemplate ?? "") + "  ms=" + String(forbidden.durationMs ?? -1)
+                + "  graph-request-id=" + forbiddenId
+        }
+        XCTAssertEqual(lines, [
+            "== Failure summary: 2 failures of 2 kinds, most frequent first ==",
+            "[G1] 1x  " + (screenFirst ? screenSummary : forbiddenSummary),
+            "[G2] 1x  " + (screenFirst ? forbiddenSummary : screenSummary),
+            "",
+            "== Recent events: 2 failures of max 150, 0 successes of max 50 ==",
+            "== Failures, newest first ==",
+        ] + (screenFirst ? screenLines("F1") + [forbiddenLine("F2")] : [forbiddenLine("F1")] + screenLines("F2")))
+    }
+
+    /// The Expiring card's registrations refused with a 403, its extras refused the same way
+    /// with a request id of their own: the load's line carries the registrations' request id
+    /// and lists that call alone under it. An extra's call could be the one named, its
+    /// request id on the line (C2's second review, R2-2; L6).
+    func testTheExpiringCardsLineCarriesTheRegistrationsAndNoExtra() async {
+        let registrationsId = "34343434-5656-7878-9090-121212121212"
+        RecordedGraph.lock.withLock {
+            RecordedGraph.answerForPath = [
+                "/v1.0" + TenantPulseService.applicationsPath: .status(403, headers: ["request-id": registrationsId], body: "{}"),
+            ]
+        }
+        let graph = graph(.status(403, headers: ["request-id": Self.requestId], body: "{}"))
+        let model = TenantPulseModel(provider: ExpiringThroughGraph(service: TenantPulseService(graph: graph)))
+        await model.load()
+        await settle()
+        let screen = await DiagnosticsRecorder.shared.recentEvents().first { $0.outcomeOfGraphCall != nil }
+        guard let screen else { return XCTFail("no line names a call") }
+        let under = await DiagnosticsRecorder.shared.calls(under: screen.id)
+        XCTAssertEqual(screen.reportLine, time(screen) + "  graphRead  notAuthorized  http=403  endpoint=" + Self.pulse
+                       + "  ms=" + String(screen.durationMs ?? -1) + "  graph-request-id=" + registrationsId)
+        XCTAssertEqual(under.count, 1)
+        XCTAssertEqual(under.map { $0.callLine(outcomeOn: "F1") }, under.map {
+            time($0) + "  graphRead  call-for=F1  http=403  endpoint=/v1.0" + TenantPulseService.applicationsPath
+                + "  ms=" + String($0.durationMs ?? -1) + "  graph-request-id=" + registrationsId
+        })
+    }
+
+    /// A prompt the person cancelled sent nothing to Graph, and its line says so, as every
+    /// other refusal at the sign-in does. It said only that it was cancelled, as a send cut
+    /// off does (C2's first review, R1-4; L6).
+    func testACancelledPromptsLineSaysItWasNotSent() async {
+        let graph = graph(.status(200, headers: [:], body: #"{"value":[]}"#), refusal: .userCancelled)
+        _ = try? await graph.send(GraphRequest(path: ConditionalAccessService.policiesPath, scopes: ["Policy.Read.All"]))
+        var events: [DiagnosticEvent] = []
+        for _ in 0..<200 {
+            events = await DiagnosticsRecorder.shared.recentEvents()
+            if !events.isEmpty { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        guard let line = events.first else { return XCTFail("no line") }
+        let (lines, _, _) = await report()
+        XCTAssertEqual(lines, [
+            "== Failure summary: 1 failure of 1 kind, most frequent first ==",
+            "[G1] 1x  graphRead  userCancelled  sent=no  endpoint=" + Self.policies + "  newest=" + time(line),
+            "",
+            "== Recent events: 1 failures of max 150, 0 successes of max 50 ==",
+            "== Failures, newest first ==",
+            "[F1] " + time(line) + "  graphRead  userCancelled  sent=no  endpoint=" + Self.policies
+                + "  ms=" + String(line.durationMs ?? -1),
+        ])
     }
 }

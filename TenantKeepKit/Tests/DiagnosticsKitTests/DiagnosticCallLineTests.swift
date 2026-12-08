@@ -185,6 +185,64 @@ final class DiagnosticCallLineTests: XCTestCase {
         XCTAssertNil(DiagnosticsRecorder.withGraphRequestId(client).graphRequestId)
     }
 
+    // MARK: L6: one failure that was more than one call
+
+    /// A session Microsoft ended, heard by one read while the read beside it found nobody
+    /// signed in: one failure of one kind, both client lines listed under the screen's line
+    /// and neither counted, the screen's line carrying the first call's fields only. In each
+    /// order the three lines can arrive (C2's third review, R3-1).
+    func testALineNamingTwoCallsListsBothUnderItInAnyOrder() async {
+        for order in [[0, 1, 2], [1, 0, 2], [1, 2, 0], [2, 0, 1]] {
+            let r = DiagnosticsRecorder()
+            let heard = clientLine(.notAuthorized, http: nil, call: 40, sent: false)
+            let beside = clientLine(.consentRequired, http: nil, call: 41, sent: false)
+            let screen = DiagnosticEvent(operation: .graphRead, outcome: .notAuthorized, endpointTemplate: Self.screenEndpoint,
+                                         durationMs: 45, outcomeOfGraphCall: 40, outcomeOfOtherGraphCalls: [41],
+                                         sentToGraph: false)
+            let lines = [heard, beside, screen]
+            for index in order { await r.record(lines[index]) }
+            let report = await r.buildReport(environment: environment, includeTenantId: false)
+            let under = await r.calls(under: screen.id)
+            XCTAssertEqual(Set(under.map(\.id)), [heard.id, beside.id], "\(order)")
+            let callLines = under.map {
+                "[>F1] " + time($0) + "  graphRead  call-for=F1  sent=no  endpoint=" + Self.callEndpoint + "  ms=40"
+            }
+            XCTAssertEqual(fromSummary(report), [
+                "== Failure summary: 1 failure of 1 kind, most frequent first ==",
+                "[G1] 1x  graphRead  notAuthorized  sent=no  endpoint=" + Self.screenEndpoint + "  newest=" + time(screen),
+                "",
+                "== Recent events: 1 failures of max 150, 0 successes of max 50 ==",
+                "== Failures, newest first ==",
+                "[F1] " + time(screen) + "  graphRead  notAuthorized  sent=no  endpoint=" + Self.screenEndpoint + "  ms=45",
+            ] + callLines, "\(order)")
+            XCTAssertFalse(report.contains("consentRequired"), "\(order)")
+        }
+    }
+
+    /// A line naming two calls that leaves its ring takes both claims with it.
+    func testALineNamingTwoCallsLeavingItsRingTakesBothClaims() async {
+        let r = DiagnosticsRecorder(failureCapacity: 10, successCapacity: 10)
+        let screen = DiagnosticEvent(operation: .graphRead, outcome: .notAuthorized, endpointTemplate: Self.screenEndpoint,
+                                     outcomeOfGraphCall: 50, outcomeOfOtherGraphCalls: [51])
+        await r.record(screen)
+        for _ in 0..<10 {
+            await r.record(DiagnosticEvent(operation: .graphRead, outcome: .throttled, httpStatus: 429))
+        }
+        await r.record(clientLine(.notAuthorized, http: nil, call: 50))
+        await r.record(clientLine(.consentRequired, http: nil, call: 51))
+        let events = await r.recentEvents()
+        XCTAssertEqual(events.suffix(2).map(\.graphCallId), [50, 51], "each recorded as its own line")
+    }
+
+    /// The other calls are kept only beside a first call, and never repeat it.
+    func testOtherCallsAreKeptOnlyBesideAFirstCall() {
+        XCTAssertNil(DiagnosticEvent(operation: .graphRead, outcome: .notAuthorized, outcomeOfOtherGraphCalls: [1]).outcomeOfOtherGraphCalls)
+        XCTAssertNil(DiagnosticEvent(operation: .graphRead, outcome: .notAuthorized, outcomeOfGraphCall: 1,
+                                     outcomeOfOtherGraphCalls: [1]).outcomeOfOtherGraphCalls)
+        XCTAssertEqual(DiagnosticEvent(operation: .graphRead, outcome: .notAuthorized, outcomeOfGraphCall: 1,
+                                       outcomeOfOtherGraphCalls: [1, 2]).outcomeOfOtherGraphCalls, [2])
+    }
+
     /// `sent=no` is said only when the call was not sent; a true is not kept.
     func testSentIsSaidOnlyWhenNotSent() {
         let sent = DiagnosticEvent(operation: .graphRead, outcome: .transportError, sentToGraph: true)

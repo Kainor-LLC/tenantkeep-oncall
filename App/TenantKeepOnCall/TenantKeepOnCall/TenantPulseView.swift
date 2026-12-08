@@ -172,16 +172,31 @@ final class TenantPulseModel {
         // 18f; C2's first review, R1-2). A card's calls run side by side, so the call is
         // chosen by `concurrentCall`, not as the last to end, and only from calls whose own
         // line would say what the card's does (C2's second review, R2-1 and R2-3).
-        let call = reason.flatMap { reason in
-            outcomes.watches[reason.kind]?.concurrentCall(behindFailureThatDecoded: reason.outcome == .decodeFailure,
-                                                          cancelled: reason.outcome == .userCancelled,
-                                                          matching: { GraphDiagnostics.call($0, couldEndAs: reason.outcome) })
+        let named = reason.flatMap { reason in
+            outcomes.watches[reason.kind].flatMap { Self.calls(behind: reason, failure: outcomes.failures[reason.kind], in: $0) }
         }
         await DiagnosticsRecorder.shared.record(GraphDiagnostics.screenEvent(
             hasLoadedAnything ? .success : (reason?.outcome ?? .unknown),
             endpointTemplate: "/v1.0/admin/serviceAnnouncement",
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
-            urlErrorCode: reason?.urlErrorCode, call: call))
+            urlErrorCode: reason?.urlErrorCode, call: named?.call, others: named?.others ?? []))
+    }
+
+    /// The calls a card's failure was, from the watch around its read. A card that failed
+    /// because Microsoft ended the session names every read the end refused, the one that
+    /// heard it first: the read beside it found nobody signed in, and its line said consent
+    /// required while the screen said the sign-in ended (C2's third review, R3-1; L6). Any
+    /// other failure names the one call that could have failed the card as it failed, never
+    /// a call refused for an ended session, so a 403 beside one is named as the 403 (R3-3).
+    static func calls(behind reason: (kind: CardKind, outcome: DiagnosticOutcome, urlErrorCode: Int?),
+                      failure: Error?, in watch: GraphCallWatch) -> (call: GraphCallRecord, others: [GraphCallRecord])? {
+        if let failure, SessionEndHeard.carried(by: failure) != nil {
+            return watch.callsBehindAnEndedSession()
+        }
+        return watch.concurrentCall(behindFailureThatDecoded: reason.outcome == .decodeFailure,
+                                    cancelled: reason.outcome == .userCancelled,
+                                    matching: { !$0.refusedForEndedSession && GraphDiagnostics.call($0, couldEndAs: reason.outcome) })
+            .map { (call: $0, others: []) }
     }
 
     /// Why a load that showed nothing showed nothing, for its one diagnostics event: the

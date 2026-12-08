@@ -410,6 +410,78 @@ final class GraphCallRecordTests: XCTestCase {
         XCTAssertFalse(record(nil).refusedBySignIn)
     }
 
+    // MARK: L6, the leftovers of C2's reviews
+
+    /// A prompt the person cancelled: nothing was sent, and the record says so, though its
+    /// refusal is the `cancelled` a send cut off has. A send cut off was sent, and says
+    /// nothing of the kind (C2's first review, R1-4).
+    func testACancelledPromptIsRecordedAsNotSentAndACutOffSendIsNot() async {
+        auth.failure = .userCancelled
+        let thrown = await sendExpectingFailure(client())
+        XCTAssertEqual(thrown, .cancelled)
+        XCTAssertEqual(CallRecordStub.sent, 0)
+        let prompt = kept.all.last
+        XCTAssertEqual(prompt?.refusal, .cancelled)
+        XCTAssertEqual(prompt?.endedAtTokenRequest, true)
+        XCTAssertEqual(prompt?.refusedBySignIn, true)
+
+        auth.failure = nil
+        answer(.fail(.cancelled))
+        let cut = await sendExpectingFailure(client())
+        XCTAssertEqual(cut, .cancelled)
+        XCTAssertEqual(CallRecordStub.sent, 1)
+        let send = kept.all.last
+        XCTAssertEqual(send?.refusal, .cancelled)
+        XCTAssertEqual(send?.endedAtTokenRequest, false)
+        XCTAssertEqual(send?.refusedBySignIn, false)
+    }
+
+    /// A call made inside `unwatched` is kept by no watch, the one around it included, and
+    /// still reaches the client's observer.
+    func testACallMadeUnwatchedIsInNoWatch() async throws {
+        answer(.status(403, headers: ["request-id": Self.otherRequestId], body: "{}"),
+               .status(403, headers: ["request-id": Self.requestId], body: "{}"))
+        let client = client()
+        let watch = GraphCallWatch()
+        try? await watch.watching {
+            _ = try? await GraphCallWatch.unwatched { try await client.send(read) }
+            _ = try await client.send(read)
+        }
+        XCTAssertEqual(watch.calls.map(\.requestId), [Self.requestId])
+        XCTAssertEqual(kept.all.map(\.requestId), [Self.otherRequestId, Self.requestId])
+    }
+
+    /// A read that failed because Microsoft ended its session: the call that heard the end is
+    /// the one the line carries, and every other call the end refused, or that found nobody
+    /// signed in after it, is named with it. A call that met anything else is not (C2's
+    /// third review, R3-1 and R3-3).
+    func testTheCallsBehindAnEndedSession() {
+        func call(_ status: Int?, url: Int? = nil, refusal: GraphCallRefusal? = nil, id: Int) -> GraphCallRecord {
+            GraphCallRecord(template: "/x", version: .v1_0, method: .get, httpStatus: status, durationMs: 1,
+                            retries: 0, urlErrorCode: url, refusal: refusal, callId: id)
+        }
+        func named(_ records: GraphCallRecord...) -> [Int?]? {
+            let watch = GraphCallWatch()
+            records.forEach(watch.add)
+            return watch.callsBehindAnEndedSession().map { [$0.call.callId] + $0.others.map(\.callId) }
+        }
+        // The Service Health card: one read heard the end, the other found nobody signed in,
+        // in either order.
+        XCTAssertEqual(named(call(nil, refusal: .signInSessionEnded, id: 1), call(nil, refusal: .consentRequired, id: 2)), [1, 2])
+        XCTAssertEqual(named(call(nil, refusal: .consentRequired, id: 3), call(nil, refusal: .signInSessionEnded, id: 4)), [4, 3])
+        // Two refusals for the one end: the sign-in's is carried, the ledger's named with it.
+        XCTAssertEqual(named(call(nil, refusal: .signInSessionEnded, id: 5), call(503, refusal: .tokensSessionEnded, id: 6)), [5, 6])
+        XCTAssertEqual(named(call(503, refusal: .tokensSessionEnded, id: 7), call(nil, refusal: .tokensSessionEnded, id: 8)), [8, 7])
+        // A 403, a drop and a cancelled sibling beside the end are not the end.
+        XCTAssertEqual(named(call(403, id: 9), call(nil, refusal: .signInSessionEnded, id: 10),
+                             call(nil, url: -1005, id: 11), call(nil, url: -999, refusal: .cancelled, id: 12)), [10])
+        // The end heard outside the watch: the read that found nobody signed in is the call.
+        XCTAssertEqual(named(call(nil, refusal: .consentRequired, id: 13)), [13])
+        // Nothing the end refused: none.
+        XCTAssertNil(named(call(403, id: 14), call(nil, url: -1005, id: 15)))
+        XCTAssertNil(named())
+    }
+
     private func record(_ refusal: GraphCallRefusal?) -> GraphCallRecord {
         GraphCallRecord(template: "/x", version: .v1_0, method: .get, httpStatus: nil,
                         durationMs: 1, retries: 0, refusal: refusal)

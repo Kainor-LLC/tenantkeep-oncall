@@ -3182,8 +3182,13 @@ enum GraphDiagnostics {
     /// Before C2 the screen's line had none of these, so a dropped connection was two kinds
     /// of failure in the summary, a claims challenge two outcomes, and a 200 that would not
     /// decode a failure and a success.
+    ///
+    /// `others` are further calls the same one failure was, named too and listed under the
+    /// line, whose fields the line does not carry: the reads beside the one that heard
+    /// Microsoft's end of the session (`GraphCallWatch.callsBehindAnEndedSession()`, L6).
     static func screenEvent(_ outcome: DiagnosticOutcome, endpointTemplate: String, durationMs: Int,
-                            urlErrorCode: Int? = nil, call: GraphCallRecord? = nil) -> DiagnosticEvent {
+                            urlErrorCode: Int? = nil, call: GraphCallRecord? = nil,
+                            others: [GraphCallRecord] = []) -> DiagnosticEvent {
         DiagnosticEvent(
             operation: .graphRead,
             outcome: outcome,
@@ -3193,6 +3198,7 @@ enum GraphDiagnostics {
             durationMs: durationMs,
             urlErrorCode: call.map { $0.urlErrorCode } ?? urlErrorCode,
             outcomeOfGraphCall: call?.callId,
+            outcomeOfOtherGraphCalls: call == nil ? [] : others.compactMap(\.callId),
             sentToGraph: call?.refusedBySignIn == true ? false : nil)
     }
 
