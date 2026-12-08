@@ -514,6 +514,12 @@ final class AppRootModel {
     /// Cleared by the restore whatever it finds, including no sign-in system at all, and by
     /// demo mode.
     private(set) var isRestoringSession = true
+    /// True from the moment sign-out ends the session's connection until the app has gone
+    /// to the sign-in screen. In between, Instant alerts (up to 8 seconds) and the Intune App
+    /// SDK (up to 10) are told the account is leaving, and the module shell, whose reads the
+    /// ended connection refuses, would sit on "Loading devices…" meanwhile. The live shell
+    /// says it is signing out instead (`LiveShellHost`). Cleared by `endSession`.
+    private(set) var isSigningOut = false
     var consentState: ConsentState?
     var signInError: String?
 
@@ -1368,6 +1374,9 @@ final class AppRootModel {
             // a read landing in between found nobody signed in and said a permission was
             // missing (loop task 33's review, R2-2). Instant alerts and app protection, below,
             // use the sign-in, not this connection, and what sign-out erases is unchanged.
+            // The shell goes with the connection, in the same turn: while the two below are
+            // awaited its screens could only show a read that will not come (C7).
+            isSigningOut = true
             liveSession?.end()
             // Before the sign-in goes: unregistering from Instant alerts needs it. Only from
             // a live session: leaving the demo after a sign-in that could not be restored
@@ -1389,6 +1398,7 @@ final class AppRootModel {
     private func endSession(forgetting: Bool = true) {
         sessionCheck?.cancel()
         sessionCheck = nil
+        isSigningOut = false
         // Tenant-scoped data must not survive an account change (§7). Dropping the session
         // drops every service's cache with it.
         liveSession = nil
@@ -2542,7 +2552,20 @@ struct LiveShellHost<Shell: View>: View {
     @ViewBuilder let shell: (AppRootModel.LiveSession) -> Shell
 
     var body: some View {
-        if let session = root.liveSession {
+        if root.isSigningOut {
+            // Sign-out has ended the session's connection while Instant alerts and the Intune
+            // App SDK are still being told: no module screen is left waiting on a read that
+            // will not come (C7).
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("Signing out…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityElement(children: .combine)
+            .transition(.opacity)
+        } else if let session = root.liveSession {
             shell(session)
                 .id(root.liveShellIdentity)
                 .transition(.opacity)
