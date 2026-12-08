@@ -119,6 +119,49 @@ final class FeedbackRepliesTests: XCTestCase {
         }
     }
 
+    // MARK: - a locked issue (F4c, review note R1-2 of F4b)
+
+    func testALockedIssueKeepsTheBoxClosedAndAReadThatIsNotLockedLiftsIt() async {
+        let service = F4Service()
+        var locked: Bool? = true
+        var replyAnswer: (Int, Any) = (409, ["error": "thread_closed"])
+        service.answer = { request, _ in
+            if request.url!.path == "/feedback/threads" {
+                return F4Service.threadsAnswer(["token-142": F4.thread("TK-142", locked: locked)])(request)
+            }
+            return replyAnswer
+        }
+        let inbox = F4.inbox(service, F4.store([F4.request(142)]))
+
+        // Locked at the first read, before any answer was tried.
+        await inbox.refresh(.opened)
+        XCTAssertEqual(inbox.answerBlock("TK-142"), .closed)
+        XCTAssertEqual(inbox.answerLine("TK-142"), "This request no longer takes answers.")
+        XCTAssertFalse(inbox.canAnswer("TK-142"))
+        let refused = await inbox.answer("TK-142", text: answerText)
+        XCTAssertFalse(refused)
+        XCTAssertTrue(service.requests(to: "/feedback/threads/TK-142/reply").isEmpty, "nothing is sent while it is locked")
+
+        // Unlocked, then refused as closed, then a read that still says locked keeps it closed.
+        locked = false
+        await inbox.refresh(.opened)
+        XCTAssertNil(inbox.answerBlock("TK-142"))
+        await inbox.answer("TK-142", text: answerText)
+        XCTAssertEqual(inbox.answerBlock("TK-142"), .closed)
+        locked = true
+        await inbox.refresh(.opened)
+        XCTAssertEqual(inbox.answerBlock("TK-142"), .closed, "a read that says locked does not lift the refusal")
+        XCTAssertFalse(inbox.canAnswer("TK-142"))
+
+        // A service that does not say reads as not locked.
+        locked = nil
+        await inbox.refresh(.opened)
+        XCTAssertNil(inbox.answerBlock("TK-142"))
+        replyAnswer = (201, ["reference": "TK-142"])
+        let sent = await inbox.answer("TK-142", text: answerText)
+        XCTAssertTrue(sent)
+    }
+
     func testAReadThatFailsLiftsNoRefusal() async {
         let service = F4Service()
         let (inbox, _) = await readInbox(service) { _ in (409, ["error": "thread_closed"]) }

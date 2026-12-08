@@ -136,8 +136,10 @@ enum F4 {
 
     static func sha(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
 
-    static func thread(_ reference: String, status: String = "received", replies: [[String: Any]] = []) -> [String: Any] {
-        ["reference": reference, "status": status, "replies": replies]
+    static func thread(_ reference: String, status: String = "received", replies: [[String: Any]] = [], locked: Bool? = nil) -> [String: Any] {
+        var thread: [String: Any] = ["reference": reference, "status": status, "replies": replies]
+        if let locked { thread["locked"] = locked }
+        return thread
     }
 }
 

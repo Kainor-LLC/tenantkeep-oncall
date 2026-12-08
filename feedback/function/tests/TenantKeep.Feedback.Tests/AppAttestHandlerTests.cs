@@ -299,6 +299,7 @@ public sealed class AppAttestHandlerTests : IDisposable
         public Task<FeedbackRecord?> FindAsync(string tokenHash, CancellationToken cancel) =>
             _looks++ == 0 ? Task.FromResult<FeedbackRecord?>(null) : inner.FindAsync(tokenHash, cancel);
         public Task<bool> AddAsync(FeedbackRecord record, CancellationToken cancel) => inner.AddAsync(record, cancel);
+        public Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel) => inner.ReplaceAsync(record, cancel);
         public Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel) => inner.AllAsync(cancel);
         public Task DeleteAsync(string tokenHash, CancellationToken cancel) => inner.DeleteAsync(tokenHash, cancel);
     }
@@ -326,8 +327,30 @@ public sealed class AppAttestHandlerTests : IDisposable
             _added = true;
             return Task.FromResult(false);
         }
+        public Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel) => throw new NotSupportedException();
         public Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel) => throw new NotSupportedException();
         public Task DeleteAsync(string tokenHash, CancellationToken cancel) => throw new NotSupportedException();
+    }
+
+    // The table store for reports: a claim on an answer is written only over the record as read.
+
+    [Fact]
+    public async Task TheTableStoreReplacesARecordOnlyIfNobodyWroteItSinceItWasRead()
+    {
+        var table = new EtagTable();
+        var store = new TableFeedbackStore(table);
+        Assert.True(await store.AddAsync(new FeedbackRecord { RowKey = "r", IssueNumber = 142, Reference = "TK-142" }, default));
+
+        var first = (await store.FindAsync("r", default))!;
+        var second = (await store.FindAsync("r", default))!;
+        first.ReplyClaim = "one";
+        Assert.True(await store.ReplaceAsync(first, default));
+        second.ReplyClaim = "two";
+        Assert.False(await store.ReplaceAsync(second, default), "written meanwhile");
+        Assert.Equal("one", (await store.FindAsync("r", default))!.ReplyClaim);
+
+        table.Rows.Remove("report:r");
+        Assert.False(await store.ReplaceAsync(first, default), "no longer there");
     }
 
     // The table store for keys and challenges.
@@ -398,18 +421,21 @@ public sealed class AppAttestHandlerTests : IDisposable
 
         public override Task<NullableResponse<T>> GetEntityIfExistsAsync<T>(string partitionKey, string rowKey, IEnumerable<string>? select = null, CancellationToken cancellationToken = default)
         {
-            if (Rows.TryGetValue(Id(partitionKey, rowKey), out var held) && held.Entity is AttestedKey key)
+            if (Rows.TryGetValue(Id(partitionKey, rowKey), out var held) && held.Entity is AttestedKey or FeedbackRecord)
             {
-                var copy = Clone(key);
+                var copy = Clone(held.Entity);
                 copy.ETag = held.ETag;
-                return Task.FromResult((NullableResponse<T>)Response.FromValue((T)(object)copy, new Answer(200)));
+                return Task.FromResult((NullableResponse<T>)Response.FromValue((T)copy, new Answer(200)));
             }
             return Task.FromResult<NullableResponse<T>>(new Missing<T>());
         }
 
-        static T Clone<T>(T entity) => entity is AttestedKey k
-            ? (T)(object)new AttestedKey { RowKey = k.RowKey, PublicKey = k.PublicKey, Counter = k.Counter, AppId = k.AppId, Environment = k.Environment, Created = k.Created }
-            : entity;
+        static T Clone<T>(T entity) => entity switch
+        {
+            AttestedKey k => (T)(object)new AttestedKey { RowKey = k.RowKey, PublicKey = k.PublicKey, Counter = k.Counter, AppId = k.AppId, Environment = k.Environment, Created = k.Created },
+            FeedbackRecord r => (T)(object)new FeedbackRecord { RowKey = r.RowKey, IssueNumber = r.IssueNumber, Reference = r.Reference, ReplyClaim = r.ReplyClaim, ReplyTry = r.ReplyTry, ReplyClaimed = r.ReplyClaimed, ReplyPosted = r.ReplyPosted },
+            _ => entity,
+        };
     }
 
     sealed class Missing<T> : NullableResponse<T>

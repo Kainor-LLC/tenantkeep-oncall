@@ -63,8 +63,8 @@ public sealed class GitHubAppTests : IDisposable
         if (path.EndsWith("/issues") && request.Method == HttpMethod.Post) return Ok(new { number = 142 }, HttpStatusCode.Created);
         if (path.EndsWith("/comments") && request.Method == HttpMethod.Post) return Ok(new { id = 1 }, HttpStatusCode.Created);
         if (path.EndsWith("/issues/404")) return new HttpResponseMessage(HttpStatusCode.NotFound);
-        if (path.EndsWith("/issues/142")) return Ok(new { number = 142, state = "closed", state_reason = "not_planned", closed_at = "2026-09-08T09:30:00Z", labels = new[] { new { name = "bug" }, new { name = "status:planned" } } });
-        if (path.EndsWith("/issues/143")) return Ok(new { number = 143, state = "open", state_reason = "reopened", closed_at = (string?)null, labels = Array.Empty<object>() });
+        if (path.EndsWith("/issues/142")) return Ok(new { number = 142, state = "closed", state_reason = "not_planned", closed_at = "2026-09-08T09:30:00Z", locked = true, labels = new[] { new { name = "bug" }, new { name = "status:planned" } } });
+        if (path.EndsWith("/issues/143")) return Ok(new { number = 143, state = "open", state_reason = "reopened", closed_at = (string?)null, locked = false, labels = Array.Empty<object>() });
         if (path.EndsWith("/issues/142/comments"))
             return Ok(new object[]
             {
@@ -139,6 +139,7 @@ public sealed class GitHubAppTests : IDisposable
         Assert.Equal("not_planned", issue.StateReason);
         Assert.Equal(["bug", "status:planned"], issue.Labels);
         Assert.Equal(new DateTimeOffset(2026, 9, 8, 9, 30, 0, TimeSpan.Zero), issue.ClosedAt);
+        Assert.True(issue.Locked, "GitHub's locked");
         Assert.Equal([("From Connor", "OWNER", (long?)null), ("From the App", "NONE", 123456L)], comments.Select(c => (c.Body, c.Association, c.ViaAppId)));
     }
 
@@ -151,6 +152,7 @@ public sealed class GitHubAppTests : IDisposable
         Assert.NotNull(issue);
         Assert.False(issue.Closed);
         Assert.Null(issue.ClosedAt);
+        Assert.False(issue.Locked);
     }
 
     [Fact]

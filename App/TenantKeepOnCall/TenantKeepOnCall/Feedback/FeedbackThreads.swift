@@ -5,8 +5,8 @@ import Foundation
 // `POST /feedback/threads/{ref}/reply` (`feedback/README.md`, "Threads and Status"), read and
 // built by value so a test can check each.
 //
-// `GET /feedback/threads` answers `{"threads":[{"reference","status","replies":[{"from","text",
-// "at"}]}]}`. A token the service does not know is left out. `from` is `kainor` (a comment by a
+// `GET /feedback/threads` answers `{"threads":[{"reference","status","locked","replies":[{"from",
+// "text","at"}]}]}`. A token the service does not know is left out. `from` is `kainor` (a comment by a
 // member of Kainor-LLC) or `you` (the person's own answer, posted by the service).
 
 /// A reference as the service hands them out: TK and digits.
@@ -77,6 +77,9 @@ nonisolated struct FeedbackThread: Equatable, Sendable {
     let reference: String
     let status: FeedbackStatus
     let replies: [FeedbackReply]
+    /// The issue is locked on GitHub, so it takes no answers (F4c, review note R1-2 of F4b).
+    /// False when the service did not say.
+    var locked = false
 
     /// Kainor's replies, the ones the badge counts.
     var kainorReplies: Int { kainor.count }
@@ -97,19 +100,22 @@ nonisolated struct FeedbackThread: Equatable, Sendable {
     }
 
     /// Kainor's replies `mark` does not cover: each after its time, and those at its time beyond
-    /// the number it counted there. All of them when nothing was opened yet. A reply whose time
-    /// could not be read counts only until the thread is first opened.
+    /// the number it counted there. All of them when nothing was opened yet. Replies whose time
+    /// could not be read have no place in time, so they are counted: those beyond the number of
+    /// them the thread held when it was opened are unread (F4c, review note R1-4 of F4b).
     func unseen(after mark: FeedbackSeenMark?) -> Int {
         guard let mark else { return kainorReplies }
-        let newer = kainor.filter { ($0.at ?? .distantPast) > mark.through }.count
+        let newer = kainor.filter { reply in reply.at.map { $0 > mark.through } ?? false }.count
         let atTheMark = kainor.filter { $0.at == mark.through }.count
-        return newer + max(0, atTheMark - mark.atThatTime)
+        let undated = kainor.filter { $0.at == nil }.count
+        return newer + max(0, atTheMark - mark.atThatTime) + max(0, undated - mark.undated)
     }
 
     private static func mark(covering replies: [FeedbackReply]) -> FeedbackSeenMark {
         let times = replies.compactMap(\.at)
-        guard let newest = times.max() else { return .opened }
-        return FeedbackSeenMark(through: newest, atThatTime: times.filter { $0 == newest }.count)
+        let undated = replies.count - times.count
+        guard let newest = times.max() else { return FeedbackSeenMark(through: .distantPast, atThatTime: 0, undated: undated) }
+        return FeedbackSeenMark(through: newest, atThatTime: times.filter { $0 == newest }.count, undated: undated)
     }
 
     /// The answer's threads, or nil when it is not the shape the service answers with. A
@@ -125,7 +131,8 @@ nonisolated struct FeedbackThread: Equatable, Sendable {
                       let text = reply["text"] as? String, !text.isEmpty else { return nil }
                 return FeedbackReply(from: from, text: text, at: (reply["at"] as? String).flatMap(FeedbackTime.parse))
             }
-            return FeedbackThread(reference: reference, status: FeedbackStatus(service: thread["status"] as? String), replies: replies)
+            return FeedbackThread(reference: reference, status: FeedbackStatus(service: thread["status"] as? String), replies: replies,
+                                  locked: thread["locked"] as? Bool ?? false)
         }
     }
 }

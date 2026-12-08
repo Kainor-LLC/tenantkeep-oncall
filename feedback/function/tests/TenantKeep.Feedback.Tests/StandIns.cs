@@ -34,8 +34,30 @@ sealed class MemoryStore : IFeedbackStore, IRetentionState
     /// </summary>
     public bool AddRetried { get; set; }
 
-    public Task<FeedbackRecord?> FindAsync(string tokenHash, CancellationToken cancel) =>
-        Task.FromResult(Rows.TryGetValue(tokenHash, out var r) ? r : null);
+    /// <summary>A copy with its ETag, as the table reads it, so a change the caller makes is stored only by a write.</summary>
+    public Task<FeedbackRecord?> FindAsync(string tokenHash, CancellationToken cancel)
+    {
+        if (FindFails is { } e) throw e;
+        return Task.FromResult(Rows.TryGetValue(tokenHash, out var r) ? Copy(r) : null);
+    }
+
+    public Exception? FindFails { get; set; }
+    int _version;
+
+    /// <summary>As the table does with the record's ETag: written only if nobody wrote it since it was read.</summary>
+    public Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (!Rows.TryGetValue(record.RowKey, out var held) || held.ETag != record.ETag) return Task.FromResult(false);
+        var stored = Copy(record);
+        stored.ETag = new Azure.ETag((++_version).ToString());
+        Rows[record.RowKey] = stored;
+        Replaced++;
+        return Task.FromResult(true);
+    }
+
+    /// <summary>How often a record was written with its ETag.</summary>
+    public int Replaced { get; private set; }
 
     /// <summary>As the table client does, a cancelled token stops the write.</summary>
     public Task<bool> AddAsync(FeedbackRecord record, CancellationToken cancel)
@@ -61,6 +83,8 @@ sealed class MemoryStore : IFeedbackStore, IRetentionState
     {
         RowKey = r.RowKey, IssueNumber = r.IssueNumber, Reference = r.Reference,
         EmailHmac = r.EmailHmac, Created = r.Created, MissingSince = r.MissingSince,
+        ReplyClaim = r.ReplyClaim, ReplyTry = r.ReplyTry, ReplyClaimed = r.ReplyClaimed, ReplyPosted = r.ReplyPosted,
+        ETag = r.ETag,
     };
 
     public Task DeleteAsync(string tokenHash, CancellationToken cancel)
@@ -83,7 +107,10 @@ sealed class MemoryStore : IFeedbackStore, IRetentionState
     {
         if (UpdateFails is { } e) throw e;
         if (!Rows.ContainsKey(record.RowKey)) throw new Azure.RequestFailedException(404, "not there");
-        Rows[record.RowKey] = Copy(record);
+        // Written whatever was stored, as the table does with ETag.All.
+        var stored = Copy(record);
+        stored.ETag = new Azure.ETag((++_version).ToString());
+        Rows[record.RowKey] = stored;
         Updated++;
         return Task.CompletedTask;
     }
@@ -123,6 +150,7 @@ sealed class FakeGitHub : IGitHub, IGitHubRepository
         public bool Closed { get; set; }
         public DateTimeOffset? ClosedAt { get; set; }
         public string? StateReason { get; set; }
+        public bool Locked { get; set; }
         public List<GitHubComment> Comments { get; } = [];
     }
 
@@ -132,6 +160,11 @@ sealed class FakeGitHub : IGitHub, IGitHubRepository
     public Func<string, Exception?> Fails { get; set; } = _ => null;
     /// <summary>Runs once GitHub has the issue: a test cancels the request here, as a dropped connection would.</summary>
     public Action AfterCreate { get; set; } = () => { };
+    /// <summary>
+    /// Awaited before a step goes on ("comments" for a read of an issue's comments, "comment"
+    /// for a post), so a test can hold GitHub at that step as a slow GitHub would.
+    /// </summary>
+    public Func<string, Task> Pause { get; set; } = _ => Task.CompletedTask;
 
     public Task<IGitHubRepository> OpenAsync(CancellationToken cancel)
     {
@@ -149,14 +182,18 @@ sealed class FakeGitHub : IGitHub, IGitHubRepository
         return Task.FromResult(number);
     }
 
-    public Task AddCommentAsync(int issue, string body, CancellationToken cancel)
+    public async Task AddCommentAsync(int issue, string body, CancellationToken cancel)
     {
+        await Pause("comment");
         cancel.ThrowIfCancellationRequested();
         if (Fails("comment") is { } e) throw e;
         if (!Issues.TryGetValue(issue, out var found)) throw new GitHubException(404, "not there");
         found.Comments.Add(new GitHubComment(body, DateTimeOffset.UnixEpoch, "NONE", OurApp));
-        return Task.CompletedTask;
+        if (FailsAfterComment is { } after) throw after;
     }
+
+    /// <summary>Thrown once GitHub has taken a comment: its answer was lost or could not be read.</summary>
+    public Exception? FailsAfterComment { get; set; }
 
     /// <summary>Every issue asked for, in order.</summary>
     public List<int> Asked { get; } = [];
@@ -178,7 +215,7 @@ sealed class FakeGitHub : IGitHub, IGitHubRepository
         if (Fails("get") is { } e) throw e;
         if (GetFails(issue) is { } one) throw one;
         return Task.FromResult(Issues.TryGetValue(issue, out var i)
-            ? new IssueRead(new GitHubIssue(issue, i.Closed, i.StateReason, i.Labels, i.ClosedAt), 200)
+            ? new IssueRead(new GitHubIssue(issue, i.Closed, i.StateReason, i.Labels, i.ClosedAt, i.Locked), 200)
             : new IssueRead(null, Missing.GetValueOrDefault(issue, 404)));
     }
 
@@ -190,10 +227,11 @@ sealed class FakeGitHub : IGitHub, IGitHubRepository
     }
 
     /// <summary>As GitHub's client does, an issue it does not have reads as no comments.</summary>
-    public Task<IReadOnlyList<GitHubComment>> CommentsAsync(int issue, CancellationToken cancel)
+    public async Task<IReadOnlyList<GitHubComment>> CommentsAsync(int issue, CancellationToken cancel)
     {
+        await Pause("comments");
         if (Fails("comments") is { } e) throw e;
-        return Task.FromResult<IReadOnlyList<GitHubComment>>(Issues.TryGetValue(issue, out var found) ? [.. found.Comments] : []);
+        return Issues.TryGetValue(issue, out var found) ? [.. found.Comments] : [];
     }
 }
 

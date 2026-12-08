@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
@@ -176,11 +177,11 @@ public sealed class FeedbackHandler
                     var issue = await repository.GetIssueAsync(record.IssueNumber, cancel);
                     if (issue is null)
                     {
-                        threads.Add(new { reference = record.Reference, status = "unavailable", replies = Array.Empty<object>() });
+                        threads.Add(new { reference = record.Reference, status = "unavailable", locked = false, replies = Array.Empty<object>() });
                         continue;
                     }
                     var comments = await repository.CommentsAsync(record.IssueNumber, cancel);
-                    threads.Add(new { reference = record.Reference, status = Status(issue), replies = Replies(comments) });
+                    threads.Add(new { reference = record.Reference, status = Status(issue), locked = issue.Locked, replies = Replies(comments) });
                 }
             }
         }
@@ -213,31 +214,153 @@ public sealed class FeedbackHandler
         // An unknown token and a token for another report get the same answer.
         if (record is null || !string.Equals(record.Reference, reference, StringComparison.OrdinalIgnoreCase)) return NotFound();
 
+        // The answer is claimed on the request's record before anything is posted, so a second
+        // try of it cannot post while the first is still on its way to GitHub: the phone gives
+        // up after 30 seconds, and with GitHub slow the first try may still be running when the
+        // person taps again (review note R1-1 of F4b).
+        var replyHash = FeedbackRequest.TokenHash(request.ReplyId);
+        var tryId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+        var claimed = _time.GetUtcNow();
+        ReplyClaim claim;
+        try
+        {
+            claim = await ClaimReplyAsync(record, replyHash, tryId, claimed, cancel);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.LogWarning("A reply to {Reference} could not be claimed: {Failure}.", record.Reference, e.GetType().Name);
+            return Unavailable;
+        }
+        switch (claim)
+        {
+            case ReplyClaim.Posted: return ReplyUsed;
+            case ReplyClaim.Held: return Unavailable;
+            case ReplyClaim.NoRecord: return NotFound();
+        }
+
+        // Whether the comment is there, and whether that is known. Only a post GitHub may have
+        // taken without saying so leaves it unknown; the claim then stays until ReplyHeld is up.
+        var posted = false;
+        var known = true;
         try
         {
             var repository = await _github.OpenAsync(cancel);
-            // A second try of the same answer, after a first whose answer the phone lost: the
-            // comment is already there, so it is not posted again. The phone sends one call at
-            // a time, so two tries do not arrive together.
+            // A try of the same answer after a first whose claim ran out: the comment may be
+            // there, so it is not posted again.
             if (FeedbackRequest.ReplyPosted(await repository.CommentsAsync(record.IssueNumber, cancel), _github.AppId, request.ReplyId))
-                return Error(409, "reply_used", "This answer is already posted.");
-            await repository.AddCommentAsync(record.IssueNumber, FeedbackRequest.ReplyBody(request.Text, request.ReplyId), cancel);
+            {
+                posted = true;
+                return ReplyUsed;
+            }
+            // Past this, a try whose claim may run out before its post ends does not post.
+            if (_time.GetUtcNow() - claimed >= ReplyPostBy)
+            {
+                _log.LogWarning("A reply to {Reference} was not posted: it took too long to get there.", record.Reference);
+                return Unavailable;
+            }
+            try
+            {
+                await repository.AddCommentAsync(record.IssueNumber, FeedbackRequest.ReplyBody(request.Text, request.ReplyId), cancel);
+                posted = true;
+            }
+            catch (GitHubException e) when (e.Status == 403)
+            {
+                // Only the post's own 403: one on a read is GitHub refusing or limiting the
+                // read, not the issue refusing a comment (review note R1-3 of F4b).
+                _log.LogWarning("A reply to {Reference} was refused: GitHub status 403.", record.Reference);
+                return Error(409, "thread_closed", "This request no longer takes replies.");
+            }
+            catch (Exception e) when (e is not GitHubException { Status: 301 or (>= 400 and < 500) })
+            {
+                // No answer, a server error, a cancelled call or an answer that could not be
+                // read: GitHub may have taken the comment.
+                known = false;
+                throw;
+            }
         }
         catch (GitHubException e) when (e.Status is 301 or 404 or 410)
         {
             return Error(410, "thread_gone", "This request is no longer kept.");
-        }
-        catch (GitHubException e) when (e.Status == 403)
-        {
-            _log.LogWarning("A reply to {Reference} was refused: GitHub status 403.", record.Reference);
-            return Error(409, "thread_closed", "This request no longer takes replies.");
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             _log.LogWarning("A reply to {Reference} failed: {Failure}, GitHub status {Status}.", record.Reference, e.GetType().Name, (e as GitHubException)?.Status);
             return Unavailable;
         }
+        finally
+        {
+            if (known) await SettleReplyAsync(record.RowKey, record.Reference, replyHash, tryId, posted);
+        }
         return Json(201, new { reference = record.Reference });
+    }
+
+    static readonly Answer ReplyUsed = Error(409, "reply_used", "This answer is already posted.");
+
+    /// <summary>
+    /// How long a try's claim on an answer keeps other tries of it out. Longer than a try can
+    /// take to post: it does not start its post after <see cref="ReplyPostBy"/>, and GitHub's
+    /// client gives up on a call after 15 seconds. After it, a try reads the comments first.
+    /// </summary>
+    public static readonly TimeSpan ReplyHeld = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan ReplyPostBy = TimeSpan.FromMinutes(2);
+
+    enum ReplyClaim { Ours, Posted, Held, NoRecord }
+
+    /// <summary>
+    /// Claims the answer on the request's record, written only if nobody wrote the record since
+    /// it was read. Posted when this answer was posted; Held when another try of it claimed it
+    /// less than <see cref="ReplyHeld"/> ago; NoRecord when the record went meanwhile.
+    /// </summary>
+    async Task<ReplyClaim> ClaimReplyAsync(FeedbackRecord record, string replyHash, string tryId, DateTimeOffset now, CancellationToken cancel)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            if (record.ReplyClaim == replyHash)
+            {
+                // The table client retries a write whose answer was lost, and the retry is
+                // refused because the first try's write changed the record: the claim is ours.
+                if (record.ReplyTry == tryId) return ReplyClaim.Ours;
+                if (record.ReplyPosted) return ReplyClaim.Posted;
+                if (record.ReplyClaimed is { } at && now - at < ReplyHeld) return ReplyClaim.Held;
+            }
+            record.ReplyClaim = replyHash;
+            record.ReplyTry = tryId;
+            record.ReplyClaimed = now;
+            record.ReplyPosted = false;
+            if (await _store.ReplaceAsync(record, cancel)) return ReplyClaim.Ours;
+            if (await _store.FindAsync(record.RowKey, cancel) is not { } again) return ReplyClaim.NoRecord;
+            record = again;
+        }
+        return ReplyClaim.Held;
+    }
+
+    /// <summary>
+    /// Marks the claimed answer posted, or lets the claim go when it was not, so the next try
+    /// goes at once. Only while this try still holds the claim. Best effort: a claim left
+    /// behind keeps other tries out until <see cref="ReplyHeld"/> is up, and they then read the
+    /// comments first.
+    /// </summary>
+    async Task SettleReplyAsync(string rowKey, string reference, string replyHash, string tryId, bool posted)
+    {
+        try
+        {
+            if (await _store.FindAsync(rowKey, CancellationToken.None) is not { } held || held.ReplyClaim != replyHash || held.ReplyTry != tryId) return;
+            if (posted)
+            {
+                held.ReplyPosted = true;
+            }
+            else
+            {
+                held.ReplyClaim = "";
+                held.ReplyTry = "";
+                held.ReplyClaimed = null;
+            }
+            await _store.ReplaceAsync(held, CancellationToken.None);
+        }
+        catch (Exception e)
+        {
+            _log.LogWarning("The claim on a reply to {Reference} could not be settled: {Failure}.", reference, e.GetType().Name);
+        }
     }
 
     /// <summary>POST /feedback/attest/challenge: a challenge for the attestation that follows.</summary>

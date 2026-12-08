@@ -544,6 +544,183 @@ public sealed class FeedbackHandlerTests
         Assert.Empty(_github.Issues[142].Comments);
     }
 
+    // A slow GitHub (F4c, review note R1-1 of F4b): the phone gives up after 30 seconds and the
+    // person taps again while the first try is still on its way to GitHub.
+
+    [Theory]
+    [InlineData("comments")]
+    [InlineData("comment")]
+    public async Task ASecondTryWhileTheFirstIsStillWithGitHubIsNotPosted(string step)
+    {
+        var issue = await Sent(Token);
+        var reply = Body(new { token = Token, replyId = ReplyId, text = "Still happening" });
+        var github = new TaskCompletionSource();
+        var held = 0;
+        _github.Pause = s => s == step && held++ == 0 ? github.Task : Task.CompletedTask;
+
+        var first = Handler().ReplyAsync("TK-142", reply, From(), default);
+        Assert.False(first.IsCompleted, "the first try is held at GitHub");
+        var second = await Handler().ReplyAsync("TK-142", reply, From(), default);
+        Assert.Equal(503, second.Status);
+        Assert.Equal("unavailable", Json(second).GetProperty("error").GetString());
+        Assert.Empty(_github.Issues[issue].Comments);
+
+        github.SetResult();
+        Assert.Equal(201, (await first).Status);
+        Assert.Single(_github.Issues[issue].Comments);
+
+        // Once the first has posted, a third try is told it is posted, without asking GitHub.
+        var opened = _github.Opened;
+        var third = await Handler().ReplyAsync("TK-142", reply, From(), default);
+        Assert.Equal(409, third.Status);
+        Assert.Equal("reply_used", Json(third).GetProperty("error").GetString());
+        Assert.Equal(opened, _github.Opened);
+        Assert.Single(_github.Issues[issue].Comments);
+    }
+
+    [Fact]
+    public async Task AClaimThatRanOutIsTakenOverAndTheTryThatHeldItDoesNotPost()
+    {
+        var issue = await Sent(Token);
+        var reply = Body(new { token = Token, replyId = ReplyId, text = "Still happening" });
+        var github = new TaskCompletionSource();
+        var held = 0;
+        _github.Pause = s => s == "comments" && held++ == 0 ? github.Task : Task.CompletedTask;
+
+        var first = Handler().ReplyAsync("TK-142", reply, From(), default);
+        Assert.Equal(503, (await Handler().ReplyAsync("TK-142", reply, From(), default)).Status);
+
+        // The first try is still stuck reading the comments when its claim runs out.
+        _clock.Now += FeedbackHandler.ReplyHeld;
+        Assert.Equal(201, (await Handler().ReplyAsync("TK-142", reply, From(), default)).Status);
+        Assert.Single(_github.Issues[issue].Comments);
+
+        // The first try then finds the comment and posts nothing.
+        github.SetResult();
+        Assert.Equal(409, (await first).Status);
+        Assert.Single(_github.Issues[issue].Comments);
+    }
+
+    [Fact]
+    public async Task ATryThatReachesThePostTooLateDoesNotPostAndLetsItsClaimGo()
+    {
+        var issue = await Sent(Token);
+        var reply = Body(new { token = Token, replyId = ReplyId, text = "Still happening" });
+        var github = new TaskCompletionSource();
+        var held = 0;
+        _github.Pause = s => s == "comments" && held++ == 0 ? github.Task : Task.CompletedTask;
+
+        var first = Handler().ReplyAsync("TK-142", reply, From(), default);
+        _clock.Now += FeedbackHandler.ReplyPostBy;
+        github.SetResult();
+        Assert.Equal(503, (await first).Status);
+        Assert.Empty(_github.Issues[issue].Comments);
+
+        Assert.Equal(201, (await Handler().ReplyAsync("TK-142", reply, From(), default)).Status);
+        Assert.Single(_github.Issues[issue].Comments);
+    }
+
+    [Theory]
+    [InlineData(429)]
+    [InlineData(422)]
+    public async Task AnAnswerGitHubRefusedIsLetGoSoTheNextTryPostsAtOnce(int status)
+    {
+        var issue = await Sent(Token);
+        var reply = Body(new { token = Token, replyId = ReplyId, text = "x" });
+        _github.Fails = step => step == "comment" ? new GitHubException(status, "no") : null;
+        Assert.Equal(503, (await Handler().ReplyAsync("TK-142", reply, From(), default)).Status);
+
+        _github.Fails = _ => null;
+        Assert.Equal(201, (await Handler().ReplyAsync("TK-142", reply, From(), default)).Status);
+        Assert.Single(_github.Issues[issue].Comments);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(502)]
+    public async Task AnAnswerGitHubMayHaveTakenWaitsForItsClaimThenReadsTheComments(int status)
+    {
+        var issue = await Sent(Token);
+        var reply = Body(new { token = Token, replyId = ReplyId, text = "x" });
+        // GitHub took the comment and its answer was lost.
+        _github.FailsAfterComment = new GitHubException(status, "lost");
+        Assert.Equal(503, (await Handler().ReplyAsync("TK-142", reply, From(), default)).Status);
+        _github.FailsAfterComment = null;
+
+        Assert.Equal(503, (await Handler().ReplyAsync("TK-142", reply, From(), default)).Status);
+        _clock.Now += FeedbackHandler.ReplyHeld;
+        var later = await Handler().ReplyAsync("TK-142", reply, From(), default);
+        Assert.Equal(409, later.Status);
+        Assert.Equal("reply_used", Json(later).GetProperty("error").GetString());
+        Assert.Single(_github.Issues[issue].Comments);
+    }
+
+    [Fact]
+    public async Task AnotherAnswerIsPostedWhileAnEarlierOnesClaimIsKept()
+    {
+        var issue = await Sent(Token);
+        _github.FailsAfterComment = new GitHubException(0, "lost");
+        Assert.Equal(503, (await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default)).Status);
+        _github.FailsAfterComment = null;
+
+        var other = Body(new { token = Token, replyId = "otherReplyAAAAbbbbCCCCddddEEEEffffGGGGhhhhII", text = "y" });
+        Assert.Equal(201, (await Handler().ReplyAsync("TK-142", other, From(), default)).Status);
+        Assert.Equal(2, _github.Issues[issue].Comments.Count);
+    }
+
+    [Fact]
+    public async Task AReplyWhoseRecordCannotBeClaimedIsNotPosted()
+    {
+        await Sent(Token);
+        var opened = _github.Opened;
+        var store = new NeverReplaced(_store);
+        var handler = new FeedbackHandler(new Attest(true), new RateLimiter(_clock), store, _github, new EmailKey(), _clock, _log);
+        Assert.Equal(503, (await handler.ReplyAsync("TK-142", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default)).Status);
+        Assert.Empty(_github.Issues[142].Comments);
+        Assert.Equal(opened, _github.Opened);
+    }
+
+    /// Every write with an ETag is refused, as if another try wrote the record each time.
+    sealed class NeverReplaced(MemoryStore inner) : IFeedbackStore
+    {
+        public Task<FeedbackRecord?> FindAsync(string tokenHash, CancellationToken cancel) => inner.FindAsync(tokenHash, cancel);
+        public Task<bool> AddAsync(FeedbackRecord record, CancellationToken cancel) => inner.AddAsync(record, cancel);
+        public Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel) => Task.FromResult(false);
+        public Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel) => inner.AllAsync(cancel);
+        public Task DeleteAsync(string tokenHash, CancellationToken cancel) => inner.DeleteAsync(tokenHash, cancel);
+    }
+
+    [Fact]
+    public async Task ARefusedOrLimitedCommentsReadIsUnavailableNotClosed()
+    {
+        // GitHub's secondary rate limit can answer 403 with neither Retry-After nor a
+        // remaining count of 0 (review note R1-3 of F4b).
+        var issue = await Sent(Token);
+        var reply = Body(new { token = Token, replyId = ReplyId, text = "x" });
+        _github.Fails = step => step == "comments" ? new GitHubException(403, "limited") : null;
+        var answer = await Handler().ReplyAsync("TK-142", reply, From(), default);
+        Assert.Equal(503, answer.Status);
+        Assert.Equal("unavailable", Json(answer).GetProperty("error").GetString());
+        Assert.Empty(_github.Issues[issue].Comments);
+
+        _github.Fails = _ => null;
+        Assert.Equal(201, (await Handler().ReplyAsync("TK-142", reply, From(), default)).Status);
+    }
+
+    [Fact]
+    public async Task ThreadsSayWhetherTheIssueIsLocked()
+    {
+        var issue = await Sent(Token);
+        await Sent(OtherToken);
+        _github.Issues[issue].Locked = true;
+        await Sent("goneAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjjk");
+        _github.Issues.Remove(144);
+
+        var threads = Json(await Handler().ThreadsAsync($"{Token},{OtherToken},goneAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjjk", From(), default)).GetProperty("threads");
+        Assert.Equal([("TK-142", true), ("TK-143", false), ("TK-144", false)],
+            threads.EnumerateArray().Select(t => (t.GetProperty("reference").GetString(), t.GetProperty("locked").GetBoolean())));
+    }
+
     [Fact]
     public async Task AReplyToAnotherReportOrWithAnUnknownTokenIsNotFound()
     {

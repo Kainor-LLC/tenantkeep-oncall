@@ -9,8 +9,9 @@ namespace Kainor.TenantKeep.Feedback;
 /// <summary>
 /// An issue as the service reads it: its state, its labels and when it was last closed, nothing
 /// of its text. <paramref name="ClosedAt"/> is GitHub's closed_at, null while the issue is open.
+/// <paramref name="Locked"/> is GitHub's locked: the conversation on the issue is locked.
 /// </summary>
-public sealed record GitHubIssue(int Number, bool Closed, string? StateReason, IReadOnlyList<string> Labels, DateTimeOffset? ClosedAt = null);
+public sealed record GitHubIssue(int Number, bool Closed, string? StateReason, IReadOnlyList<string> Labels, DateTimeOffset? ClosedAt = null, bool Locked = false);
 
 /// <summary>
 /// An issue as GitHub answered for it: the issue, or, when GitHub does not show it, GitHub's
@@ -224,7 +225,8 @@ public sealed class GitHubApp : IGitHub
             var labels = answer["labels"]?.AsArray().Select(l => l?["name"]?.GetValue<string>()).OfType<string>().ToList() ?? [];
             var closed = answer["state"]?.GetValue<string>() == "closed";
             DateTimeOffset? closedAt = closed && answer["closed_at"] is JsonValue at && at.TryGetValue<DateTimeOffset>(out var when) ? when : null;
-            return new IssueRead(new GitHubIssue(issue, closed, answer["state_reason"]?.GetValue<string>(), labels, closedAt), status);
+            var locked = answer["locked"] is JsonValue lockedValue && lockedValue.TryGetValue<bool>(out var isLocked) && isLocked;
+            return new IssueRead(new GitHubIssue(issue, closed, answer["state_reason"]?.GetValue<string>(), labels, closedAt, locked), status);
         }
 
         public async Task<bool> IssuesEnabledAsync(CancellationToken cancel)

@@ -31,6 +31,19 @@ public sealed class FeedbackRecord : ITableEntity
     /// going; null otherwise. Retention deletes the record 180 days after it (Retention.cs).
     /// </summary>
     public DateTimeOffset? MissingSince { get; set; }
+    /// <summary>
+    /// The answer being posted on this request, or last posted: the SHA-256 of its replyId,
+    /// lowercase hex, never the ID; empty when none was. A try of an answer claims it here
+    /// before it posts (FeedbackHandler.ReplyAsync), so a second try of the same answer that
+    /// arrives while the first is still on its way to GitHub is not posted too.
+    /// </summary>
+    public string ReplyClaim { get; set; } = "";
+    /// <summary>Which try holds the claim: a random value of that try's own, so only it marks or releases it.</summary>
+    public string ReplyTry { get; set; } = "";
+    /// <summary>When that try claimed it.</summary>
+    public DateTimeOffset? ReplyClaimed { get; set; }
+    /// <summary>Whether that answer was posted.</summary>
+    public bool ReplyPosted { get; set; }
 }
 
 /// <summary>
@@ -56,6 +69,11 @@ public interface IFeedbackStore
     Task<FeedbackRecord?> FindAsync(string tokenHash, CancellationToken cancel);
     /// <summary>Adds the record. False when a record with the same token hash is already there.</summary>
     Task<bool> AddAsync(FeedbackRecord record, CancellationToken cancel);
+    /// <summary>
+    /// Writes the record over the one stored, only if nobody has written it since it was read
+    /// (its ETag). False when it was written meanwhile or is no longer there.
+    /// </summary>
+    Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel);
     /// <summary>Every report's record, for the daily retention run (Retention.cs).</summary>
     Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel);
     /// <summary>Deletes the record whose reply token has this hash. Nothing happens when it is not there.</summary>
@@ -110,6 +128,20 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState
             return true;
         }
         catch (RequestFailedException e) when (e.Status == 409)
+        {
+            return false;
+        }
+    }
+
+    public async Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        try
+        {
+            await _table.UpdateEntityAsync(record, record.ETag, TableUpdateMode.Replace, cancel);
+            return true;
+        }
+        catch (RequestFailedException e) when (e.Status is 412 or 404)
         {
             return false;
         }

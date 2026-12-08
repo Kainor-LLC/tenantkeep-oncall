@@ -143,9 +143,10 @@ final class FeedbackInbox {
             notOnRecord.remove(key)
             sentAnswers[key] = nil
             // A later read that returns the thread lifts a refusal kept from an answer: the
-            // service has it after all (not on record), Kainor may have opened it again
-            // (closed), or its issue is there again (gone). While the read says unavailable,
-            // `answerBlock` still closes the box from the status (review note R2-1 of F4).
+            // service has it after all (not on record), its issue is there again (gone), or
+            // it is no longer locked (closed). While the read says unavailable or locked,
+            // `answerBlock` still closes the box from the thread (review note R2-1 of F4,
+            // R1-2 of F4b).
             answerBlocks[key] = nil
         }
         let returned = Set(read.threads.map { FeedbackReference.key($0.reference) })
@@ -256,6 +257,7 @@ final class FeedbackInbox {
         let key = FeedbackReference.key(reference)
         if let block = answerBlocks[key] { return block }
         if notOnRecord.contains(key) { return .notOnRecord }
+        if threads[key]?.locked == true { return .closed }
         if threads[key]?.status == .unavailable { return .gone }
         if case .emailOnly(let reason) = route() { return .route(reason) }
         return nil
