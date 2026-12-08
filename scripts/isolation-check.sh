@@ -31,6 +31,7 @@
 # AND WHAT EACH APP TARGET LINKS, read from the Xcode project:
 #
 #   TenantKeepMac               no CredentialKit
+#   TenantKeepMacTests          nothing TenantKeepMac does not link, and no CredentialKit
 #   OnCallWatch Watch App       WatchBridgeKit only
 #   OnCallComplicationsExtension WatchBridgeKit only
 #   RelayNotificationService    RelayKit only
@@ -396,6 +397,42 @@ check_target_links "TenantKeepMac" never "CredentialKit"
 check_target_links "OnCallWatch Watch App" only "WatchBridgeKit"
 check_target_links "OnCallComplicationsExtension" only "WatchBridgeKit"
 check_target_links "RelayNotificationService" only "RelayKit"
+
+# check_test_target_links <test target> <host app target>
+#   A test bundle hosted in an app may link no package product the app does not link, and
+#   never CredentialKit. Linking nothing of its own is the usual case: it imports what the
+#   host links.
+check_test_target_links () {
+  local target="$1" host="$2"
+  if ! grep -q "/\* ${target} \*/ = {" "$PBXPROJ"; then
+    echo "❌ isolation-check: test target ${target} not found in the Xcode project"
+    exit 2
+  fi
+  echo "🔍 isolation-check: checking what ${target} links…"
+  local linked host_linked product
+  linked="$(target_products "$target")"
+  host_linked="$(target_products "$host")"
+  while IFS= read -r product; do
+    [[ -z "$product" ]] && continue
+    if [[ "$product" == "CredentialKit" ]]; then
+      echo "❌ ${target} links CredentialKit, which it must never link"
+      violations=$((violations + 1))
+    elif ! printf '%s\n' "$host_linked" | grep -qx "$product"; then
+      echo "❌ ${target} links ${product}, which ${host} does not; it may link only what ${host} links"
+      violations=$((violations + 1))
+    fi
+  done <<< "$linked"
+}
+
+# The Mac menu bar app's tests (M1) run inside the Mac app and reach only what it links.
+check_test_target_links "TenantKeepMacTests" "TenantKeepMac"
+mac_test_dir="${SCRIPT_DIR}/../App/TenantKeepOnCall/TenantKeepMacTests"
+mac_test_credential="$(grep -rlE '^[[:space:]]*(@[A-Za-z_]+[[:space:]]+)*import[[:space:]]+CredentialKit' "$mac_test_dir" 2>/dev/null || true)"
+if [[ -n "$mac_test_credential" ]]; then
+  echo "❌ The Mac app's tests import CredentialKit, which the Mac app never links:"
+  printf '   %s\n' $mac_test_credential
+  violations=$((violations + 1))
+fi
 
 # ---------------------------------------------------------------------------
 # Microsoft's Intune App SDK: the app target, one file, and nowhere else

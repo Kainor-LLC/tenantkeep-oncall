@@ -141,8 +141,9 @@ final class MacModel {
     @ObservationIgnored private var pulse: (any TenantPulseProviding)?
     @ObservationIgnored private var privileged: PrivilegedAccessService?
     /// Demo data's eligible access, in place of `privileged`, never beside it: it holds no
-    /// sign-in and sends nothing.
-    @ObservationIgnored private var demoPrivileged: DemoPrivilegedAccessProvider?
+    /// sign-in and sends nothing. A `DemoPrivilegedAccessProvider`, or a test's stand-in
+    /// (`init(demoInventory:privileged:)`).
+    @ObservationIgnored private var demoPrivileged: (any PrivilegedAccessProviding)?
     /// The one device read running, and what a second request for one does meanwhile
     /// (`MenuBarDeviceReads`): it waits rather than paging the tenant again beside it, a
     /// Refresh after a carry-on reads from the top once that ends, and a read of a session
@@ -188,11 +189,40 @@ final class MacModel {
     init(demo: Bool = false) {
         if demo {
             enterDemo()
+        } else if Self.hostsTests {
+            // Hosting TenantKeepMacTests: nothing is restored, so a test run never reads this
+            // Mac's own sign-in or sends anything to Microsoft. The tests make their own models.
         } else {
             restoring = true
             Task { await start() }
         }
     }
+
+    /// True when this process is the host of an XCTest run. Debug builds only: a Release
+    /// build always restores.
+    static var hostsTests: Bool {
+        #if DEBUG
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestConfigurationFilePath"] != nil || environment["XCTestSessionIdentifier"] != nil
+        #else
+        return false
+        #endif
+    }
+
+    #if DEBUG
+    /// TenantKeepMacTests only: demo mode, reading devices from `inventory` and eligible
+    /// access from `privileged`. Nothing is read until a test asks and no status timer runs,
+    /// so each test decides every read.
+    init(demoInventory inventory: any DeviceInventoryProviding, privileged: any PrivilegedAccessProviding) {
+        mode = .demo
+        account = AdminAccount(id: "demo", tenantId: "demo", username: "demo@demo.example", objectId: "demo")
+        deviceList = MenuBarDeviceList(inventory: inventory)
+        demoPrivileged = privileged
+    }
+
+    /// TenantKeepMacTests only: what `signIn()` asks in place of the sign-in manager.
+    @ObservationIgnored var signInStandIn: (any MacSignInSource)?
+    #endif
 
     private func start() async {
         defer { restoring = false }
@@ -285,7 +315,7 @@ final class MacModel {
         guard !restoring else { return }
         let policy = Policy.current()
         guard !policy.disabled else { turnedOffByOrganization = true; return }
-        guard let auth = prepare() else { return }
+        guard let auth = signInSource() else { return }
         // Microsoft's end of a session, kept by a request and not acted on yet: acted on
         // first, so the menu says why and a disabled or deleted account is erased before
         // anyone signs in, as on the phone. The next click signs in.
@@ -306,6 +336,23 @@ final class MacModel {
             message = failure?.line
             approvalLink = failure?.approvalLink
         }
+    }
+
+    /// What `signIn()` signs in through: the sign-in manager, or in TenantKeepMacTests the
+    /// test's stand-in, so the tests run `signIn()` itself.
+    private func signInSource() -> (any MacSignInSource)? {
+        #if DEBUG
+        if let signInStandIn { return signInStandIn }
+        #endif
+        return prepare()
+    }
+
+    /// `enter` for what `signIn()` signed in through. Always the sign-in manager outside
+    /// TenantKeepMacTests; a test's stand-in signs nobody in, so nothing goes live from it.
+    private func enter(_ source: any MacSignInSource, _ signed: AdminAccount, policy: Policy,
+                       justSignedIn: Bool) async {
+        guard let auth = source as? MSALAuthManager else { return }
+        await enter(auth, signed, policy: policy, justSignedIn: justSignedIn)
     }
 
     func signOut() async {
@@ -758,3 +805,13 @@ extension MacModel {
         }
     }
 }
+
+/// What `MacModel.signIn()` asks of the sign-in manager: the sign-in, and the detail it kept
+/// when the sign-in failed. `MSALAuthManager` in the app; a stand-in in TenantKeepMacTests.
+/// Not on the main actor, which this target gives everything by default: both are actors.
+nonisolated protocol MacSignInSource: Sendable {
+    func signIn() async throws -> AdminAccount
+    var lastAuthFailure: AuthFailureDetail? { get async }
+}
+
+extension MSALAuthManager: MacSignInSource {}
