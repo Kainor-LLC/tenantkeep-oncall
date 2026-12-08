@@ -142,13 +142,21 @@ final class SecurityListModel {
         let watch = GraphCallWatch()
         // Whether this load painted the lean list, whose missing alerts the screen says.
         var paintedLean = false
+        // The filter the lean list was read with. On a fresh screen a change of filter while
+        // it is out starts no load of its own, so it can differ from the filter the full read
+        // then asks with (C6 review R4-1).
+        var leanAsked: SecurityFilter?
         do {
             // With nothing on screen, the lean list paints first and the full list, with
             // every alert's evidence, replaces it. Its cursor is not kept: more rows read
             // from it would never get their alerts.
-            if incidents.isEmpty, let lean = try? await provider.incidentSummaries(matching: filter), loads.isCurrent(mine) {
-                incidents = lean.incidents
-                paintedLean = true
+            if incidents.isEmpty {
+                let leanFilter = filter
+                if let lean = try? await provider.incidentSummaries(matching: leanFilter), loads.isCurrent(mine) {
+                    incidents = lean.incidents
+                    paintedLean = true
+                    leanAsked = leanFilter
+                }
             }
             asked = filter
             let list = try await watch.watching { try await provider.incidents(matching: asked) }
@@ -176,8 +184,9 @@ final class SecurityListModel {
             // so it is never left loading with nothing in flight (review R1-2) and never shows
             // the old filter's answer as the new one's (review R2-1). A lean list that answered
             // with no rows on a screen with no earlier answer painted nothing, so it counts as
-            // nothing to keep (review R3-1).
-            let stillTrue = failure != nil || (paintedLean && (!incidents.isEmpty || hasLoaded))
+            // nothing to keep (review R3-1). Lean rows read under a filter changed before the
+            // full read asked are not true of the filter asked for either (review R4-1).
+            let stillTrue = failure != nil || (paintedLean && leanAsked == asked && (!incidents.isEmpty || hasLoaded))
                 || (settledFilter == asked && (hasLoaded || !incidents.isEmpty))
             if Self.isCancellation(error), stillTrue {
                 await Self.record(.userCancelled, urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started,

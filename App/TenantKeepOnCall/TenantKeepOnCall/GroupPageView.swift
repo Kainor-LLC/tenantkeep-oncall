@@ -809,6 +809,15 @@ final class GroupPageModel {
         var lines: [String] = []
         if !ownRefusals.isEmpty { lines.append((review.kind == .add ? "Not added. " : "Not removed. ") + ownRefusals.joined(separator: " ")) }
 
+        // Consent required after the window heard Microsoft's end elsewhere: once the sign-in
+        // has dropped the person, a change's token finds nobody signed in, which reaches the
+        // run as consent required. The page says the end with Sign in, as a read would, and
+        // not that a permission is missing (C6 review R1-4, L9 R1-1). That change is not
+        // named as not sent: a 401 Microsoft answered is consent required too.
+        let endHeardElsewhere: SessionEndHeard? = {
+            if case .failed(.consentRequired)? = run.stoppedBy { return signInAgain.windowEnd() }
+            return nil
+        }()
         var unsent = run.notSent
         if let stop = run.stoppedBy, let last = run.sent.last {
             switch stop {
@@ -827,6 +836,8 @@ final class GroupPageModel {
                     lines.append("Microsoft wants a fresh sign-in step before changing this group.")
                 }
                 unsent.insert(last.action, at: 0)
+            case .failed(.consentRequired) where endHeardElsewhere != nil:
+                if let heard = endHeardElsewhere { lines.append(SessionStanding.endedSentence(heard: heard)) }
             case .failed(.consentRequired) where last.action.request.scopes.contains(GroupWriteScopes.device):
                 lines.append(label(for: last.action, in: review) + ": " + Self.deviceConsentLine)
             // Microsoft ended the session at that change's token: the read's sentence, and it
@@ -850,15 +861,20 @@ final class GroupPageModel {
                          : (run.sent.isEmpty ? Self.turnedOffLine : Self.turnedOffPartWayLine))
         }
         errorMessage = lines.isEmpty ? nil : lines.joined(separator: " ")
-        if case .failed(let failure)? = run.stoppedBy { writeEnd = WriteEnd(failure, line: errorMessage) }
+        if case .failed(let failure)? = run.stoppedBy {
+            writeEnd = WriteEnd(endHeardElsewhere.map(ActionFailure.sessionEnded) ?? failure, line: errorMessage)
+        }
         notSentNames = unsent.map { label(for: $0, in: review) }
 
         // Read again after a change, and when every change failed: a group deleted or
         // changed since the page loaded refuses each one alike (G2 e).
         let everyOneFailed = !run.sent.isEmpty && run.sent.allSatisfy { if case .failed = $0.outcome { return true }; return false }
         // Not when the run stopped at Microsoft's end of the session: a read now would meet
-        // the end too, and the page's line already says it (item 18g).
-        let endedTheRun = run.stoppedBy.map { if case .failed(let failure) = $0 { return failure.sessionEndHeard != nil }; return false } ?? false
+        // the end too, and the page's line already says it (item 18g). Nor when it stopped at
+        // consent required after the window heard the end elsewhere, which the line says as
+        // well: a read now would find nobody signed in too (C6 review R1-4).
+        let endedTheRun = endHeardElsewhere != nil
+            || run.stoppedBy.map { if case .failed(let failure) = $0 { return failure.sessionEndHeard != nil }; return false } ?? false
         // The change shows at once; the read again replaces the list once it is in.
         if !requested.isEmpty { setMembers(members) }
         if !requested.isEmpty || (everyOneFailed && !endedTheRun) {

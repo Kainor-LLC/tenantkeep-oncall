@@ -256,6 +256,7 @@ final class ConditionalAccessDetailModel {
     }
 
     func loadChanges() async {
+        let before = (error: changesError, needConsent: changesNeedConsent)
         isLoadingChanges = true
         changesError = nil
         changesNeedConsent = false
@@ -264,6 +265,15 @@ final class ConditionalAccessDetailModel {
             changes = try await provider.changes(forPolicyId: policy.id)
             signInAgain.readAnswered()
         } catch {
+            // A read cancelled under the screen says nothing when what the trail showed is
+            // still true: the changes already read, or the line it said before, with its
+            // control. As the policies list does (item 18e). With nothing read and no line
+            // yet it says the cancelled line with Try again, as before.
+            if ConditionalAccessListModel.isCancellation(error), changes != nil || before.error != nil {
+                changesError = before.error
+                changesNeedConsent = before.needConsent
+                return
+            }
             let challenged = signInAgain.readFailed(error, readAgain: { [weak self] in await self?.loadChanges() })
             // After Microsoft's end, a read that finds nobody signed in says the end, not a
             // permission (M4's first review, R1-2).

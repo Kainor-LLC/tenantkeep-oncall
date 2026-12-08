@@ -345,10 +345,14 @@ final class GraphReadOneOutcomeTests: XCTestCase {
         // Then "Open only" turned off, and the read the change starts cut off (review R2-1):
         // the open-only answer is not the answer for every incident, so the screen says the
         // cancelled line with Try again instead of showing it as the new filter's.
+        // Waited for by what the read leaves (review R3-2): only a load that ends sets the
+        // line, and the screen said none before the change.
+        XCTAssertNil(filtered.errorMessage)
         filtered.openOnly = false
-        for _ in 0..<200 where !filtered.isLoading { await Task.yield() }
-        XCTAssertTrue(filtered.isLoading, "the change of filter starts a read")
-        for _ in 0..<500 where filtered.isLoading { try? await Task.sleep(for: .milliseconds(10)) }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while filtered.isLoading || filtered.errorMessage == nil, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
         XCTAssertFalse(filtered.isLoading)
         XCTAssertFalse(filtered.isFiltered)
         XCTAssertEqual(filtered.errorMessage, SecurityListModel.describe(SecurityError.cancelled))

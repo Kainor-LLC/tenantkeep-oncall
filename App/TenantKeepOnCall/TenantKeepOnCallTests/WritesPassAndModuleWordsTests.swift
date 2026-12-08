@@ -211,8 +211,8 @@ final class WritesPassAndModuleWordsTests: XCTestCase {
 
     // MARK: - the group page
 
-    private func openPage(_ groups: ScriptedGroups) async -> GroupPageModel {
-        let page = GroupPageModel(groupId: "g-hd-vpn", provider: groups, policy: GroupWritePolicy(mode: .all, prefix: "HD-"),
+    private func openPage(_ groups: ScriptedGroups, groupId: String = "g-hd-vpn") async -> GroupPageModel {
+        let page = GroupPageModel(groupId: groupId, provider: groups, policy: GroupWritePolicy(mode: .all, prefix: "HD-"),
                                   writesAllowed: true,
                                   searchPeople: { try await DemoSignInTriageProvider(latency: .milliseconds(1)).searchUsers(prefix: $0) },
                                   strict: { false },
@@ -267,6 +267,72 @@ final class WritesPassAndModuleWordsTests: XCTestCase {
         XCTAssertEqual(page.notSentNames, [nameOf(colleagueB)])
         XCTAssertEqual(groups.count("page"), 1, "not read again")
         XCTAssertEqual(groups.count("membersPage"), 1)
+    }
+
+    /// L9 item 2 (C6 review R1-4, L9 R1-1): the end heard elsewhere first, so the first
+    /// change's token finds nobody signed in and the run stops at consent required. The page
+    /// says the end the window heard with Sign in beside it, not that a permission is missing,
+    /// and is not read again, as for a run that met the end itself. The stopped change is not
+    /// named as not sent (a 401 that was sent is consent required too); the one after it is.
+    func testARunStoppedByConsentAfterAnEndHeardElsewhereSaysTheEndAndDoesNotReadThePageAgain() async throws {
+        for heard in [SessionEndHeard.home, .customer("Contoso")] {
+            let groups = ScriptedGroups()
+            groups.answer(colleagueA.id, with: .failed(.consentRequired))
+            let page = await openPage(groups)
+            page.signInAgain.windowEnd = { heard }
+
+            try await add([colleagueA, colleagueB], on: page)
+
+            XCTAssertEqual(groups.sent, [colleagueA.id], "\(heard): the run stopped at the first")
+            XCTAssertEqual(page.errorMessage, SessionStanding.endedSentence(heard: heard), "\(heard)")
+            XCTAssertEqual(page.writeEndHeard, heard, "\(heard): Sign in beside it")
+            XCTAssertEqual(page.notSentNames, [nameOf(colleagueB)], "\(heard)")
+            XCTAssertEqual(groups.count("page"), 1, "\(heard): not read again")
+            XCTAssertEqual(groups.count("membersPage"), 1, "\(heard): members not read again")
+        }
+    }
+
+    /// The same for a device add, which with no end heard says Device.Read.All must be
+    /// approved: after an end heard elsewhere it says the end with Sign in instead.
+    func testADeviceRunStoppedByConsentAfterAnEndHeardElsewhereSaysTheEnd() async throws {
+        let front01 = try XCTUnwrap(DemoGroupWritesProvider.devices.first { $0.id == "d-desktop-front01" })
+        let front02 = try XCTUnwrap(DemoGroupWritesProvider.devices.first { $0.id == "d-desktop-front02" })
+        for heard in [SessionEndHeard.home, .customer("Contoso")] {
+            let groups = ScriptedGroups()
+            groups.answer(front01.id, with: .failed(.consentRequired))
+            let page = await openPage(groups, groupId: "g-hd-printers")
+            page.signInAgain.windowEnd = { heard }
+
+            page.review(addingDevices: [front01, front02])
+            page.reviewed(try XCTUnwrap(page.reviewing))
+            await settle { page.lastRun != nil && !page.working }
+            await page.settle()
+
+            XCTAssertEqual(groups.sent, [front01.id], "\(heard)")
+            XCTAssertEqual(page.errorMessage, SessionStanding.endedSentence(heard: heard), "\(heard)")
+            XCTAssertEqual(page.writeEndHeard, heard, "\(heard)")
+            XCTAssertEqual(page.notSentNames, ["DESKTOP-FRONT02"], "\(heard)")
+            XCTAssertEqual(groups.count("page"), 1, "\(heard): not read again")
+            XCTAssertEqual(groups.count("membersPage"), 1, "\(heard)")
+        }
+    }
+
+    /// The other side of that: consent required with no end heard is a real refusal, the
+    /// person still signed in, so the permission line with no Sign in, and the page is read
+    /// again as before (G2 e).
+    func testARunStoppedByConsentWithNoEndHeardStillReadsThePageAgain() async throws {
+        let groups = ScriptedGroups()
+        groups.answer(colleagueA.id, with: .failed(.consentRequired))
+        let page = await openPage(groups)
+        page.signInAgain.windowEnd = { nil }
+
+        try await add([colleagueA, colleagueB], on: page)
+
+        XCTAssertEqual(groups.sent, [colleagueA.id])
+        XCTAssertEqual(page.errorMessage, nameOf(colleagueA) + ": " + ActionFailure.consentRequired.description)
+        XCTAssertNil(page.writeEndHeard)
+        XCTAssertEqual(groups.count("page"), 2, "read again")
+        XCTAssertEqual(groups.count("membersPage"), 2)
     }
 
     /// The other side of 18g, unchanged: every change failed for its own reason, so the
