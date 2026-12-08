@@ -52,6 +52,21 @@ struct MacMenuView: View {
             }
             if let message = model.message {
                 Text(message).font(.caption).foregroundStyle(.orange)
+                // Beside a sign-in line about the organization's approval, as the iPhone's
+                // banner offers it (C12).
+                if let approvalLink = model.approvalLink {
+                    HStack {
+                        Link("Approve for your organization", destination: approvalLink)
+                            .accessibilityHint("For an Entra administrator. Opens Microsoft's approval page in your browser.")
+                        Button("Copy the approval link") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(approvalLink.absoluteString, forType: .string)
+                        }
+                        .accessibilityHint("Copies the link, to send to an Entra administrator.")
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
             }
             Divider()
                 .onAppear { model.menuOpened() }

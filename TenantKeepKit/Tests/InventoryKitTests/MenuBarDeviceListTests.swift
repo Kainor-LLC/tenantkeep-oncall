@@ -459,3 +459,53 @@ final class MenuBarStatusReadTests: XCTestCase {
         XCTAssertEqual(log, ["session", "session", "pulse"])
     }
 }
+
+// C12 (MASTER-TODO item 21): when the organization's approval is missing or was declined,
+// the Mac's sign-in line offers the approval link, as the iPhone's banner does.
+// `MacModel.signIn` shows what `MenuBarSignInFailure.after` gives.
+final class MenuBarSignInFailureTests: XCTestCase {
+
+    private let link = AdminConsentLink.url(registration: .read)
+
+    func testAMissingApprovalOffersTheReadApprovalLink() throws {
+        let failure = try XCTUnwrap(MenuBarSignInFailure.after(AuthError.consentRequired, kept: nil))
+        XCTAssertEqual(failure.line, SignInFailureLine.macConsent(.organizationApprovalRequired))
+        XCTAssertTrue(failure.line.contains("TenantKeep Menu Bar"))
+        XCTAssertNotNil(link)
+        XCTAssertEqual(failure.approvalLink, link)
+
+        let named = MenuBarSignInFailure.after(AuthError.underlying("AADSTS65001: not consented"), kept: nil)
+        XCTAssertEqual(named?.approvalLink, link)
+    }
+
+    func testADeclineOffersTheLinkWhetherTheErrorOrTheKeptDetailNamesIt() {
+        XCTAssertEqual(MenuBarSignInFailure.after(AuthError.underlying("AADSTS65004: declined"), kept: nil)?.approvalLink, link)
+
+        let kept = AuthFailureDetail(step: .signIn, aadErrorCode: "AADSTS65004", oauthError: "access_denied")
+        let declined = MenuBarSignInFailure.after(AuthError.userCancelled, kept: kept)
+        XCTAssertEqual(declined?.line, SignInFailureLine.macConsent(.declined))
+        XCTAssertEqual(declined?.approvalLink, link)
+    }
+
+    func testOtherFailuresOfferNoLink() {
+        // A missing role is not fixed by an approval, and the iPhone's banner offers no link.
+        let role = MenuBarSignInFailure.after(AuthError.underlying("Authorization_RequestDenied"), kept: nil)
+        XCTAssertEqual(role?.line, SignInFailureLine.macConsent(.roleMissing))
+        XCTAssertNil(role?.approvalLink)
+
+        for error: Error in [AuthError.tenantMismatch, AuthError.noAccount, AuthError.interactionRequired,
+                             AuthError.underlying("MSAL error -50000"), URLError(.notConnectedToInternet)] {
+            let failure = MenuBarSignInFailure.after(error, kept: nil)
+            XCTAssertEqual(failure?.line, SignInFailureLine.mac(for: error), "\(error)")
+            XCTAssertNil(failure?.approvalLink, "\(error)")
+        }
+
+        // A decline kept from another step is not this sign-in's.
+        let otherStep = AuthFailureDetail(step: .tokenSilent, aadErrorCode: "AADSTS65004")
+        XCTAssertNil(MenuBarSignInFailure.after(AuthError.underlying("MSAL error -50000"), kept: otherStep)?.approvalLink)
+    }
+
+    func testACancelSaysNothing() {
+        XCTAssertNil(MenuBarSignInFailure.after(AuthError.userCancelled, kept: nil))
+    }
+}

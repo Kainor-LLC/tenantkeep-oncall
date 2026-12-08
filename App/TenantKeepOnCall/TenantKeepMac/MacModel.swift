@@ -23,7 +23,12 @@ final class MacModel {
     /// one that finished first was removed by it (fix 4's third review, R3-1). The restore
     /// is given a time limit (`MenuBarCheck.restoreLimit`), so this ends (fix 6).
     private(set) var restoring: Bool = false
-    var message: String?
+    /// Any change of the line takes the approval link with it, so the link is shown only
+    /// beside the sign-in line it was given with.
+    var message: String? { didSet { approvalLink = nil } }
+    /// Microsoft's approval page for the organization, beside a sign-in line about the
+    /// organization's approval (`MenuBarSignInFailure`), as the iPhone's banner offers it.
+    private(set) var approvalLink: URL?
     /// The organization turned this app off on its Macs. Nothing is signed in or read.
     private(set) var turnedOffByOrganization = false
 
@@ -295,7 +300,11 @@ final class MacModel {
             // The iPhone's words for each failure, worded for the Mac, never the error's own
             // description; nothing for a cancel, as on the iPhone. A decline on Microsoft's
             // approval page is read from the detail the sign-in kept, as on the iPhone (C9).
-            message = SignInFailureLine.mac(for: error, kept: await auth.lastAuthFailure)
+            // With the approval link when the line is about the organization's approval, as
+            // the iPhone's banner offers it (C12).
+            let failure = MenuBarSignInFailure.after(error, kept: await auth.lastAuthFailure)
+            message = failure?.line
+            approvalLink = failure?.approvalLink
         }
     }
 

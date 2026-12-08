@@ -231,3 +231,49 @@ public enum MenuBarStatusRead {
         await readPulse()
     }
 }
+
+/// The Mac menu bar app's sign-in line after a failed sign-in, and the approval link beside
+/// it, as the iPhone's approval banner offers one (C12; MASTER-TODO item 21). Here rather
+/// than in the Mac app, which has no test bundle, so a test runs it, as `MenuBarStatusRead`
+/// is.
+///
+/// The line is `SignInFailureLine.mac(for:kept:)`'s. The link is offered when the line is
+/// about the organization's approval: an approval the error names, or a decline the kept
+/// detail names, by the same rules that line reads them, and only for the states the
+/// iPhone's banner offers its link for (`ConsentState.actionLabel`). It is the read
+/// registration's link at `organizations`, `AdminConsentLink.url(registration: .read)`, as
+/// on the iPhone's sign-in screen, where no tenant is known yet.
+public struct MenuBarSignInFailure: Equatable, Sendable {
+    /// What the menu says, worded for TenantKeep Menu Bar.
+    public let line: String
+    /// Microsoft's page where an Entra administrator approves TenantKeep for the whole
+    /// organization, or nil when the failure is not about that approval.
+    public let approvalLink: URL?
+
+    public init(line: String, approvalLink: URL?) {
+        self.line = line
+        self.approvalLink = approvalLink
+    }
+
+    /// The failure to show after a sign-in threw `error`, with `kept` the detail the sign-in
+    /// manager kept for it (`lastAuthFailure`). Nil when nothing is to be said, as after a
+    /// cancel.
+    public static func after(_ error: Error, kept: AuthFailureDetail?) -> MenuBarSignInFailure? {
+        guard let line = SignInFailureLine.mac(for: error, kept: kept) else { return nil }
+        return MenuBarSignInFailure(line: line, approvalLink: offersApproval(error, kept: kept)
+                                    ? AdminConsentLink.url(registration: .read) : nil)
+    }
+
+    private static func offersApproval(_ error: Error, kept: AuthFailureDetail?) -> Bool {
+        guard let error = error as? AuthError else { return false }
+        let state: ConsentState?
+        if let named = ConsentDiagnostics.state(from: error), named != .granted {
+            state = named
+        } else if SignInFailureLine.wasDeclined(error, kept: kept) {
+            state = .declined
+        } else {
+            state = nil
+        }
+        return state?.actionLabel != nil
+    }
+}
