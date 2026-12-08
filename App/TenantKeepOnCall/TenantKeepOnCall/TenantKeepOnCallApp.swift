@@ -3156,14 +3156,57 @@ struct AppRootView: View {
 /// Turns a GraphClient call record into a diagnostics event. Typed fields only: the
 /// template never carries an identifier, and nothing here sees a body.
 enum GraphDiagnostics {
+    /// The client's line for a call. It names the call, so a screen's line that is the
+    /// outcome of it lists it underneath and it is not counted again (C2, item 18f). The
+    /// request id of a failure's answer rides on it; a success's does not, as before.
     static func event(for record: GraphCallRecord) -> DiagnosticEvent {
-        DiagnosticEvent(
+        let outcome = outcome(of: record)
+        return DiagnosticEvent(
             operation: .graphRead,
-            outcome: outcome(of: record),
+            outcome: outcome,
             httpStatus: record.httpStatus,
+            graphRequestId: outcome == .success ? nil : record.requestId,
             endpointTemplate: "/" + record.version.rawValue + record.template,
             durationMs: record.durationMs,
-            urlErrorCode: record.urlErrorCode)
+            urlErrorCode: record.urlErrorCode,
+            graphCallId: record.callId,
+            sentToGraph: record.refusedBySignIn ? false : nil)
+    }
+
+    /// A module screen's line for one read: the read's outcome, as the screen names it.
+    /// When it failed, it carries what the shared client saw for the call it failed on
+    /// (`call`, from `GraphCallWatch.call(behindFailureThatDecoded:)`): the HTTP status, the
+    /// URL system's code, Graph's request id and whether the call was sent at all, and names
+    /// that call, whose own line then points at this one (C2, MASTER-TODO "After 2.1" item
+    /// 18f, Connor's "one failure, one outcome"). Without a call, the screen's own code.
+    /// Before C2 the screen's line had none of these, so a dropped connection was two kinds
+    /// of failure in the summary, a claims challenge two outcomes, and a 200 that would not
+    /// decode a failure and a success.
+    static func screenEvent(_ outcome: DiagnosticOutcome, endpointTemplate: String, durationMs: Int,
+                            urlErrorCode: Int? = nil, call: GraphCallRecord? = nil) -> DiagnosticEvent {
+        DiagnosticEvent(
+            operation: .graphRead,
+            outcome: outcome,
+            httpStatus: call?.httpStatus,
+            graphRequestId: call?.requestId,
+            endpointTemplate: endpointTemplate,
+            durationMs: durationMs,
+            urlErrorCode: call.map { $0.urlErrorCode } ?? urlErrorCode,
+            outcomeOfGraphCall: call?.callId,
+            sentToGraph: call?.refusedBySignIn == true ? false : nil)
+    }
+
+    /// The call a screen's failed read is the outcome of, from the watch around the read.
+    static func call(behind outcome: DiagnosticOutcome, in watch: GraphCallWatch) -> GraphCallRecord? {
+        outcome == .success ? nil : watch.call(behindFailureThatDecoded: outcome == .decodeFailure)
+    }
+
+    /// Whether a failed call could be the one a screen's read failed on, as `outcome`: its
+    /// own line says the same, or it met the 401 a screen records as a claims challenge
+    /// (C2's second review, R2-1).
+    static func call(_ record: GraphCallRecord, couldEndAs outcome: DiagnosticOutcome) -> Bool {
+        let own = self.outcome(of: record)
+        return own == outcome || (outcome == .claimsChallenge && record.refusal == nil && record.httpStatus == 401)
     }
 
     /// A call the client ended itself is what the module screens record for the error it
@@ -3182,6 +3225,9 @@ enum GraphDiagnostics {
         // The sign-in answered for another account, as the sign-in and every screen record
         // it (`AppRootModel.outcome(for:)`), loop task 43. It was cancelled.
         case .differentAccount:                      return .tenantMismatch
+        // The sign-in's request for a token failed for its own reason: nothing was sent, and
+        // the screens record it as the transport error it is thrown as (C2).
+        case .signInFailed:                          return .transportError
         case nil:                                    return outcome(for: record.httpStatus)
         }
     }

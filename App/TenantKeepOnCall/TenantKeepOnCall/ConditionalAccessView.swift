@@ -116,8 +116,10 @@ final class ConditionalAccessListModel {
     func load() async {
         let mine = loads.begin()
         let started = Date()
+        // The calls the read makes, so a failure's line carries what the client saw.
+        let watch = GraphCallWatch()
         do {
-            let read = try await provider.policies()
+            let read = try await watch.watching { try await provider.policies() }
             guard loads.ended(mine) else { return }
             policies = read
             failure = nil
@@ -133,7 +135,9 @@ final class ConditionalAccessListModel {
             // permission (M4's first review, R1-2).
             failure = (message: signInAgain.endedLine ?? line ?? Self.describe(error),
                        consent: typed == .consentRequired && signInAgain.endHeard == nil)
-            await Self.record(Self.outcome(for: error), urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started)
+            let outcome = Self.outcome(for: error)
+            await Self.record(outcome, urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started,
+                              call: GraphDiagnostics.call(behind: outcome, in: watch))
         }
     }
 
@@ -149,12 +153,14 @@ final class ConditionalAccessListModel {
         names[reference] ?? ConditionalAccessVocabulary.shortId(reference.id)
     }
 
-    static func record(_ outcome: DiagnosticOutcome, urlErrorCode: Int? = nil, since started: Date) async {
-        await DiagnosticsRecorder.shared.record(
-            .graphRead, outcome,
+    /// The screen's line for a read, the outcome of `call` when one failed (C2, item 18f).
+    static func record(_ outcome: DiagnosticOutcome, urlErrorCode: Int? = nil, since started: Date,
+                       call: GraphCallRecord? = nil) async {
+        await DiagnosticsRecorder.shared.record(GraphDiagnostics.screenEvent(
+            outcome,
             endpointTemplate: "/v1.0" + ConditionalAccessService.policiesPath,
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
-            urlErrorCode: urlErrorCode)
+            urlErrorCode: urlErrorCode, call: call))
     }
 
     /// The sign-in's refusals, the URL system's errors and a cancelled task by what the app

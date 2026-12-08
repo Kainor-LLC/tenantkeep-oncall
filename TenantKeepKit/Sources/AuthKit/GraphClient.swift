@@ -202,12 +202,35 @@ public struct GraphCallRecord: Sendable, Equatable {
     /// was recorded as throttled (loop task 42 and its first review).
     public let refusal: GraphCallRefusal?
 
+    /// Graph's `request-id` on the last answer the call met, for a support case. Nil when no
+    /// answer came, or when the last send failed without one.
+    public let requestId: String?
+    /// The client's number for the call, one per call in the process, so a screen's line for
+    /// the read can name the call it is the outcome of and the call's own line can point at
+    /// it (`GraphCallWatch`, C2). Nil for a record made by hand.
+    public let callId: Int?
+
     /// True when the call ended as `GraphError.cancelled` (`GraphCallRefusal.cancelled`).
     public var cancelled: Bool { refusal == .cancelled }
 
+    /// True when the sign-in refused the call's token, or its request for one failed, so
+    /// nothing was sent to Graph.
+    public var refusedBySignIn: Bool {
+        switch refusal {
+        case .consentRequired, .signInSessionEnded, .differentAccount, .signInFailed: return true
+        case .cancelled, .tokensSessionEnded, nil: return false
+        }
+    }
+
+    /// True when the call ended on a 2xx answer that the client handed back: what a read
+    /// whose answer would not decode ended on.
+    public var endedOnAnswer: Bool {
+        refusal == nil && urlErrorCode == nil && httpStatus.map { (200...299).contains($0) } == true
+    }
+
     public init(template: String, version: GraphAPIVersion, method: GraphRequest.Method,
                 httpStatus: Int?, durationMs: Int, retries: Int, urlErrorCode: Int? = nil,
-                refusal: GraphCallRefusal? = nil) {
+                refusal: GraphCallRefusal? = nil, requestId: String? = nil, callId: Int? = nil) {
         self.template = template
         self.version = version
         self.method = method
@@ -216,6 +239,118 @@ public struct GraphCallRecord: Sendable, Equatable {
         self.retries = retries
         self.urlErrorCode = urlErrorCode
         self.refusal = refusal
+        self.requestId = requestId
+        self.callId = callId
+    }
+}
+
+/// The calls one read made through any `GraphClient`, so the screen's line for the read can
+/// carry what the client saw for the call it failed on, and that call's own line can point at
+/// the screen's instead of counting as a second failure or a success (C2, MASTER-TODO "After
+/// 2.1" item 18f, decided by Connor on 2026-12-07: one failure, one outcome).
+///
+/// A task-local rather than a last-seen box, so a call is attributed to the read that made it
+/// and to nothing else: a read beside it on another screen, or the next card's, is not in
+/// this watch. Calls made in tasks the read starts (a task group, `async let`) are in it too;
+/// a detached task's are not.
+public final class GraphCallWatch: @unchecked Sendable {
+    @TaskLocal static var current: GraphCallWatch?
+
+    private let lock = NSLock()
+    private var records: [GraphCallRecord] = []
+    /// The calls whose answer the client itself could not decode (`decode`, `collection`),
+    /// by number, so a read made of calls side by side names the answer that failed it
+    /// rather than any that ended on a 200 (C2's second review, R2-1).
+    private var undecodable: Set<Int> = []
+
+    public init() {}
+
+    /// Runs `body` with every call made through a `GraphClient` within it kept here.
+    public func watching<T>(isolation: isolated (any Actor)? = #isolation,
+                            _ body: () async throws -> T) async rethrows -> T {
+        try await Self.$current.withValue(self, operation: body, isolation: isolation)
+    }
+
+    func add(_ record: GraphCallRecord) {
+        lock.lock()
+        records.append(record)
+        lock.unlock()
+    }
+
+    /// The client could not decode the answer call `id` ended on.
+    func noteUndecodable(_ id: Int?) {
+        guard let id else { return }
+        lock.lock()
+        undecodable.insert(id)
+        lock.unlock()
+    }
+
+    /// Every call made within `watching`, in the order each ended.
+    public var calls: [GraphCallRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        return records
+    }
+
+    /// The call a read that failed failed on: the last call made, when it ended as the read
+    /// did. A read whose answer would not decode (`decodeFailed`) ended on an answer, so its
+    /// call is one that did; any other failure ended on a call that failed. Nil when the last
+    /// call does not agree, such as a walk refused between pages after a page that answered:
+    /// no call was made for that refusal, and the page before it is not what failed. A walk
+    /// whose next link leaves Graph's host is a decode failure of the answer that carried the
+    /// link, so that answer is named.
+    ///
+    /// For a read whose calls run one after another. One whose calls run side by side uses
+    /// `concurrentCall(behindFailureThatDecoded:cancelled:)`.
+    public func call(behindFailureThatDecoded decodeFailed: Bool) -> GraphCallRecord? {
+        guard let last = calls.last, last.endedOnAnswer == decodeFailed else { return nil }
+        return last
+    }
+
+    /// The call a read failed on when the read makes its calls side by side (`async let`, a
+    /// task group), so the last call to end need not be the one whose error the read threw.
+    /// Only calls that could have ended the read as it ended are weighed: for a read whose
+    /// answer would not decode, the one answer the client could not decode, or, when the
+    /// client decoded none of them itself, the one call that ended on an answer; for a
+    /// cancelled read, a cancelled call; for any other failure, a call that failed, was not
+    /// cancelled (a sibling cut off when another threw is not what failed) and that `matches`
+    /// says could have failed the read as it failed (its caller compares the outcome each
+    /// would be recorded as, so a sibling that found nobody signed in after another heard
+    /// Microsoft's end, or a form refused and passed over before the next one dropped, is not
+    /// what failed). When more than one is left they must all have met the same thing
+    /// (status, URL system code and refusal), and the last is named; otherwise nil, and the
+    /// read's line keeps its own code. Tenant Pulse's cards (C2's first review, R1-2, and its
+    /// second, R2-1 and R2-3).
+    public func concurrentCall(behindFailureThatDecoded decodeFailed: Bool, cancelled: Bool,
+                               matching matches: (GraphCallRecord) -> Bool = { _ in true }) -> GraphCallRecord? {
+        let calls = self.calls
+        if decodeFailed {
+            let marked = lock.withLock { undecodable }
+            let undecoded = calls.filter { $0.callId.map(marked.contains) == true }
+            if !undecoded.isEmpty { return undecoded.count == 1 ? undecoded[0] : nil }
+            let answered = calls.filter(\.endedOnAnswer)
+            return answered.count == 1 ? answered[0] : nil
+        }
+        let failed = calls.filter { !$0.endedOnAnswer && $0.cancelled == cancelled && matches($0) }
+        guard let last = failed.last else { return nil }
+        let same = failed.allSatisfy {
+            $0.httpStatus == last.httpStatus && $0.urlErrorCode == last.urlErrorCode && $0.refusal == last.refusal
+        }
+        return same ? last : nil
+    }
+}
+
+/// One number per call, across every client in the process.
+private final class GraphCallNumbers: @unchecked Sendable {
+    static let shared = GraphCallNumbers()
+    private let lock = NSLock()
+    private var last = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        last += 1
+        return last
     }
 }
 
@@ -251,16 +386,21 @@ public enum GraphCallRefusal: Sendable, Equatable {
     /// Thrown as `GraphError.differentAccount`: the sign-in answered for another account and
     /// the identity guard refused it (loop task 43; it was `cancelled`).
     case differentAccount
+    /// Thrown as `GraphError.transport(status: -1)`: the sign-in's request for a token failed
+    /// for its own reason (a dropped connection, a tenant mismatch, the library's own error),
+    /// so nothing was sent to Graph. The URL system's code, when the sign-in kept one for
+    /// this request (`TokenRequestNote`), is the record's `urlErrorCode`. Until C2 the record
+    /// had no refusal and no code for it, so it read as a Graph request that got no answer.
+    case signInFailed
 
-    /// What the sign-in's refusal, as `token(for:)` throws it, is in the record. Nil for a
-    /// failure the record has no more to say about than a nil status (a tenant mismatch, the
-    /// library's own error).
+    /// What the sign-in's refusal, as `token(for:)` throws it, is in the record.
     static func ofSignIn(_ error: GraphError) -> GraphCallRefusal? {
         switch error {
         case .cancelled:       return .cancelled
         case .consentRequired: return .consentRequired
         case .sessionEnded:    return .signInSessionEnded
         case .differentAccount: return .differentAccount
+        case .transport:       return .signInFailed
         default:               return nil
         }
     }
@@ -488,10 +628,11 @@ public final class GraphClient: Sendable {
 
     /// One call decoded into a model with the Graph date rules applied.
     public func decode<T: Decodable>(_ type: T.Type, from request: GraphRequest) async throws -> T {
-        let response = try await send(request)
+        let sent = try await perform(url: url(for: request), request: request, token: nil)
         do {
-            return try Self.decoder.decode(T.self, from: response.data)
+            return try Self.decoder.decode(T.self, from: sent.response.data)
         } catch {
+            GraphCallWatch.current?.noteUndecodable(sent.callId)
             throw GraphError.decodeFailure
         }
     }
@@ -531,17 +672,25 @@ public final class GraphClient: Sendable {
         var next: URL? = start
         var pages = 0
         var token: String?
+        // The call the last page came from: a next link off Graph's host is a decode failure
+        // of the answer that carried it.
+        var lastCall: Int?
         let session = ledger.ended
         while let pageURL = next, pages < max(1, maxPages) {
-            guard Self.isPageLink(pageURL, on: base) else { throw GraphError.decodeFailure }
+            guard Self.isPageLink(pageURL, on: base) else {
+                GraphCallWatch.current?.noteUndecodable(lastCall)
+                throw GraphError.decodeFailure
+            }
             if pages > 0, ledger.ended != session { throw refusal(endedSession: session).error }
             let sent = try await perform(url: pageURL, request: request, token: token, session: session)
             token = sent.token
+            lastCall = sent.callId
             let response = sent.response
             let page: Page<T>
             do {
                 page = try Self.decoder.decode(Page<T>.self, from: response.data)
             } catch {
+                GraphCallWatch.current?.noteUndecodable(sent.callId)
                 throw GraphError.decodeFailure
             }
             items.append(contentsOf: page.value)
@@ -588,13 +737,15 @@ public final class GraphClient: Sendable {
     private func perform(
         url: URL, request: GraphRequest, validate: Bool = true, token held: String?,
         stillValid: (@Sendable () -> Bool)? = nil, session began: Int? = nil
-    ) async throws -> (response: GraphResponse, token: String) {
+    ) async throws -> (response: GraphResponse, token: String, callId: Int?) {
         let tokensSession = began ?? ledger.ended
         let started = Date()
         var retries = 0
         var throttledRetries = 0
         var serviceRetries = 0
         var lastStatus: Int?
+        // Graph's request-id on that answer, for the record.
+        var lastRequestId: String?
         // The URL system's code when the last send failed without an answer, for the record.
         var lastURLErrorCode: Int?
         // Set where the client ends the call itself and the thrown error alone would not say
@@ -609,10 +760,16 @@ public final class GraphClient: Sendable {
             if let held {
                 token = held
             } else {
+                // The sign-in leaves the URL system's code of a token request that failed
+                // on the network here, for this call's record (item 20).
+                let note = TokenRequestNote()
                 do {
-                    token = try await self.token(for: request)
+                    token = try await TokenRequestNote.$current.withValue(note) {
+                        try await self.token(for: request)
+                    }
                 } catch let error as GraphError {
                     refusal = GraphCallRefusal.ofSignIn(error)
+                    if refusal == .signInFailed { lastURLErrorCode = note.urlErrorCode }
                     throw error
                 }
             }
@@ -660,6 +817,14 @@ public final class GraphClient: Sendable {
 
                 let data: Data
                 let response: URLResponse
+                // What an earlier attempt met is not this send's: a 503 retried that then
+                // fails without an answer is recorded with that failure's code alone, not
+                // `http=503 urlError=-1005` (item 8). A refusal heard at the top of this
+                // attempt, by the connection or the ledger, keeps the status the attempt before
+                // it met; one heard by the send itself, below, has none. Both are recorded as
+                // cancelled.
+                lastStatus = nil
+                lastRequestId = nil
                 do {
                     // Refused without a request once the connection has ended, a 429's or a
                     // 503's retry after its wait included: nothing was sent, so a write is
@@ -681,6 +846,7 @@ public final class GraphClient: Sendable {
                     throw GraphError.transport(status: -1)
                 }
                 lastStatus = http.statusCode
+                lastRequestId = http.value(forHTTPHeaderField: "request-id")
                 if !(200...299).contains(http.statusCode) {
                     tracer.recordFailure(http)
                 }
@@ -727,7 +893,8 @@ public final class GraphClient: Sendable {
                     }
                     try Self.validate(http, data: data)
                 }
-                record(request, status: http.statusCode, started: started, retries: retries)
+                let callId = record(request, status: http.statusCode, started: started, retries: retries,
+                                    requestId: lastRequestId)
                 var headers: [String: String] = [:]
                 if !validate {
                     for (key, value) in http.allHeaderFields {
@@ -739,16 +906,16 @@ public final class GraphClient: Sendable {
                     data: data,
                     requestId: http.value(forHTTPHeaderField: "request-id"),
                     headers: headers)
-                return (graphResponse, token)
+                return (graphResponse, token, callId)
             }
         } catch let error as GraphError {
             record(request, status: lastStatus, started: started, retries: retries, urlErrorCode: lastURLErrorCode,
-                   refusal: refusal ?? (error == .cancelled ? .cancelled : nil))
+                   refusal: refusal ?? (error == .cancelled ? .cancelled : nil), requestId: lastRequestId)
             throw error
         } catch {
             // Only the injected sleep can throw anything else, and it throws on cancellation.
             record(request, status: lastStatus, started: started, retries: retries, urlErrorCode: lastURLErrorCode,
-                   refusal: .cancelled)
+                   refusal: .cancelled, requestId: lastRequestId)
             throw GraphError.cancelled
         }
     }
@@ -808,10 +975,15 @@ public final class GraphClient: Sendable {
         }
     }
 
+    /// One record per call, to the observer and to the read watching it (`GraphCallWatch`),
+    /// which has it before the call's error reaches the screen. Hands back the call's number,
+    /// nil when nobody keeps the record.
+    @discardableResult
     private func record(_ request: GraphRequest, status: Int?, started: Date, retries: Int, urlErrorCode: Int? = nil,
-                        refusal: GraphCallRefusal? = nil) {
-        guard let observer else { return }
-        observer(GraphCallRecord(
+                        refusal: GraphCallRefusal? = nil, requestId: String? = nil) -> Int? {
+        let watch = GraphCallWatch.current
+        guard observer != nil || watch != nil else { return nil }
+        let record = GraphCallRecord(
             template: request.template,
             version: request.version,
             method: request.method,
@@ -819,7 +991,12 @@ public final class GraphClient: Sendable {
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
             retries: retries,
             urlErrorCode: urlErrorCode,
-            refusal: refusal))
+            refusal: refusal,
+            requestId: requestId,
+            callId: GraphCallNumbers.shared.next())
+        watch?.add(record)
+        observer?(record)
+        return record.callId
     }
 
     // MARK: - validating

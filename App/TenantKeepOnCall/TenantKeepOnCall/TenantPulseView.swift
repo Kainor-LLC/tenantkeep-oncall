@@ -73,6 +73,9 @@ final class TenantPulseModel {
         nonisolated deinit {} // DeinitPathTests
         var failures: [CardKind: Error] = [:]
         var answered: Set<CardKind> = []
+        /// The calls each card's read made, so the load's line can carry what the client saw
+        /// for the call the chosen card failed on (C2, item 18f).
+        var watches: [CardKind: GraphCallWatch] = [:]
     }
     /// The cards in the order the screen shows them and a load hands them on, so the card one
     /// tap signs in for does not depend on which read answered first. Expiring comes before
@@ -164,11 +167,21 @@ final class TenantPulseModel {
             score = Self.saysTheEnd(score, outcomes.failures[.score], ended)
         }
         let reason = hasLoadedAnything ? nil : Self.reason(outcomes.failures)
-        await DiagnosticsRecorder.shared.record(
-            .graphRead, hasLoadedAnything ? .success : (reason?.outcome ?? .unknown),
+        // The line is the outcome of the card `reason` chose, and carries what the client saw
+        // for the call that card failed on, whose own line then points at this one (C2, item
+        // 18f; C2's first review, R1-2). A card's calls run side by side, so the call is
+        // chosen by `concurrentCall`, not as the last to end, and only from calls whose own
+        // line would say what the card's does (C2's second review, R2-1 and R2-3).
+        let call = reason.flatMap { reason in
+            outcomes.watches[reason.kind]?.concurrentCall(behindFailureThatDecoded: reason.outcome == .decodeFailure,
+                                                          cancelled: reason.outcome == .userCancelled,
+                                                          matching: { GraphDiagnostics.call($0, couldEndAs: reason.outcome) })
+        }
+        await DiagnosticsRecorder.shared.record(GraphDiagnostics.screenEvent(
+            hasLoadedAnything ? .success : (reason?.outcome ?? .unknown),
             endpointTemplate: "/v1.0/admin/serviceAnnouncement",
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
-            urlErrorCode: reason?.urlErrorCode)
+            urlErrorCode: reason?.urlErrorCode, call: call))
     }
 
     /// Why a load that showed nothing showed nothing, for its one diagnostics event: the
@@ -176,11 +189,11 @@ final class TenantPulseModel {
     /// another card failed for a reason. One event, as before, rather than one per card: the
     /// shared client already records each read with its own endpoint and status, so four
     /// more lines would say the same thing twice. It was recorded as unknown, whatever the
-    /// reads met (loop task 39). Nil when no card failed.
-    static func reason(_ failures: [CardKind: Error]) -> (outcome: DiagnosticOutcome, urlErrorCode: Int?)? {
-        let ordered = cardOrder.compactMap { failures[$0] }
-        guard let first = ordered.first(where: { outcome(for: $0) != .userCancelled }) ?? ordered.first else { return nil }
-        return (outcome(for: first), DiagnosticEvent.urlErrorCode(of: first))
+    /// reads met (loop task 39). Nil when no card failed. `kind` is the card chosen.
+    static func reason(_ failures: [CardKind: Error]) -> (kind: CardKind, outcome: DiagnosticOutcome, urlErrorCode: Int?)? {
+        let ordered = cardOrder.compactMap { kind in failures[kind].map { (kind: kind, error: $0) } }
+        guard let first = ordered.first(where: { outcome(for: $0.error) != .userCancelled }) ?? ordered.first else { return nil }
+        return (first.kind, outcome(for: first.error), DiagnosticEvent.urlErrorCode(of: first.error))
     }
 
     /// A card's failure for the diagnostics report, as the other modules record theirs: the
@@ -252,8 +265,10 @@ final class TenantPulseModel {
 
     /// What a card's read came to, or nil when its load has nothing more to show.
     private func card<T: Equatable>(_ kind: CardKind, _ load: Int, _ outcomes: Outcomes, _ work: @escaping () async throws -> T) async -> Card<T>? {
+        let watch = GraphCallWatch()
+        outcomes.watches[kind] = watch
         do {
-            let value = try await work()
+            let value = try await watch.watching { try await work() }
             guard loads.isCurrent(load) else { return nil }
             outcomes.answered.insert(kind)
             return .loaded(value)

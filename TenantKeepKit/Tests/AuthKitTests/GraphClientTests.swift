@@ -1381,8 +1381,10 @@ final class GraphClientTests: XCTestCase {
         XCTAssertNil(records.all.last?.httpStatus)
     }
 
-    /// The sign-in's refusals say what they were in the record, as the error thrown does;
-    /// a failure that says no more than a nil status leaves it empty (loop task 42, R1-2).
+    /// The sign-in's refusals say what they were in the record, as the error thrown does
+    /// (loop task 42, R1-2). A token request that failed for its own reason says so too,
+    /// `signInFailed`, where it left the refusal empty and read as a Graph request that got
+    /// no answer (C2, item 20).
     func test_aRefusedTokenSaysWhyInTheRecord() async {
         let cases: [(AuthError, GraphError, GraphCallRefusal?)] = [
             (.consentRequired, .consentRequired, .consentRequired),
@@ -1392,8 +1394,8 @@ final class GraphClientTests: XCTestCase {
             (.userCancelled, .cancelled, .cancelled),
             // Loop task 43: carried through as what it is, where it was cancelled.
             (.differentAccount, .differentAccount, .differentAccount),
-            (.tenantMismatch, .transport(status: -1), nil),
-            (.underlying("library"), .transport(status: -1), nil),
+            (.tenantMismatch, .transport(status: -1), .signInFailed),
+            (.underlying("library"), .transport(status: -1), .signInFailed),
         ]
         for (refused, thrown, recorded) in cases {
             auth.failures = ["Policy.Read.All": refused]

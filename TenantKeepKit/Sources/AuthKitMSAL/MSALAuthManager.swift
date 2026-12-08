@@ -133,8 +133,10 @@ public actor MSALAuthManager: AuthManaging {
     /// dependency (the app layer records diagnostics from typed data; see Diagnostics.swift).
     /// The app reads this after a failed sign-in, and the support report reads it at export
     /// time, which covers silent token failures during browsing without wiring every call.
-    private var lastFailure: AuthFailureDetail?
-    public var lastAuthFailure: AuthFailureDetail? { lastFailure }
+    /// Forgotten when a sign-in, a switch or a prompted token request begins
+    /// (`KeptAuthFailure`, item 20).
+    private var kept = KeptAuthFailure()
+    public var lastAuthFailure: AuthFailureDetail? { kept.detail }
 
     /// The permissions Microsoft said the read registration holds, from the last sign-in
     /// or session check through it (V2.1-ITEM9-PLANS.md, part 9b). In this actor's memory
@@ -308,6 +310,10 @@ public actor MSALAuthManager: AuthManaging {
     /// for. The token is not kept here.
     public func signIn(handingOver scopes: [String], from earlier: (@Sendable (String) -> Bool)?)
         async throws -> (account: AdminAccount, earlierToken: String?) {
+        // An earlier request's failure is not this sign-in's: one that fails before asking
+        // Microsoft anything (no window to present on) must not carry that one's codes or be
+        // read as its decline (items 20 and 21; C2's first review, R1-1).
+        kept.begin()
         // Always the read registration. A person who signs in today has no session on the
         // original one to fall back to, and should not acquire one.
         starts.forget()
@@ -664,10 +670,10 @@ public actor MSALAuthManager: AuthManaging {
                                            account: account, pin: pin, claims: nil)
             if registration == .read { markMoved(pin.expected) }
         case .notApproved:
-            lastFailure = read?.detail
+            kept.keep(read?.detail)
             throw AuthError.consentRequired
         case .fail:
-            lastFailure = read?.detail ?? original?.detail
+            kept.keep(read?.detail ?? original?.detail)
             throw read?.error ?? original?.error ?? AuthError.underlying("no answer from Microsoft")
         }
     }
@@ -695,7 +701,12 @@ public actor MSALAuthManager: AuthManaging {
         do {
             return try await body()
         } catch let failure as MSALFailure {
-            lastFailure = Self.detail(from: failure.error, step: step)
+            let detail = Self.detail(from: failure.error, step: step)
+            kept.keep(detail)
+            // The Graph call this token was asked for, if one was, records the code with its
+            // own outcome: a silent renewal that dropped during a module read recorded none
+            // (item 20).
+            TokenRequestNote.current?.noteFailure(urlErrorCode: detail.urlErrorCode)
             // A silent request whose refresh token Entra refused, read by the session check's
             // own rules where it was asked (`SilentRequest`): the session has ended and has
             // been ended, whichever request heard it first (fix 5a), and the screen that
@@ -1018,6 +1029,10 @@ public actor MSALAuthManager: AuthManaging {
         pin: TenantPin,
         claims: MSALClaimsRequest?
     ) async throws -> String {
+        // A prompt is an attempt of its own: one with no window to present on asked
+        // Microsoft nothing, and must not be read with an earlier request's code, such as
+        // that of a silent renewal that dropped while browsing (C2's first review, R1-1).
+        kept.begin()
         let webParams = try await MainActorUI.webviewParameters()
         let params = MSALInteractiveTokenParameters(scopes: scopes, webviewParameters: webParams)
         params.authority = try MSALAADAuthority(url: pin.authorityURL)
@@ -1058,6 +1073,9 @@ public actor MSALAuthManager: AuthManaging {
             return try await token(scopes: scopes, allowInteractive: allowInteractive)
         }
         guard allowInteractive else { throw AuthError.interactionRequired }
+        // A renewal for a claims challenge is an attempt of its own, and the malformed claims
+        // below ask Microsoft nothing (C2's first review, R1-1).
+        kept.begin()
 
         guard let account = pinnedAccount else { throw AuthError.noAccount }
         guard let pin = operatingPin else { throw AuthError.noAccount }
@@ -1096,6 +1114,9 @@ public actor MSALAuthManager: AuthManaging {
     /// consent is per-tenant, so the customer's admin has to grant it. `AdminConsentLink`
     /// already builds the right URL for a given tenant.
     public func setActiveTenant(_ tenantId: String?) async throws {
+        // An earlier request's failure is not this switch's: one refused before asking
+        // anything ("not a tenant id") must not carry that one's codes (item 20).
+        kept.begin()
         guard let account = pinnedAccount else { throw AuthError.noAccount }
 
         guard let tenantId else {
@@ -1387,6 +1408,37 @@ public actor MSALAuthManager: AuthManaging {
             return .underlying("MSAL error \(error.code)")   // no secret material
         }
         return .underlying(error.localizedDescription)
+    }
+}
+
+/// The allowlisted detail of the sign-in manager's most recent failure, as the app reads it
+/// after a failed sign-in, switch or activation (`lastAuthFailure`), forgotten when a new
+/// attempt begins.
+///
+/// It was never forgotten, so a failure thrown before any request was made (no window to
+/// present the sign-in on, a tenant ID that is not one) was read with an earlier request's
+/// detail of the same step: its URL system code, or its Entra code read as a decline
+/// (MASTER-TODO "After 2.1" items 20 and 21). Internal rather than private only so the app's
+/// tests can run it (`MSALLastFailureTests`).
+struct KeptAuthFailure: Sendable, Equatable {
+    private(set) var detail: AuthFailureDetail?
+
+    /// The detail of a failure just met, or none.
+    mutating func keep(_ detail: AuthFailureDetail?) {
+        self.detail = detail
+    }
+
+    /// A sign-in, a switch or a prompted token request begins: whatever an earlier request
+    /// kept is forgotten, of any step. The app copies the MSAL, Entra and correlation fields
+    /// of the sign-in's and the switch's failure with no step check (`recordSignInFailure`,
+    /// `recordTenantSwitchFailure`), so another step's detail kept across a new attempt rode
+    /// on a failure that asked Microsoft nothing (C2's first review, R1-1).
+    ///
+    /// A silent request does not begin one: a module read's renewal records its own code
+    /// with its call (`TokenRequestNote`), and what the last one that failed kept stays for
+    /// the support report until another failure replaces it or an attempt begins.
+    mutating func begin() {
+        detail = nil
     }
 }
 

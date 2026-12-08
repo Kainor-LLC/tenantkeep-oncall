@@ -108,3 +108,36 @@ public final class GraphResponseTracer: @unchecked Sendable {
         lock.unlock()
     }
 }
+
+/// Where the sign-in leaves the URL system's code of a token request that failed, for the
+/// one Graph call that asked for the token (MASTER-TODO "After 2.1" item 20).
+///
+/// A silent renewal that dropped during a module read reached the app as
+/// `AuthError.underlying` with text only, so the call's record had no code, and the code went
+/// to the sign-in manager's last failure alone, which a module's read never reads. `GraphClient`
+/// binds one of these around each token request; the sign-in manager, which keeps the
+/// allowlisted detail of every failure it meets, notes the code in whichever is bound. A
+/// task-local, so a code is never given to a call other than the one whose token request met
+/// it, however many reads ask for tokens at once. A number only: nothing else of the failure
+/// crosses.
+public final class TokenRequestNote: @unchecked Sendable {
+    @TaskLocal public static var current: TokenRequestNote?
+
+    private let lock = NSLock()
+    private var code: Int?
+
+    public init() {}
+
+    /// The URL system's code of the token request's failure, or nil when it had none.
+    public func noteFailure(urlErrorCode: Int?) {
+        lock.lock()
+        code = urlErrorCode
+        lock.unlock()
+    }
+
+    public var urlErrorCode: Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return code
+    }
+}

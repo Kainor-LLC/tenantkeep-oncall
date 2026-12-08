@@ -146,6 +146,21 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
     /// whoever passed it in.
     public static let urlErrorCodeRange: ClosedRange<Int> = -3999...(-1)
 
+    // One failure, one outcome (C2, MASTER-TODO "After 2.1" item 18f, decided by Connor on
+    // 2026-12-07). A screen's line for a read is the read's outcome and carries what the
+    // shared Graph client saw for the call it failed on; the client's own line for that call
+    // points at the screen's (`DiagnosticsRecorder`) instead of counting as a second failure,
+    // or as a success when the answer would not decode. Numbers and a flag only.
+
+    /// On the shared Graph client's line for a call: the client's number for that call.
+    public let graphCallId: Int?
+    /// On a screen's line for a read: the number of the client's call this line is the
+    /// outcome of. That call's own line is listed under this one and is not counted.
+    public let outcomeOfGraphCall: Int?
+    /// False when the call was never sent to Graph: the sign-in refused its token, or its
+    /// request for one failed. Nil otherwise. Said as `sent=no`.
+    public let sentToGraph: Bool?
+
     public init(
         operation: DiagnosticOperation,
         outcome: DiagnosticOutcome,
@@ -160,7 +175,10 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         correlationId: String? = nil,
         brokerInvolved: Bool? = nil,
         graphErrorCode: String? = nil,
-        urlErrorCode: Int? = nil
+        urlErrorCode: Int? = nil,
+        graphCallId: Int? = nil,
+        outcomeOfGraphCall: Int? = nil,
+        sentToGraph: Bool? = nil
     ) {
         self.id = UUID()
         self.timestamp = Date()
@@ -183,6 +201,10 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         self.graphErrorCode = Self.sanitizedShape(graphErrorCode, "^[A-Za-z][A-Za-z0-9_]{2,60}$")
         // A URL system code, never any other number: kept only inside the range.
         self.urlErrorCode = urlErrorCode.flatMap { Self.urlErrorCodeRange.contains($0) ? $0 : nil }
+        self.graphCallId = graphCallId
+        self.outcomeOfGraphCall = outcomeOfGraphCall
+        // Only ever said when it was not sent.
+        self.sentToGraph = sentToGraph == false ? false : nil
     }
 
     /// The URL system's code for an error that is a `URLError`, or an `NSError` in
@@ -235,10 +257,22 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
 
     /// One line for the exported report.
     public var reportLine: String {
+        line(saying: outcome.rawValue)
+    }
+
+    /// The line for a client's call whose outcome is the line marked `marker` (`F1`, `S2`):
+    /// the same fields, with `call-for=<marker>` where the outcome would be, so it reads as
+    /// that line's call and not as an outcome of its own.
+    public func callLine(outcomeOn marker: String) -> String {
+        line(saying: "call-for=" + marker)
+    }
+
+    private func line(saying outcomeToken: String) -> String {
         let time = ISO8601DateFormatter().string(from: timestamp)
-        var parts = ["\(time)", operation.rawValue, outcome.rawValue]
+        var parts = ["\(time)", operation.rawValue, outcomeToken]
         if let httpStatus { parts.append("http=\(httpStatus)") }
         if let urlErrorCode { parts.append("urlError=\(urlErrorCode)") }
+        if sentToGraph == false { parts.append("sent=no") }
         if let endpointTemplate { parts.append("endpoint=\(endpointTemplate)") }
         if let devicePlatform { parts.append("platform=\(devicePlatform)") }
         if let durationMs { parts.append("ms=\(durationMs)") }
@@ -292,6 +326,12 @@ public actor DiagnosticsRecorder {
     private var failures: [(order: Int, event: DiagnosticEvent)] = []
     private var successes: [(order: Int, event: DiagnosticEvent)] = []
     private var recorded = 0
+    /// The client's lines for calls whose outcome is a screen's line, by that line's id,
+    /// listed under it and counted nowhere (C2, item 18f).
+    private var callsOf: [UUID: [DiagnosticEvent]] = [:]
+    /// A screen's line, by the call number it named, until the client's line for that call
+    /// arrives: the two are recorded from different tasks, in either order.
+    private var claimedBy: [Int: UUID] = [:]
     private let failureCapacity: Int
     private let successCapacity: Int
 
@@ -307,14 +347,50 @@ public actor DiagnosticsRecorder {
 
     public func record(_ event: DiagnosticEvent) {
         let event = Self.withGraphRequestId(event)
+        // The client's line for a call a screen's line already named goes under that line.
+        if let call = event.graphCallId, let owner = claimedBy.removeValue(forKey: call) {
+            callsOf[owner, default: []].append(event)
+            return
+        }
+        // A screen's line for a call whose own line is already here takes it out of the
+        // rings and lists it under itself; otherwise it waits for it.
+        if let call = event.outcomeOfGraphCall {
+            if let index = failures.firstIndex(where: { $0.event.graphCallId == call }) {
+                callsOf[event.id, default: []].append(failures.remove(at: index).event)
+            } else if let index = successes.firstIndex(where: { $0.event.graphCallId == call }) {
+                callsOf[event.id, default: []].append(successes.remove(at: index).event)
+            } else {
+                claimedBy[call] = event.id
+            }
+        }
         recorded += 1
         if event.outcome == .success {
             successes.append((recorded, event))
-            if successes.count > successCapacity { successes.removeFirst(successes.count - successCapacity) }
+            if successes.count > successCapacity {
+                forget(successes.prefix(successes.count - successCapacity).map(\.event))
+                successes.removeFirst(successes.count - successCapacity)
+            }
         } else {
             failures.append((recorded, event))
-            if failures.count > failureCapacity { failures.removeFirst(failures.count - failureCapacity) }
+            if failures.count > failureCapacity {
+                forget(failures.prefix(failures.count - failureCapacity).map(\.event))
+                failures.removeFirst(failures.count - failureCapacity)
+            }
         }
+    }
+
+    /// Lines leaving a ring take their calls, and their claims on calls not yet heard, with
+    /// them.
+    private func forget(_ events: [DiagnosticEvent]) {
+        for event in events {
+            callsOf[event.id] = nil
+            if let call = event.outcomeOfGraphCall, claimedBy[call] == event.id { claimedBy[call] = nil }
+        }
+    }
+
+    /// The client's lines listed under the line with `id`: the calls it is the outcome of.
+    public func calls(under id: UUID) -> [DiagnosticEvent] {
+        callsOf[id] ?? []
     }
 
     /// Attaches Graph's `request-id` to a failure that did not carry one.
@@ -328,8 +404,12 @@ public actor DiagnosticsRecorder {
     /// this event, so the trace must be recent and its status must agree; anything less
     /// certain is dropped. Putting a misleading request id in front of Microsoft support is
     /// worse than putting none, because they will go and look it up.
+    ///
+    /// Not for a line that names a client's call, as the client's own or as a screen's that
+    /// carries it: the call's own request id, or its lack of one, is the call's (C2).
     static func withGraphRequestId(_ event: DiagnosticEvent) -> DiagnosticEvent {
         guard event.graphRequestId == nil, event.outcome != .success,
+              event.graphCallId == nil, event.outcomeOfGraphCall == nil,
               let requestId = GraphResponseTracer.shared
                   .attributableRequestId(httpStatus: event.httpStatus)
         else { return event }
@@ -380,6 +460,8 @@ public actor DiagnosticsRecorder {
     public func clear() {
         failures.removeAll()
         successes.removeAll()
+        callsOf.removeAll()
+        claimedBy.removeAll()
     }
 
     /// Builds the text a user shares with support. Every line is assembled from typed
@@ -414,15 +496,23 @@ public actor DiagnosticsRecorder {
             lines.append(DiagnosticReportText.failuresHeading)
             for (index, event) in newestFailuresFirst.enumerated() {
                 lines.append("[F\(index + 1)] " + event.reportLine)
+                lines.append(contentsOf: callLines(under: event, marker: "F\(index + 1)"))
             }
         }
         if !newestSuccessesFirst.isEmpty {
             lines.append(DiagnosticReportText.successesHeading)
             for (index, event) in newestSuccessesFirst.enumerated() {
                 lines.append("[S\(index + 1)] " + event.reportLine)
+                lines.append(contentsOf: callLines(under: event, marker: "S\(index + 1)"))
             }
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// The client's lines for the calls `event` is the outcome of, each marked `[>F1]` (or
+    /// the event's own marker) and saying `call-for=F1` where an outcome would be.
+    private func callLines(under event: DiagnosticEvent, marker: String) -> [String] {
+        calls(under: event.id).map { DiagnosticReportText.callMarkerStart + marker + "] " + $0.callLine(outcomeOn: marker) }
     }
 }
 
@@ -446,6 +536,9 @@ public enum DiagnosticReportText {
     public static let failuresHeading = "== Failures, newest first =="
     public static let successesHeading = "== Successes, newest first =="
     public static let noneRecorded = "(none recorded this session)"
+    /// How a client's call line listed under the line it is the outcome of starts: `[>F1]`.
+    /// Not `[F` or `[S`, so nothing counts it as an event of its own.
+    public static let callMarkerStart = "[>"
 
     /// How many failure groups the summary names before it says how many more there are.
     public static let summaryGroupLimit = 5
@@ -469,6 +562,7 @@ public enum DiagnosticReportText {
         let aadErrorCode: String?
         let msalErrorCode: Int?
         let oauthError: String?
+        let sentToGraph: Bool?
 
         init(_ event: DiagnosticEvent) {
             operation = event.operation
@@ -480,12 +574,14 @@ public enum DiagnosticReportText {
             aadErrorCode = event.aadErrorCode
             msalErrorCode = event.msalErrorCode
             oauthError = event.oauthError
+            sentToGraph = event.sentToGraph
         }
 
         var description: String {
             var parts = [operation.rawValue, outcome.rawValue]
             if let httpStatus { parts.append("http=\(httpStatus)") }
             if let urlErrorCode { parts.append("urlError=\(urlErrorCode)") }
+            if sentToGraph == false { parts.append("sent=no") }
             if let endpointTemplate { parts.append("endpoint=\(endpointTemplate)") }
             if let graphErrorCode { parts.append("graph-error=\(graphErrorCode)") }
             if let aadErrorCode { parts.append("aad=\(aadErrorCode)") }
@@ -617,15 +713,24 @@ public enum DiagnosticReportText {
         guard let eventsHeaderIndex = lines.firstIndex(where: { $0.hasPrefix("\(heading) Recent events") }) else {
             return full
         }
-        var failureLines: [String] = []
-        var successLines: [String] = []
+        // Each entry is an event line with the client's call lines listed under it, which go
+        // where it goes and are not counted as events (C2).
+        var failureLines: [[String]] = []
+        var successLines: [[String]] = []
+        var lastWasFailure = true
         var tailStart = lines.count
         for index in (eventsHeaderIndex + 1)..<lines.count {
             let line = lines[index]
             if line.hasPrefix("[F") {
-                failureLines.append(line)
+                failureLines.append([line])
+                lastWasFailure = true
             } else if line.hasPrefix("[S") {
-                successLines.append(line)
+                successLines.append([line])
+                lastWasFailure = false
+            } else if line.hasPrefix(callMarkerStart), lastWasFailure, !failureLines.isEmpty {
+                failureLines[failureLines.count - 1].append(line)
+            } else if line.hasPrefix(callMarkerStart), !lastWasFailure, !successLines.isEmpty {
+                successLines[successLines.count - 1].append(line)
             } else if line == failuresHeading || line == successesHeading || line == noneRecorded {
                 continue
             } else {
@@ -644,11 +749,11 @@ public enum DiagnosticReportText {
         out.append("[!] Trimmed for email: showing \(keptFailures.count) of \(failureLines.count) failures and \(keptSuccesses.count) of \(successLines.count) successes, newest first. Use Share full report for the complete list.")
         if !keptFailures.isEmpty {
             out.append(failuresHeading)
-            out.append(contentsOf: keptFailures)
+            out.append(contentsOf: keptFailures.joined())
         }
         if !keptSuccesses.isEmpty {
             out.append(successesHeading)
-            out.append(contentsOf: keptSuccesses)
+            out.append(contentsOf: keptSuccesses.joined())
         }
         out.append(contentsOf: lines[tailStart...])
         return out.joined(separator: "\n")
