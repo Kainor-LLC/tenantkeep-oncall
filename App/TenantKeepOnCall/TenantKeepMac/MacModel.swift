@@ -290,7 +290,10 @@ final class MacModel {
             let signed = try await auth.signIn()
             await enter(auth, signed, policy: policy, justSignedIn: true)
         } catch {
-            message = "Sign-in didn't complete. " + (error as? AuthError).map { String(describing: $0) }.map { "(" + $0 + ")" }.orEmpty
+            // The iPhone's words for each failure, worded for the Mac, never the error's own
+            // description; nothing for a cancel, as on the iPhone. A decline on Microsoft's
+            // approval page is read from the detail the sign-in kept, as on the iPhone (C9).
+            message = SignInFailureLine.mac(for: error, kept: await auth.lastAuthFailure)
         }
     }
 
@@ -742,8 +745,4 @@ extension MacModel {
             }
         }
     }
-}
-
-private extension Optional where Wrapped == String {
-    var orEmpty: String { self ?? "" }
 }

@@ -1204,7 +1204,7 @@ final class AppRootModel {
                 await recordSignInFailure(.userCancelled)
                 return                      // user chose not to continue; not an error
             } else if case .tenantMismatch = error {
-                signInError = "The sign-in came back for a different organization than expected. Sign in again."
+                signInError = SignInFailureLine.differentOrganization
                 await recordSignInFailure(.tenantMismatch)
             } else if case .noAccount = error {
                 // The sign-in finished after the session it was for had ended: another
@@ -1213,7 +1213,7 @@ final class AppRootModel {
                 await signInOvertaken(since: began)
                 await recordSignInFailure(.missingIdentifier)
             } else {
-                signInError = "Sign-in didn't complete. Check your connection and try again."
+                signInError = SignInFailureLine.didNotComplete
                 // By what it was, as every other refusal of the sign-in is recorded: it was
                 // recorded as unknown (loop task 39). A failure of the sign-in library that
                 // came with the URL system's code, kept by the manager for this sign-in, is a
@@ -1222,7 +1222,7 @@ final class AppRootModel {
                 await recordSignInFailure(Self.outcome(for: error, urlErrorCode: code), urlErrorCode: code)
             }
         } catch {
-            signInError = "Sign-in didn't complete. Check your connection and try again."
+            signInError = SignInFailureLine.didNotComplete
             // A cancelled task or the URL system's own error by what the app records them as
             // everywhere, with the URL system's code: they were recorded as unknown (loop task
             // 39). Anything else the app cannot name.
@@ -1232,27 +1232,11 @@ final class AppRootModel {
     }
 
     /// Whether a failed sign-in ended on Microsoft's approval page declined, read from the
-    /// allowlisted detail the sign-in manager kept for this sign-in
-    /// (`ConsentDiagnostics.state(from:)`). Only for a cancel or an MSAL failure, the two
-    /// shapes a decline can arrive in: the other errors are the app's own, and the detail
-    /// kept then can be an earlier request's.
-    ///
-    /// A cancel counts only when the detail names AADSTS65004. MSAL turns `access_denied`
-    /// with the subcode `cancel` into its user-cancel error, and Entra may send that pair for
-    /// Cancel on any of its pages, so a bare `access_denied` on a cancel can be a person
-    /// leaving the sign-in or MFA page, not a decline: that returns silently, as a cancel
-    /// always has. An MSAL failure keeps `ConsentDiagnostics`' rule, bare `access_denied`
-    /// included, because a page Cancel never arrives in that shape.
+    /// allowlisted detail the sign-in manager kept for this sign-in. The rule is
+    /// `SignInFailureLine.wasDeclined(_:kept:)`, shared with the Mac menu bar app so the two
+    /// cannot drift (C9).
     private func wasDeclined(_ error: AuthError, by auth: any AppSignIn) async -> Bool {
-        guard let detail = await auth.lastAuthFailure, detail.step == .signIn else { return false }
-        switch error {
-        case .userCancelled:
-            return detail.aadErrorCode == "AADSTS65004"
-        case .underlying:
-            return ConsentDiagnostics.state(from: detail) == .declined
-        default:
-            return false
-        }
+        SignInFailureLine.wasDeclined(error, kept: await auth.lastAuthFailure)
     }
 
     /// Records a failed tenant switch, with the MSAL detail behind it.
@@ -1525,7 +1509,7 @@ final class AppRootModel {
     /// What the sign-in screen says when a sign-in in this window finished after the
     /// session it was for had ended: another window signed out, or Microsoft ended the
     /// session, while Microsoft's sign-in was open here (fix 5a's second review, R2-4).
-    static let signInOvertakenLine = "TenantKeep was signed out in another window while Microsoft's sign-in was open here, so this sign-in was not kept. Sign in again."
+    static let signInOvertakenLine = SignInFailureLine.overtaken(on: .phone)
 
     /// A sign-in in this window was overtaken by the end of the session it began in,
     /// `began` by the ledger's count. Says what happened: Microsoft's end, acted on here if
