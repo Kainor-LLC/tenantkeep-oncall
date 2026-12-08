@@ -1,0 +1,128 @@
+using System.Text;
+using Kainor.TenantKeep.Feedback;
+using Microsoft.Extensions.Logging;
+
+namespace Kainor.TenantKeep.Feedback.Tests;
+
+/// <summary>App Attest's seam, answering as the test says.</summary>
+sealed class Attest(bool genuine) : IAppAttest
+{
+    public List<AttestInput> Asked { get; } = [];
+    public Task<AttestVerdict> VerifyAsync(AttestInput input, CancellationToken cancel)
+    {
+        Asked.Add(input);
+        return Task.FromResult(new AttestVerdict(genuine));
+    }
+}
+
+/// <summary>The table in memory.</summary>
+sealed class MemoryStore : IFeedbackStore
+{
+    public Dictionary<string, FeedbackRecord> Rows { get; } = [];
+    public Exception? AddFails { get; set; }
+    /// <summary>Another send with the same token is stored between the handler's check and its write.</summary>
+    public bool AddTaken { get; set; }
+
+    public Task<FeedbackRecord?> FindAsync(string tokenHash, CancellationToken cancel) =>
+        Task.FromResult(Rows.TryGetValue(tokenHash, out var r) ? r : null);
+
+    /// <summary>As the table client does, a cancelled token stops the write.</summary>
+    public Task<bool> AddAsync(FeedbackRecord record, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (AddFails is { } e) throw e;
+        if (AddTaken) return Task.FromResult(false);
+        return Task.FromResult(Rows.TryAdd(record.RowKey, record));
+    }
+}
+
+sealed class EmailKey : IEmailKey
+{
+    public static readonly byte[] Bytes = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
+    public Task<byte[]> ReadAsync(CancellationToken cancel) => Task.FromResult(Bytes);
+}
+
+/// <summary>
+/// The private repository in memory: issues with their labels and state, and comments with
+/// who wrote them. A failure the test sets is thrown with a message that quotes what was
+/// sent, so a test can show such a message never reaches the log.
+/// </summary>
+sealed class FakeGitHub : IGitHub, IGitHubRepository
+{
+    public const long OurApp = 9001;
+    public long AppId => OurApp;
+
+    public sealed class Issue
+    {
+        public required string Title { get; init; }
+        public required string Body { get; init; }
+        public required List<string> Labels { get; init; }
+        public bool Closed { get; set; }
+        public string? StateReason { get; set; }
+        public List<GitHubComment> Comments { get; } = [];
+    }
+
+    public Dictionary<int, Issue> Issues { get; } = [];
+    public int Opened { get; private set; }
+    public int NextNumber { get; set; } = 142;
+    public Func<string, Exception?> Fails { get; set; } = _ => null;
+    /// <summary>Runs once GitHub has the issue: a test cancels the request here, as a dropped connection would.</summary>
+    public Action AfterCreate { get; set; } = () => { };
+
+    public Task<IGitHubRepository> OpenAsync(CancellationToken cancel)
+    {
+        Opened++;
+        if (Fails("open") is { } e) throw e;
+        return Task.FromResult<IGitHubRepository>(this);
+    }
+
+    public Task<int> CreateIssueAsync(string title, string body, IReadOnlyList<string> labels, CancellationToken cancel)
+    {
+        if (Fails("create") is { } e) throw e;
+        var number = NextNumber++;
+        Issues[number] = new Issue { Title = title, Body = body, Labels = [.. labels] };
+        AfterCreate();
+        return Task.FromResult(number);
+    }
+
+    public Task AddCommentAsync(int issue, string body, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (Fails("comment") is { } e) throw e;
+        if (!Issues.TryGetValue(issue, out var found)) throw new GitHubException(404, "not there");
+        found.Comments.Add(new GitHubComment(body, DateTimeOffset.UnixEpoch, "NONE", OurApp));
+        return Task.CompletedTask;
+    }
+
+    public Task<GitHubIssue?> GetIssueAsync(int issue, CancellationToken cancel)
+    {
+        if (Fails("get") is { } e) throw e;
+        return Task.FromResult(Issues.TryGetValue(issue, out var i) ? new GitHubIssue(issue, i.Closed, i.StateReason, i.Labels) : null);
+    }
+
+    public Task<IReadOnlyList<GitHubComment>> CommentsAsync(int issue, CancellationToken cancel) =>
+        Task.FromResult<IReadOnlyList<GitHubComment>>(Issues[issue].Comments);
+}
+
+/// <summary>Every line the handler logs, written out with its values as a log sink would.</summary>
+sealed class CapturedLog : ILogger<FeedbackHandler>
+{
+    public List<string> Lines { get; } = [];
+    public string All => string.Join("\n", Lines);
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => true;
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+    {
+        var line = new StringBuilder(formatter(state, exception));
+        if (state is IEnumerable<KeyValuePair<string, object?>> values)
+            foreach (var (key, value) in values) line.Append(" | ").Append(key).Append('=').Append(value);
+        if (exception is not null) line.Append(" | ").Append(exception);
+        Lines.Add(line.ToString());
+    }
+}
+
+sealed class Clock(DateTimeOffset now) : TimeProvider
+{
+    public DateTimeOffset Now { get; set; } = now;
+    public override DateTimeOffset GetUtcNow() => Now;
+}
