@@ -265,8 +265,46 @@ final class MacModelWiringTests: XCTestCase {
 
         XCTAssertEqual(model.message, SignInFailureLine.mac(for: AuthError.userCancelled, kept: declined))
         XCTAssertEqual(model.message, SignInFailureLine.macConsent(.declined))
-        XCTAssertEqual(model.approvalLink, AdminConsentLink.url(registration: .read))
+        XCTAssertEqual(model.approvalLink, AdminConsentLink.url(registration: .read, source: .kainor))
         XCTAssertFalse(model.busy)
+    }
+
+    /// A2 review R1-3: an organization's configuration in this Mac's UserDefaults (managed
+    /// preferences, `defaults write`) does not reach the Mac before A7. The approval link
+    /// stays Kainor's read registration at `common`.
+    ///
+    /// The configuration is put in the argument domain, which `UserDefaults.standard` reads
+    /// first and keeps in memory only, so a crash mid-test leaves nothing in this Mac's
+    /// preferences for A7 to read (review R2-2). It is written through a scratch suite, so
+    /// the test does not spell the store's key.
+    func testAConfigurationInUserDefaultsDoesNotReachTheMac() async throws {
+        let organization = try OrganizationRegistration(
+            tenant: "4470dc21-a4b7-4729-a232-56d4c0eedf73", readClientId: "11111111-2222-4333-8444-555555555555",
+            writeClientId: nil, origin: .enteredInApp)
+        let suite = "TenantKeepMacTests.registration." + UUID().uuidString
+        let scratch = try XCTUnwrap(UserDefaults(suiteName: suite))
+        XCTAssertTrue(OrganizationRegistrationStore(defaults: scratch).save(organization))
+        let entered = scratch.persistentDomain(forName: suite) ?? [:]
+        scratch.removePersistentDomain(forName: suite)
+        XCTAssertFalse(entered.isEmpty)
+        let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain(arguments.merging(entered) { _, new in new }, forName: UserDefaults.argumentDomain)
+        addTeardownBlock {
+            UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        }
+        XCTAssertEqual(OrganizationRegistrationStore.standard.load(), organization,
+                       "the configuration is where the iPhone's store reads it")
+
+        let model = MacModel(demoInventory: DemoInventoryProvider(latency: .zero), privileged: ScriptedEligibleAccess([]))
+        let declined = AuthFailureDetail(step: .signIn, aadErrorCode: "AADSTS65004", oauthError: "access_denied")
+        model.signInStandIn = FailingSignIn(AuthError.userCancelled, kept: declined)
+
+        await model.signIn()
+
+        XCTAssertEqual(model.approvalLink, AdminConsentLink.url(registration: .read, source: .kainor))
+        XCTAssertNotEqual(model.approvalLink,
+                          AdminConsentLink.url(registration: .read, source: RegistrationSource(organization: organization)))
+        XCTAssertEqual(MacModel.registrations, .kainor)
     }
 
     func testACancelWithNoDeclineSaysNothing() async {

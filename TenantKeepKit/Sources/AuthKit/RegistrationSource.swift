@@ -3,18 +3,19 @@ import Foundation
 // Which client ID, and which authority, a sign-in for each `AppRegistration` uses.
 //
 // With no organization configuration it is Kainor's, exactly as before this file existed:
-// `AppRegistration.clientId` and the multi-tenant `common` authority that `MSALAuthManager`
-// builds every client with (`config.authorityTenant ?? "common"`; both apps leave
-// `authorityTenant` nil). With an organization's own configuration (`OrganizationRegistration`)
-// it is the organization's read app for `.read`, its write app for every write
-// registration, and the organization's own tenant as the authority.
+// `AppRegistration.clientId` at the multi-tenant `common` authority. With an organization's
+// own configuration (`OrganizationRegistration`) it is the organization's read app for
+// `.read`, its write app for every write registration, and the organization's own tenant as
+// the authority.
 //
-// Every place in AuthKit that names a client ID for approving a registration or looking up
-// an approval asks this, so A2 switches MSAL over in one place. MSAL itself
-// (`MSALAuthManager.makeApplication`) still reads `AppRegistration.clientId` until A2.
+// This is the one place either is decided. `MSALAuthManager` builds each MSAL client from
+// `resolve`, client ID and authority both, and asks the source again for every request, so
+// a change of configuration reaches every window's manager and the background check. Until
+// 2.2 the authority came from `AuthConfiguration.authorityTenant`, which both apps left nil;
+// that field is gone (A2), so nothing else can name an authority for a client.
 
 /// One registration's client ID and authority, as resolved by `RegistrationSource`.
-public struct ResolvedRegistration: Sendable, Equatable {
+public struct ResolvedRegistration: Sendable, Equatable, Hashable {
     public let clientId: String
     /// The organization's tenant (ID or domain) when the registration is the organization's
     /// own; nil when it is Kainor's multi-tenant registration.
@@ -50,6 +51,20 @@ public struct RegistrationSource: Sendable, Equatable {
         RegistrationSource(organization: managed ?? entered)
     }
 
+    /// The source this device signs in through now: the configuration entered in the app
+    /// and kept in `entered`, or Kainor's when there is none. Read again each time it is
+    /// asked, so a change made in one window is what every other window, the background
+    /// check and the watch's background launch use next. Managed configuration joins it in
+    /// A3, through `choosing`.
+    ///
+    /// The notification extension and the watch do not need it, so it stays in the app's
+    /// own UserDefaults (A2, item 5): the extension opens relayed alerts with the relay's
+    /// key and never signs in, and the watch holds no token and asks the phone, whose app
+    /// makes every Graph call, in front or in a background launch, in its own process.
+    public static func onThisDevice(entered: any OrganizationRegistrationStoring) -> RegistrationSource {
+        choosing(managed: nil, entered: entered.load())
+    }
+
     /// The client ID and authority for `registration`. Nil only under an organization's
     /// configuration with no write app, for a write registration: there is nothing to sign
     /// into, and falling back to Kainor's write registration would sign into an app the
@@ -80,6 +95,17 @@ public struct RegistrationSource: Sendable, Equatable {
     /// The client ID alone, for `registration`. Nil where `resolve` is.
     public func clientId(for registration: AppRegistration) -> String? {
         resolve(registration)?.clientId
+    }
+
+    /// The registration that stands for every registration sharing `registration`'s client
+    /// and authority: the first of them in `AppRegistration.allCases`. Itself for every
+    /// registration with Kainor's, where each has its own client ID. Under an organization's
+    /// configuration every write registration is the one write app, and MSAL keeps one cache
+    /// for it, so whoever is signed in there is recorded once, under this one. Nil where
+    /// `resolve` is.
+    public func sharing(_ registration: AppRegistration) -> AppRegistration? {
+        guard let resolved = resolve(registration) else { return nil }
+        return AppRegistration.allCases.first { resolve($0) == resolved }
     }
 
     /// The registrations among `registrations` whose resolved client ID is `appId`. More

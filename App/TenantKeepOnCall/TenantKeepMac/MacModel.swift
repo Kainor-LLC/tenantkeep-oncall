@@ -174,6 +174,13 @@ final class MacModel {
     static let authConfiguration = AuthConfiguration(
         redirectUri: "msauth." + (Bundle.main.bundleIdentifier ?? "com.kainor.tenantkeep.menubar") + "://auth")
 
+    /// Whose app registrations this Mac signs in through: Kainor's, named outright for its
+    /// sign-in manager, its approval link and its approval lookup. Not the configuration
+    /// kept in UserDefaults, which on a Mac also reads managed preferences and anything
+    /// written with `defaults write`, with none of the iPhone's sign-out on a change or its
+    /// checks (A2, R1-3). A7 brings the organization's own here.
+    nonisolated static let registrations = RegistrationSource.kainor
+
     /// What the menu says when the launch's restore did not finish within its time limit.
     static let restoreCutShortLine = "Microsoft didn't answer in time to restore your sign-in, so this Mac starts signed out. Sign in to carry on."
 
@@ -285,7 +292,7 @@ final class MacModel {
     /// The sign-in manager and the session check, made once.
     private func prepare() -> MSALAuthManager? {
         if let auth { return auth }
-        guard let made = try? MSALAuthManager(config: Self.authConfiguration) else { return nil }
+        guard let made = try? MSALAuthManager(config: Self.authConfiguration, registrations: { Self.registrations }) else { return nil }
         auth = made
         session = MenuBarSession(
             record: .standard, ledger: .process,
@@ -354,7 +361,7 @@ final class MacModel {
             // approval page is read from the detail the sign-in kept, as on the iPhone (C9).
             // With the approval link when the line is about the organization's approval, as
             // the iPhone's banner offers it (C12).
-            let failure = MenuBarSignInFailure.after(error, kept: await auth.lastAuthFailure)
+            let failure = MenuBarSignInFailure.after(error, kept: await auth.lastAuthFailure, source: Self.registrations)
             message = failure?.line
             approvalLink = failure?.approvalLink
         }
@@ -715,7 +722,7 @@ final class MacModel {
         // Read through the session's own Graph client, so the session's end stops it (L4).
         guard !activationRouteSettled, mode == .live, let tenant = account?.tenantId,
               let graph = live?.graph else { return }
-        let approved = await ApprovalProbe(graph: graph).approvedScopes(for: [.roleActivation, .actions])
+        let approved = await ApprovalProbe(graph: graph, source: Self.registrations).approvedScopes(for: [.roleActivation, .actions])
         // The answer is for the person and the organization it was read for.
         guard mode == .live, account?.tenantId == tenant else { return }
         guard let auth else { return }

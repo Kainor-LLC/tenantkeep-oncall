@@ -146,7 +146,7 @@ final class BitLockerListPermissionTests: XCTestCase {
     /// Where an administrator must approve, the section says so and offers the approval
     /// link for the two BitLocker permissions, and the list is not asked for again.
     func testWhenAnAdministratorMustApproveTheSectionOffersTheApprovalLink() async throws {
-        let link = DeviceDetailModel.bitLockerApprovalLink(route: RegistrationRoute(), tenant: "tenant-1")
+        let link = DeviceDetailModel.bitLockerApprovalLink(route: RegistrationRoute(), tenant: "tenant-1", source: .kainor)
         let built = Count()
         let auth = UngrantedAuth(askAnswer: .consentRequired)
         let screen = model(StandInBitLocker(auth: auth), link: { built.value += 1; return link })
@@ -184,14 +184,33 @@ final class BitLockerListPermissionTests: XCTestCase {
     /// one while the organization has not moved.
     func testTheApprovalLinkIsForTheTwoBitLockerPermissionsThroughTheReadsRegistration() throws {
         let both = "https://graph.microsoft.com/BitLockerKey.ReadBasic.All https://graph.microsoft.com/BitLockerKey.Read.All"
-        let read = try XCTUnwrap(DeviceDetailModel.bitLockerApprovalLink(route: RegistrationRoute(), tenant: "contoso.com"))
+        let read = try XCTUnwrap(DeviceDetailModel.bitLockerApprovalLink(route: RegistrationRoute(), tenant: "contoso.com", source: .kainor))
         XCTAssertEqual(query(read)["scope"], both)
         XCTAssertEqual(query(read)["client_id"], AppRegistration.read.clientId)
         XCTAssertTrue(read.absoluteString.contains("login.microsoftonline.com/contoso.com/v2.0/adminconsent"))
 
-        let original = try XCTUnwrap(DeviceDetailModel.bitLockerApprovalLink(route: RegistrationRoute(readsThroughOriginal: true), tenant: "contoso.com"))
+        let original = try XCTUnwrap(DeviceDetailModel.bitLockerApprovalLink(route: RegistrationRoute(readsThroughOriginal: true), tenant: "contoso.com", source: .kainor))
         XCTAssertEqual(query(original)["scope"], both)
         XCTAssertEqual(query(original)["client_id"], AppRegistration.actions.clientId)
+    }
+
+    /// A2: under the organization's own app registrations the link names its read app, in
+    /// its own tenant, and never its write app, even on a route that says reads go through
+    /// the original registration.
+    func testUnderTheOrganizationsOwnAppsTheLinkIsForItsReadApp() throws {
+        let tenant = "4470dc21-a4b7-4729-a232-56d4c0eedf73"
+        let readApp = "11111111-2222-4333-8444-555555555555"
+        let writeApp = "66666666-7777-4888-9999-aaaaaaaaaaaa"
+        let source = RegistrationSource(organization: try OrganizationRegistration(
+            tenant: tenant, readClientId: readApp, writeClientId: writeApp, origin: .enteredInApp))
+        let both = "https://graph.microsoft.com/BitLockerKey.ReadBasic.All https://graph.microsoft.com/BitLockerKey.Read.All"
+        for route in [RegistrationRoute(organizationApps: true),
+                      RegistrationRoute(readsThroughOriginal: true, organizationApps: true)] {
+            let link = try XCTUnwrap(DeviceDetailModel.bitLockerApprovalLink(route: route, tenant: "contoso.com", source: source))
+            XCTAssertEqual(query(link)["client_id"], readApp)
+            XCTAssertEqual(query(link)["scope"], both)
+            XCTAssertTrue(link.absoluteString.hasPrefix("https://login.microsoftonline.com/" + tenant + "/v2.0/adminconsent"))
+        }
     }
 
     /// Each sign-in failure gets a line that says what happened. None says the session

@@ -164,7 +164,7 @@ struct ReadApprovalNotice: Identifiable {
     /// area, as on the device check, and a link for no organization in particular.
     static let screenshotSample = ReadApprovalNotice(
         areas: [.bitLockerKeys],
-        consentURL: AdminConsentLink.url(registration: .read, tenant: nil),
+        consentURL: AdminConsentLink.url(registration: .read, tenant: nil, source: .kainor),
         dismiss: {})
     #endif
 }

@@ -49,4 +49,14 @@ public enum SessionRestore: Equatable, Sendable {
         if read > 0 { routes.recordMove() }
         return plan(readAccounts: read, originalAccounts: people(.actions).count, movedToRead: routes.hasMoved)
     }
+
+    /// This decision where the sign-in goes through `source`. Under an organization's own
+    /// app registrations `.actions` is the organization's write app, never the original
+    /// registration an install from before the split lives on, so a session found there
+    /// alone is not restored and reads never go through a registration that can write: the
+    /// caches are emptied and the person signs in through the read app (A2, item 3).
+    public func allowed(by source: RegistrationSource) -> SessionRestore {
+        if self == .through(.actions), source.organization != nil { return .clearThenSignIn }
+        return self
+    }
 }

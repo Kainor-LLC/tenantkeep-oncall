@@ -673,6 +673,30 @@ final class SignInAfterAnEndTests: XCTestCase {
         XCTAssertTrue(ledger.isFor(personA))
     }
 
+    /// Whether any manager acts as anyone is told apart from whose session the ledger names:
+    /// a restore that let go of its person leaves them named with nobody acting, a second
+    /// manager still acting keeps it true until it lets go too, and an end clears it (A2, R2-1).
+    func testWhetherAnyoneActsIsNotWhoseSessionItIs() {
+        let ledger = SharedSessionLedger()
+        var restoring = SignedInPerson()
+        var window = SignedInPerson()
+        XCTAssertFalse(ledger.anyoneActs)
+
+        restoring.set(account(personA), in: ledger)
+        XCTAssertTrue(ledger.anyoneActs)
+        restoring.set(nil, in: ledger)
+        XCTAssertEqual(ledger.person, personA)
+        XCTAssertFalse(ledger.anyoneActs, "a restore that let go acts as nobody")
+
+        window.set(account(personA), in: ledger)
+        restoring.set(account(personA), in: ledger)
+        restoring.set(nil, in: ledger)
+        XCTAssertTrue(ledger.anyoneActs, "the window still acts as A")
+
+        ledger.endSession()
+        XCTAssertFalse(ledger.anyoneActs)
+    }
+
     // MARK: - another person's open sign-in survives a late refusal (Q4)
 
     /// What a sign-in manager does when its sign-in answers for `person`: the held end is

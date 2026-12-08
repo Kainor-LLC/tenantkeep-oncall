@@ -484,6 +484,13 @@ public final class SharedSessionLedger: @unchecked Sendable {
     /// nobody, and the restore says who (fix 9).
     public var person: String? { lock.withLock { sessionFor } }
 
+    /// Whether any manager in the process acts as anyone in the session going on: a window
+    /// live, a sign-in that has answered, the background check's restore while it runs. False
+    /// once every manager has let go of its person (`letGo`), even while `person` still names
+    /// whose session it was: a restore that failed without Microsoft ending the session lets
+    /// go and leaves `person` as it is, with nobody signed in (A2, R2-1).
+    public var anyoneActs: Bool { lock.withLock { !holding.isEmpty } }
+
     /// A manager, `holder`, acts as `person` from now on (`SignedInPerson.set`): the session
     /// going on is theirs. Returns the count of the session it is theirs in, read with it. A
     /// manager that lets go of its person without ending a session (a restore cut short)

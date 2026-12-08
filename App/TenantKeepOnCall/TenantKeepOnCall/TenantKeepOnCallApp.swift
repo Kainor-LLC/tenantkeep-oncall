@@ -363,6 +363,26 @@ final class SignOutsUnderWay {
     }
 }
 
+/// The sign-ins open and the launch restores under way in the process, in any window
+/// (CUSTOM-APP-PLAN.md, A2). Each one reads whose app registrations to go through when it
+/// asks Microsoft, so a change of configuration is refused while any is under way: one that
+/// answered after the change would leave its session in the cache of a client the new
+/// configuration no longer builds, where no sign-out reaches it. One for the process; a
+/// test makes its own and gives it to each window's root.
+@MainActor
+final class SignInsUnderWay {
+    nonisolated deinit {} // DeinitPathTests
+    static let process = SignInsUnderWay()
+
+    private(set) var count = 0
+
+    /// Whether a sign-in or a restore is under way anywhere in the process.
+    var isUnderWay: Bool { count > 0 }
+
+    func began() { count += 1 }
+    func finished() { count = max(0, count - 1) }
+}
+
 @MainActor
 @Observable
 final class AppRootModel {
@@ -726,12 +746,13 @@ final class AppRootModel {
             if case .live(let account) = mode { return account.tenantId }
             return nil
         }()
-        return AdminConsentLink.url(registration: .read, tenant: tenant)
+        return AdminConsentLink.url(registration: .read, tenant: tenant, source: registrations)
     }
 
     /// The link that approves one registration for the organization being worked in.
     func consentURL(for registration: AppRegistration) -> URL? {
-        AdminConsentLink.url(registration: registration, tenant: operatingTenantId ?? signedInTenantId)
+        AdminConsentLink.url(registration: registration, tenant: operatingTenantId ?? signedInTenantId,
+                             source: registrations)
     }
 
     /// The link that approves reading BitLocker keys, the two permissions alone, for the
@@ -741,7 +762,8 @@ final class AppRootModel {
     func bitLockerApprovalURL() async -> URL? {
         guard let auth else { return nil }
         let route = await auth.registrationRoute
-        return DeviceDetailModel.bitLockerApprovalLink(route: route, tenant: operatingTenantId ?? signedInTenantId)
+        return DeviceDetailModel.bitLockerApprovalLink(route: route, tenant: operatingTenantId ?? signedInTenantId,
+                                                       source: registrations)
     }
 
     /// Contract section 7.7: `storeKit || tier != free`. StoreKit is not wired yet, so the
@@ -1080,6 +1102,10 @@ final class AppRootModel {
         defer { isRestoringSession = false }
         guard case .signedOut = mode, let auth else { return }
         isRestoringSession = true
+        // Under way for the whole process, so no window changes the configuration while
+        // this restore reads it (A2, R1-2).
+        signIns.began()
+        defer { signIns.finished() }
 
         guard let account = await auth.restoreSession() else {
             // Microsoft said at the restore that the session has ended, or that the account
@@ -1208,6 +1234,10 @@ final class AppRootModel {
         signInError = nil
         consentState = nil
         defer { isSigningIn = false }
+        // Open for the whole process, so no window changes the configuration while this
+        // sign-in reads it (A2, R1-2).
+        signIns.began()
+        defer { signIns.finished() }
         // The session in the process when the sign-in began, to say why if it ends while
         // Microsoft's sign-in is open (R2-4).
         let began = ledger.ended
@@ -1470,6 +1500,71 @@ final class AppRootModel {
         endSession()
     }
 
+    // MARK: - the organization's own app registrations (CUSTOM-APP-PLAN.md, A2)
+
+    /// Where the configuration entered in the app is kept: the app's own UserDefaults, which
+    /// the sign-in manager reads too (`RegistrationSource.onThisDevice`). A test gives its own.
+    @ObservationIgnored var registrationStore: any OrganizationRegistrationStoring = OrganizationRegistrationStore.standard
+
+    /// Whose app registrations this device signs in through now: the organization's own, or
+    /// Kainor's. Read again each time, as the sign-in manager reads it for every request, and
+    /// named by every approval link and approval lookup here.
+    var registrations: RegistrationSource { .onThisDevice(entered: registrationStore) }
+
+    /// Puts `registration`, entered in the app, in place of the configuration kept on this
+    /// device, or clears it with nil, so the next sign-in goes through it.
+    ///
+    /// Signs out first, as the sign-out button does, and then empties every registration's
+    /// cache and the sign-in cache's Keychain group, as an organization's erase does
+    /// (`forgetEveryone`), whether or not anyone is shown as signed in. MSAL keeps its cache
+    /// per client ID, and every sign-out, sweep and restore afterwards resolves each
+    /// registration through the new configuration only: an account left in the old one's
+    /// clients (a restore that failed without Microsoft ending the session, a removal that
+    /// failed) could not be signed out from then on, and would come back if the
+    /// configuration were changed back (R1-1). Nothing changes, and nobody is signed out,
+    /// when `registration` is what is kept already.
+    ///
+    /// Refused, with nothing changed, while this window's launch restore has not answered,
+    /// while a sign-in is open or a restore is under way in any window, and for a managed
+    /// configuration, which is read from the management channel and never kept (A3).
+    /// Refused after the sign-out, with the configuration unchanged, when anyone is still
+    /// signed in in the process (another window's session, the background check's restore),
+    /// when a sign-in or a sign-out began meanwhile, or when the caches could not all be
+    /// emptied. Returns whether the configuration kept is now `registration`.
+    @discardableResult
+    func useOrganizationRegistration(_ registration: OrganizationRegistration?) async -> Bool {
+        guard registration?.origin != .managedConfiguration else { return false }
+        if registrationStore.load() == registration { return true }
+        await signOuts.waitForAll()
+        // Before signing anyone out: a sign-in open or a restore under way in any window
+        // refuses the change, so nobody is signed out for a change that is then refused.
+        guard !signIns.isUnderWay, let auth else { return false }
+        if case .live = mode {
+            await signOut()
+        }
+        // Checked after each wait, with no suspension between the last check and the save,
+        // so nothing that reads the configuration begins in between (R1-2).
+        guard nobodyAndNothingUnderWay else { return false }
+        guard await auth.forgetEveryone(), nobodyAndNothingUnderWay else { return false }
+        guard let registration else {
+            registrationStore.clear()
+            return true
+        }
+        return registrationStore.save(registration)
+    }
+
+    /// Nobody is signed in anywhere in the process, by the ledger every sign-in manager
+    /// shares, this window is not live, and no sign-in, restore or sign-out is under way in
+    /// any window: what a change of configuration needs before and after emptying the caches.
+    /// "Nobody is signed in" is that no manager acts as anyone (`anyoneActs`), not that the
+    /// ledger names nobody: a restore that failed without Microsoft ending the session lets go
+    /// of its person and leaves the ledger naming them, and the change must still go through
+    /// then, since that cached account is what it empties (R2-1).
+    private var nobodyAndNothingUnderWay: Bool {
+        if case .live = mode { return false }
+        return !ledger.anyoneActs && !signIns.isUnderWay && !signOuts.isFinishing && !isRestoringSession
+    }
+
     /// The app's side of nobody being signed in. Shared by sign-out, by an organization's
     /// order to remove its data, and by Microsoft ending the session, so they cannot leave
     /// different things behind on screen. `forgetting` false keeps what is on disk, the
@@ -1525,6 +1620,10 @@ final class AppRootModel {
     /// The sign-outs finishing in the process, which a sign-in waits for (L3). The process's
     /// own; a test gives its own.
     let signOuts: SignOutsUnderWay
+    /// The sign-ins and restores under way in the process, which a change of the
+    /// organization's app registrations waits out by refusing (A2, R1-2). The process's own;
+    /// a test gives its own.
+    let signIns: SignInsUnderWay
     /// Whether this window has said why Microsoft ended the session, since it last began
     /// showing one: so a window that did not act on the end says why once (R3-2), and none
     /// says it twice.
@@ -1551,19 +1650,20 @@ final class AppRootModel {
     #endif
 
     init(sessionEnds: SessionEndRecord = .standard, ledger: SharedSessionLedger = .process, relay: RelayCoordinator? = nil,
-         signOuts: SignOutsUnderWay? = nil) {
+         signOuts: SignOutsUnderWay? = nil, signIns: SignInsUnderWay? = nil) {
         self.sessionEnds = sessionEnds
         self.ledger = ledger
         self.relay = relay ?? .shared
         self.signOuts = signOuts ?? .process
+        self.signIns = signIns ?? .process
     }
 
     #if DEBUG
     /// A window's root with a stand-in for the sign-in manager (`AppSignIn`), for the app's
     /// own tests. The app never calls it, and `prepare()` makes the sign-in library's own.
     convenience init(sessionEnds: SessionEndRecord, ledger: SharedSessionLedger, relay: RelayCoordinator,
-                     signIn: any AppSignIn, signOuts: SignOutsUnderWay? = nil) {
-        self.init(sessionEnds: sessionEnds, ledger: ledger, relay: relay, signOuts: signOuts)
+                     signIn: any AppSignIn, signOuts: SignOutsUnderWay? = nil, signIns: SignInsUnderWay? = nil) {
+        self.init(sessionEnds: sessionEnds, ledger: ledger, relay: relay, signOuts: signOuts, signIns: signIns)
         auth = signIn
     }
     #endif
@@ -1876,7 +1976,7 @@ final class AppRootModel {
               session.tenantId.caseInsensitiveCompare(account.tenantId) == .orderedSame,
               ApprovalProbe.approvedInFull(
                 .appProtection,
-                approved: await ApprovalProbe(graph: session.graph).approvedScopes(for: [.appProtection]))
+                approved: await ApprovalProbe(graph: session.graph, source: registrations).approvedScopes(for: [.appProtection]))
         else {
             if isSignedIn(as: account) { AppProtection.shared.notSignedIn() }
             return
@@ -2254,7 +2354,7 @@ final class AppRootModel {
         if let approvalsStandIn { return await approvalsStandIn() }
         #endif
         guard let session = liveSession else { return nil }
-        return await ApprovalProbe(graph: session.graph).approvedScopes(for: [home, .actions])
+        return await ApprovalProbe(graph: session.graph, source: registrations).approvedScopes(for: [home, .actions])
     }
 
     /// The person's active roles by template id, nil when they cannot be read.
@@ -2294,7 +2394,7 @@ final class AppRootModel {
         case .separate:
             combined.remove(registration)
         case .automatic:
-            let approved = await ApprovalProbe(graph: session.graph).approvedScopes(for: [registration, .actions])
+            let approved = await ApprovalProbe(graph: session.graph, source: registrations).approvedScopes(for: [registration, .actions])
             switch ApprovalProbe.choose(for: registration, approved: approved) {
             case .some(.actions): combined.insert(registration)
             case .some:           combined.remove(registration)
@@ -2313,7 +2413,7 @@ final class AppRootModel {
         guard let auth, let session = liveSession else { return }
         let tenant = session.tenantId
         guard WriteRoutes.choice(for: tenant) == .automatic,
-              let approved = await ApprovalProbe(graph: session.graph)
+              let approved = await ApprovalProbe(graph: session.graph, source: registrations)
                 .approvedScopes(for: AppRegistration.separateWrites + [.actions]) else { return }
         var combined = await auth.registrationRoute.combined
         for registration in AppRegistration.separateWrites {
@@ -2333,7 +2433,8 @@ final class AppRootModel {
     /// approvals cannot be read.
     private func isApproved(_ registration: AppRegistration) async -> Bool? {
         guard let session = liveSession else { return nil }
-        guard let approved = await ApprovalProbe(graph: session.graph).approvedScopes(for: [registration, .actions]) else { return nil }
+        guard let approved = await ApprovalProbe(graph: session.graph, source: registrations)
+            .approvedScopes(for: [registration, .actions]) else { return nil }
         return ApprovalProbe.choose(for: registration, approved: approved) != nil
     }
 
@@ -2978,7 +3079,7 @@ struct AppRootView: View {
                                     remember: { root.rememberTenant($0) },
                                     forget: { root.forgetTenant($0) },
                                     consentURL: { tenant in
-                                        AdminConsentLink.url(registration: .read, tenant: tenant)
+                                        AdminConsentLink.url(registration: .read, tenant: tenant, source: root.registrations)
                                     },
                                     ownUpdateWaiting: root.updateWaiting == .ownOrganization,
                                     waitingToMove: root.customersWaitingToMove

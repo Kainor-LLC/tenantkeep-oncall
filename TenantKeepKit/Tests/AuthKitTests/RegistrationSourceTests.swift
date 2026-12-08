@@ -133,7 +133,6 @@ final class RegistrationSourceTests: XCTestCase {
                     URLQueryItem(name: "redirect_uri", value: AdminConsentLink.consentPage),
                     URLQueryItem(name: "state", value: "oncall." + registration.rawValue)
                 ]
-                XCTAssertEqual(AdminConsentLink.url(registration: registration, tenant: tenant), expected.url, registration.rawValue)
                 XCTAssertEqual(AdminConsentLink.url(registration: registration, tenant: tenant, source: .kainor), expected.url, registration.rawValue)
             }
         }
@@ -163,6 +162,81 @@ final class RegistrationSourceTests: XCTestCase {
         XCTAssertNil(AdminConsentLink.url(registration: .deviceActions, source: source))
         XCTAssertNil(AdminConsentLink.url(registration: .actions, source: source))
         XCTAssertNotNil(AdminConsentLink.url(registration: .read, source: source))
+    }
+
+    // MARK: - what MSAL is built from (A2)
+
+    /// The source the sign-in manager asks for every request is the configuration kept on
+    /// the device, read again each time: Kainor's with none, the organization's once one is
+    /// saved, Kainor's again once it is cleared. So a change made in one window reaches
+    /// every other window's manager and the background check without rebuilding them.
+    func testTheDevicesSourceIsWhatIsKeptReadAgainEachTime() throws {
+        let name = "RegistrationSourceTests.onThisDevice." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = OrganizationRegistrationStore(defaults: defaults)
+
+        XCTAssertEqual(RegistrationSource.onThisDevice(entered: store), .kainor)
+        XCTAssertEqual(RegistrationSource.onThisDevice(entered: store).resolve(.read)?.authority.absoluteString,
+                       "https://login.microsoftonline.com/common")
+
+        let entered = try XCTUnwrap(try organization().organization)
+        XCTAssertTrue(store.save(entered))
+        let source = RegistrationSource.onThisDevice(entered: store)
+        XCTAssertEqual(source.organization, entered)
+        XCTAssertEqual(source.resolve(.read), ResolvedRegistration(clientId: readId, tenant: tenantId))
+        XCTAssertEqual(source.resolve(.read)?.authority.absoluteString, "https://login.microsoftonline.com/" + tenantId)
+        XCTAssertEqual(source.resolve(.deviceActions)?.clientId, writeId)
+
+        store.clear()
+        XCTAssertEqual(RegistrationSource.onThisDevice(entered: store), .kainor)
+        XCTAssertEqual(RegistrationSource.onThisDevice(entered: OrganizationRegistrationStore.none), .kainor)
+    }
+
+    /// One MSAL client per client ID and authority. With Kainor's registrations each stands
+    /// for itself, as each had its own client before; under an organization's own, every
+    /// write registration shares the write app's client and is recorded under `.actions`.
+    func testWhichRegistrationStandsForEachClient() throws {
+        for registration in AppRegistration.allCases {
+            XCTAssertEqual(RegistrationSource.kainor.sharing(registration), registration, registration.rawValue)
+        }
+        XCTAssertEqual(Set(AppRegistration.allCases.compactMap { RegistrationSource.kainor.resolve($0) }).count,
+                       AppRegistration.allCases.count, "one client each")
+
+        let source = try organization()
+        XCTAssertEqual(source.sharing(.read), .read)
+        for registration in writes { XCTAssertEqual(source.sharing(registration), .actions, registration.rawValue) }
+        XCTAssertEqual(source.sharing(.alerts), .alerts)
+        XCTAssertEqual(source.sharing(.appProtection), .appProtection)
+
+        let noWrite = try organization(write: nil)
+        for registration in writes { XCTAssertNil(noWrite.sharing(registration), registration.rawValue) }
+    }
+
+    /// Item 3: an install from before the split reads through `.actions`, Kainor's original
+    /// registration. Under an organization's own apps `.actions` is its write app, so reads
+    /// stay on `.read` whatever the route was told; writes route as before.
+    func testReadsNeverGoThroughTheOrganizationsWriteApp() {
+        XCTAssertEqual(RegistrationRoute(readsThroughOriginal: true).client(for: .read), .actions)
+        let organization = RegistrationRoute(combined: Set(AppRegistration.separateWrites), readsThroughOriginal: true,
+                                             organizationApps: true)
+        XCTAssertEqual(organization.client(for: .read), .read)
+        XCTAssertEqual(organization.client(for: .deviceActions), .actions)
+        XCTAssertEqual(RegistrationRoute(organizationApps: true).client(for: .roleActivation), .roleActivation)
+        XCTAssertEqual(RegistrationRoute(organizationApps: true).client(for: .alerts), .alerts)
+    }
+
+    /// Item 3, at a launch: a session found on `.actions` alone is restored through it only
+    /// with Kainor's registrations. Under an organization's own, the caches are emptied and
+    /// the person signs in through the read app.
+    func testARestoreNeverGoesThroughTheOrganizationsWriteApp() throws {
+        let source = try organization()
+        XCTAssertEqual(SessionRestore.through(.actions).allowed(by: .kainor), .through(.actions))
+        XCTAssertEqual(SessionRestore.through(.actions).allowed(by: source), .clearThenSignIn)
+        for plan in [SessionRestore.through(.read), .signIn, .clearThenSignIn] {
+            XCTAssertEqual(plan.allowed(by: source), plan)
+            XCTAssertEqual(plan.allowed(by: .kainor), plan)
+        }
     }
 
     // MARK: - the approval lookup
@@ -205,7 +279,7 @@ final class RegistrationSourceTests: XCTestCase {
         ProbeStub.replies["/servicePrincipals?"] = #"{"value":[{"id":"sp-actions","appId":"50c9aa83-4f5c-4203-a3c0-adab54a2ba3a"}]}"#
         ProbeStub.replies["sp-actions/oauth2PermissionGrants"] = #"{"value":[{"consentType":"AllPrincipals","scope":"RoleAssignmentSchedule.ReadWrite.Directory"}]}"#
 
-        let approved = await ApprovalProbe(graph: graph()).approvedScopes(for: [.roleActivation, .actions])
+        let approved = await ApprovalProbe(graph: graph(), source: .kainor).approvedScopes(for: [.roleActivation, .actions])
 
         XCTAssertEqual(askedIds(), [kainorIds[.roleActivation]!, kainorIds[.actions]!])
         XCTAssertEqual(approved?[.actions], ["roleassignmentschedule.readwrite.directory"])

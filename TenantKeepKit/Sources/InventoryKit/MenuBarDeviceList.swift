@@ -277,8 +277,9 @@ public enum MenuBarStatusRead {
 /// about the organization's approval: an approval the error names, or a decline the kept
 /// detail names, as `SignInFailureLine.macFailure(for:kept:)` decides it with the line, and only for the states the
 /// iPhone's banner offers its link for (`ConsentState.actionLabel`). It is the read
-/// registration's link at `organizations`, `AdminConsentLink.url(registration: .read)`, as
-/// on the iPhone's sign-in screen, where no tenant is known yet.
+/// registration's link for the registrations the Mac signs in through, at `organizations`
+/// with Kainor's (`AdminConsentLink.url(registration: .read, source:)`), as on the iPhone's
+/// sign-in screen, where no tenant is known yet.
 public struct MenuBarSignInFailure: Equatable, Sendable {
     /// What the menu says, worded for TenantKeep Menu Bar.
     public let line: String
@@ -292,13 +293,13 @@ public struct MenuBarSignInFailure: Equatable, Sendable {
     }
 
     /// The failure to show after a sign-in threw `error`, with `kept` the detail the sign-in
-    /// manager kept for it (`lastAuthFailure`). Nil when nothing is to be said, as after a
-    /// cancel.
-    public static func after(_ error: Error, kept: AuthFailureDetail?) -> MenuBarSignInFailure? {
+    /// manager kept for it (`lastAuthFailure`), and `source` whose registrations that
+    /// sign-in went through. Nil when nothing is to be said, as after a cancel.
+    public static func after(_ error: Error, kept: AuthFailureDetail?, source: RegistrationSource) -> MenuBarSignInFailure? {
         // The line and the state it is about come from one decision, so the link cannot be
         // offered beside a line that is not about the approval (C12 review, R1-3).
         guard let failure = SignInFailureLine.macFailure(for: error, kept: kept) else { return nil }
         return MenuBarSignInFailure(line: failure.line, approvalLink: failure.consent?.actionLabel != nil
-                                    ? AdminConsentLink.url(registration: .read) : nil)
+                                    ? AdminConsentLink.url(registration: .read, source: source) : nil)
     }
 }

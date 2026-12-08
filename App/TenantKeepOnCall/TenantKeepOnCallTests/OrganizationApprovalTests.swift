@@ -46,6 +46,8 @@ final class OrganizationApprovalTests: XCTestCase {
     /// A window's root, signed out, as at launch.
     private func signedOutRoot() -> AppRootModel {
         let root = AppRootModel(sessionEnds: SessionEndRecord(defaults: settings()), ledger: SharedSessionLedger())
+        // Kainor's registrations, whatever an earlier run kept on this simulator.
+        root.registrationStore = OrganizationRegistrationStore.none
         roots.append(root)
         return root
     }
@@ -100,7 +102,7 @@ final class OrganizationApprovalTests: XCTestCase {
     /// The link is the read-only app's, naming every permission On-Call asks it for, both
     /// BitLocker ones included, for whichever organization the administrator signs in to.
     private func assertTheWholeReadApproval(_ url: URL?, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertEqual(url, AdminConsentLink.url(registration: .read), file: file, line: line)
+        XCTAssertEqual(url, AdminConsentLink.url(registration: .read, source: .kainor), file: file, line: line)
         let items = url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
         let query = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
         XCTAssertEqual(query["client_id"], AppRegistration.read.clientId, file: file, line: line)

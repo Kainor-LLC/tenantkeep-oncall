@@ -189,7 +189,7 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertTrue(sweep.contains("people: { cachedPeople(on: $0) }"))
         XCTAssertTrue(sweep.contains("remove: { removeCached($0, from: $1) }"))
         let remove = try function("private func removeCached(_ person: String, from registration: AppRegistration) {", in: source)
-        XCTAssertTrue(remove.contains("ledger.removed(person, from: registration)"))
+        XCTAssertTrue(remove.contains("ledger.removed(person, from: registrations().sharing(registration) ?? registration)"))
         XCTAssertTrue(remove.contains("for account in accounts where (account.identifier ?? \"\") == person {"))
         XCTAssertTrue(remove.contains("try? app.remove(account)"))
         let listed = try function("private func cachedPeople(on registration: AppRegistration) -> [String] {", in: source)

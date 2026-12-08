@@ -608,7 +608,7 @@ private struct TourPageView: View {
 }
 
 #Preview("Tour") {
-    TourView(ending: .firstLaunch(signIn: {}, tryDemo: {}, approvalURL: AdminConsentLink.url(registration: .read)),
+    TourView(ending: .firstLaunch(signIn: {}, tryDemo: {}, approvalURL: AdminConsentLink.url(registration: .read, source: .kainor)),
              onSkip: {}, startingPage: TourPage.all.count - 1)
 }
 

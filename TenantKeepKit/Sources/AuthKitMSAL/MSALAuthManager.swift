@@ -35,16 +35,15 @@ import AuthKit
 // show a screen must be dispatched the same way.
 
 /// What differs between the apps that sign in: where Microsoft returns to. The client IDs
-/// are not here; they come from `AppRegistration`, one per registration.
+/// and the authority are not here; both come from `RegistrationSource`, one per
+/// registration: Kainor's client IDs at `common` (account selection, then each request
+/// pinned to the account's tenant), or an organization's own apps at its own tenant.
 public struct AuthConfiguration: Sendable {
     /// `msauth.{bundle id}://auth`, which every registration this app signs into must list.
     public let redirectUri: String
-    /// nil → use /common for account selection, then pin to the account's tenant.
-    public let authorityTenant: String?
 
-    public init(redirectUri: String, authorityTenant: String? = nil) {
+    public init(redirectUri: String) {
         self.redirectUri = redirectUri
-        self.authorityTenant = authorityTenant
     }
 
     /// The iPhone and iPad app.
@@ -57,17 +56,23 @@ public struct AuthConfiguration: Sendable {
     /// references them, and every customer tenant's consent creates a service principal
     /// pointing at them. Changing or deleting one breaks every install.
     public static let vendorDefault = AuthConfiguration(
-        redirectUri: "msauth.com.kainor.tenantkeep.oncall://auth",
-        authorityTenant: nil    // multi-tenant: /common for selection, then pin per account
+        redirectUri: "msauth.com.kainor.tenantkeep.oncall://auth"
     )
 }
 
 public actor MSALAuthManager: AuthManaging {
     private let config: AuthConfiguration
-    /// One MSAL client per registration, built the first time it is needed. They share one
-    /// keychain cache and nothing else: an account one client signed in is invisible to
-    /// the others (verified on a phone), so each registration's first token is interactive.
-    private var applications: [AppRegistration: MSALPublicClientApplication] = [:]
+    /// One MSAL client per client ID and authority, built the first time it is needed. They
+    /// share one keychain cache and nothing else: an account one client signed in is
+    /// invisible to the others (verified on a phone), so each registration's first token is
+    /// interactive. With Kainor's registrations that is one client per registration; under
+    /// an organization's own, every write registration is the one write app and shares its
+    /// client.
+    private var applications: [ResolvedRegistration: MSALPublicClientApplication] = [:]
+    /// Whose registrations each request goes through, asked again for every request: a
+    /// change of configuration signs out first (`AppRootModel.useOrganizationRegistration`),
+    /// and every manager in the process then builds its clients from the new one.
+    private let registrations: @Sendable () -> RegistrationSource
 
     /// The person this manager acts as, while the session it signed in or restored is the
     /// one going on in the process. Once any manager here ends a session (a sign-out in
@@ -176,14 +181,22 @@ public actor MSALAuthManager: AuthManaging {
         return active.expected != home.lowercased()
     }
 
+    /// - `registrations`: whose app registrations to sign in through, asked for every
+    ///   request. By default the configuration kept on this device
+    ///   (`RegistrationSource.onThisDevice`), so the background check and every window read
+    ///   the same one, and a manager made without naming it signs in where the app does.
     /// - `customerName`: the name the person gave a customer organization on this device,
     ///   by its tenant ID, for what a screen says when Microsoft ended the session while
     ///   working there (`SessionEndHeard`, L5). Asked only when such an end is heard; nil
     ///   gives the sentence that names no customer.
     public init(config: AuthConfiguration, readRoutes: ReadRouteStore = .standard,
                 sessionEnds: SessionEndRecord = .standard,
+                registrations: @escaping @Sendable () -> RegistrationSource = {
+                    .onThisDevice(entered: OrganizationRegistrationStore.standard)
+                },
                 customerName: @escaping @Sendable (String) -> String? = { _ in nil }) throws {
         self.config = config
+        self.registrations = registrations
         self.readRoutes = readRoutes
         self.sessionEnds = sessionEnds
         self.customerName = customerName
@@ -194,14 +207,18 @@ public actor MSALAuthManager: AuthManaging {
         #endif
 
         // Built now so a bad configuration fails here, at launch, and not at first sign-in.
-        self.applications = [.read: try Self.makeApplication(.read, config: config)]
+        // The read registration resolves under any source.
+        guard let read = registrations().resolve(.read) else { throw AuthError.underlying("no read app") }
+        self.applications = [read: try Self.makeApplication(read, config: config)]
     }
 
-    private static func makeApplication(_ registration: AppRegistration, config: AuthConfiguration) throws -> MSALPublicClientApplication {
-        let authorityURL = URL(string: "https://login.microsoftonline.com/\(config.authorityTenant ?? "common")")!
-        let authority = try MSALAADAuthority(url: authorityURL)
+    /// The MSAL client for one client ID at one authority, as `RegistrationSource` resolved
+    /// them. With Kainor's registrations, exactly what every build before 2.2 made: the
+    /// registration's client ID at `https://login.microsoftonline.com/common`.
+    private static func makeApplication(_ resolved: ResolvedRegistration, config: AuthConfiguration) throws -> MSALPublicClientApplication {
+        let authority = try MSALAADAuthority(url: resolved.authority)
         let pcaConfig = MSALPublicClientApplicationConfig(
-            clientId: registration.clientId,
+            clientId: resolved.clientId,
             redirectUri: config.redirectUri,
             authority: authority
         )
@@ -211,9 +228,14 @@ public actor MSALAuthManager: AuthManaging {
     }
 
     private func application(for registration: AppRegistration) throws -> MSALPublicClientApplication {
-        if let existing = applications[registration] { return existing }
-        let made = try Self.makeApplication(registration, config: config)
-        applications[registration] = made
+        // Under an organization's configuration with no write app there is nothing to sign
+        // into for a write, and Kainor's write registration is not used in its place.
+        guard let resolved = registrations().resolve(registration) else {
+            throw AuthError.underlying("the organization's configuration has no write app")
+        }
+        if let existing = applications[resolved] { return existing }
+        let made = try Self.makeApplication(resolved, config: config)
+        applications[resolved] = made
         return made
     }
 
@@ -224,12 +246,19 @@ public actor MSALAuthManager: AuthManaging {
 
     /// Whether `tenant`'s reads go through the original registration: every organization's
     /// while the session lives there, and afterwards a customer that has not moved.
+    /// Never under an organization's own app registrations, where `.actions` is its write
+    /// app (`RegistrationRoute.organizationApps`).
     private func readsThroughOriginal(in tenant: String) -> Bool {
-        sessionOnOriginal || waits(tenant)
+        guard registrations().organization == nil else { return false }
+        return sessionOnOriginal || waits(tenant)
     }
 
-    /// A customer recorded as not having moved, for the person signed in.
+    /// A customer recorded as not having moved, for the person signed in. None under an
+    /// organization's own app registrations: a list kept from Kainor's (Microsoft's end keeps
+    /// it for the next sign-in) would send that customer's reads, and the probe that settles
+    /// it, through `.actions`, which is then the organization's write app.
     private func waits(_ tenant: String) -> Bool {
+        guard registrations().organization == nil else { return false }
         guard !sessionOnOriginal, let home = pinnedAccount?.tenantId else { return false }
         return readRoutes.waits(tenant, home: home)
     }
@@ -238,9 +267,14 @@ public actor MSALAuthManager: AuthManaging {
 
     /// How requests reach the registrations in the tenant being operated in.
     public var registrationRoute: RegistrationRoute {
-        let tenant = operatingPin?.expected ?? ""
-        return RegistrationRoute(combined: combinedWrites[tenant] ?? [],
-                                 readsThroughOriginal: readsThroughOriginal(in: tenant))
+        route(in: operatingPin?.expected ?? "")
+    }
+
+    /// How requests reach the registrations in `tenant`, under the source in use now.
+    private func route(in tenant: String) -> RegistrationRoute {
+        RegistrationRoute(combined: combinedWrites[tenant.lowercased()] ?? [],
+                          readsThroughOriginal: readsThroughOriginal(in: tenant),
+                          organizationApps: registrations().organization != nil)
     }
 
     /// Records which kinds of write `tenantId` sends through the combined registration.
@@ -262,9 +296,7 @@ public actor MSALAuthManager: AuthManaging {
         } catch {
             throw AuthError.underlying("no scopes to ask for")
         }
-        let route = RegistrationRoute(combined: combinedWrites[tenant.lowercased()] ?? [],
-                                      readsThroughOriginal: readsThroughOriginal(in: tenant))
-        return try application(for: route.client(for: home))
+        return try application(for: route(in: tenant).client(for: home))
     }
 
     public var currentAccount: AdminAccount? {
@@ -414,7 +446,9 @@ public actor MSALAuthManager: AuthManaging {
     /// MSAL's removal: the account's tokens for that registration, and its record there of
     /// being signed in, so the registration no longer lists it.
     private func removeCached(_ person: String, from registration: AppRegistration) {
-        ledger.removed(person, from: registration)
+        // Recorded under the registration that stands for its client, as `registration(of:)`
+        // asks under it: itself with Kainor's registrations.
+        ledger.removed(person, from: registrations().sharing(registration) ?? registration)
         guard let app = try? application(for: registration), let accounts = try? app.allAccounts() else { return }
         for account in accounts where (account.identifier ?? "") == person {
             try? app.remove(account)
@@ -461,7 +495,7 @@ public actor MSALAuthManager: AuthManaging {
         // holds more than one person is emptied instead of guessed at. So is an install
         // that has moved with nobody left on the read registration: a removal that failed
         // on the original registration does not make it one that never moved.
-        switch SessionRestore.atLaunch(people: { cachedPeople(on: $0) }, routes: readRoutes) {
+        switch SessionRestore.atLaunch(people: { cachedPeople(on: $0) }, routes: readRoutes).allowed(by: registrations()) {
         case .through(let registration):
             guard let account = await restore(through: registration) else { return nil }
             // Nobody else's session stays cached beside the one restored.
@@ -533,8 +567,11 @@ public actor MSALAuthManager: AuthManaging {
     }
 
     /// The customers still reading through the original registration, for the screens
-    /// that list organizations. Empty until the person's own organization has moved.
+    /// that list organizations. Empty until the person's own organization has moved, and
+    /// under an organization's own app registrations, where nothing routes by the list
+    /// (`waits`).
     public var customersWaitingToMove: Set<String> {
+        guard registrations().organization == nil else { return [] }
         guard !sessionOnOriginal, let home = pinnedAccount?.tenantId else { return [] }
         return readRoutes.waiting(home: home)
     }
@@ -1188,8 +1225,13 @@ public actor MSALAuthManager: AuthManaging {
         return result
     }
 
+    /// The registration a client stands for: the first in `AppRegistration.allCases` that
+    /// resolves to it (`RegistrationSource.sharing`), itself with Kainor's registrations.
     private func registration(of app: MSALPublicClientApplication) -> AppRegistration? {
-        applications.first(where: { $0.value === app })?.key
+        let source = registrations()
+        return AppRegistration.allCases.first { registration in
+            source.resolve(registration).flatMap { applications[$0] } === app
+        }
     }
 
     /// What an answer is to the session going on, from the ledger, with the removals that

@@ -670,10 +670,12 @@ final class DeviceDetailModel {
     /// The approval link for reading BitLocker keys: the two BitLocker permissions and
     /// nothing else, for `tenant`, through the registration `route` sends this
     /// organization's reads through (the read-only one, or the original one while the
-    /// organization has not moved).
-    static func bitLockerApprovalLink(route: RegistrationRoute, tenant: String?) -> URL? {
+    /// organization has not moved), as `source` names it: Kainor's, or the organization's
+    /// own read app in its own tenant.
+    static func bitLockerApprovalLink(route: RegistrationRoute, tenant: String?, source: RegistrationSource) -> URL? {
         AdminConsentLink.url(registration: route.client(for: .read), tenant: tenant,
-                             scopes: [LapsCredentialScopes.bitLockerKeysBasic, LapsCredentialScopes.bitLockerKeys])
+                             scopes: [LapsCredentialScopes.bitLockerKeysBasic, LapsCredentialScopes.bitLockerKeys],
+                             source: source)
     }
 
     /// Reveals one recovery key. Same order as the password path: gate, then fetch.

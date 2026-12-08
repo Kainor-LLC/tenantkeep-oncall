@@ -23,8 +23,9 @@ public struct ApprovalProbe: Sendable {
     private let graph: GraphClient
     private let source: RegistrationSource
 
-    /// - Parameter source: whose registrations to look up. Kainor's by default.
-    public init(graph: GraphClient, source: RegistrationSource = .kainor) {
+    /// - Parameter source: whose registrations to look up, with no default so that a
+    ///   caller that forgets it does not compile (A2).
+    public init(graph: GraphClient, source: RegistrationSource) {
         self.graph = graph
         self.source = source
     }

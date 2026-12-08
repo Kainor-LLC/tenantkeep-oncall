@@ -16,7 +16,7 @@ final class AdminConsentLinkTests: XCTestCase {
     }
 
     func test_buildsURLWithTenantGuid() {
-        let url = AdminConsentLink.url(registration: .read, tenant: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        let url = AdminConsentLink.url(registration: .read, tenant: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", source: .kainor)
         XCTAssertNotNil(url)
         let s = url!.absoluteString
         XCTAssertTrue(s.contains("login.microsoftonline.com/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"))
@@ -25,19 +25,19 @@ final class AdminConsentLinkTests: XCTestCase {
     }
 
     func test_buildsURLWithDomain() {
-        let url = AdminConsentLink.url(registration: .read, tenant: "contoso.com")
+        let url = AdminConsentLink.url(registration: .read, tenant: "contoso.com", source: .kainor)
         XCTAssertTrue(url!.absoluteString.contains("login.microsoftonline.com/contoso.com"))
     }
 
     func test_nilTenantUsesOrganizations() {
         // `organizations` lets the admin sign in and have their tenant resolved, which
         // is the right default when we don't know it yet.
-        let url = AdminConsentLink.url(registration: .read, tenant: nil)
+        let url = AdminConsentLink.url(registration: .read, tenant: nil, source: .kainor)
         XCTAssertTrue(url!.absoluteString.contains("/organizations/"))
     }
 
     func test_emptyTenantTreatedAsNil() {
-        let url = AdminConsentLink.url(registration: .read, tenant: "")
+        let url = AdminConsentLink.url(registration: .read, tenant: "", source: .kainor)
         XCTAssertTrue(url!.absoluteString.contains("/organizations/"))
     }
 
@@ -45,33 +45,33 @@ final class AdminConsentLinkTests: XCTestCase {
     /// permissions too. Every link names what it asks for.
     func test_namesItsScopesAndNeverUsesDefault() {
         for registration in AppRegistration.allCases {
-            let scope = query(AdminConsentLink.url(registration: registration))["scope"] ?? ""
+            let scope = query(AdminConsentLink.url(registration: registration, source: .kainor))["scope"] ?? ""
             XCTAssertFalse(scope.contains(".default"), registration.rawValue)
             XCTAssertEqual(scope.split(separator: " ").map(String.init), registration.qualifiedScopes, registration.rawValue)
         }
     }
 
     func test_aModuleCanAskForItsShareOfTheReadRegistration() {
-        let url = AdminConsentLink.url(registration: .read, scopes: ["AuditLog.Read.All", "Policy.Read.All"])
+        let url = AdminConsentLink.url(registration: .read, scopes: ["AuditLog.Read.All", "Policy.Read.All"], source: .kainor)
         XCTAssertEqual(query(url)["scope"], "https://graph.microsoft.com/AuditLog.Read.All https://graph.microsoft.com/Policy.Read.All")
     }
 
     func test_returnsToTheConsentPageAndSaysWhichApp() {
-        let url = AdminConsentLink.url(registration: .deviceActions, tenant: "contoso.com")
+        let url = AdminConsentLink.url(registration: .deviceActions, tenant: "contoso.com", source: .kainor)
         XCTAssertEqual(query(url)["redirect_uri"], "https://tenantkeep.app/consent/")
         XCTAssertEqual(query(url)["state"], "oncall.deviceActions")
         XCTAssertEqual(query(url)["client_id"], AppRegistration.deviceActions.clientId)
     }
 
     func test_theAlertsLinkNamesItsOwnScope() {
-        let url = AdminConsentLink.url(registration: .alerts)
+        let url = AdminConsentLink.url(registration: .alerts, source: .kainor)
         XCTAssertEqual(query(url)["scope"], "api://" + AppRegistration.alerts.clientId + "/Alerts.Register")
     }
 
     // MARK: - the forwardable message
 
     func test_requestMessageExplainsTheOrgCheckboxTrap() {
-        let url = AdminConsentLink.url(registration: .read, tenant: "contoso.com")
+        let url = AdminConsentLink.url(registration: .read, tenant: "contoso.com", source: .kainor)
         let msg = AdminConsentLink.requestMessage(consentURL: url)
         XCTAssertTrue(msg.contains("on behalf of your organization"),
                       "The message must name the exact checkbox that gets missed.")
@@ -89,7 +89,7 @@ final class AdminConsentLinkTests: XCTestCase {
     /// The message describes the whole read-only app, not only LAPS (issue 2: an organization
     /// approving for passwords alone left BitLocker keys unapproved), in plain words.
     func test_requestMessageDescribesTheWholeReadOnlyApp() {
-        let msg = AdminConsentLink.requestMessage(consentURL: AdminConsentLink.url(registration: .read))
+        let msg = AdminConsentLink.requestMessage(consentURL: AdminConsentLink.url(registration: .read, source: .kainor))
         for words in ["LAPS passwords", "BitLocker recovery keys", "sign-ins", "policies", "service health",
                       "security", "only reads", "cannot change anything", "delegated", "their own directory role",
                       "audit log"] {
@@ -110,7 +110,7 @@ final class AdminConsentLinkTests: XCTestCase {
     /// From the banner's sheet the app is in use and only some areas are missing, so the
     /// message names them and keeps every fact of the full message.
     func test_requestMessageNamesTheMissingAreas() {
-        let url = AdminConsentLink.url(registration: .read, tenant: "contoso.com")
+        let url = AdminConsentLink.url(registration: .read, tenant: "contoso.com", source: .kainor)
         let one = AdminConsentLink.requestMessage(consentURL: url, missing: [.bitLockerKeys])
         XCTAssertTrue(one.hasPrefix("TenantKeep On-Call needs a Microsoft Entra administrator to approve its access to BitLocker recovery keys for our organization."), one)
         XCTAssertTrue(one.contains("Our team already uses it, but cannot see this in the app until it is approved."), one)

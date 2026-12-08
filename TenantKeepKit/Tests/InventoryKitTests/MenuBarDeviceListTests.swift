@@ -465,48 +465,64 @@ final class MenuBarStatusReadTests: XCTestCase {
 // `MacModel.signIn` shows what `MenuBarSignInFailure.after` gives.
 final class MenuBarSignInFailureTests: XCTestCase {
 
-    private let link = AdminConsentLink.url(registration: .read)
+    private let link = AdminConsentLink.url(registration: .read, source: .kainor)
 
     func testAMissingApprovalOffersTheReadApprovalLink() throws {
-        let failure = try XCTUnwrap(MenuBarSignInFailure.after(AuthError.consentRequired, kept: nil))
+        let failure = try XCTUnwrap(MenuBarSignInFailure.after(AuthError.consentRequired, kept: nil, source: .kainor))
         XCTAssertEqual(failure.line, SignInFailureLine.macConsent(.organizationApprovalRequired))
         XCTAssertTrue(failure.line.contains("TenantKeep Menu Bar"))
         XCTAssertNotNil(link)
         XCTAssertEqual(failure.approvalLink, link)
 
-        let named = MenuBarSignInFailure.after(AuthError.underlying("AADSTS65001: not consented"), kept: nil)
+        let named = MenuBarSignInFailure.after(AuthError.underlying("AADSTS65001: not consented"), kept: nil, source: .kainor)
         XCTAssertEqual(named?.approvalLink, link)
     }
 
     func testADeclineOffersTheLinkWhetherTheErrorOrTheKeptDetailNamesIt() {
-        XCTAssertEqual(MenuBarSignInFailure.after(AuthError.underlying("AADSTS65004: declined"), kept: nil)?.approvalLink, link)
+        XCTAssertEqual(MenuBarSignInFailure.after(AuthError.underlying("AADSTS65004: declined"), kept: nil, source: .kainor)?.approvalLink, link)
 
         let kept = AuthFailureDetail(step: .signIn, aadErrorCode: "AADSTS65004", oauthError: "access_denied")
-        let declined = MenuBarSignInFailure.after(AuthError.userCancelled, kept: kept)
+        let declined = MenuBarSignInFailure.after(AuthError.userCancelled, kept: kept, source: .kainor)
         XCTAssertEqual(declined?.line, SignInFailureLine.macConsent(.declined))
         XCTAssertEqual(declined?.approvalLink, link)
     }
 
     func testOtherFailuresOfferNoLink() {
         // A missing role is not fixed by an approval, and the iPhone's banner offers no link.
-        let role = MenuBarSignInFailure.after(AuthError.underlying("Authorization_RequestDenied"), kept: nil)
+        let role = MenuBarSignInFailure.after(AuthError.underlying("Authorization_RequestDenied"), kept: nil, source: .kainor)
         XCTAssertEqual(role?.line, SignInFailureLine.macConsent(.roleMissing))
         XCTAssertNil(role?.approvalLink)
 
         for error: Error in [AuthError.tenantMismatch, AuthError.noAccount, AuthError.interactionRequired,
                              AuthError.underlying("MSAL error -50000"), URLError(.notConnectedToInternet)] {
-            let failure = MenuBarSignInFailure.after(error, kept: nil)
+            let failure = MenuBarSignInFailure.after(error, kept: nil, source: .kainor)
             XCTAssertEqual(failure?.line, SignInFailureLine.mac(for: error), "\(error)")
             XCTAssertNil(failure?.approvalLink, "\(error)")
         }
 
         // A decline kept from another step is not this sign-in's.
         let otherStep = AuthFailureDetail(step: .tokenSilent, aadErrorCode: "AADSTS65004")
-        XCTAssertNil(MenuBarSignInFailure.after(AuthError.underlying("MSAL error -50000"), kept: otherStep)?.approvalLink)
+        XCTAssertNil(MenuBarSignInFailure.after(AuthError.underlying("MSAL error -50000"), kept: otherStep, source: .kainor)?.approvalLink)
     }
 
     func testACancelSaysNothing() {
-        XCTAssertNil(MenuBarSignInFailure.after(AuthError.userCancelled, kept: nil))
+        XCTAssertNil(MenuBarSignInFailure.after(AuthError.userCancelled, kept: nil, source: .kainor))
+    }
+
+    /// A2, item 4: the link is for the registrations the sign-in went through. Under an
+    /// organization's own, its read app in its own tenant, never Kainor's read registration.
+    func testTheLinkIsForTheSourceTheSignInWentThrough() throws {
+        let organization = try OrganizationRegistration(
+            tenant: "11111111-2222-4333-8444-555555555555", readClientId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            writeClientId: nil, origin: .enteredInApp)
+        let source = RegistrationSource(organization: organization)
+        let failure = try XCTUnwrap(MenuBarSignInFailure.after(AuthError.consentRequired, kept: nil, source: source))
+        let url = try XCTUnwrap(failure.approvalLink)
+        XCTAssertEqual(url, AdminConsentLink.url(registration: .read, source: source))
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(items.first { $0.name == "client_id" }?.value, organization.readClientId)
+        XCTAssertTrue(url.absoluteString.hasPrefix("https://login.microsoftonline.com/" + organization.tenant + "/"))
+        XCTAssertNotEqual(url, link)
     }
 }
 
@@ -627,7 +643,7 @@ final class MenuBarSignInFailureOneDecisionTests: XCTestCase {
         ]
         for (error, kept) in cases {
             let decided = SignInFailureLine.macFailure(for: error, kept: kept)
-            let shown = MenuBarSignInFailure.after(error, kept: kept)
+            let shown = MenuBarSignInFailure.after(error, kept: kept, source: .kainor)
             XCTAssertEqual(shown?.line, decided?.line, "\(error)")
             XCTAssertEqual(shown?.line, SignInFailureLine.mac(for: error, kept: kept), "\(error)")
             if let state = decided?.consent {

@@ -39,12 +39,13 @@ public enum AdminConsentLink {
     ///     which lets the admin sign in and have their own tenant resolved.
     ///   - scopes: what to approve. `nil` means everything On-Call asks this registration
     ///     for; a module passes its own share of the read registration.
-    ///   - source: whose registrations. Kainor's by default. Under an organization's own
+    ///   - source: whose registrations, with no default so that a caller that forgets it
+    ///     does not compile (A2). Under an organization's own
     ///     configuration the link names the organization's app and its own tenant, whatever
     ///     `tenant` says, since a single-tenant app is approved nowhere else; nil when the
     ///     configuration has no app for `registration` (a write with no write app).
     public static func url(registration: AppRegistration, tenant: String? = nil, scopes: [String]? = nil,
-                           source: RegistrationSource = .kainor) -> URL? {
+                           source: RegistrationSource) -> URL? {
         guard let resolved = source.resolve(registration) else { return nil }
         let authority = resolved.tenant ?? (tenant?.isEmpty == false ? tenant! : "organizations")
         var comps = URLComponents(string: "https://login.microsoftonline.com/\(authority)/v2.0/adminconsent")

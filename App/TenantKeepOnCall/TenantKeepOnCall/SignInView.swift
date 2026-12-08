@@ -346,13 +346,13 @@ struct AdminApprovalSheet: View {
 #Preview("Approval required") {
     SignInView(
         consentState: .organizationApprovalRequired,
-        consentURL: AdminConsentLink.url(registration: .read, tenant: "contoso.com")
+        consentURL: AdminConsentLink.url(registration: .read, tenant: "contoso.com", source: .kainor)
     ) { }
 }
 
 #Preview("Granted for one user only") {
     SignInView(
         consentState: .grantedForThisUserOnly,
-        consentURL: AdminConsentLink.url(registration: .read, tenant: "contoso.com")
+        consentURL: AdminConsentLink.url(registration: .read, tenant: "contoso.com", source: .kainor)
     ) { }
 }

@@ -263,15 +263,22 @@ public struct RegistrationRoute: Sendable, Equatable {
     /// Reads go through the original registration: this install signed in before the
     /// split and the organization has not approved `.read` yet.
     public var readsThroughOriginal: Bool
+    /// The organization signs in through its own app registrations
+    /// (`RegistrationSource.organization`). Then `.actions` is the organization's write app,
+    /// so reads stay on `.read` whatever `readsThroughOriginal` says: the original
+    /// registration is Kainor's and belongs to installs from before the split, and the read
+    /// sign-in must not be able to write.
+    public var organizationApps: Bool
 
-    public init(combined: Set<AppRegistration> = [], readsThroughOriginal: Bool = false) {
+    public init(combined: Set<AppRegistration> = [], readsThroughOriginal: Bool = false, organizationApps: Bool = false) {
         self.combined = combined
         self.readsThroughOriginal = readsThroughOriginal
+        self.organizationApps = organizationApps
     }
 
     /// The registration whose client asks for the token, given the one the scopes belong to.
     public func client(for home: AppRegistration) -> AppRegistration {
-        if home == .read { return readsThroughOriginal ? .actions : .read }
+        if home == .read { return readsThroughOriginal && !organizationApps ? .actions : .read }
         if AppRegistration.separateWrites.contains(home), combined.contains(home) { return .actions }
         return home
     }
