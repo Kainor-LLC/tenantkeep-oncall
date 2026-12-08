@@ -686,4 +686,28 @@ final class GraphCallRecordTests: XCTestCase {
                 + "  ms=" + String(line.durationMs ?? -1),
         ])
     }
+
+    /// A call refused by its ended connection after its token was handed out sent nothing
+    /// either, and its line says so. It said only that it was cancelled (L6's review, R1-4;
+    /// L7). The package's `GraphCallRecordTests` run each way a call ends before its send.
+    func testACallRefusedBeforeItsSendSaysItWasNotSent() async {
+        let connection = SessionConnection(RecordedGraph.session())
+        let sessionEnds = SessionEndRecord(defaults: UserDefaults(suiteName: sessionEndsSuite)!)
+        let graph = GraphClient(auth: TokenOrRefusal(refusal: nil), connection: connection,
+                                observer: { record in
+                                    Task { await DiagnosticsRecorder.shared.record(GraphDiagnostics.event(for: record)) }
+                                },
+                                sleep: { _ in }, jitter: { _ in 0 }, ledger: SharedSessionLedger(), sessionEnds: sessionEnds)
+        connection.end()
+        _ = try? await graph.send(GraphRequest(path: ConditionalAccessService.policiesPath, scopes: ["Policy.Read.All"]))
+        var events: [DiagnosticEvent] = []
+        for _ in 0..<200 {
+            events = await DiagnosticsRecorder.shared.recentEvents()
+            if !events.isEmpty { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        guard let line = events.first else { return XCTFail("no line") }
+        XCTAssertEqual(line.reportLine, time(line) + "  graphRead  userCancelled  sent=no  endpoint=" + Self.policies
+                       + "  ms=" + String(line.durationMs ?? -1))
+    }
 }

@@ -166,6 +166,25 @@ final class TenantPulseModel {
             messages = Self.saysTheEnd(messages, outcomes.failures[.messages], ended)
             score = Self.saysTheEnd(score, outcomes.failures[.score], ended)
         }
+        let durationMs = Int(Date().timeIntervalSince(started) * 1000)
+        // The end is heard and the cards that say it failed for it: one session end, whichever
+        // card heard it and on a load after it too, its line naming every call of those cards
+        // the end refused or that found nobody signed in. The load's line was the first
+        // card's in the screen's order, consent required when another card heard the end
+        // first or when nothing heard it on this load, and the other cards' calls kept lines
+        // of their own saying consent required (L6's review, R1-1; L7).
+        if signInAgain.endedLine != nil {
+            let endedCards = Self.cardOrder.filter { outcomes.failures[$0].map(Self.followsTheEnd) ?? false }
+            if !endedCards.isEmpty {
+                let named = GraphCallWatch.callsBehindAnEndedSession(in: endedCards.compactMap { outcomes.watches[$0] })
+                // Not authorized, as `outcome(for:)` records `sessionEnded`.
+                await DiagnosticsRecorder.shared.record(GraphDiagnostics.screenEvent(
+                    .notAuthorized,
+                    endpointTemplate: "/v1.0/admin/serviceAnnouncement", durationMs: durationMs,
+                    call: named?.call, others: named?.others ?? []))
+                return
+            }
+        }
         let reason = hasLoadedAnything ? nil : Self.reason(outcomes.failures)
         // The line is the outcome of the card `reason` chose, and carries what the client saw
         // for the call that card failed on, whose own line then points at this one (C2, item
@@ -173,29 +192,24 @@ final class TenantPulseModel {
         // chosen by `concurrentCall`, not as the last to end, and only from calls whose own
         // line would say what the card's does (C2's second review, R2-1 and R2-3).
         let named = reason.flatMap { reason in
-            outcomes.watches[reason.kind].flatMap { Self.calls(behind: reason, failure: outcomes.failures[reason.kind], in: $0) }
+            outcomes.watches[reason.kind].flatMap { Self.calls(behind: reason, in: $0) }
         }
         await DiagnosticsRecorder.shared.record(GraphDiagnostics.screenEvent(
             hasLoadedAnything ? .success : (reason?.outcome ?? .unknown),
             endpointTemplate: "/v1.0/admin/serviceAnnouncement",
-            durationMs: Int(Date().timeIntervalSince(started) * 1000),
+            durationMs: durationMs,
             urlErrorCode: reason?.urlErrorCode, call: named?.call, others: named?.others ?? []))
     }
 
-    /// The calls a card's failure was, from the watch around its read. A card that failed
-    /// because Microsoft ended the session names every read the end refused, the one that
-    /// heard it first: the read beside it found nobody signed in, and its line said consent
-    /// required while the screen said the sign-in ended (C2's third review, R3-1; L6). Any
-    /// other failure names the one call that could have failed the card as it failed, never
-    /// a call refused for an ended session, so a 403 beside one is named as the 403 (R3-3).
+    /// The call a card's failure was, from the watch around its read, for any failure but the
+    /// session's end, which `load` names across the cards: the one call that could have
+    /// failed the card as it failed, never a call refused for an ended session, so a 403
+    /// beside one is named as the 403 (C2's third review, R3-3).
     static func calls(behind reason: (kind: CardKind, outcome: DiagnosticOutcome, urlErrorCode: Int?),
-                      failure: Error?, in watch: GraphCallWatch) -> (call: GraphCallRecord, others: [GraphCallRecord])? {
-        if let failure, SessionEndHeard.carried(by: failure) != nil {
-            return watch.callsBehindAnEndedSession()
-        }
-        return watch.concurrentCall(behindFailureThatDecoded: reason.outcome == .decodeFailure,
-                                    cancelled: reason.outcome == .userCancelled,
-                                    matching: { !$0.refusedForEndedSession && GraphDiagnostics.call($0, couldEndAs: reason.outcome) })
+                      in watch: GraphCallWatch) -> (call: GraphCallRecord, others: [GraphCallRecord])? {
+        watch.concurrentCall(behindFailureThatDecoded: reason.outcome == .decodeFailure,
+                             cancelled: reason.outcome == .userCancelled,
+                             matching: { !$0.refusedForEndedSession && GraphDiagnostics.call($0, couldEndAs: reason.outcome) })
             .map { (call: $0, others: []) }
     }
 
@@ -247,9 +261,14 @@ final class TenantPulseModel {
     /// A failed card whose read met the end, or found nobody signed in after it, says
     /// `ended`; any other card is as it was.
     private static func saysTheEnd<T>(_ card: Card<T>, _ failure: Error?, _ ended: String) -> Card<T> {
-        guard case .failed = card, let failure,
-              SessionEndHeard.carried(by: failure) != nil || SignInAgain.followsAnEnd(failure) else { return card }
+        guard case .failed = card, let failure, followsTheEnd(failure) else { return card }
         return .failed(message: ended, needsConsent: false)
+    }
+
+    /// A card's failure that met the end, or found nobody signed in after it: once the end is
+    /// heard, the card says it, and its calls are the one end's.
+    private static func followsTheEnd(_ failure: Error) -> Bool {
+        SessionEndHeard.carried(by: failure) != nil || SignInAgain.followsAnEnd(failure)
     }
 
     /// What the screen says above the cards beside its Sign in, while the end is heard and a

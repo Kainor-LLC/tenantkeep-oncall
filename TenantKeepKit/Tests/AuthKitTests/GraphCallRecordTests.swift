@@ -62,10 +62,13 @@ private final class NotingAuth: AuthManaging, @unchecked Sendable {
         objectId: "aaaaaaaa-1111-2222-3333-444455556666")
     var failure: AuthError?
     var notedCode: Int?
+    /// Runs as a token is asked for, before it is handed out or refused.
+    var onToken: (() -> Void)?
 
     var currentAccount: AdminAccount? { get async { account } }
 
     func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        onToken?()
         if let failure {
             TokenRequestNote.current?.noteFailure(urlErrorCode: notedCode)
             throw failure
@@ -117,14 +120,14 @@ final class GraphCallRecordTests: XCTestCase {
         CallRecordStub.lock.withLock { CallRecordStub.answers = answers }
     }
 
-    private func client(observed: Bool = true) -> GraphClient {
+    private func client(observed: Bool = true, connection: SessionConnection? = nil,
+                        sleep: @escaping GraphClient.Sleeper = { _ in }) -> GraphClient {
         let kept = self.kept!
         var observer: GraphClient.Observer?
         if observed { observer = { record in kept.add(record) } }
-        let sleep: GraphClient.Sleeper = { _ in }
         let sessionEnds = SessionEndRecord(defaults: UserDefaults(suiteName: sessionEndsSuite)!)
         return GraphClient(
-            auth: auth, session: CallRecordStub.session(),
+            auth: auth, connection: connection ?? SessionConnection(CallRecordStub.session()),
             retryPolicy: GraphRetryPolicy(maxRetries: 2, maxWait: 10, defaultWait: 2),
             observer: observer, tracer: GraphResponseTracer(), sleep: sleep, jitter: { _ in 0 },
             ledger: ledger, sessionEnds: sessionEnds)
@@ -284,6 +287,18 @@ final class GraphCallRecordTests: XCTestCase {
         XCTAssertNil(twoAnswers.concurrentCall(behindFailureThatDecoded: true, cancelled: false))
 
         XCTAssertNil(GraphCallWatch().concurrentCall(behindFailureThatDecoded: false, cancelled: false))
+
+        // Two cancelled calls alike but for whether they were sent: either could be the one,
+        // so none, and the line does not take `sent=no` from whichever ended last (L6's
+        // review, R1-4; L7). Alike in that too: the last.
+        func cancelled(sent: Bool, id: Int) -> GraphCallRecord {
+            GraphCallRecord(template: "/x", version: .v1_0, method: .get, httpStatus: nil, durationMs: 1,
+                            retries: 0, refusal: .cancelled, callId: id, endedBeforeSending: !sent)
+        }
+        XCTAssertNil(watch(cancelled(sent: true, id: 13), cancelled(sent: false, id: 14))
+            .concurrentCall(behindFailureThatDecoded: false, cancelled: true))
+        XCTAssertEqual(watch(cancelled(sent: false, id: 15), cancelled(sent: false, id: 16))
+            .concurrentCall(behindFailureThatDecoded: false, cancelled: true)?.callId, 16)
     }
 
     /// Two answers in one read, one that would not decode: the call behind the read's decode
@@ -422,7 +437,7 @@ final class GraphCallRecordTests: XCTestCase {
         XCTAssertEqual(CallRecordStub.sent, 0)
         let prompt = kept.all.last
         XCTAssertEqual(prompt?.refusal, .cancelled)
-        XCTAssertEqual(prompt?.endedAtTokenRequest, true)
+        XCTAssertEqual(prompt?.endedBeforeSending, true)
         XCTAssertEqual(prompt?.refusedBySignIn, true)
 
         auth.failure = nil
@@ -432,8 +447,115 @@ final class GraphCallRecordTests: XCTestCase {
         XCTAssertEqual(CallRecordStub.sent, 1)
         let send = kept.all.last
         XCTAssertEqual(send?.refusal, .cancelled)
-        XCTAssertEqual(send?.endedAtTokenRequest, false)
+        XCTAssertEqual(send?.endedBeforeSending, false)
         XCTAssertEqual(send?.refusedBySignIn, false)
+    }
+
+    // MARK: L7, from L6's review (R1-4 and R1-1)
+
+    /// Every other way a call ends before its first send says it was never sent, as the
+    /// cancelled prompt does: refused by its ended connection before the token, by
+    /// `stillValid` after it, by the connection ended, the ledger ended, or the task cut off
+    /// while it waited out its workload's 429, and by the connection ended between the token
+    /// and the send. Each said only that it was cancelled, as a send cut off does.
+    func testEveryCallEndedBeforeItsFirstSendIsRecordedAsNotSent() async {
+        let ledger = self.ledger!
+        let ended = SessionConnection(CallRecordStub.session())
+        ended.end()
+        let cases: [(String, (GraphClient) async -> Void, GraphClient, Int, GraphCallRefusal)] = [
+            ("connection ended before the token", { c in _ = await self.sendExpectingFailure(c) },
+             client(connection: ended), 0, .cancelled),
+            ("refused by stillValid", { c in _ = try? await c.sendUnvalidated(self.read, sendingOnlyIf: { false }) },
+             client(), 0, .cancelled),
+        ]
+        for (name, send, client, sent, refusal) in cases {
+            CallRecordStub.lock.withLock { CallRecordStub.sent = 0 }
+            await send(client)
+            XCTAssertEqual(CallRecordStub.sent, sent, name)
+            let record = kept.all.last
+            XCTAssertEqual(record?.refusal, refusal, name)
+            XCTAssertEqual(record?.endedBeforeSending, true, name)
+            XCTAssertEqual(record?.refusedBySignIn, true, name)
+        }
+
+        // A read held by its workload's 429 (Retry-After 60, longer than this client asks
+        // again after), and ended in each way while it waits.
+        let waits: [(String, SessionConnection, @Sendable (SessionConnection) throws -> Void)] = [
+            ("connection ended in the wait", SessionConnection(CallRecordStub.session()), { $0.end() }),
+            ("ledger ended in the wait", SessionConnection(CallRecordStub.session()), { _ in ledger.endSession() }),
+            ("cut off in the wait", SessionConnection(CallRecordStub.session()), { _ in throw CancellationError() }),
+        ]
+        for (name, connection, inTheWait) in waits {
+            answer(.status(429, headers: ["Retry-After": "60"], body: "{}"))
+            let client = client(connection: connection, sleep: { _ in try inTheWait(connection) })
+            let thrown = await sendExpectingFailure(client)
+            XCTAssertEqual(thrown, .throttled(retryAfter: 60), name)
+            XCTAssertEqual(kept.all.last?.endedBeforeSending, false, name + ": the 429 was sent")
+            CallRecordStub.lock.withLock { CallRecordStub.sent = 0 }
+            let held = await sendExpectingFailure(client)
+            XCTAssertEqual(held, .cancelled, name)
+            XCTAssertEqual(CallRecordStub.sent, 0, name)
+            XCTAssertEqual(kept.all.last?.refusal, .cancelled, name)
+            XCTAssertEqual(kept.all.last?.endedBeforeSending, true, name)
+            XCTAssertEqual(kept.all.last?.refusedBySignIn, true, name)
+        }
+
+        // The connection ended after the token was handed out: it creates no request.
+        let between = SessionConnection(CallRecordStub.session())
+        auth.onToken = { between.end() }
+        CallRecordStub.lock.withLock { CallRecordStub.sent = 0 }
+        let refused = await sendExpectingFailure(client(connection: between))
+        auth.onToken = nil
+        XCTAssertEqual(refused, .cancelled)
+        XCTAssertEqual(CallRecordStub.sent, 0)
+        XCTAssertEqual(kept.all.last?.endedBeforeSending, true)
+        XCTAssertEqual(kept.all.last?.refusedBySignIn, true)
+    }
+
+    /// A call refused before a retry was sent once: a 503 answered, then the connection ended
+    /// in the wait before asking again. It does not say it was never sent.
+    func testACallRefusedBeforeItsRetryWasSent() async {
+        answer(.status(503, headers: ["Retry-After": "1"], body: "{}"))
+        let connection = SessionConnection(CallRecordStub.session())
+        let thrown = await sendExpectingFailure(client(connection: connection, sleep: { _ in connection.end() }))
+        XCTAssertEqual(thrown, .cancelled)
+        XCTAssertEqual(CallRecordStub.sent, 1)
+        XCTAssertEqual(kept.all.last?.refusal, .cancelled)
+        XCTAssertEqual(kept.all.last?.endedBeforeSending, false)
+        XCTAssertEqual(kept.all.last?.refusedBySignIn, false)
+    }
+
+    /// A call made inside `unwatched` within a watch is kept aside by that watch, not among
+    /// its calls, and is weighed only as one ended session: an extra that heard the end, or
+    /// found nobody signed in after it, is named with the card's own calls, in the order
+    /// they ended, across the watches of several reads (L6's review, R1-1 and R1-2).
+    func testACallKeptAsideIsNamedOnlyAsTheEndedSession() async {
+        auth.failure = .sessionEnded(.home)
+        let client = client()
+        let card = GraphCallWatch()
+        let other = GraphCallWatch()
+        await card.watching {
+            _ = await GraphCallWatch.unwatched { await self.sendExpectingFailure(client) }
+        }
+        auth.failure = .noAccount
+        await card.watching { _ = await self.sendExpectingFailure(client) }
+        await other.watching { _ = await self.sendExpectingFailure(client) }
+        let extra = kept.all[0], own = kept.all[1], beside = kept.all[2]
+        XCTAssertEqual(extra.refusal, .signInSessionEnded)
+        XCTAssertEqual(card.calls.map(\.callId), [own.callId], "never among the card's calls")
+        XCTAssertEqual(card.callsAside.map(\.callId), [extra.callId])
+        XCTAssertNil(card.concurrentCall(behindFailureThatDecoded: false, cancelled: false,
+                                         matching: { $0.refusal == .signInSessionEnded }),
+                     "never the call the card failed on")
+        let one = card.callsBehindAnEndedSession()
+        XCTAssertEqual(one?.call.callId, extra.callId, "the call that heard the end")
+        XCTAssertEqual(one?.others.map(\.callId), [own.callId])
+        let both = GraphCallWatch.callsBehindAnEndedSession(in: [other, card])
+        XCTAssertEqual(both?.call.callId, extra.callId)
+        XCTAssertEqual(both?.others.map(\.callId), [own.callId, beside.callId], "in the order they ended")
+        // Outside any watch, nothing is kept aside.
+        _ = await GraphCallWatch.unwatched { await self.sendExpectingFailure(client) }
+        XCTAssertEqual(card.callsAside.count, 1)
     }
 
     /// A call made inside `unwatched` is kept by no watch, the one around it included, and

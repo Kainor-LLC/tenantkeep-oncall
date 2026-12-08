@@ -163,7 +163,9 @@ public actor TenantPulseService: TenantPulseProviding {
         // (`GraphCallWatch.unwatched`): the card's line is the registrations', so a call of
         // an extra is never named as the one the card failed on, its request id never
         // carried, and an extra's quiet failure never leaves the card's call unnamed beside
-        // it (C2's reviews, R2-2 and R3-2; L6). Each still has its own line.
+        // it (C2's reviews, R2-2 and R3-2; L6). Each still has its own line, except a call
+        // Microsoft's end of the session refused, or that found nobody signed in after it,
+        // which the watch keeps aside and the card's line for the end names (L7).
         async let saml = samlCertificates(noting: heard)
         async let push = applePushCertificate(noting: heard)
         async let vpp = vppTokens(noting: heard)

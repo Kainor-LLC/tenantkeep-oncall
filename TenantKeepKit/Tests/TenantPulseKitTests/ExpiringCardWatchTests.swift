@@ -48,6 +48,26 @@ private struct Token: AuthManaging {
     func signOut(account: AdminAccount) async throws {}
 }
 
+/// The first token request for `scope` hears Microsoft's end; every other finds nobody
+/// signed in, as the sign-in is left once the end is heard.
+private final class EndsAt: AuthManaging, @unchecked Sendable {
+    private let lock = NSLock()
+    private var told = false
+    let scope: String
+    init(_ scope: String) { self.scope = scope }
+    var currentAccount: AdminAccount? { get async { nil } }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        let hears = lock.withLock {
+            guard !told, scopes.contains(scope) else { return false }
+            told = true
+            return true
+        }
+        throw hears ? AuthError.sessionEnded(.home) : AuthError.noAccount
+    }
+    func signIn() async throws -> AdminAccount { throw AuthError.noAccount }
+    func signOut(account: AdminAccount) async throws {}
+}
+
 private final class Seen: @unchecked Sendable {
     private let lock = NSLock()
     private var list: [GraphCallRecord] = []
@@ -115,6 +135,36 @@ final class ExpiringCardWatchTests: XCTestCase {
         XCTAssertEqual(watch.calls.map(\.requestId), [Self.registrationsId])
         let named = watch.concurrentCall(behindFailureThatDecoded: true, cancelled: false)
         XCTAssertEqual(named?.requestId, Self.registrationsId)
+    }
+
+    /// An Intune extra is the read that hears Microsoft's end, and the registrations and the
+    /// other extras find nobody signed in: the card says the end, and the one end names every
+    /// one of those calls, the extra that heard it carried, none of them a failure of its own.
+    /// The extra's call was outside the card's watch, so the end was two failures and the
+    /// extras' lines said consent required (L6's review, R1-2; L7).
+    func testAnExtraThatHearsTheEndIsTheCardsOneEnd() async {
+        let seen = Seen()
+        let graph = GraphClient(auth: EndsAt(TenantPulseScopes.deviceConfig), session: ExpiringStub.session(),
+                                retryPolicy: .none, observer: { seen.add($0) }, tracer: GraphResponseTracer(),
+                                sleep: { _ in })
+        let service = TenantPulseService(graph: graph)
+        let watch = GraphCallWatch()
+        var thrown: Error?
+        do {
+            _ = try await watch.watching { try await service.expiringItems() }
+        } catch {
+            thrown = error
+        }
+        XCTAssertEqual(thrown as? TenantPulseError, .sessionEnded(.home))
+        XCTAssertEqual(watch.calls.map(\.template), [TenantPulseService.applicationsPath], "the card's own call")
+        XCTAssertEqual(seen.all.count, 4)
+        let heard = seen.all.filter { $0.refusal == .signInSessionEnded }
+        XCTAssertEqual(heard.count, 1)
+        let named = watch.callsBehindAnEndedSession()
+        XCTAssertEqual(named?.call.callId, heard.first?.callId, "the extra that heard the end")
+        XCTAssertEqual(Set(([named?.call] + (named?.others ?? [])).compactMap { $0?.callId }),
+                       Set(seen.all.compactMap(\.callId)), "every call the end refused, under one line")
+        XCTAssertTrue(seen.all.allSatisfy { $0.refusedBySignIn }, "none was sent")
     }
 
     /// Every extra answers and the registrations answer: the card loads, and the watch
