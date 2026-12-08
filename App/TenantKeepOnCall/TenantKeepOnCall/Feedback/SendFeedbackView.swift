@@ -34,26 +34,71 @@ final class SendFeedbackModel {
     private(set) var report: String?
     private(set) var state: State = .editing
 
-    let route: FeedbackRoute
-    @ObservationIgnored private let sender: FeedbackSender?
+    /// Where a request goes, read each time it is asked, so a `feedback.disabled` that arrives
+    /// while the screen is open applies at once (review note R1-6 of F3). The build and the
+    /// device are decided when the model is made; the organization's choice is read live,
+    /// from `ManagedConfigStore`, which is observable, so the screen redraws when it changes.
+    var route: FeedbackRoute {
+        organizationTurnedOff() ? .emailOnly(.organizationTurnedOff) : buildRoute
+    }
 
-    init(route: FeedbackRoute, sender: FeedbackSender?) {
-        self.route = route
+    /// The route this build and device allow, without the organization's choice.
+    @ObservationIgnored private let buildRoute: FeedbackRoute
+    @ObservationIgnored private let organizationTurnedOff: @MainActor () -> Bool
+    @ObservationIgnored private let sender: FeedbackSender?
+    @ObservationIgnored private let shelf: UnansweredFeedback?
+
+    /// A model whose route does not change: for the tests and the previews.
+    convenience init(route: FeedbackRoute, sender: FeedbackSender?) {
+        self.init(buildRoute: route, organizationTurnedOff: { false }, sender: sender, shelf: nil)
+    }
+
+    private init(buildRoute: FeedbackRoute, organizationTurnedOff: @escaping @MainActor () -> Bool,
+                 sender: FeedbackSender?, shelf: UnansweredFeedback?) {
+        self.buildRoute = buildRoute
+        self.organizationTurnedOff = organizationTurnedOff
         self.sender = sender
+        self.shelf = shelf
     }
 
     /// The model the app uses: the organization's setting, this build's service address and
-    /// the device's App Attest. `config` is for the tests; nil reads the organization's.
+    /// the device's App Attest. `config` is for the tests and fixes the organization's
+    /// setting; nil reads it live. When the shelf holds a model, that one is returned as it
+    /// was made, and `config` is not used.
     static func live(config: ManagedConfiguration? = nil) -> SendFeedbackModel {
         let attest = DeviceAppAttest()
-        let config = config ?? ManagedConfigStore.shared.config
-        let route = FeedbackRoute.decide(feedbackDisabled: config.feedbackDisabled,
-                                         serviceAddress: FeedbackRoute.bundledAddress,
-                                         attestSupported: attest.isSupported)
-        if case .inApp(let base) = route {
-            return SendFeedbackModel(route: route, sender: FeedbackSender(base: base, attest: attest))
+        let buildRoute = FeedbackRoute.decide(feedbackDisabled: false,
+                                              serviceAddress: FeedbackRoute.bundledAddress,
+                                              attestSupported: attest.isSupported)
+        let turnedOff: @MainActor () -> Bool
+        if let config { turnedOff = { config.feedbackDisabled } } else { turnedOff = organizationSetting }
+        return opened(buildRoute: buildRoute, organizationTurnedOff: turnedOff, shelf: .shared) { base in
+            FeedbackSender(base: base, attest: attest)
         }
-        return SendFeedbackModel(route: route, sender: nil)
+    }
+
+    /// The organization's `feedback.disabled`, as it stands now.
+    static let organizationSetting: @MainActor () -> Bool = { ManagedConfigStore.shared.config.feedbackDisabled }
+
+    /// The screen's model when it opens: the one whose send got no answer naming its
+    /// reference, when there is one, so its draft and its token come back with it and trying
+    /// again cannot file the request twice (review note R1-5 of F3). Otherwise a new one.
+    static func opened(buildRoute: FeedbackRoute, organizationTurnedOff: @escaping @MainActor () -> Bool,
+                       shelf: UnansweredFeedback, makeSender: (URL) -> FeedbackSender) -> SendFeedbackModel {
+        if let kept = shelf.model { return kept }
+        var sender: FeedbackSender?
+        if case .inApp(let base) = buildRoute { sender = makeSender(base) }
+        return SendFeedbackModel(buildRoute: buildRoute, organizationTurnedOff: organizationTurnedOff, sender: sender, shelf: shelf)
+    }
+
+    /// The model the screen shows once it appears: the kept one, when there is one and
+    /// nothing has been put into this one yet. A screen's model is made when its view is
+    /// made, and a link makes its view when the screen it sits on is drawn, which can be
+    /// before another way in kept a send (review note R1-2 of F3c). A model with a draft,
+    /// or one that has sent or is sending, stays as it is.
+    func reopened() -> SendFeedbackModel {
+        guard let kept = shelf?.model, kept !== self, state == .editing, text.isEmpty, email.isEmpty else { return self }
+        return kept
     }
 
     func setReport(_ report: String?) { self.report = report }
@@ -81,7 +126,12 @@ final class SendFeedbackModel {
     func send() async {
         guard canSend, let sender else { return }
         state = .sending
-        switch await sender.send(draft) {
+        // Kept from the start, so leaving the screen while it sends brings this model back.
+        // Another model kept already keeps its place, and its token (R1-4 of F3c).
+        shelf?.keep(self)
+        let outcome = await sender.send(draft)
+        if !sender.hasUnansweredSend { shelf?.release(self) }
+        switch outcome {
         case .sent(let reference, let kept): state = .sent(reference: reference, kept: kept)
         case .failed(let failure): state = .failed(failure)
         }
@@ -138,6 +188,57 @@ final class SendFeedbackModel {
     static let doNotInclude = "Don't include passwords, keys, or the names of people, devices or organizations."
 }
 
+/// The Send Feedback model whose send has not been answered with a reference, kept in memory
+/// so the screen opened again is the same draft with the same reply token. Never written
+/// anywhere.
+///
+/// Kept only for the session it was sent in: once a session ends in the process (a sign-out,
+/// an organization's erase, Microsoft ending the session, in any window or in a launch with
+/// none), the model is let go, with the person's text, email, report and token, and the
+/// screen opens empty (review note R1-1 of F3c). Every sign-in manager ends its sessions in
+/// the process's one ledger, so this reads the ledger's count instead of being told by each
+/// of those paths. Leaving the demo ends no session in the ledger, so it does not let go.
+@MainActor
+final class UnansweredFeedback {
+    nonisolated deinit {} // DeinitPathTests
+    static let shared = UnansweredFeedback(ledger: .process)
+
+    private let ledger: SharedSessionLedger
+    private var kept: (model: SendFeedbackModel, session: Int)?
+    private var observer: ObserverToken?
+
+    init(ledger: SharedSessionLedger) {
+        self.ledger = ledger
+        // Let go as soon as a session ends, not only when the screen next opens.
+        observer = ObserverToken(NotificationCenter.default.addObserver(
+            forName: SharedSessionLedger.endedNotification, object: ledger, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.letGoIfEnded() }
+        })
+    }
+
+    /// The model kept, while the session it was kept in is still going on.
+    var model: SendFeedbackModel? {
+        letGoIfEnded()
+        return kept?.model
+    }
+
+    /// Keeps `model`, unless another one is kept already.
+    func keep(_ model: SendFeedbackModel) {
+        if let current = self.model, current !== model { return }
+        kept = (model, ledger.ended)
+    }
+
+    /// Lets go of `model`, if it is the one kept.
+    func release(_ model: SendFeedbackModel) {
+        if kept?.model === model { kept = nil }
+    }
+
+    private func letGoIfEnded() {
+        if let kept, kept.session != ledger.ended { self.kept = nil }
+    }
+}
+
 /// The diagnostic report attached to feedback: the same report as Diagnostics, without the
 /// tenant ID, with the last sign-in failure, the configuration clashes and failed sends.
 enum FeedbackReport {
@@ -190,6 +291,7 @@ struct SendFeedbackView: View {
             }
         }
         .navigationTitle("Send Feedback")
+        .onAppear { model = model.reopened() }
         .task {
             if model.report == nil { model.setReport(await FeedbackReport.build(lastAuthFailure: lastAuthFailure)) }
         }

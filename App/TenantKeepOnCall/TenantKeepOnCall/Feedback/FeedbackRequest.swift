@@ -194,7 +194,11 @@ nonisolated enum FeedbackRoute: Equatable, Sendable {
 
     /// The service's base address from the setting: https, a host, no query, no fragment, no
     /// trailing slash. Nil when empty or anything else, including a build setting that was
-    /// never expanded.
+    /// never expanded. A path is kept (`https://host/api` sends to `/api/feedback`): what App
+    /// Attest signs is the service's route, `POST /feedback` and so on, never the address's
+    /// path, because the service checks each assertion against its route as a fixed string
+    /// (`FeedbackHandler.cs`, `"POST /feedback"` and `"GET /feedback/threads"`), wherever it
+    /// is reached from.
     static func serviceURL(_ raw: String?) -> URL? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty, !raw.contains("$(") else { return nil }
         guard let components = URLComponents(string: raw), components.scheme?.lowercased() == "https",

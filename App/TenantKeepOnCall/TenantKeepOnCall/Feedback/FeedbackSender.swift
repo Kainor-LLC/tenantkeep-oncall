@@ -100,8 +100,15 @@ final class FeedbackSender {
     private let failures: FeedbackFailureLog
     private let now: () -> Date
 
-    /// The draft whose send got no answer, and the token it went with. In memory only.
+    /// The draft of the last send that was not answered with a reference, and the token it
+    /// went with: any send that got as far as making a token and then failed, a lost answer,
+    /// a 429, a 400 or a refused attestation alike. In memory only.
     private var pending: (draft: FeedbackDraft, token: String)?
+
+    /// Whether the last send made a token and was not answered with a reference, so the
+    /// token is kept for trying the same draft again. Any failure after the Keychain read,
+    /// not only a lost answer (review note R1-3 of F3c).
+    var hasUnansweredSend: Bool { pending != nil }
 
     init(base: URL, transport: any FeedbackTransport = URLSessionFeedbackTransport(), attest: any FeedbackAttesting = DeviceAppAttest(),
          store: any FeedbackRecordStoring = KeychainFeedbackStore(), failures: FeedbackFailureLog = .shared, now: @escaping () -> Date = Date.init) {
