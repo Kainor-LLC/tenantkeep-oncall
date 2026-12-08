@@ -33,24 +33,67 @@ public static class Checker
     private static readonly Regex Email = R(@"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*", I);
     private static readonly Regex DownLevelLogon = R(@"\b[A-Z][A-Z0-9-]{1,14}\\[A-Z][A-Z0-9._-]*", I);
     private static readonly Regex TenantDomain = R(@"\b[a-z0-9-]+\.onmicrosoft\.(?:com|us|de|cn)\b", I);
-    private static readonly Regex Domain = R(@"(?<![A-Za-z0-9-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}(?![A-Za-z0-9-])", I);
+    /// <summary>A name ending in a top-level domain, punycode endings (xn--) included.</summary>
+    private static readonly Regex Domain = R(@"(?<![A-Za-z0-9-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:xn--[A-Za-z0-9-]{1,59}|[A-Za-z]{2,24})(?![A-Za-z0-9-])", I);
     private static readonly Regex Guid = R(@"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", I);
     private static readonly Regex IPv4 = R(@"(?<![0-9.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9]|\.[0-9])", C);
     private static readonly Regex IPv6Candidate = R(@"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:[0-9A-Fa-f]{0,4}|(?:[0-9]{1,3}\.){3}[0-9]{1,3})(?![0-9A-Fa-f:])", C);
     private static readonly Regex Mac = R(@"\b[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}\b|\b[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}\b", I);
     private static readonly Regex PhoneNorthAmerica = R(@"(?<![\w+])(?:\+?1[\s.-]?)?(?:\([0-9]{3}\)|[0-9]{3})[\s.-]?[0-9]{3}[\s.-]?[0-9]{4}(?!\w)", C);
     private static readonly Regex PhoneInternational = R(@"(?<!\w)\+[0-9][0-9\s().-]{6,18}[0-9](?!\w)", C);
+    /// <summary>
+    /// A national number without +: a leading 0 (or (0..) area code), then the rest written
+    /// together or in groups split by spaces, hyphens, dots or slashes, ten or eleven digits in
+    /// all (020 7946 0958, 07700900123, 030 12345678, 020.7946.0958, 089/1234567). A 00
+    /// international prefix with eleven to fifteen digits counts too. Kept only by its digit
+    /// count, so a date or a version number does not count. A full stop after it ends a
+    /// sentence; a colon after it makes it a date and a time (01/12/2026 10:30). A word or a
+    /// single digit after a space ends it (020 7946 0958 9am). More groups after it are taken
+    /// into the match (020 7946 0958 24 hours), and IsNationalNumber reads the run from its
+    /// start. After 00 a group may be one digit when a separator comes before it, as French,
+    /// Dutch, Irish or Australian numbers are written (0033 1 23 45 67 89, 0031 6 12345678),
+    /// and the run may have up to seven groups (00 33 1 23 45 67 89). After a single 0 a group
+    /// is still two digits or more.
+    /// </summary>
+    private static readonly Regex PhoneNational = R(@"(?<![\w+-]|[0-9][./])(?:(?:\(00[0-9]{0,3}\) ?|00[0-9]{0,3})(?:[ ./-]?[0-9]{2,10}|[ ./-][0-9]){1,7}|(?:\(0[0-9]{1,4}\) ?|0[0-9]{1,4})(?:[ ./-]?[0-9]{2,10}){1,5})(?![\w:-]|[./]?[0-9])", C);
     private static readonly Regex WindowsDefaultName = R(@"\b(?i:DESKTOP|LAPTOP|WORKSTATION|WIN|PC|NB|WS)-(?:[A-Z0-9]{4,15}|(?=[A-Za-z]*[0-9])[A-Za-z0-9]{4,15})\b", C);
     private static readonly Regex PcSuffixName = R(@"\b[A-Z0-9][A-Z0-9-]{0,13}-PC\b", I);
     private static readonly Regex PrefixedName = R(@"\b[A-Z]{2,8}-(?=[A-Z]*[0-9])[A-Z0-9]{6,15}\b", I);
+    /// <summary>
+    /// Site, type and number, as many organizations name devices: NYC-LT-0042, lon1-ws-012,
+    /// HQ-TABLET-07, NYC_LT_0042. The two separators are the same character.
+    /// </summary>
+    private static readonly Regex SiteTypeNumberName = R(@"\b[A-Z][A-Z0-9]{1,5}([-_])[A-Z]{1,8}\1[0-9]{2,6}\b", I);
     private static readonly Regex PersonalAppleDevice = R(@"\b[A-Z][a-z]+(?:'|’)?s[- ](?:MacBook|iMac|iPhone|iPad|Mac)\b", C);
     /// <summary>
     /// The same in any case, when an apostrophe or a hyphen marks it as somebody's: jane's iphone,
     /// janes-macbook-pro. Contractions such as it's and that's are not names.
     /// </summary>
     private static readonly Regex PersonalAppleDeviceAnyCase = R(@"\b(?!(?:it|that|what|there|here|he|she|who|where|let)['’]s\b)[A-Z]+(?:['’]s[- ]|s-)(?:MacBook|iMac|iPhone|iPad|Mac)\b", I);
+    /// <summary>
+    /// With a space and no apostrophe, in any case: janes iphone, janes iPhone, Janes iphone,
+    /// JANES IPHONE. A verb or a plural before a product name ("supports iPad", "the kids
+    /// ipad") is told apart only by the word list in NotNames, so any other word ending in s
+    /// blocks.
+    /// </summary>
+    private static readonly Regex PersonalAppleDeviceLower = R(@"\b[a-z]{2,}s (?:macbook|imac|iphone|ipad|mac)\b", I);
+    /// <summary>
+    /// A Mac home folder, which carries the account's short name: /Users/jane/Library, and the
+    /// same after a volume (/System/Volumes/Data/Users/jane, Macintosh HD/Users/jane). A
+    /// Microsoft Graph path written with its version (/v1.0/users/delta, /beta/users/delta)
+    /// is not a folder; written without one (/users/delta) it blocks, since a home folder can
+    /// have that name too. A volume named beta (/Volumes/beta/Users/jane) is still a folder.
+    /// </summary>
+    private static readonly Regex MacHomeFolder = R(@"(?<!(?<!/Volumes)/(?:v1\.0|beta))/Users/(?!Shared(?![\w.-]))[A-Za-z0-9._-]+", I);
+    private static readonly Regex TildeHome = R(@"(?<![\w~])~[A-Za-z][A-Za-z0-9._-]{0,31}(?![\w~])", C);
     private static readonly Regex SerialCandidate = R(@"\b[A-Z0-9]{7,14}\b", I);
-    private static readonly Regex BitLockerKey = R(@"\b[0-9]{6}(?:[- ][0-9]{6}){7}\b", C);
+    /// <summary>
+    /// Eight groups of six digits, split by up to eight spaces, tabs, line breaks, hyphens,
+    /// dashes, minus signs, dots, underscores, slashes, colons, commas, pipes or quote marks
+    /// (>) in any mix, or not split at all. So a key in a table, an indented or quoted line,
+    /// or a list with commas is caught.
+    /// </summary>
+    private static readonly Regex BitLockerKey = R(@"(?<![0-9])[0-9]{6}(?:[\s._/:,|>\u2010-\u2015\u2212-]{0,8}[0-9]{6}){7}(?![0-9])", C);
     private static readonly Regex Token = R(@"[^\s]{8,64}", C);
     private static readonly Regex UrlWithQuery = R(@"\bhttps?://[^\s?=]+[?=]\S*", I);
     private static readonly Regex HostPathWithQuery = R(@"(?<![\w.@/:-])(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24}/[^\s?=]*[?=]\S*", I);
@@ -64,8 +107,14 @@ public static class Checker
     /// <summary>
     /// File name extensions that are not top-level domains. Anything written as label.label is
     /// taken for a domain unless its ending is here, so a domain at an ending nobody listed still
-    /// blocks. An extension that is also a domain ending (md, sh, py, zip and others) is left
-    /// out on purpose: notes.md blocks as a domain, and Connor edits it.
+    /// blocks. An extension that is also a domain ending (md, sh, py, zip, app, dev and others)
+    /// is left out on purpose: notes.md blocks as a domain, and Connor edits it.
+    ///
+    /// Checked on 2026-12-08 against IANA's list of top-level domains,
+    /// https://data.iana.org/TLD/tlds-alpha-by-domain.txt (version 2026120700): no entry here is
+    /// on it. If IANA delegates one of these later, a name at that ending is skipped by the
+    /// domain rule (the other rules still read it), so check the list again before adding an
+    /// entry, and take out any entry that has become a domain ending.
     /// </summary>
     private static readonly HashSet<string> FileExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -104,14 +153,18 @@ public static class Checker
             .ToList();
     }
 
-    private static void CheckField(string field, string text, string? replyEmail,
+    private static void CheckField(string field, string original, string? replyEmail,
         IReadOnlyList<PrivatePattern> privatePatterns, List<Finding> findings)
     {
+        // Every rule reads the text with full-width characters folded to ASCII. Folding keeps
+        // one character for one, so a finding's place is the same in the text as given.
+        var text = FoldWidth(original);
+
         void Add(string kind, int index, int length, string? label = null)
         {
-            var (line, column) = LineAndColumn(text, index);
+            var (line, column) = LineAndColumn(original, index);
             findings.Add(new Finding(kind, label, field, index, length, line, column,
-                Masking.Mask(text.Substring(index, length))));
+                Masking.Mask(original.Substring(index, length))));
         }
 
         void Each(string kind, Regex regex, Func<Match, bool>? keep = null, string? label = null)
@@ -134,20 +187,25 @@ public static class Checker
         }
 
         Each("email", Email);
-        Each("account-name", DownLevelLogon);
+        Each("account-name", DownLevelLogon, m => !IsWindowsFolderPath(m.Value));
         Each("tenant-domain", TenantDomain);
-        Each("domain", Domain, m => IsDomainNotAllowed(m.Value));
+        Each("domain", Domain, m => IsDomainNotAllowed(m.Value) && !IsGraphPermission(m.Value));
         Each("guid", Guid);
         Each("ipv4", IPv4);
         Each("ipv6", IPv6Candidate, m => IsIPv6(m.Value));
         Each("mac-address", Mac);
         Each("phone", PhoneNorthAmerica);
         Each("phone", PhoneInternational, m => m.Value.Count(char.IsAsciiDigit) >= 8);
+        Each("phone", PhoneNational, m => IsNationalNumber(m.Value));
         Each("device-name", WindowsDefaultName);
-        Each("device-name", PcSuffixName);
+        Each("device-name", PcSuffixName, m => !IsGenericPc(m.Value));
         Each("device-name", PrefixedName);
-        Each("device-name", PersonalAppleDevice);
-        Each("device-name", PersonalAppleDeviceAnyCase);
+        Each("device-name", SiteTypeNumberName);
+        Each("device-name", PersonalAppleDevice, m => IsSomebodysDevice(m.Value));
+        Each("device-name", PersonalAppleDeviceAnyCase, m => IsSomebodysDevice(m.Value));
+        Each("device-name", PersonalAppleDeviceLower, m => IsSomebodysDevice(m.Value));
+        Each("home-folder", MacHomeFolder);
+        Each("home-folder", TildeHome);
         Each("serial-number", SerialCandidate, m => IsSerialShape(m.Value));
         Each("bitlocker-key", BitLockerKey);
         Each("password", Token, m => IsPasswordShape(m.Value));
@@ -159,7 +217,7 @@ public static class Checker
 
         if (!string.IsNullOrWhiteSpace(replyEmail))
         {
-            foreach (var (kind, value) in ReporterParts(replyEmail.Trim()))
+            foreach (var (kind, value) in ReporterParts(FoldWidth(replyEmail).Trim()))
             {
                 var regex = new Regex(@"(?<![A-Za-z0-9])" + Regex.Escape(value) + @"(?![A-Za-z0-9])", I, Timeout);
                 Each(kind, regex);
@@ -205,6 +263,156 @@ public static class Checker
         }
     }
 
+    /// <summary>
+    /// Full-width forms (U+FF01 to U+FF5E) to their ASCII letters, digits and symbols, and the
+    /// ideographic space to a space. One character for one, so indexes do not move. Other
+    /// look-alikes (Cyrillic letters, mathematical letters) are not folded.
+    /// </summary>
+    public static string FoldWidth(string text)
+    {
+        if (!text.Any(c => c == '\u3000' || (c >= '\uFF01' && c <= '\uFF5E')))
+        {
+            return text;
+        }
+        return string.Create(text.Length, text, (span, source) =>
+        {
+            for (var i = 0; i < source.Length; i++)
+            {
+                var c = source[i];
+                span[i] = c == '\u3000' ? ' ' : c >= '\uFF01' && c <= '\uFF5E' ? (char)(c - 0xFEE0) : c;
+            }
+        });
+    }
+
+    /// <summary>
+    /// The operation part of a Microsoft Graph permission name, as Microsoft writes it
+    /// (User.Read.All, Mail.Send, RoleAssignmentSchedule.ReadWrite.Directory).
+    /// </summary>
+    private static readonly HashSet<string> GraphPermissionOperations = new(StringComparer.Ordinal)
+    {
+        "Read", "ReadWrite", "ReadBasic", "Write", "Send", "Create", "Manage", "AccessAsUser",
+        "PrivilegedOperations", "RevokeSessions", "EnableDisableAccount", "Invite", "Export",
+    };
+
+    private static readonly Regex GraphPermissionShape = R(@"^[A-Z][A-Za-z0-9]*(?:\.[A-Z][A-Za-z0-9]*)+$", C);
+
+    /// <summary>
+    /// A Graph permission name written as Microsoft writes it: every part capitalized, and its
+    /// second part an operation, or three parts or more ending in All. Lower case still blocks.
+    /// Of the operation words only read is a top-level domain (on IANA's list, version
+    /// 2026120700), so a name at .read written with both parts capitalized (Contoso.Read)
+    /// passes this rule as a permission; so does any capitalized name shaped like one
+    /// (Contoso.Send, Jane.Doe.All). Connor's read of the text is what catches those.
+    /// </summary>
+    private static bool IsGraphPermission(string candidate)
+    {
+        if (!GraphPermissionShape.IsMatch(candidate) || !candidate.Any(char.IsAsciiLetterLower))
+        {
+            return false;
+        }
+        var parts = candidate.Split('.');
+        return GraphPermissionOperations.Contains(parts[1]) || (parts.Length >= 3 && parts[^1] == "All");
+    }
+
+    /// <summary>Windows folders that name nobody, so AppData\Local is a path and not DOMAIN\name.</summary>
+    private static readonly HashSet<string> WindowsFolders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "AppData", "Local", "LocalLow", "Roaming", "Microsoft", "Windows", "System32", "SysWOW64",
+        "ProgramData", "Temp", "Logs", "Packages", "IntuneManagementExtension", "CurrentVersion",
+        "Policies", "Software", "drivers", "etc", "Config",
+    };
+
+    /// <summary>
+    /// Both sides of the backslash are folders in the list. Users\jane still blocks. The match
+    /// can take in a full stop that ends the sentence (AppData\Local.), which is not the folder's.
+    /// </summary>
+    private static bool IsWindowsFolderPath(string candidate)
+    {
+        var parts = candidate.TrimEnd('.').Split('\\');
+        return parts.Length == 2 && WindowsFolders.Contains(parts[0]) && WindowsFolders.Contains(parts[1]);
+    }
+
+    /// <summary>Words before -pc that describe a kind of computer, not a name: mini-pc.</summary>
+    private static readonly HashSet<string> GenericPcWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "mini", "micro", "tablet", "gaming", "desktop", "laptop", "personal",
+    };
+
+    private static bool IsGenericPc(string candidate) => GenericPcWords.Contains(candidate[..^3]);
+
+    /// <summary>
+    /// Words that can stand before a device name without naming anybody: a role (the user's
+    /// iPhone), a pronoun or a word ending in s (this iPhone, his Mac, is iPad), and verbs and
+    /// plurals that take an s or es (supports iPad, crashes iPad, the kids ipad), and the
+    /// operating systems (the iOS iPhone app). Any other word ending in s blocks before a
+    /// product name: Connor edits it.
+    /// </summary>
+    private static readonly HashSet<string> NotNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "user", "admin", "administrator", "owner", "person", "someone", "somebody", "anyone",
+        "anybody", "everyone", "everybody", "nobody", "one", "employee", "customer", "client",
+        "colleague", "manager", "member", "child", "partner", "tester", "staff", "boss",
+        "company", "organization", "organisation", "tenant", "team", "family", "other",
+        "another", "today", "yesterday", "apple", "microsoft",
+        "this", "its", "his", "hers", "yours", "ours", "theirs", "is", "was", "has", "does",
+        "as", "us", "yes", "plus", "across", "versus", "vs", "always", "sometimes", "perhaps",
+        "unless", "less", "thus", "whereas", "various", "previous", "numerous",
+        "kid", "student", "teacher", "parent", "window", "work", "support", "run", "use",
+        "need", "require", "include", "open", "show", "sync", "enrol", "enroll", "manage",
+        "own", "get", "set", "lock", "unlock", "wipe", "reset", "update", "restart", "reboot",
+        "find", "lose", "connect", "pair", "target", "affect", "break", "crash", "fix",
+        "match", "reach", "push", "touch", "say", "mean", "want", "like", "make", "take",
+        "give", "keep", "let", "put", "see", "seem", "turn", "allow", "block", "stop", "start",
+        "load", "send", "read", "write", "call", "ask", "tell", "hit", "fail", "fit", "lack",
+        "replace", "become", "remain", "stay", "leave", "hold", "add", "remove",
+        "ios", "ipados", "macos", "watchos", "tvos", "visionos", "device", "app", "business",
+        "access", "pass", "wireless",
+    };
+
+    /// <summary>The word before the device names somebody: not a role, a pronoun or a common word.</summary>
+    private static bool IsSomebodysDevice(string match)
+    {
+        var end = match.IndexOfAny(['\'', '\u2019', ' ', '-']);
+        var word = end < 0 ? match : match[..end];
+        if (NotNames.Contains(word))
+        {
+            return false;
+        }
+        if (!(word.EndsWith('s') || word.EndsWith('S')))
+        {
+            return true;
+        }
+        var es = word.EndsWith("es", StringComparison.OrdinalIgnoreCase);
+        return !NotNames.Contains(word[..^1]) && !(es && NotNames.Contains(word[..^2]));
+    }
+
+    /// <summary>
+    /// Ten or eleven digits after a 0, or eleven to fifteen after 00. A run that goes on past a
+    /// number (020 7946 0958 07700 900123, 020 7946 0958 24 hours, 020 7946 0958 2026-12-08,
+    /// 0044 20 7946 0958 24 hours) counts when its first groups, whole, add up to that many.
+    /// </summary>
+    private static bool IsNationalNumber(string candidate)
+    {
+        var international = candidate.TrimStart('(').StartsWith("00", StringComparison.Ordinal);
+        bool InRange(int count) => international ? count is >= 11 and <= 15 : count is 10 or 11;
+        if (InRange(candidate.Count(char.IsAsciiDigit)))
+        {
+            return true;
+        }
+        var before = 0;
+        foreach (Match group in NationalGroup.Matches(candidate))
+        {
+            before += group.Length;
+            if (InRange(before))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static readonly Regex NationalGroup = R(@"[0-9]+", C);
+
     private static bool IsDomainNotAllowed(string candidate)
     {
         var host = candidate.TrimEnd('.').ToLowerInvariant();
@@ -227,7 +435,8 @@ public static class Checker
 
     private static bool IsSerialShape(string candidate)
     {
-        if (NotSerialPrefixes.Any(p => candidate.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+        if (NotSerialPrefixes.Any(p => candidate.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+            || MicrosoftArticleId.IsMatch(candidate))
         {
             return false;
         }
@@ -240,7 +449,26 @@ public static class Checker
         return !candidate.Any(char.IsAsciiLetterLower) || DigitSwitches(candidate) >= 3;
     }
 
+    /// <summary>A Knowledge Base article (KB5031234) or a Message Center post (MC1234567).</summary>
+    private static readonly Regex MicrosoftArticleId = R(@"^(?:KB|MC)[0-9]{6,7}$", I);
+
     private const string UnusualSymbols = "!#$%&*=?^~|<>{}[]();\"'@`";
+
+    /// <summary>
+    /// Symbols that count as well in a token of eight or nine characters that already holds
+    /// capitals, small letters and digits. Not the full stop, the hyphen or the slash, which
+    /// such tokens in prose hold (macOS15.2, Win11-Pro, IPv4/IPv6).
+    /// </summary>
+    private const string ShortTokenSymbols = "_+\\,:";
+
+    /// <summary>
+    /// Short tokens of a password's shape that prose holds: an Apple hardware identifier
+    /// (iPad13,1, Mac14,15, Watch6,18), a drive path (C:\Win11), a name and a version joined by
+    /// an underscore (iOS_18.1), and a list of short codes split by slashes (24H2/25H2,
+    /// E3/E5/F3). Looked at only for tokens of eight or nine characters.
+    /// </summary>
+    private static readonly Regex ShortProseToken = R(
+        @"^(?:[A-Za-z]+[0-9]{1,3},[0-9]{1,3}|[A-Za-z]:\\[A-Za-z0-9._-]*|[A-Za-z]+_[0-9]+(?:\.[0-9]+)*|[A-Za-z0-9]{1,5}(?:/[A-Za-z0-9]{1,5})+)$", C);
 
     /// <summary>
     /// Letter pairs common in English words, taken from the prose in this project's documents
@@ -266,11 +494,26 @@ public static class Checker
     /// ten of mixed-case letters only, and about a third of one case only, still pass; and a
     /// Windows LAPS passphrase is ordinary words, so no shape tells it from prose. The README
     /// says so.
+    ///
+    /// A token of eight or nine characters is caught with the full mix of capitals, small
+    /// letters, digits and a symbol, or with two kinds or more that look random by the same
+    /// measures with lower thresholds. One kind alone is not looked at at that length.
+    ///
+    /// Windows LAPS, per Microsoft's "Configure policy settings for Windows LAPS"
+    /// (https://learn.microsoft.com/windows-server/identity/laps/laps-management-policy-settings,
+    /// PasswordLength and PasswordComplexity, read 2026-12-08): a password is 8 to 64 characters,
+    /// 14 by default, of capitals (complexity 1), and small letters (2), and digits (3), and
+    /// special characters (4, the default, and 5, with look-alike characters left out); 6 to 8
+    /// are passphrases of 3 to 10 words. Microsoft does not list which special characters it
+    /// uses, so the measurements draw from every ASCII symbol. That is why tokens of eight and
+    /// nine characters are looked at here, and seven or fewer are not.
     /// </summary>
     private static bool IsPasswordShape(string token)
     {
         var sentence = token.Trim('.', ',', ';', ':', ')', '(', '"', '\'');
-        if (sentence.Length < 8 || sentence.Contains("://", StringComparison.Ordinal))
+        // The token's own length decides whether it is looked at, so a password that starts
+        // or ends with a bracket, a quote or a full stop is not trimmed below eight.
+        if (token.Length < 8 || sentence.Contains("://", StringComparison.Ordinal))
         {
             return false;
         }
@@ -283,15 +526,19 @@ public static class Checker
         var kinds = (t.Any(char.IsAsciiLetterUpper) ? 1 : 0) + (t.Any(char.IsAsciiLetterLower) ? 1 : 0)
             + (t.Any(char.IsAsciiDigit) ? 1 : 0);
         var symbol = t.Any(c => UnusualSymbols.Contains(c));
-        if (sentence.Length < 10)
+        var shortToken = sentence.Length < 10;
+        if (shortToken && ShortProseToken.IsMatch(sentence))
         {
-            // Eight or nine characters: too short for the letter-pair measures, so only the
-            // full mix of capitals, small letters, digits and a symbol counts. A bracket at
-            // either end can be the password's own, so the symbol is looked for before the
-            // Markdown trim; a Markdown emphasis or code mark is not counted.
-            return kinds == 3 && sentence.Any(c => UnusualSymbols.Contains(c) && c != '*' && c != '`');
+            return false;
         }
-        if (kinds >= 2 && symbol)
+        if (shortToken && kinds == 3 && sentence.Any(c => (UnusualSymbols.Contains(c) || ShortTokenSymbols.Contains(c)) && c != '*' && c != '`'))
+        {
+            // Eight or nine characters with capitals, small letters, digits and a symbol. A
+            // bracket at either end can be the password's own, so the symbol is looked for
+            // before the Markdown trim; a Markdown emphasis or code mark is not counted.
+            return true;
+        }
+        if (!shortToken && kinds >= 2 && symbol)
         {
             return true;
         }
@@ -311,6 +558,16 @@ public static class Checker
                     caseFlips++;
                 }
             }
+        }
+        if (shortToken)
+        {
+            // Eight or nine characters without the full mix: two kinds of character at least,
+            // and random looking by the same measures, with the thresholds set for a token
+            // this short. One kind alone is not looked at: too many words have the shape.
+            return kinds >= 2
+                && ((pairs >= 3 && uncommon * 2 >= pairs + 1)
+                    || DigitSwitches(t) >= 3
+                    || (pairs >= 3 && caseFlips * 2 >= pairs + 1 && uncommon * 3 >= pairs));
         }
         if (kinds < 2)
         {
