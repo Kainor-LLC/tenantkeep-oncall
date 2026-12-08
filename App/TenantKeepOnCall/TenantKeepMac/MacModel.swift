@@ -101,9 +101,11 @@ final class MacModel {
     private(set) var devicesUnfinished = false
 
     // Roles
-    private(set) var eligible: [EligibleAccess] = []
+    /// What the Roles view lists and says, kept as the iPhone keeps it (C3b).
+    private(set) var roles = MenuBarRoles()
+    var eligible: [EligibleAccess] { roles.eligible }
     private(set) var rolesLoading = false
-    private(set) var rolesError: String?
+    var rolesError: String? { roles.line }
 
     // Pulse
     private(set) var degraded: [String] = []
@@ -328,8 +330,7 @@ final class MacModel {
         devicesUnfinished = false
         // A read still out for this session leaves the indicator alone (`readDevices`).
         devicesLoading = false
-        eligible = []
-        rolesError = nil
+        roles = MenuBarRoles()
         degraded = []
         expiringSoon = nil
         secureScorePercent = nil
@@ -586,23 +587,22 @@ final class MacModel {
     var privilegedAccessOff: Bool { Policy.current().privilegedAccessOff }
 
     func loadRoles() async {
-        guard !Policy.current().privilegedAccessOff else { eligible = []; rolesError = Policy.privilegedAccessOffMessage; readNotMade(.roles); return }
+        guard !Policy.current().privilegedAccessOff else { roles.notRead(line: Policy.privilegedAccessOffMessage); readNotMade(.roles); return }
         let reader: (any PrivilegedAccessProviding)? = mode == .demo ? demoPrivileged : privileged
-        guard let reader else { eligible = []; rolesError = nil; readNotMade(.roles); return }
+        guard let reader else { roles.notRead(line: nil); readNotMade(.roles); return }
         let started = generation
         rolesLoading = true
         defer { rolesLoading = false }
         do {
             let read = try await reader.eligibleAccess()
             guard generation == started else { return }
-            eligible = read
-            rolesError = nil
+            roles.answered(read)
             readAnswered(.roles)
         } catch {
             guard generation == started else { return }
-            // Nothing eligible is an empty list, not a failure.
-            if (error as? PrivilegedAccessError) == .noEligibleAccess { eligible = [] }
-            rolesError = readFailed(.roles, error) ?? MenuBarActivation.eligibleReadLine(for: error, listed: !eligible.isEmpty)
+            // A read cut off leaves what the view said, and its Sign in again offer, as the
+            // iPhone does; a first one says it was interrupted (C3b, `MenuBarRoles`).
+            roles.failed(error) { readFailed(.roles, error) }
         }
     }
 

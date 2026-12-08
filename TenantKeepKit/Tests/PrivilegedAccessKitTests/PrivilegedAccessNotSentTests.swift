@@ -174,7 +174,7 @@ final class PrivilegedAccessNotSentTests: XCTestCase {
             XCTFail("cut off")
         } catch {
             XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: error),
-                           "Reading your eligible roles was interrupted before Microsoft answered. Try again.")
+                           "Checking what you can activate was cut off before Microsoft answered, so TenantKeep doesn't know yet. Try again.")
             XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: error, listed: false), MenuBarActivation.interruptedReadLine)
             XCTAssertNil(MenuBarActivation.eligibleReadLine(for: error, listed: true), "over a list already read, nothing")
         }

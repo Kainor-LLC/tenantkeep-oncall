@@ -377,6 +377,30 @@ enum WatchHandlers {
         /// the wrist does not read the list again first.
         var pending: [PendingApproval] = []
         var eligible: [EligibleAccess] = []
+        /// What the glance listed as eligible last, nil until a read of it has spoken.
+        private var eligibleShown: [EligibleAccess]?
+
+        /// What the glance lists as eligible after its read, nil when it was not read, and
+        /// whether to say that read was interrupted, as the iPhone's Activate form does (C3b):
+        /// a read cut off before Microsoft answered keeps what the glance listed before, and
+        /// one with nothing before it says it was interrupted rather than show an empty list.
+        /// Until C3b a cut-off read took Activate off the wrist even with a list known.
+        func glanceEligible(after read: Result<[EligibleAccess], Error>?) -> (list: [EligibleAccess], interrupted: Bool) {
+            switch read {
+            case nil:
+                eligibleShown = nil
+                return ([], false)
+            case .success(let list)?:
+                eligible = list
+                eligibleShown = list
+                return (list, false)
+            case .failure(let error)? where (error as? PrivilegedAccessError) == .cancelled:
+                return (eligibleShown ?? [], eligibleShown == nil)
+            case .failure?:
+                eligibleShown = []
+                return ([], false)
+            }
+        }
 
         func expiringItems(_ read: () async throws -> [ExpiringItem]) async -> [ExpiringItem]? {
             if let expiring, Date().timeIntervalSince(expiring.at) < Self.expiringLife { return expiring.items }
@@ -422,8 +446,14 @@ enum WatchHandlers {
                 }
                 let pendingList = await pending
                 if let pendingList { memory.pending = pendingList }
-                let eligibleList = await eligible
-                if let eligibleList { memory.eligible = eligibleList }
+                // Answered, failed (and how), or not read at all, for what the glance lists (C3b).
+                let eligibleRead: Result<[EligibleAccess], Error>?
+                if let answer = await eligible {
+                    eligibleRead = .success(answer)
+                } else {
+                    eligibleRead = failed.failure(answering: [EligibleAccess].self).map { .failure($0) }
+                }
+                let eligibleList = memory.glanceEligible(after: eligibleRead)
                 return WatchGlance(
                     updatedAt: Date(), tenant: tenant, isDemo: false,
                     health: .init(degradedServices: await overviews?.filter { !$0.isOperational }.count,
@@ -431,13 +461,14 @@ enum WatchHandlers {
                                   expiringSoon: await expiring?.filter { $0.expiresAt <= horizon }.count,
                                   secureScorePercent: percent),
                     activeRoles: (await roles ?? []).map { .init(name: $0.name, endsAt: $0.endsAt) },
-                    eligible: (eligibleList ?? []).map { access in
+                    eligible: eligibleList.list.map { access in
                         var isGroup = false
                         if case .group = access.kind { isGroup = true }
                         return .init(id: access.id, name: access.displayName ?? "Eligible access", isGroup: isGroup)
                     },
                     approvals: (pendingList ?? []).map(summary),
-                    problem: glanceProblem(failures: failed.all, approvalsRead: pendingList != nil, windowEnd: windowEnd))
+                    problem: glanceProblem(failures: failed.all, approvalsRead: pendingList != nil,
+                                           eligibleInterrupted: eligibleList.interrupted, windowEnd: windowEnd))
             },
             decide: { id, approve, reason in
                 let reply = await decide(approvals, id: id, approve: approve, reason: reason, known: memory.pending)
@@ -526,14 +557,22 @@ enum WatchHandlers {
     /// The glance's line. Microsoft's end of the session, heard by one of its reads, or by
     /// the window when a read failed as one after an end does: the ended line, in place of
     /// "Couldn't read PIM approvals." or a count gone missing with nothing said (W1).
-    /// Otherwise what it always said: the approvals line when they could not be read.
+    /// Otherwise what it always said: the approvals line when they could not be read. Then,
+    /// when the first read of what can be activated was cut off, that it was interrupted, as
+    /// the iPhone's form says under Check Interrupted (C3b).
     @MainActor
-    static func glanceProblem(failures: [Error], approvalsRead: Bool, windowEnd: @MainActor () -> SessionEndHeard?) -> String? {
+    static func glanceProblem(failures: [Error], approvalsRead: Bool, eligibleInterrupted: Bool = false,
+                              windowEnd: @MainActor () -> SessionEndHeard?) -> String? {
         let heard = failures.lazy.compactMap(endHeard(by:)).first
             ?? (failures.contains(where: followsAnEnd) ? windowEnd() : nil)
         if let heard { return endedLine(heard, so: nil) }
-        return approvalsRead ? nil : "Couldn't read PIM approvals."
+        if !approvalsRead { return "Couldn't read PIM approvals." }
+        return eligibleInterrupted ? glanceEligibleInterruptedLine : nil
     }
+
+    /// The glance's line when its first read of what can be activated was cut off before
+    /// Microsoft answered (C3b).
+    static let glanceEligibleInterruptedLine = "Checking what you can activate was cut off before Microsoft answered. Update now to try again."
 
     /// Where the end was heard, when a glance read's failure is Microsoft's end. Privileged
     /// Access's error carries it in a case of its own.
@@ -556,8 +595,16 @@ enum WatchHandlers {
         nonisolated deinit {} // DeinitPathTests
         private let lock = NSLock()
         private var kept: [Error] = []
+        /// Each failure by the type of answer its read was for. The glance's reads each
+        /// answer with a type of their own, so this tells whose failure it was (C3b).
+        private var byAnswer: [ObjectIdentifier: Error] = [:]
 
         var all: [Error] { lock.withLock { kept } }
+
+        /// The failure of the read that answers with a `T`, nil when none failed.
+        func failure<T>(answering: T.Type) -> Error? {
+            lock.withLock { byAnswer[ObjectIdentifier(T.self)] }
+        }
 
         /// `body`'s answer, or nil when it failed, which is kept.
         func read<T>(_ body: () async throws -> T) async -> T? {
@@ -569,7 +616,10 @@ enum WatchHandlers {
             do {
                 return try await body()
             } catch {
-                lock.withLock { kept.append(error) }
+                lock.withLock {
+                    kept.append(error)
+                    byAnswer[ObjectIdentifier(T.self)] = error
+                }
                 throw error
             }
         }

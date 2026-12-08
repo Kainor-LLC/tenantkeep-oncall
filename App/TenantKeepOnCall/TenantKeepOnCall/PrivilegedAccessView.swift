@@ -917,8 +917,9 @@ struct PrivilegedFailure: Equatable {
     /// again (C3).
     var isReadInterrupted = false
     /// The section's header: "Activation Not Confirmed" over an activation cut off before
-    /// Microsoft answered, which may have arrived (Connor, 2026-12-07); "Couldn't Activate"
-    /// for everything else.
+    /// Microsoft answered, which may have arrived (Connor, 2026-12-07); "Check Interrupted"
+    /// over a first read of what can be activated cut off, when nothing was being activated
+    /// (C3b, Connor 2026-12-07); "Couldn't Activate" for everything else.
     var header = "Couldn't Activate"
 
     private init(title: String, explanation: String, isReadInterrupted: Bool) {
@@ -926,6 +927,7 @@ struct PrivilegedFailure: Equatable {
         self.explanation = explanation
         self.isConsent = false
         self.isReadInterrupted = isReadInterrupted
+        if isReadInterrupted { header = "Check Interrupted" }
     }
 
     /// Reading what can be activated met a claims challenge. `line` says whether Sign in

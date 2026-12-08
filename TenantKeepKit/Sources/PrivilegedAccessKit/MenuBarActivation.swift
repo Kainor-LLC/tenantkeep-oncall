@@ -94,10 +94,10 @@ public enum MenuBarActivation {
     /// reached Microsoft, so this says so (C3).
     static let notSentLine = "TenantKeep stopped before sending the activation, so Microsoft did not receive it. Nothing was activated."
 
-    /// A read of the eligible roles cut off before Microsoft answered, with none listed yet:
-    /// not "Nothing eligible to activate.", which would be a guess (C3). The Roles view
-    /// offers Try again under it.
-    public static let interruptedReadLine = "Reading your eligible roles was interrupted before Microsoft answered. Try again."
+    /// A first read of the eligible roles cut off before Microsoft answered: not "Nothing
+    /// eligible to activate.", which would be a guess (C3). The Roles view offers Try again
+    /// under it. The iPhone's words for the same state (C3b).
+    public static let interruptedReadLine = "Checking what you can activate was cut off before Microsoft answered, so TenantKeep doesn't know yet. Try again."
 
     static let ticketNumberLine = "Couldn't activate. Your policy may need a ticket number; use the iPhone or iPad app for that."
 
@@ -128,5 +128,54 @@ public enum MenuBarActivation {
         default:
             return "Couldn't read eligible roles."
         }
+    }
+}
+
+/// What the Mac's Roles view lists and says about what can be activated, kept as the
+/// iPhone's Activate form keeps it (C3b, Connor 2026-12-07: the Mac matches the iPhone).
+///
+/// A read cut off before Microsoft answered changes nothing that was said: the list, the
+/// line and the Sign in again offer stay as an earlier read left them, so after a check
+/// that found nothing the view still says nothing is eligible. Only when no read has
+/// spoken since sign-in does it say the check was interrupted, with Try again, because an
+/// empty view would read as nothing eligible. Until C3b a later cut-off read over an empty
+/// list said it was interrupted, and one over an earlier failure took its line away.
+public struct MenuBarRoles: Equatable, Sendable {
+    public private(set) var eligible: [EligibleAccess] = []
+    /// What the view says above the list, nil for nothing.
+    public private(set) var line: String?
+    /// Whether a read has spoken since sign-in: answered, found nothing, or failed other
+    /// than by being cut off.
+    public private(set) var hasSpoken = false
+
+    public init() {}
+
+    /// The read was not made: the organization turned it off, or there is nothing to read
+    /// from. `line` says why, or nil.
+    public mutating func notRead(line: String?) {
+        eligible = []
+        self.line = line
+        hasSpoken = false
+    }
+
+    public mutating func answered(_ access: [EligibleAccess]) {
+        eligible = access
+        line = nil
+        hasSpoken = true
+    }
+
+    /// The read failed with `error`. `signInLine` is the Sign in again offer's line for a
+    /// claims challenge (`SignInRenewalOffer.readFailed`), and is asked only when the read
+    /// was not cut off: a cut-off read leaves the offer as it was, as the iPhone's form
+    /// leaves its own.
+    public mutating func failed(_ error: Error, signInLine: () -> String?) {
+        if (error as? PrivilegedAccessError) == .cancelled {
+            if !hasSpoken { line = MenuBarActivation.interruptedReadLine }
+            return
+        }
+        hasSpoken = true
+        // Nothing eligible is an empty list, not a failure.
+        if (error as? PrivilegedAccessError) == .noEligibleAccess { eligible = [] }
+        line = signInLine() ?? MenuBarActivation.eligibleReadLine(for: error)
     }
 }

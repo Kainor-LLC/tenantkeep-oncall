@@ -204,9 +204,10 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
             XCTAssertEqual(PrivilegedFailure(refusal).header, "Couldn't Activate", "\(refusal)")
         }
         XCTAssertEqual(PrivilegedFailure(.cancelled).header, "Activation Not Confirmed")
-        XCTAssertEqual(PrivilegedFailure.readInterrupted.header, "Couldn't Activate")
-        for line in ["Activation Not Confirmed", PrivilegedFailure.activationNotSentLine, PrivilegedFailure.readInterruptedLine,
-                     "The activation wasn't sent", "The check was interrupted"] {
+        // C3b: an interrupted check, with nothing being activated, has its own header.
+        XCTAssertEqual(PrivilegedFailure.readInterrupted.header, "Check Interrupted")
+        for line in ["Activation Not Confirmed", "Check Interrupted", PrivilegedFailure.activationNotSentLine, PrivilegedFailure.readInterruptedLine,
+                     "The activation wasn't sent", "The check was interrupted", WatchHandlers.glanceEligibleInterruptedLine] {
             XCTAssertFalse(line.contains("\u{2014}"), "no em dash: " + line)
             XCTAssertFalse(line.contains("!"), "no exclamation mark: " + line)
         }
@@ -352,6 +353,72 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         CutOffGraph.reset(["filterByCurrentUser": [.body(roleList), .body(roleList)]])
         let gone = await handlers.activate("s9", "On-call work", 1)
         XCTAssertEqual(gone.message, "That access is no longer eligible.")
+    }
+
+    /// The live watch handlers over `CutOffGraph`, so one Memory carries from glance to glance.
+    private func liveWatch() -> WatchConnector.Handlers {
+        let graph = GraphClient(auth: TokenAuth(), session: CutOffGraph.session(), retryPolicy: .none)
+        return WatchHandlers.live(
+            graph: graph, privileged: service, tenant: "contoso.com",
+            approvals: NoApprovals(), tenantPulse: TenantPulseService(graph: graph), security: SecurityService(graph: graph),
+            activationEnabled: true, windowEnd: { nil })
+    }
+
+    /// Both surfaces of what can be activated cut off. Keyed by the eligibility paths, so
+    /// the glance's read of active roles, also `filterByCurrentUser`, takes none of these.
+    private let bothCutOff: [String: [CutOffGraph.Answer]] = [
+        "roleEligibilitySchedules": [.fail(.cancelled)], "group/eligibilitySchedules": [.fail(.cancelled)]]
+
+    /// C3b: the glance matches the iPhone's form. A first read cut off says the check was
+    /// interrupted; a read cut off over a list already read keeps the list, and Activate on
+    /// the wrist, where it used to drop both.
+    func testTheWatchGlanceKeepsWhatItListedWhenAReadIsCutOff() async {
+        let handlers = liveWatch()
+
+        CutOffGraph.reset(bothCutOff)
+        let first = await handlers.glance()
+        XCTAssertEqual(first.eligible.map(\.id), [])
+        XCTAssertEqual(first.problem, "Checking what you can activate was cut off before Microsoft answered. Update now to try again.")
+
+        CutOffGraph.reset(["roleEligibilitySchedules": [.body(roleList)], "group/eligibilitySchedules": [.body(#"{"value":[]}"#)]])
+        let listed = await handlers.glance()
+        XCTAssertEqual(listed.eligible.map(\.id), ["s1"])
+        XCTAssertNil(listed.problem)
+
+        CutOffGraph.reset(bothCutOff)
+        let cutOff = await handlers.glance()
+        XCTAssertEqual(cutOff.eligible.map(\.id), ["s1"], "kept, as the iPhone keeps its list")
+        XCTAssertNil(cutOff.problem, "not interrupted over a list already read")
+        XCTAssertEqual(CutOffGraph.posts, 0)
+    }
+
+    /// C3b: after a check that found nothing, a cut-off read says nothing more, as the
+    /// iPhone keeps "Nothing to activate".
+    func testTheWatchGlanceAfterACheckThatFoundNothingDoesNotSayInterrupted() async {
+        let handlers = liveWatch()
+
+        CutOffGraph.reset(["roleEligibilitySchedules": [.body(#"{"value":[]}"#)], "group/eligibilitySchedules": [.body(#"{"value":[]}"#)]])
+        let empty = await handlers.glance()
+        XCTAssertEqual(empty.eligible.map(\.id), [])
+        XCTAssertNil(empty.problem)
+
+        CutOffGraph.reset(bothCutOff)
+        let cutOff = await handlers.glance()
+        XCTAssertEqual(cutOff.eligible.map(\.id), [])
+        XCTAssertNil(cutOff.problem, "not interrupted after a check that found nothing")
+    }
+
+    /// C3b: the glance's line keeps its order. Microsoft's end first, then approvals that
+    /// could not be read, then an interrupted check.
+    func testTheGlanceLineOrder() {
+        XCTAssertEqual(WatchHandlers.glanceProblem(failures: [], approvalsRead: true, eligibleInterrupted: true, windowEnd: { nil }),
+                       WatchHandlers.glanceEligibleInterruptedLine)
+        XCTAssertEqual(WatchHandlers.glanceProblem(failures: [], approvalsRead: false, eligibleInterrupted: true, windowEnd: { nil }),
+                       "Couldn't read PIM approvals.")
+        XCTAssertEqual(WatchHandlers.glanceProblem(failures: [PrivilegedAccessError.sessionEnded(scopes: ["x"], heard: .home)],
+                                                   approvalsRead: true, eligibleInterrupted: true, windowEnd: { nil }),
+                       WatchHandlers.endedLine(.home, so: nil))
+        XCTAssertNil(WatchHandlers.glanceProblem(failures: [], approvalsRead: true, windowEnd: { nil }))
     }
 
     /// C3: an activation stopped before it was sent says so on the wrist.
