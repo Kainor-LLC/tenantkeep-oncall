@@ -19,6 +19,9 @@ private final class OneOutcomeGraph: URLProtocol {
     enum Answer {
         case status(Int)
         case fail(URLError.Code)
+        /// 200 with an empty list for a request without `$expand`, the URL failure for one
+        /// with it: Security's lean list answers and its full list is cut off.
+        case failExpanded(URLError.Code)
     }
     nonisolated(unsafe) static var answer: Answer = .status(200)
     static let lock = NSLock()
@@ -27,7 +30,14 @@ private final class OneOutcomeGraph: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        switch Self.lock.withLock({ Self.answer }) {
+        var answer = Self.lock.withLock({ Self.answer })
+        if case .failExpanded(let code) = answer {
+            let expanded = request.url?.query?.removingPercentEncoding?.contains("$expand") == true
+            answer = expanded ? .fail(code) : .status(200)
+        }
+        switch answer {
+        case .failExpanded:
+            preconditionFailure("resolved above")
         case .fail(let code):
             client?.urlProtocol(self, didFailWithError: URLError(code))
         case .status(let status):
@@ -207,6 +217,8 @@ final class GraphReadOneOutcomeTests: XCTestCase {
         freshRecord()
         let policies = await readPolicies(.status(429), duringWait: signOutElsewhere)
         XCTAssertEqual(policies.model.errorMessage, cancelledToday.model.errorMessage, "the cancelled read's words")
+        XCTAssertEqual(policies.model.errorMessage, ConditionalAccessListModel.describe(ConditionalAccessError.cancelled),
+                       "an empty screen with no answer yet says the cancelled line, with Try again (review R1-2)")
         XCTAssertNotEqual(policies.model.errorMessage,
                           "This organization hasn't granted TenantKeep permission to read Conditional Access policies yet.")
         XCTAssertFalse(policies.model.lastFailureWasConsent, "no permission request")
@@ -221,11 +233,126 @@ final class GraphReadOneOutcomeTests: XCTestCase {
         XCTAssertNotEqual(incidents.model.errorMessage,
                           "This organization hasn't granted TenantKeep permission to read security incidents yet.")
         XCTAssertEqual(incidents.model.errorMessage, SecurityListModel.describe(SecurityError.cancelled),
-                       "the cancelled read's words")
+                       "the cancelled read's words: an empty screen with no answer yet (review R1-2)")
         XCTAssertFalse(incidents.model.lastFailureWasConsent)
         XCTAssertNil(incidents.model.signInAgain.endHeard)
         XCTAssertEqual(incidents.client?.outcome, .userCancelled)
         XCTAssertEqual(incidents.screen.map(\.outcome), [.userCancelled])
+    }
+
+    /// Item 18e: a read cancelled under the screen while its load was still the screen's says
+    /// nothing, as the device list does, where Conditional Access and Security said
+    /// "Cancelled.": the screen keeps what it said before, offers neither Sign in nor a
+    /// permission request, and the screen's line still records it as cancelled.
+    func testACancelledReadKeepsWhatTheScreenSaidBefore() async {
+        // Conditional Access: refused first, then cut off.
+        freshRecord()
+        let (graph, _) = client(.status(403), endedFirst: false, auth: AnyToken(), duringWait: nil)
+        let policies = ConditionalAccessListModel(provider: ConditionalAccessService(graph: graph))
+        await policies.load()
+        let refused = ConditionalAccessListModel.describe(ConditionalAccessError.notAuthorized)
+        XCTAssertEqual(policies.errorMessage, refused)
+        OneOutcomeGraph.lock.withLock { OneOutcomeGraph.answer = .fail(.cancelled) }
+        let before = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
+        await policies.load()
+        let screen = await DiagnosticsRecorder.shared.recentEvents()
+            .filter { !before.contains($0.id) && $0.endpointTemplate == Self.endpoint }
+        XCTAssertEqual(policies.errorMessage, refused, "what it said before, not Cancelled.")
+        XCTAssertNotEqual(policies.errorMessage, ConditionalAccessListModel.describe(ConditionalAccessError.cancelled))
+        XCTAssertFalse(policies.lastFailureWasConsent)
+        XCTAssertNil(policies.signInAgain.endHeard)
+        XCTAssertEqual(screen.map(\.outcome), [.userCancelled])
+
+        // Conditional Access answered with no policies, then cut off: the empty list stays,
+        // with no line.
+        let (answered, _) = client(.status(200), endedFirst: false, auth: AnyToken(), duringWait: nil)
+        let empty = ConditionalAccessListModel(provider: ConditionalAccessService(graph: answered))
+        await empty.load()
+        OneOutcomeGraph.lock.withLock { OneOutcomeGraph.answer = .fail(.cancelled) }
+        await empty.load()
+        XCTAssertNil(empty.errorMessage, "the empty list's answer stays")
+        XCTAssertFalse(empty.showsLoading)
+
+        // Conditional Access with nothing said yet (review R1-2): never left loading with no
+        // read in flight, and never an empty list's words. It says the cancelled line, which
+        // the error state shows with Try again.
+        let (fresh, _) = client(.fail(.cancelled), endedFirst: false, auth: AnyToken(), duringWait: nil)
+        let unanswered = ConditionalAccessListModel(provider: ConditionalAccessService(graph: fresh))
+        await unanswered.load()
+        XCTAssertFalse(unanswered.isLoading)
+        XCTAssertFalse(unanswered.showsLoading, "nothing in flight, so not loading")
+        XCTAssertEqual(unanswered.errorMessage, ConditionalAccessListModel.describe(ConditionalAccessError.cancelled))
+        XCTAssertTrue(unanswered.policies.isEmpty)
+
+        // Security: refused first, then cut off.
+        let (securityGraph, _) = client(.status(403), endedFirst: false, auth: AnyToken(), duringWait: nil)
+        let incidents = SecurityListModel(provider: SecurityService(graph: securityGraph))
+        await incidents.load()
+        let securityRefused = SecurityListModel.describe(SecurityError.notAuthorized)
+        XCTAssertEqual(incidents.errorMessage, securityRefused)
+        OneOutcomeGraph.lock.withLock { OneOutcomeGraph.answer = .fail(.cancelled) }
+        let securityBefore = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
+        await incidents.load()
+        let securityScreen = await DiagnosticsRecorder.shared.recentEvents()
+            .filter { !securityBefore.contains($0.id) && $0.endpointTemplate == "/v1.0" + SecurityService.incidentsPath }
+        XCTAssertEqual(incidents.errorMessage, securityRefused, "what it said before, not Cancelled.")
+        XCTAssertFalse(incidents.lastFailureWasConsent)
+        XCTAssertNil(incidents.signInAgain.endHeard)
+        XCTAssertTrue(incidents.needsLoad, "read again at the next appearance")
+        XCTAssertEqual(securityScreen.map(\.outcome), [.userCancelled])
+
+        // Security with nothing said yet (review R1-2): the cancelled line, not left loading.
+        let (securityFresh, _) = client(.fail(.cancelled), endedFirst: false, auth: AnyToken(), duringWait: nil)
+        let securityUnanswered = SecurityListModel(provider: SecurityService(graph: securityFresh))
+        await securityUnanswered.load()
+        XCTAssertFalse(securityUnanswered.isLoading)
+        XCTAssertFalse(securityUnanswered.showsLoading, "nothing in flight, so not loading")
+        XCTAssertEqual(securityUnanswered.errorMessage, SecurityListModel.describe(SecurityError.cancelled))
+        XCTAssertTrue(securityUnanswered.needsLoad)
+
+        // Security with nothing said yet whose lean list answers empty and whose full list is
+        // cut off (review R3-1): no rows were painted, so nothing on screen is an answer to
+        // keep. The cancelled line, not left loading.
+        let (securityLeanEmpty, _) = client(.failExpanded(.cancelled), endedFirst: false, auth: AnyToken(), duringWait: nil)
+        let leanEmpty = SecurityListModel(provider: SecurityService(graph: securityLeanEmpty))
+        await leanEmpty.load()
+        XCTAssertFalse(leanEmpty.isLoading)
+        XCTAssertTrue(leanEmpty.incidents.isEmpty)
+        XCTAssertFalse(leanEmpty.hasLoaded)
+        XCTAssertFalse(leanEmpty.showsLoading, "nothing in flight, so not loading")
+        XCTAssertEqual(leanEmpty.errorMessage, SecurityListModel.describe(SecurityError.cancelled))
+        XCTAssertTrue(leanEmpty.needsLoad)
+
+        // Security answered under one filter, then cut off reading the same filter: the
+        // empty answer is still true of it, so it stays with no line.
+        let savedOpenOnly = UserDefaults.standard.object(forKey: SecurityListModel.openOnlyKey)
+        let savedSeverity = UserDefaults.standard.object(forKey: SecurityListModel.severityKey)
+        defer {
+            UserDefaults.standard.set(savedOpenOnly, forKey: SecurityListModel.openOnlyKey)
+            UserDefaults.standard.set(savedSeverity, forKey: SecurityListModel.severityKey)
+        }
+        let (securityAnswered, _) = client(.status(200), endedFirst: false, auth: AnyToken(), duringWait: nil)
+        let filtered = SecurityListModel(provider: SecurityService(graph: securityAnswered))
+        filtered.openOnly = true
+        filtered.severity = .all
+        await filtered.load()
+        XCTAssertTrue(filtered.hasLoaded)
+        XCTAssertNil(filtered.errorMessage)
+        OneOutcomeGraph.lock.withLock { OneOutcomeGraph.answer = .fail(.cancelled) }
+        await filtered.load()
+        XCTAssertNil(filtered.errorMessage, "the same filter's answer stays")
+
+        // Then "Open only" turned off, and the read the change starts cut off (review R2-1):
+        // the open-only answer is not the answer for every incident, so the screen says the
+        // cancelled line with Try again instead of showing it as the new filter's.
+        filtered.openOnly = false
+        for _ in 0..<200 where !filtered.isLoading { await Task.yield() }
+        XCTAssertTrue(filtered.isLoading, "the change of filter starts a read")
+        for _ in 0..<500 where filtered.isLoading { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(filtered.isLoading)
+        XCTAssertFalse(filtered.isFiltered)
+        XCTAssertEqual(filtered.errorMessage, SecurityListModel.describe(SecurityError.cancelled))
+        XCTAssertFalse(filtered.showsLoading)
     }
 
     /// Microsoft's end heard in the ledger while a Conditional Access read waits out a 429,

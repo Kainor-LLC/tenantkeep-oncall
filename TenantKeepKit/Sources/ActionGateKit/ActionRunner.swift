@@ -113,7 +113,17 @@ public actor ActionRunner {
         let active: Set<String>
         do {
             active = try await gate.activeRoleTemplateIds()
+        } catch let error as GraphError where error.sessionEndHeard != nil {
+            // Microsoft's end of the session says nothing about the PIM opt-in: the check is
+            // tried again on the next write, once signed in again (item 18c). The write itself
+            // goes on and meets the end in its own send, as before.
+            return nil
         } catch let error as GraphError where error.isConsentAsBefore {
+            // Consent required after Microsoft's end was heard is the end, not the opt-in:
+            // once the sign-in has dropped the person, the gate's fallback scope (or any token
+            // asked for) finds nobody signed in, which reads as consent required (review R1-1).
+            // The check is tried again on the next write.
+            if graph.sessionEndHeardInProcess != nil { return nil }
             roleCheckUnavailable = true
             return nil
         } catch {

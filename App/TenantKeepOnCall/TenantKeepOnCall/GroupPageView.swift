@@ -856,9 +856,12 @@ final class GroupPageModel {
         // Read again after a change, and when every change failed: a group deleted or
         // changed since the page loaded refuses each one alike (G2 e).
         let everyOneFailed = !run.sent.isEmpty && run.sent.allSatisfy { if case .failed = $0.outcome { return true }; return false }
+        // Not when the run stopped at Microsoft's end of the session: a read now would meet
+        // the end too, and the page's line already says it (item 18g).
+        let endedTheRun = run.stoppedBy.map { if case .failed(let failure) = $0 { return failure.sessionEndHeard != nil }; return false } ?? false
         // The change shows at once; the read again replaces the list once it is in.
         if !requested.isEmpty { setMembers(members) }
-        if !requested.isEmpty || everyOneFailed {
+        if !requested.isEmpty || (everyOneFailed && !endedTheRun) {
             readPage()
             readMembers(rereading: !members.isEmpty)
         }

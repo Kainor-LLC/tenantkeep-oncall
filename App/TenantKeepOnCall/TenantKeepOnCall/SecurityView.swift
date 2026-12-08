@@ -140,12 +140,15 @@ final class SecurityListModel {
         var asked = filter
         // The calls the full list makes, so a failure's line carries what the client saw.
         let watch = GraphCallWatch()
+        // Whether this load painted the lean list, whose missing alerts the screen says.
+        var paintedLean = false
         do {
             // With nothing on screen, the lean list paints first and the full list, with
             // every alert's evidence, replaces it. Its cursor is not kept: more rows read
             // from it would never get their alerts.
             if incidents.isEmpty, let lean = try? await provider.incidentSummaries(matching: filter), loads.isCurrent(mine) {
                 incidents = lean.incidents
+                paintedLean = true
             }
             asked = filter
             let list = try await watch.watching { try await provider.incidents(matching: asked) }
@@ -160,8 +163,28 @@ final class SecurityListModel {
             await Self.record(.success, since: started)
         } catch {
             guard loads.ended(mine) else { return }
-            settledFilter = asked
+            // Rows the lean list painted above may be on screen without their alerts.
             alertsMissing = incidents.contains { !$0.alertsIncluded }
+            // A read cancelled under the screen while this load was still its own (a session
+            // ended elsewhere, a request stopped): not a failure, so no line, as the device list
+            // says nothing for one. What the screen said before stays, and the filter is not
+            // settled, so the next appearance reads it. Recorded as cancelled (item 18e).
+            // Only when what is on screen is still true of the filter asked for: an answer
+            // read under that same filter, this load's own lean rows, or a line. An empty
+            // screen with no answer yet, or rows and an empty state read under another filter
+            // (open only turned off, a lower severity), says the cancelled line with Try again,
+            // so it is never left loading with nothing in flight (review R1-2) and never shows
+            // the old filter's answer as the new one's (review R2-1). A lean list that answered
+            // with no rows on a screen with no earlier answer painted nothing, so it counts as
+            // nothing to keep (review R3-1).
+            let stillTrue = failure != nil || (paintedLean && (!incidents.isEmpty || hasLoaded))
+                || (settledFilter == asked && (hasLoaded || !incidents.isEmpty))
+            if Self.isCancellation(error), stillTrue {
+                await Self.record(.userCancelled, urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started,
+                                  call: GraphDiagnostics.call(behind: .userCancelled, in: watch))
+                return
+            }
+            settledFilter = asked
             let line = signInAgain.readFailed(error) { [weak self] in await self?.load() }
             // After Microsoft's end, a read that finds nobody signed in says the end, not a
             // permission (M4's first review, R1-2).
@@ -224,6 +247,13 @@ final class SecurityListModel {
         // As the sign-in records it (`AppRootModel.outcome(for:)`), loop task 43.
         case .differentAccount:   return .tenantMismatch
         }
+    }
+
+    /// A read cancelled under the screen, which says nothing for it: what the app records as
+    /// cancelled, but not the sign-in's own refusal, as for the device list
+    /// (`DeviceListModel.isCancellation`).
+    static func isCancellation(_ error: Error) -> Bool {
+        !(error is AuthError) && outcome(for: error) == .userCancelled
     }
 
     static func describe(_ error: Error) -> String {

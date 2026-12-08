@@ -8,9 +8,9 @@ import PrivilegedAccessKit
 // meets it fails as the end, with where it was heard (`ActionFailure.sessionEnded`), so the
 // screen says the sign-in ended, as a read does, where it said a permission was missing; the
 // shift log records it as not sent. Nothing else changes: it is sent nowhere, its token is
-// asked for once and never again, it is never resumed, the role check that meets it is not
-// tried again until the opt-in, and the role check's read falls back to the activation
-// permission as it did.
+// asked for once and never again, it is never resumed, and the role check's read falls back
+// to the activation permission as it did. Loop task C6 (item 18c): a role check that meets it
+// is tried again on the next write, where it was put aside until the opt-in.
 
 private final class EndingAuth: AuthManaging, @unchecked Sendable {
     /// The scopes whose token request meets the end; every other scope gets a token.
@@ -170,13 +170,35 @@ final class SessionEndedWriteGateTests: XCTestCase {
         XCTAssertEqual(entries.map(\.outcome), ["not sent: session ended"])
     }
 
-    func testARoleCheckThatMeetsTheEndIsNotTriedAgainUntilTheOptIn() async {
+    /// Item 18c: the end is not the opt-in missing, so the role check is tried again on the
+    /// next write. Each write still meets the end in its own send and is sent nowhere.
+    func testARoleCheckThatMeetsTheEndIsTriedAgainOnTheNextWrite() async {
         let auth = EndingAuth(ending: [writeScope], heard: .home)
         let gate = CountingGate(error: GraphError.sessionEnded(.home))
+        let log = InMemoryShiftLog()
+        let runner = ActionRunner(graph: graph(auth), gate: gate, log: log, tenantId: { [tenant] in tenant })
+        let first = await runner.run(restart(required: [intuneAdmin]))
+        let second = await runner.run(restart(required: [intuneAdmin]))
+        XCTAssertEqual(first, .failed(.sessionEnded(.home)))
+        XCTAssertEqual(second, .failed(.sessionEnded(.home)))
+        XCTAssertEqual(gate.calls, 2, "the end does not put the role check aside")
+        XCTAssertTrue(Answering.lock.withLock { Answering.paths.isEmpty }, "nothing sent")
+        let entries = await log.entries(tenantId: tenant)
+        XCTAssertEqual(entries.map(\.outcome), ["not sent: session ended", "not sent: session ended"])
+    }
+
+    /// The other side, unchanged: a role check refused for consent is not tried again until
+    /// the opt-in, so there is no silent token attempt for every write.
+    func testARoleCheckRefusedForConsentIsNotTriedAgainUntilTheOptIn() async {
+        let auth = EndingAuth(ending: [], heard: .home)
+        let gate = CountingGate(error: GraphError.consentRequired)
         let runner = ActionRunner(graph: graph(auth), gate: gate, log: InMemoryShiftLog(), tenantId: { [tenant] in tenant })
         _ = await runner.run(restart(required: [intuneAdmin]))
         _ = await runner.run(restart(required: [intuneAdmin]))
-        XCTAssertEqual(gate.calls, 1, "read as consent required: no silent token attempt for every write")
+        XCTAssertEqual(gate.calls, 1)
+        await runner.roleCheckMayWork()
+        _ = await runner.run(restart(required: [intuneAdmin]))
+        XCTAssertEqual(gate.calls, 2, "tried again after the opt-in")
     }
 
     func testTheRoleChecksReadFallsBackToTheActivationPermissionAsBefore() async throws {

@@ -485,6 +485,13 @@ final class UserActionsModel {
             let failure = ActionFailure.differentAccount
             await provider.logOffGate(.issueTemporaryAccessPass, on: target, outcome: .failed(failure))
             errorMessage = failure.description + " Nothing was issued."
+        } catch let error as AuthError {
+            // Every other refusal of the pass's token request: nothing was sent, so nothing
+            // was issued. Each fell to the line below, which says a pass may exist and logs
+            // no answer (item 18d).
+            let (failure, line) = Self.passRefusedAtSignIn(error)
+            await provider.logOffGate(.issueTemporaryAccessPass, on: target, outcome: .failed(failure))
+            errorMessage = line
         } catch {
             // The connection failed with the request out: a pass may exist. Before the second
             // review (R2-22, 2026-11-24) this left no line in the shift log.
@@ -495,6 +502,23 @@ final class UserActionsModel {
     }
 
     static let passNotKnown = "Couldn't tell whether a pass was issued: Microsoft did not answer. Check the person's methods in Entra before issuing another."
+
+    /// A pass whose token request the sign-in refused for a reason other than Microsoft's end
+    /// or a different account, which have lines of their own: the shift log's outcome and the
+    /// screen's line. Read as the Graph client reads the same refusals: a closed prompt is
+    /// cancelled; no consent, no account and a silent request that needed a prompt are
+    /// consent required; the rest are refused before sending. None of them sent anything.
+    static func passRefusedAtSignIn(_ error: AuthError) -> (failure: ActionFailure, line: String) {
+        switch error {
+        case .userCancelled:
+            return (.cancelled, "Cancelled. Nothing was issued.")
+        case .consentRequired, .interactionRequired, .noAccount:
+            return (.consentRequired, "This organization hasn't granted permission to issue a Temporary Access Pass. Nothing was issued.")
+        case .tenantMismatch, .underlying, .sessionEnded, .differentAccount:
+            return (.refused(reason: "The sign-in for the pass failed before anything was sent."),
+                    "Couldn't issue a pass: the sign-in failed before anything was sent. Nothing was issued.")
+        }
+    }
 
     /// How a refused or lost pass is logged. A 5xx, no answer, or an answer that could not
     /// be read after Microsoft accepted it may each mean a pass exists.

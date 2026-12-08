@@ -129,6 +129,17 @@ final class ConditionalAccessListModel {
             await resolveNames()
         } catch {
             guard loads.ended(mine) else { return }
+            // A read cancelled under the screen while this load was still its own (a session
+            // ended elsewhere, a request stopped): not a failure, so no line, as the device list
+            // says nothing for one. What the screen said before stays. Recorded as cancelled
+            // (item 18e). Only when something is on screen to stay: policies, a line, or an
+            // answer. An empty screen with no answer yet says the cancelled line with Try
+            // again below, so it is never left loading with nothing in flight (review R1-2).
+            if Self.isCancellation(error), !policies.isEmpty || failure != nil || hasAnswered {
+                await Self.record(.userCancelled, urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started,
+                                  call: GraphDiagnostics.call(behind: .userCancelled, in: watch))
+                return
+            }
             let typed = error as? ConditionalAccessError
             let line = signInAgain.readFailed(error) { [weak self] in await self?.load() }
             // After Microsoft's end, a read that finds nobody signed in says the end, not a
@@ -183,6 +194,13 @@ final class ConditionalAccessListModel {
         // As the sign-in records it (`AppRootModel.outcome(for:)`), loop task 43.
         case .differentAccount:   return .tenantMismatch
         }
+    }
+
+    /// A read cancelled under the screen, which says nothing for it: what the app records as
+    /// cancelled, but not the sign-in's own refusal, as for the device list
+    /// (`DeviceListModel.isCancellation`).
+    static func isCancellation(_ error: Error) -> Bool {
+        !(error is AuthError) && outcome(for: error) == .userCancelled
     }
 
     static func describe(_ error: Error) -> String {
