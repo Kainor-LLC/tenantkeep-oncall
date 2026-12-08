@@ -327,6 +327,42 @@ final class ObserverToken {
     deinit { NotificationCenter.default.removeObserver(token) }
 }
 
+/// The sign-outs still finishing in the process, in any window (L3). Sign-out ends the
+/// session's connection at once and then waits for Instant alerts (up to 8 seconds) and the
+/// Intune App SDK (up to 10) before the sign-in goes. A sign-in waits until every one has
+/// finished, before Microsoft's sign-in opens and again once it has answered, and the
+/// sign-in screen says "Signing out…" meanwhile, so no sign-in goes live inside a sign-out's
+/// tail and is ended by it. One for the process; a test makes its own.
+@MainActor
+@Observable
+final class SignOutsUnderWay {
+    nonisolated deinit {} // DeinitPathTests
+    static let process = SignOutsUnderWay()
+
+    private(set) var count = 0
+    @ObservationIgnored private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Whether a sign-out is finishing anywhere in the process.
+    var isFinishing: Bool { count > 0 }
+
+    func began() { count += 1 }
+
+    func finished() {
+        count = max(0, count - 1)
+        guard count == 0 else { return }
+        let waiting = waiters
+        waiters = []
+        for waiter in waiting { waiter.resume() }
+    }
+
+    /// Returns once no sign-out is finishing, at once when none is.
+    func waitForAll() async {
+        while count > 0 {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class AppRootModel {
@@ -520,6 +556,10 @@ final class AppRootModel {
     /// ended connection refuses, would sit on "Loading devices…" meanwhile. The live shell
     /// says it is signing out instead (`LiveShellHost`). Cleared by `endSession`.
     private(set) var isSigningOut = false
+    /// A sign-out is finishing somewhere in the process, in this window or another: the
+    /// sign-in screen says "Signing out…" instead of offering Sign in, and `signIn()` waits
+    /// for it (L3).
+    var signOutFinishing: Bool { signOuts.isFinishing }
     var consentState: ConsentState?
     var signInError: String?
 
@@ -1153,6 +1193,10 @@ final class AppRootModel {
     }
 
     func signIn() async {
+        // A sign-out still finishing, here or in another window, is waited for: it ends the
+        // session it began on when it has finished, and a sign-in that finished first could be
+        // what it ended (L3). The sign-in screen says "Signing out…" meanwhile.
+        await signOuts.waitForAll()
         // Microsoft's end of a session, kept by a request while the app was not in front
         // and not yet acted on: acted on first, since the person tapping Sign in is the app
         // in front, so the sign-in screen says why and a disabled or deleted account is
@@ -1174,6 +1218,13 @@ final class AppRootModel {
             // their organization, should this be someone else (Q12).
             let signedIn = try await auth.signIn(handingOver: [InstantAlertsScope.register],
                                                  from: relay.registrant)
+            // A sign-out that began while Microsoft's sign-in was open, here or in another
+            // window, is waited for too, before anything goes live (L3, R1-1). A sign-in does
+            // not end a session in the ledger, so that sign-out cannot tell this sign-in from
+            // the session it began on, and its end removes every account. Once it has
+            // finished, the manager acts as nobody, the window does not go live, and the
+            // sign-in screen says the sign-in was overtaken (`goLive`, below).
+            await signOuts.waitForAll()
             let account = signedIn.account
             if let refusal = await refuseIfOutsidePin(account, auth: auth, justSignedIn: true) {
                 signInError = refusal
@@ -1370,6 +1421,15 @@ final class AppRootModel {
 
     func signOut() async {
         if case .live(let account) = mode, let auth {
+            // The session this sign-out is for, by the process ledger's count, and this
+            // window's showing of it (L3). The tail below acts only on that session: one
+            // that began after it, in this window or another, is left as it is.
+            let session = ledger.ended
+            let showing = sessionsShown
+            signOutsBegunHere += 1
+            let thisSignOut = signOutsBegunHere
+            signOuts.began()
+            defer { signOuts.finished() }
             // The session's readers stop as sign-out begins, not once the account has gone:
             // a read landing in between found nobody signed in and said a permission was
             // missing (loop task 33's review, R2-2). Instant alerts and app protection, below,
@@ -1386,7 +1446,26 @@ final class AppRootModel {
             if let objectId = account.objectId {
                 await AppProtection.shared.signingOut(objectId: objectId)
             }
-            try? await auth.signOut(account: account)
+            // The manager's sign-out removes every account from every registration. Only
+            // while the session it is for is still the process's: one that ended meanwhile
+            // (Microsoft's end, a sign-out or an erase in another window) removed the person
+            // it ended for, and whoever has signed in since is not this sign-out's to remove.
+            // So an account that removal left behind (one cached by 1.0, or a removal that
+            // failed) is not swept by this sign-out then; the next sign-out sweeps it (R1-2).
+            // A session with the same count is the one being signed out, in whichever window
+            // shows it (a window opened meanwhile restores that same session): a sign-in waits
+            // for this sign-out before going live, so no sign-in joins it (R1-1).
+            if ledger.ended == session {
+                try? await auth.signOut(account: account)
+            }
+            // This window began showing another session meanwhile: it stays (L3). Still
+            // signing out only if a later sign-out has begun here on that session (R1-5).
+            guard sessionsShown == showing else {
+                if signOutsBegunHere == thisSignOut { isSigningOut = false }
+                return
+            }
+            endSession()
+            return
         }
         endSession()
     }
@@ -1437,6 +1516,15 @@ final class AppRootModel {
     /// The session this window began showing, by the ledger's count: a window can then tell
     /// Microsoft's end of it, heard by any manager in the process, from a sign-out elsewhere.
     @ObservationIgnored private(set) var showingSession = 0
+    /// How many sessions this window has begun showing: a sign-out's tail leaves the window
+    /// as it is when it has begun showing another since the sign-out began (L3).
+    @ObservationIgnored private var sessionsShown = 0
+    /// How many sign-outs this window has begun: one whose session was replaced meanwhile
+    /// clears "Signing out…" only when no later one has begun here (L3, R1-5).
+    @ObservationIgnored private var signOutsBegunHere = 0
+    /// The sign-outs finishing in the process, which a sign-in waits for (L3). The process's
+    /// own; a test gives its own.
+    let signOuts: SignOutsUnderWay
     /// Whether this window has said why Microsoft ended the session, since it last began
     /// showing one: so a window that did not act on the end says why once (R3-2), and none
     /// says it twice.
@@ -1462,18 +1550,20 @@ final class AppRootModel {
     @ObservationIgnored var tenantStoreStandIn: (any TenantStoring)?
     #endif
 
-    init(sessionEnds: SessionEndRecord = .standard, ledger: SharedSessionLedger = .process, relay: RelayCoordinator? = nil) {
+    init(sessionEnds: SessionEndRecord = .standard, ledger: SharedSessionLedger = .process, relay: RelayCoordinator? = nil,
+         signOuts: SignOutsUnderWay? = nil) {
         self.sessionEnds = sessionEnds
         self.ledger = ledger
         self.relay = relay ?? .shared
+        self.signOuts = signOuts ?? .process
     }
 
     #if DEBUG
     /// A window's root with a stand-in for the sign-in manager (`AppSignIn`), for the app's
     /// own tests. The app never calls it, and `prepare()` makes the sign-in library's own.
     convenience init(sessionEnds: SessionEndRecord, ledger: SharedSessionLedger, relay: RelayCoordinator,
-                     signIn: any AppSignIn) {
-        self.init(sessionEnds: sessionEnds, ledger: ledger, relay: relay)
+                     signIn: any AppSignIn, signOuts: SignOutsUnderWay? = nil) {
+        self.init(sessionEnds: sessionEnds, ledger: ledger, relay: relay, signOuts: signOuts)
         auth = signIn
     }
     #endif
@@ -1507,6 +1597,7 @@ final class AppRootModel {
         let now = ledger.ended
         if let session, session != now { return false }
         showingSession = now
+        sessionsShown += 1
         sessionEnds.sessionBegan()
         saidWhy = false
         mode = .live(account)
@@ -2556,20 +2647,28 @@ struct LiveShellHost<Shell: View>: View {
             // Sign-out has ended the session's connection while Instant alerts and the Intune
             // App SDK are still being told: no module screen is left waiting on a read that
             // will not come (C7).
-            VStack(spacing: 12) {
-                ProgressView()
-                Text("Signing out…")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityElement(children: .combine)
-            .transition(.opacity)
+            SigningOutPlaceholder()
+                .transition(.opacity)
         } else if let session = root.liveSession {
             shell(session)
                 .id(root.liveShellIdentity)
                 .transition(.opacity)
         }
+    }
+}
+
+/// What a window shows while a sign-out finishes: in place of the live shell, and in place
+/// of the sign-in screen when the session has already gone here (C7, L3).
+struct SigningOutPlaceholder: View {
+    var body: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+            Text("Signing out…")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -3071,6 +3170,17 @@ struct AppRootView: View {
 
     @ViewBuilder
     private var signedOut: some View {
+        if root.signOutFinishing {
+            // A sign-out is finishing here or in another window: Sign in waits for it, so it
+            // is not offered until it has finished (L3).
+            SigningOutPlaceholder()
+        } else {
+            signedOutScreen
+        }
+    }
+
+    @ViewBuilder
+    private var signedOutScreen: some View {
         switch FirstLaunchTour.signedOutScreen(restoring: root.isRestoringSession, tourShowing: tour.isShowing,
                                                hasReason: root.signInError != nil) {
         case .restoring:
