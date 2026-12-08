@@ -47,18 +47,21 @@ final class SendFeedbackModel {
     @ObservationIgnored private let organizationTurnedOff: @MainActor () -> Bool
     @ObservationIgnored private let sender: FeedbackSender?
     @ObservationIgnored private let shelf: UnansweredFeedback?
+    /// My Requests, read again once a request is sent, so it is listed at once (loop F4).
+    @ObservationIgnored private let inbox: FeedbackInbox?
 
     /// A model whose route does not change: for the tests and the previews.
-    convenience init(route: FeedbackRoute, sender: FeedbackSender?) {
-        self.init(buildRoute: route, organizationTurnedOff: { false }, sender: sender, shelf: nil)
+    convenience init(route: FeedbackRoute, sender: FeedbackSender?, inbox: FeedbackInbox? = nil) {
+        self.init(buildRoute: route, organizationTurnedOff: { false }, sender: sender, shelf: nil, inbox: inbox)
     }
 
     private init(buildRoute: FeedbackRoute, organizationTurnedOff: @escaping @MainActor () -> Bool,
-                 sender: FeedbackSender?, shelf: UnansweredFeedback?) {
+                 sender: FeedbackSender?, shelf: UnansweredFeedback?, inbox: FeedbackInbox?) {
         self.buildRoute = buildRoute
         self.organizationTurnedOff = organizationTurnedOff
         self.sender = sender
         self.shelf = shelf
+        self.inbox = inbox
     }
 
     /// The model the app uses: the organization's setting, this build's service address and
@@ -72,7 +75,7 @@ final class SendFeedbackModel {
                                               attestSupported: attest.isSupported)
         let turnedOff: @MainActor () -> Bool
         if let config { turnedOff = { config.feedbackDisabled } } else { turnedOff = organizationSetting }
-        return opened(buildRoute: buildRoute, organizationTurnedOff: turnedOff, shelf: .shared) { base in
+        return opened(buildRoute: buildRoute, organizationTurnedOff: turnedOff, shelf: .shared, inbox: .shared) { base in
             FeedbackSender(base: base, attest: attest)
         }
     }
@@ -84,11 +87,11 @@ final class SendFeedbackModel {
     /// reference, when there is one, so its draft and its token come back with it and trying
     /// again cannot file the request twice (review note R1-5 of F3). Otherwise a new one.
     static func opened(buildRoute: FeedbackRoute, organizationTurnedOff: @escaping @MainActor () -> Bool,
-                       shelf: UnansweredFeedback, makeSender: (URL) -> FeedbackSender) -> SendFeedbackModel {
+                       shelf: UnansweredFeedback, inbox: FeedbackInbox? = nil, makeSender: (URL) -> FeedbackSender) -> SendFeedbackModel {
         if let kept = shelf.model { return kept }
         var sender: FeedbackSender?
         if case .inApp(let base) = buildRoute { sender = makeSender(base) }
-        return SendFeedbackModel(buildRoute: buildRoute, organizationTurnedOff: organizationTurnedOff, sender: sender, shelf: shelf)
+        return SendFeedbackModel(buildRoute: buildRoute, organizationTurnedOff: organizationTurnedOff, sender: sender, shelf: shelf, inbox: inbox)
     }
 
     /// The model the screen shows once it appears: the kept one, when there is one and
@@ -132,7 +135,9 @@ final class SendFeedbackModel {
         let outcome = await sender.send(draft)
         if !sender.hasUnansweredSend { shelf?.release(self) }
         switch outcome {
-        case .sent(let reference, let kept): state = .sent(reference: reference, kept: kept)
+        case .sent(let reference, let kept):
+            state = .sent(reference: reference, kept: kept)
+            inbox?.noteSent(reference)
         case .failed(let failure): state = .failed(failure)
         }
     }
@@ -272,10 +277,13 @@ struct SendFeedbackView: View {
     @State private var showingReport = false
     @State private var mailError: String?
     @Environment(\.openURL) private var openURL
+    /// My Requests: the demo's sample in demo, the kept requests otherwise.
+    private let inbox: FeedbackInbox
 
-    init(lastAuthFailure: (() async -> AuthFailureDetail?)? = nil, model: SendFeedbackModel? = nil) {
+    init(lastAuthFailure: (() async -> AuthFailureDetail?)? = nil, model: SendFeedbackModel? = nil, isDemo: Bool = false) {
         self.lastAuthFailure = lastAuthFailure
         _model = State(initialValue: model ?? SendFeedbackModel.live())
+        inbox = isDemo ? FeedbackInbox.demo : FeedbackInbox.shared
     }
 
     var body: some View {
@@ -289,9 +297,14 @@ struct SendFeedbackView: View {
                 if model.showsReplyEmail { emailSection }
                 sendSection
             }
+            MyRequestsSection(inbox: inbox)
         }
         .navigationTitle("Send Feedback")
         .onAppear { model = model.reopened() }
+        .task {
+            // Opening Send Feedback asks for replies and status (loop F4).
+            await inbox.refresh(.opened)
+        }
         .task {
             if model.report == nil { model.setReport(await FeedbackReport.build(lastAuthFailure: lastAuthFailure)) }
         }

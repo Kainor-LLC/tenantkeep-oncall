@@ -12,6 +12,8 @@ struct SettingsHelpSection: View {
     let tour: FirstLaunchTour?
     /// The most recent MSAL failure, for the report Send Feedback can attach.
     var lastAuthFailure: (() async -> AuthFailureDetail?)? = nil
+    /// Demo data: My Requests shows its sample, and nothing is asked of the feedback service.
+    var isDemo = false
 
     /// The section's identity, which the `settings-help` screenshot scrolls to.
     static let anchor = "settings.help"
@@ -19,14 +21,27 @@ struct SettingsHelpSection: View {
     /// Whether the tour row is offered: only where there is a tour to show again.
     var isOffered: Bool { tour != nil }
 
+    private var inbox: FeedbackInbox { isDemo ? FeedbackInbox.demo : FeedbackInbox.shared }
+
+    /// What VoiceOver reads for the Send Feedback row's badge, or nil with none.
+    static func unreadValue(_ count: Int) -> String? {
+        switch count {
+        case 0: nil
+        case 1: "1 unread reply"
+        default: "\(count) unread replies"
+        }
+    }
+
     var body: some View {
         Section {
             NavigationLink {
-                SendFeedbackView(lastAuthFailure: lastAuthFailure)
+                SendFeedbackView(lastAuthFailure: lastAuthFailure, isDemo: isDemo)
             } label: {
                 Label("Send Feedback", systemImage: "bubble.left.and.text.bubble.right")
             }
-            .accessibilityHint("Send Kainor a bug, a feature request, a question or a security problem.")
+            .badge(inbox.unseenTotal)
+            .accessibilityValue(Self.unreadValue(inbox.unseenTotal) ?? "")
+            .accessibilityHint("Send Kainor a bug, a feature request, a question or a security problem, and read the replies.")
             if isOffered {
                 Button(action: showTour) {
                     Label("Show the tour", systemImage: "questionmark.circle")
@@ -38,6 +53,8 @@ struct SettingsHelpSection: View {
             Text("Help")
         }
         .id(Self.anchor)
+        // Opening Help asks for replies and status (loop F4).
+        .task { await inbox.refresh(.opened) }
     }
 
     /// The row's action: begins the replay over Settings, as About's row did.

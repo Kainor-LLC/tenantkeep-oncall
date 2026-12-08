@@ -288,7 +288,7 @@ struct SettingsView: View {
                 }
                 freeTierSection
                 pagesSection
-                SettingsHelpSection(replay: $tourReplay, tour: tour, lastAuthFailure: lastAuthFailure)
+                SettingsHelpSection(replay: $tourReplay, tour: tour, lastAuthFailure: lastAuthFailure, isDemo: isDemo)
                 // The plan stays on the first page, where App Review has to find the
                 // purchase without knowing where to look; below the pages, because the
                 // plans arrive late and pushed the page rows down under a finger.
@@ -424,7 +424,7 @@ struct SettingsView: View {
             SettingsLicensePage(entitlement: entitlement, isDemo: isDemo, tenantId: tenantId,
                                 signedInDomain: signedInDomain, entitlementDidChange: entitlementDidChange)
         case .diagnostics:
-            SettingsDiagnosticsPage(tenantId: tenantId, lastAuthFailure: lastAuthFailure)
+            SettingsDiagnosticsPage(tenantId: tenantId, lastAuthFailure: lastAuthFailure, isDemo: isDemo)
         case .about:
             SettingsAboutPage(tenantId: tenantId, isDemo: isDemo)
         }

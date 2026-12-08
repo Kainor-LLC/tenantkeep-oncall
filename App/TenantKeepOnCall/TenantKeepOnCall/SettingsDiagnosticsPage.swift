@@ -12,6 +12,8 @@ struct SettingsDiagnosticsPage: View {
     let tenantId: String?
     /// The most recent MSAL failure, allowlisted, read at export time.
     var lastAuthFailure: (() async -> AuthFailureDetail?)? = nil
+    /// Demo data: Send Feedback's My Requests shows its sample.
+    var isDemo = false
 
     @State private var includeTenantId = false
     @State private var report: String?
@@ -28,7 +30,7 @@ struct SettingsDiagnosticsPage: View {
             diagnosticsSection
             Section {
                 NavigationLink {
-                    SendFeedbackView(lastAuthFailure: lastAuthFailure)
+                    SendFeedbackView(lastAuthFailure: lastAuthFailure, isDemo: isDemo)
                 } label: {
                     Label("Send Feedback", systemImage: "bubble.left.and.text.bubble.right")
                 }

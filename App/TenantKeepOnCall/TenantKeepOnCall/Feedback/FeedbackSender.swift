@@ -14,8 +14,11 @@ import Foundation
 //    same draft again sends the same token. The service then answers `409 token_used`, and the
 //    reference is looked up with `GET /feedback/threads` before a new token is made, so the
 //    report is not filed twice.
+// 4. My Requests (loop F4): `GET /feedback/threads` for the kept tokens and
+//    `POST /feedback/threads/{ref}/reply` for an answer, with the same key.
 //
-// One call at a time: the service needs a key's assertions in the order they were made.
+// One call at a time, across every sender in the process (`FeedbackCallGate`): the service
+// needs a key's assertions in the order they were made.
 // Nothing here logs. A failure is recorded by kind in `FeedbackFailureLog`, never the text.
 
 /// Why a send did not go, by kind. The only thing about a failed send that is recorded.
@@ -60,6 +63,15 @@ nonisolated enum FeedbackPath {
     static let threads = "feedback/threads"
     static let challenge = "feedback/attest/challenge"
     static let attest = "feedback/attest"
+
+    /// `feedback/threads/{ref}/reply`, for a reference as the service hands them out (TK and
+    /// digits) only, so nothing kept can put anything else in the path. Nil otherwise.
+    static func reply(_ reference: String) -> String? {
+        guard FeedbackReference.isValid(reference) else { return nil }
+        // Joined, so no literal here starts with "/" and a name, which the Graph manifest
+        // scan (GraphManifestTests) would take for a Graph path.
+        return [threads, reference, "reply"].joined(separator: "/")
+    }
 }
 
 protocol FeedbackTransport: Sendable {
@@ -99,6 +111,9 @@ final class FeedbackSender {
     private let store: any FeedbackRecordStoring
     private let failures: FeedbackFailureLog
     private let now: () -> Date
+    /// One call at a time across every sender in the process (loop F4): Send Feedback's and
+    /// My Requests' each hold one, and the service needs a key's assertions in order.
+    private let gate: FeedbackCallGate
 
     /// The draft of the last send that was not answered with a reference, and the token it
     /// went with: any send that got as far as making a token and then failed, a lost answer,
@@ -111,13 +126,15 @@ final class FeedbackSender {
     var hasUnansweredSend: Bool { pending != nil }
 
     init(base: URL, transport: any FeedbackTransport = URLSessionFeedbackTransport(), attest: any FeedbackAttesting = DeviceAppAttest(),
-         store: any FeedbackRecordStoring = KeychainFeedbackStore(), failures: FeedbackFailureLog = .shared, now: @escaping () -> Date = Date.init) {
+         store: any FeedbackRecordStoring = KeychainFeedbackStore(), failures: FeedbackFailureLog = .shared, now: @escaping () -> Date = Date.init,
+         gate: FeedbackCallGate? = nil) {
         self.base = base
         self.transport = transport
         self.attest = attest
         self.store = store
         self.failures = failures
         self.now = now
+        self.gate = gate ?? .shared
     }
 
     private struct Stop: Error {
@@ -136,6 +153,8 @@ final class FeedbackSender {
     }
 
     func send(_ draft: FeedbackDraft) async -> FeedbackSendOutcome {
+        await gate.enter()
+        defer { gate.leave() }
         do {
             return try await sendChecked(draft)
         } catch let stop as Stop {
@@ -173,11 +192,11 @@ final class FeedbackSender {
             switch answer.status {
             case 201:
                 guard let reference = answer.string("reference"), !reference.isEmpty else { throw Stop(failure: .service, http: 201) }
-                return finish(reference: reference, token: token, record: &record)
+                return finish(reference: reference, token: token, kind: draft.kind, record: &record)
             case 409 where answer.code == "token_used":
                 // The first try of this send may have landed: ask which request holds the token.
                 if let reference = try await lookUp(token: token, keyId: keyId, record: &record) {
-                    return finish(reference: reference, token: token, record: &record)
+                    return finish(reference: reference, token: token, kind: draft.kind, record: &record)
                 }
                 guard !tokenRenewed else { throw Stop(failure: .service, http: 409) }
                 tokenRenewed = true
@@ -189,9 +208,9 @@ final class FeedbackSender {
         }
     }
 
-    private func finish(reference: String, token: String, record: inout FeedbackKeychainRecord) -> FeedbackSendOutcome {
+    private func finish(reference: String, token: String, kind: FeedbackKind, record: inout FeedbackKeychainRecord) -> FeedbackSendOutcome {
         pending = nil
-        record.add(.init(reference: reference, token: token, sent: now()))
+        record.add(.init(reference: reference, token: token, sent: now(), kind: kind.rawValue))
         let kept = (try? store.save(record)) != nil
         return .sent(reference: reference, kept: kept)
     }
@@ -226,6 +245,108 @@ final class FeedbackSender {
         guard let object = try? JSONSerialization.jsonObject(with: answer.body) as? [String: Any],
               let threads = object["threads"] as? [[String: Any]] else { throw Stop(failure: .service, http: 200) }
         return threads.compactMap { $0["reference"] as? String }.first { !$0.isEmpty }
+    }
+
+    // MARK: - threads and answers (loop F4)
+
+    /// `GET /feedback/threads` for `tokens`, at most `FeedbackThreadsPage.size` to a call, in
+    /// pages one after another. Nothing is sent for an empty list. A page that fails stops
+    /// the read: what earlier pages returned is kept, and the failure is recorded by kind
+    /// and status, never a token.
+    func threads(tokens: [String]) async -> FeedbackThreadsRead {
+        let pages = FeedbackThreadsPage.pages(tokens)
+        guard !pages.isEmpty else { return FeedbackThreadsRead() }
+        await gate.enter()
+        defer { gate.leave() }
+        var read = FeedbackThreadsRead()
+        do {
+            var record: FeedbackKeychainRecord
+            do { record = try store.load() } catch { throw Stop(failure: .keychain) }
+            for page in pages {
+                read.threads += try await threadsPage(page, record: &record)
+                read.answered.formUnion(page)
+            }
+        } catch {
+            let stop = error as? Stop ?? Stop(failure: .service)
+            await failures.record(stop.failure, httpStatus: stop.http, operation: .read)
+            read.failure = stop.failure
+        }
+        return read
+    }
+
+    private func threadsPage(_ page: [String], record: inout FeedbackKeychainRecord) async throws -> [FeedbackThread] {
+        let header = page.joined(separator: ",")
+        var keyRenewed = false
+        while true {
+            let keyId = try await attestedKey(&record)
+            let answer: Answer
+            do {
+                answer = try await asserted(method: "GET", path: FeedbackPath.threads, body: nil, signed: Data(header.utf8),
+                                            headers: [Self.tokensHeader: header], keyId: keyId, record: &record)
+            } catch is KeyGone {
+                guard !keyRenewed else { throw Stop(failure: .attestRefused) }
+                keyRenewed = true
+                record.forgetAttestKey()
+                try save(record)
+                continue
+            }
+            guard answer.status == 200 else { throw Self.stop(for: answer) }
+            guard let threads = FeedbackThread.parse(answer.body) else { throw Stop(failure: .service, http: 200) }
+            return threads
+        }
+    }
+
+    /// `POST /feedback/threads/{ref}/reply`: the person's answer, with an assertion over the
+    /// route with the reference as in the path, a line feed and the body. Never retried after
+    /// an answer from the service but `401 not_genuine`, which the service refuses before it
+    /// writes anything. A failure is recorded by kind and status, never the text or the token.
+    func reply(reference: String, token: String, text: String) async -> FeedbackAnswerOutcome {
+        await gate.enter()
+        defer { gate.leave() }
+        let outcome: FeedbackAnswerOutcome
+        var http: Int?
+        do {
+            (outcome, http) = try await replyChecked(reference: reference, token: token, text: text)
+        } catch {
+            let stop = error as? Stop ?? Stop(failure: .service)
+            (outcome, http) = (.failed(stop.failure), stop.http)
+        }
+        if let kind = outcome.recordedKind {
+            await failures.record(kind, httpStatus: http, operation: .answer)
+        }
+        return outcome
+    }
+
+    private func replyChecked(reference: String, token: String, text: String) async throws -> (FeedbackAnswerOutcome, Int?) {
+        guard let path = FeedbackPath.reply(reference) else { return (.notOnRecord, nil) }
+        var record: FeedbackKeychainRecord
+        do { record = try store.load() } catch { throw Stop(failure: .keychain) }
+        let body: Data
+        do { body = try FeedbackReplyBody(text: text, token: token).encoded() } catch { throw Stop(failure: .service) }
+        var keyRenewed = false
+        while true {
+            let keyId = try await attestedKey(&record)
+            let answer: Answer
+            do {
+                answer = try await asserted(method: "POST", path: path, body: body, signed: body, headers: [:], keyId: keyId, record: &record)
+            } catch is KeyGone {
+                guard !keyRenewed else { throw Stop(failure: .attestRefused) }
+                keyRenewed = true
+                record.forgetAttestKey()
+                try save(record)
+                continue
+            }
+            switch answer.status {
+            case 201: return (.sent, 201)
+            case 409 where answer.code == "thread_closed": return (.closed, 409)
+            case 410: return (.gone, 410)
+            // The service's own 404 only. Any other (a host without the route, something in
+            // front of the service) is a failure that leaves the box open and offers no
+            // removal, so the only copy of the token is not given up on it (R1-2).
+            case 404 where answer.code == "not_found": return (.notOnRecord, 404)
+            default: throw Self.stop(for: answer)
+            }
+        }
     }
 
     // MARK: - App Attest
@@ -345,8 +466,16 @@ final class FeedbackSender {
 
 // MARK: - diagnostics
 
-/// Failed sends, by kind and HTTP status, for the diagnostic report. In memory only, like
-/// `DiagnosticsRecorder`, and never the text, the report, the email or a token.
+/// Which call to the feedback service failed: a send, a read of the threads, or an answer.
+nonisolated enum FeedbackOperation: String, Sendable {
+    case send
+    case read
+    case answer
+}
+
+/// Failed sends, reads and answers, by kind and HTTP status, for the diagnostic report. In
+/// memory only, like `DiagnosticsRecorder`, and never the text, a reply, the report, the email
+/// or a token.
 actor FeedbackFailureLog {
     static let shared = FeedbackFailureLog()
 
@@ -354,6 +483,7 @@ actor FeedbackFailureLog {
         let time: Date
         let failure: FeedbackFailure
         let httpStatus: Int?
+        var operation: FeedbackOperation = .send
     }
 
     private(set) var entries: [Entry] = []
@@ -361,17 +491,17 @@ actor FeedbackFailureLog {
 
     init(capacity: Int = 20) { self.capacity = max(1, capacity) }
 
-    func record(_ failure: FeedbackFailure, httpStatus: Int?) {
-        entries.append(Entry(time: Date(), failure: failure, httpStatus: httpStatus))
+    func record(_ failure: FeedbackFailure, httpStatus: Int?, operation: FeedbackOperation = .send) {
+        entries.append(Entry(time: Date(), failure: failure, httpStatus: httpStatus, operation: operation))
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
     }
 
-    /// The report's section, or nothing when no send failed.
+    /// The report's section, or nothing when no call failed.
     func reportLines() -> [String] {
         guard !entries.isEmpty else { return [] }
         let formatter = ISO8601DateFormatter()
         return ["Send Feedback failures"] + entries.map { entry in
-            var line = "  " + formatter.string(from: entry.time) + "  " + entry.failure.rawValue
+            var line = "  " + formatter.string(from: entry.time) + "  " + entry.operation.rawValue + "  " + entry.failure.rawValue
             if let status = entry.httpStatus { line += "  http=" + String(status) }
             return line
         }

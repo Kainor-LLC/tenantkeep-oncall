@@ -1,0 +1,366 @@
+import Foundation
+import Observation
+import ManagedConfigKit
+
+// My Requests (release 2.1, loop F4): the requests kept in the seventh Keychain item, their
+// status and replies from the feedback service, the badge, and answers.
+//
+// When it asks: each time Help or Send Feedback opens, and otherwise at most once a day while
+// the app is in front (`refresh(.daily)`). Nothing calls the daily one yet: asking at launch and
+// while in front needs the app's scene, `TenantKeepOnCallApp.swift`, which is loop F3d's. Never
+// while the organization has turned feedback off, while the build has no service address, or
+// while the device cannot use App Attest (the same `FeedbackRoute` as Send Feedback), and
+// nothing is sent when no request is kept.
+//
+// What is kept: the requests and how many of Kainor's replies were opened, in the Keychain item.
+// Replies, answers and status are in memory only, read again each time.
+
+@MainActor
+@Observable
+final class FeedbackInbox {
+    nonisolated deinit {} // DeinitPathTests
+
+    /// The app's, on the seventh Keychain item and this build's service address.
+    static let shared = FeedbackInbox.live()
+    /// The demo's: one sample request with one reply, in memory, never a call.
+    static let demo = FeedbackInbox.sample(now: Date())
+
+    enum Asking: Equatable {
+        /// Help or Send Feedback opened.
+        case opened
+        /// While the app is in front, at most once a day.
+        case daily
+    }
+
+    /// The kept requests, newest first.
+    private(set) var requests: [FeedbackKeychainRecord.Request] = []
+    /// The last thread read for each request, by `FeedbackReference.key`.
+    private(set) var threads: [String: FeedbackThread] = [:]
+    /// Requests the service no longer has on record, by key.
+    private(set) var notOnRecord: Set<String> = []
+    private(set) var reading = false
+    /// Why the last read stopped, or nil when it went through.
+    private(set) var readFailure: FeedbackFailure?
+    /// The Keychain item could not be read when the list was last loaded.
+    private(set) var keychainUnreadable = false
+    /// Answers sent since the thread was last read, by key, shown after its replies.
+    private(set) var sentAnswers: [String: [FeedbackReply]] = [:]
+    /// What the service said when an answer was refused, by key.
+    private(set) var answerBlocks: [String: FeedbackAnswerBlock] = [:]
+    /// Why the last answer did not go, by key.
+    private(set) var answerFailures: [String: FeedbackFailure] = [:]
+    private(set) var answering: Set<String> = []
+    /// Requests the person asked to remove that the Keychain item would not let go, by key.
+    private(set) var removalFailures: Set<String> = []
+
+    let isDemo: Bool
+
+    @ObservationIgnored private let store: any FeedbackRecordStoring
+    @ObservationIgnored private let route: @MainActor () -> FeedbackRoute
+    @ObservationIgnored private let makeSender: @MainActor (URL) -> FeedbackSender
+    @ObservationIgnored private let gate: FeedbackCallGate
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private var sender: (base: URL, sender: FeedbackSender)?
+    @ObservationIgnored private var lastAsked: Date?
+    /// The read that is out, which a second ask waits for.
+    @ObservationIgnored private var inFlight: Task<Void, Never>?
+
+    static let day: TimeInterval = 24 * 60 * 60
+
+    init(store: any FeedbackRecordStoring, route: @escaping @MainActor () -> FeedbackRoute,
+         makeSender: @escaping @MainActor (URL) -> FeedbackSender, gate: FeedbackCallGate? = nil,
+         now: @escaping () -> Date = Date.init, isDemo: Bool = false) {
+        self.store = store
+        self.route = route
+        self.makeSender = makeSender
+        self.gate = gate ?? .shared
+        self.now = now
+        self.isDemo = isDemo
+    }
+
+    /// The organization's `feedback.disabled` read each time, this build's address and the
+    /// device's App Attest, as Send Feedback decides them.
+    static func live() -> FeedbackInbox {
+        let attest = DeviceAppAttest()
+        let supported = attest.isSupported
+        return FeedbackInbox(store: KeychainFeedbackStore(), route: {
+            FeedbackRoute.decide(feedbackDisabled: ManagedConfigStore.shared.config.feedbackDisabled,
+                                 serviceAddress: FeedbackRoute.bundledAddress, attestSupported: supported)
+        }, makeSender: { FeedbackSender(base: $0, attest: attest) })
+    }
+
+    // MARK: - the list
+
+    /// Reads the kept requests again, newest first.
+    func reload() {
+        do {
+            requests = try store.load().requests.sorted { $0.sent > $1.sent }
+            keychainUnreadable = false
+        } catch {
+            keychainUnreadable = true
+        }
+    }
+
+    /// Reads the list, then asks the service for every kept request's thread when it may:
+    /// `.opened` each time, `.daily` once a day. Returns whether a call was made.
+    ///
+    /// The read runs in a task of its own, not the caller's: Help and Send Feedback ask from a
+    /// view's `.task`, which SwiftUI cancels when the view goes, and a read cut off that way
+    /// would show and record a failure on a working connection (review finding R1-1). An ask
+    /// that arrives while a read is out waits for that read and makes no call of its own.
+    @discardableResult
+    func refresh(_ asking: Asking) async -> Bool {
+        reload()
+        guard !isDemo else { return false }
+        if let inFlight {
+            await inFlight.value
+            return false
+        }
+        if asking == .daily, let lastAsked, now().timeIntervalSince(lastAsked) < Self.day { return false }
+        guard case .inApp(let base) = route() else { return false }
+        let tokens = requests.map(\.token)
+        guard !tokens.isEmpty else { return false }
+        reading = true
+        lastAsked = now()
+        let sender = sender(for: base)
+        let read = Task { [weak self] in
+            let result = await sender.threads(tokens: tokens)
+            guard let self else { return }
+            self.inFlight = nil
+            self.reading = false
+            self.apply(result)
+        }
+        inFlight = read
+        await read.value
+        return true
+    }
+
+    private func apply(_ read: FeedbackThreadsRead) {
+        for thread in read.threads {
+            let key = FeedbackReference.key(thread.reference)
+            threads[key] = thread
+            notOnRecord.remove(key)
+            sentAnswers[key] = nil
+            // The service has it after all: an answer refused as not on record may go again.
+            if answerBlocks[key] == .notOnRecord { answerBlocks[key] = nil }
+        }
+        let returned = Set(read.threads.map { FeedbackReference.key($0.reference) })
+        for request in requests where read.answered.contains(request.token) {
+            let key = FeedbackReference.key(request.reference)
+            if !returned.contains(key) {
+                notOnRecord.insert(key)
+                threads[key] = nil
+            }
+        }
+        readFailure = read.failure
+    }
+
+    private func sender(for base: URL) -> FeedbackSender {
+        if let sender, sender.base == base { return sender.sender }
+        let made = makeSender(base)
+        sender = (base, made)
+        return made
+    }
+
+    func request(_ reference: String) -> FeedbackKeychainRecord.Request? {
+        requests.first { FeedbackReference.same($0.reference, reference) }
+    }
+
+    func thread(_ reference: String) -> FeedbackThread? {
+        threads[FeedbackReference.key(reference)]
+    }
+
+    /// The replies shown, in order: the thread as last read, then answers sent since.
+    func replies(_ reference: String) -> [FeedbackReply] {
+        let key = FeedbackReference.key(reference)
+        return (threads[key]?.replies ?? []) + (sentAnswers[key] ?? [])
+    }
+
+    func statusWords(_ reference: String) -> String {
+        let key = FeedbackReference.key(reference)
+        if let thread = threads[key] { return thread.status.words }
+        if notOnRecord.contains(key) { return "No Longer on Record" }
+        return "Not Checked Yet"
+    }
+
+    /// The line under My Requests, or nil.
+    var listLine: String? {
+        if keychainUnreadable { return "This phone couldn't read where it keeps your requests." }
+        return readFailure?.readLine
+    }
+
+    // MARK: - the badge
+
+    /// Kainor's replies on `reference` the person has not opened.
+    func unseen(_ reference: String) -> Int {
+        guard let thread = thread(reference), let request = request(reference) else { return 0 }
+        return max(0, thread.kainorReplies - request.seenReplies)
+    }
+
+    /// Every request's, for the Help row.
+    var unseenTotal: Int { requests.reduce(0) { $0 + unseen($1.reference) } }
+
+    /// The thread was opened: every reply of Kainor's read so far is seen, kept in the
+    /// Keychain item with the request. The badge clears even when the item will not take it.
+    func markSeen(_ reference: String) async {
+        guard let thread = thread(reference), unseen(reference) > 0 else { return }
+        let count = thread.kainorReplies
+        for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) {
+            requests[index].seenReplies = count
+        }
+        await gate.enter()
+        defer { gate.leave() }
+        guard var record = try? store.load() else { return }
+        record.markSeen(reference, count: count)
+        // Read back once kept, so a list loaded while this waited for the gate is not left behind.
+        if (try? store.save(record)) != nil { reload() }
+    }
+
+    // MARK: - answers
+
+    /// Why the answer box is closed, or nil when it is open.
+    func answerBlock(_ reference: String) -> FeedbackAnswerBlock? {
+        if isDemo { return .demo }
+        let key = FeedbackReference.key(reference)
+        if let block = answerBlocks[key] { return block }
+        if notOnRecord.contains(key) { return .notOnRecord }
+        if threads[key]?.status == .unavailable { return .gone }
+        if case .emailOnly(let reason) = route() { return .route(reason) }
+        return nil
+    }
+
+    func canAnswer(_ reference: String) -> Bool {
+        answerBlock(reference) == nil && !answering.contains(FeedbackReference.key(reference)) && request(reference) != nil
+    }
+
+    /// The line under the answer box, or nil.
+    func answerLine(_ reference: String) -> String? {
+        if let block = answerBlock(reference) { return block.line }
+        return answerFailures[FeedbackReference.key(reference)]?.answerLine
+    }
+
+    /// Whether to offer removing the request: the service has no record of it.
+    func offersRemoval(_ reference: String) -> Bool {
+        answerBlock(reference) == .notOnRecord
+    }
+
+    /// Sends the person's answer. Returns true when it went, so the box can be emptied.
+    @discardableResult
+    func answer(_ reference: String, text: String) async -> Bool {
+        let key = FeedbackReference.key(reference)
+        guard canAnswer(reference), FeedbackAnswerText.canSend(text), let request = request(reference),
+              case .inApp(let base) = route() else { return false }
+        answering.insert(key)
+        answerFailures[key] = nil
+        let outcome = await sender(for: base).reply(reference: request.reference, token: request.token, text: text)
+        answering.remove(key)
+        switch outcome {
+        case .sent:
+            sentAnswers[key, default: []].append(FeedbackReply(from: .you, text: text, at: now()))
+            return true
+        case .closed: answerBlocks[key] = .closed
+        case .gone: answerBlocks[key] = .gone
+        case .notOnRecord:
+            answerBlocks[key] = .notOnRecord
+            notOnRecord.insert(key)
+        case .failed(let failure): answerFailures[key] = failure
+        }
+        return false
+    }
+
+    /// Forgets a request the service no longer has on record, from the list and the item.
+    func remove(_ reference: String) async {
+        let key = FeedbackReference.key(reference)
+        removalFailures.remove(key)
+        await gate.enter()
+        defer { gate.leave() }
+        guard var record = try? store.load() else {
+            keychainUnreadable = true
+            removalFailures.insert(key)
+            return
+        }
+        record.remove(reference)
+        do { try store.save(record) } catch {
+            removalFailures.insert(key)
+            return
+        }
+        requests.removeAll { FeedbackReference.same($0.reference, reference) }
+        threads[key] = nil
+        notOnRecord.remove(key)
+        sentAnswers[key] = nil
+        answerBlocks[key] = nil
+        answerFailures[key] = nil
+    }
+
+    /// The line under the remove button when the request could not be removed, or nil.
+    func removalLine(_ reference: String) -> String? {
+        removalFailures.contains(FeedbackReference.key(reference))
+            ? "This phone couldn't remove it from My Requests. Try again." : nil
+    }
+
+    /// A request just sent: listed at once, and Received, which the service's answer said.
+    func noteSent(_ reference: String) {
+        reload()
+        let key = FeedbackReference.key(reference)
+        guard request(reference) != nil, threads[key] == nil else { return }
+        threads[key] = FeedbackThread(reference: reference, status: .received, replies: [])
+        notOnRecord.remove(key)
+    }
+
+    // MARK: - VoiceOver
+
+    /// What VoiceOver reads for a row of My Requests: the reference, the kind, when it was
+    /// sent, the status and the unread replies, so nothing is told by colour or a badge alone.
+    func rowLabel(_ request: FeedbackKeychainRecord.Request) -> String {
+        var parts = [request.reference]
+        if let kind = Self.kindLabel(request) { parts.append(kind) }
+        parts.append("sent " + request.sent.formatted(date: .abbreviated, time: .omitted))
+        parts.append("status " + statusWords(request.reference))
+        let unseen = unseen(request.reference)
+        if unseen > 0 { parts.append(unseen == 1 ? "1 unread reply" : "\(unseen) unread replies") }
+        return parts.joined(separator: ", ")
+    }
+
+    static func kindLabel(_ request: FeedbackKeychainRecord.Request) -> String? {
+        request.kind.flatMap(FeedbackKind.init(rawValue:))?.label
+    }
+
+    // MARK: - the demo
+
+    static let sampleReference = "TK-101"
+    static let sampleReply = "Thanks for this. It's planned for a coming release, and we'll say here when it's out."
+
+    /// One sample request with one reply from Kainor, unopened, in an in-memory store. Its
+    /// route never sends from the app, so nothing here can make a call.
+    static func sample(now: Date) -> FeedbackInbox {
+        let request = FeedbackKeychainRecord.Request(reference: sampleReference, token: "demo", sent: now.addingTimeInterval(-3 * day),
+                                                     kind: FeedbackKind.feature.rawValue)
+        let inbox = FeedbackInbox(store: InMemoryFeedbackStore(FeedbackKeychainRecord(requests: [request])),
+                                  route: { .emailOnly(.notInThisBuild) },
+                                  makeSender: { _ in preconditionFailure("The demo never sends.") },
+                                  isDemo: true)
+        inbox.reload()
+        inbox.threads[FeedbackReference.key(sampleReference)] = FeedbackThread(
+            reference: sampleReference, status: .planned,
+            replies: [FeedbackReply(from: .kainor, text: sampleReply, at: now.addingTimeInterval(-day))])
+        return inbox
+    }
+}
+
+/// The record in memory, for the demo: nothing reaches the Keychain.
+nonisolated final class InMemoryFeedbackStore: FeedbackRecordStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: FeedbackKeychainRecord
+
+    init(_ value: FeedbackKeychainRecord = FeedbackKeychainRecord()) { self.value = value }
+
+    func load() throws -> FeedbackKeychainRecord {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+
+    func save(_ record: FeedbackKeychainRecord) throws {
+        lock.lock(); defer { lock.unlock() }
+        value = record
+    }
+}

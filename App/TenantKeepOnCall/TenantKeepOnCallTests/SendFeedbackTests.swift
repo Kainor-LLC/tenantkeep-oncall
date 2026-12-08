@@ -200,7 +200,7 @@ final class SendFeedbackTests: XCTestCase {
         let record = store.record
         XCTAssertEqual(record.attestKeyId, "key-1")
         XCTAssertTrue(record.attestKeyAttested)
-        XCTAssertEqual(record.requests, [.init(reference: "TK-142", token: sent["token"] as! String, sent: Date(timeIntervalSince1970: 1_800_000_000))])
+        XCTAssertEqual(record.requests, [.init(reference: "TK-142", token: sent["token"] as! String, sent: Date(timeIntervalSince1970: 1_800_000_000), kind: "bug")], "with its kind, for My Requests")
 
         // The next send goes straight to POST /feedback with the same key.
         _ = await sender(service, attest, store).send(draft(text: "Another one"))
