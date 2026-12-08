@@ -30,7 +30,10 @@ var emailKey = new KeyVaultSecretIdentifier(new Uri(options.EmailKeySecretUri));
 builder.Services.AddSingleton(options);
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<RateLimiter>();
-builder.Services.AddSingleton<IFeedbackStore>(new TableFeedbackStore(options, identity));
+// One table client for the reports and for what Retention keeps beside them (its cursor).
+var feedbackTable = new TableFeedbackStore(options, identity);
+builder.Services.AddSingleton<IFeedbackStore>(feedbackTable);
+builder.Services.AddSingleton<IRetentionState>(feedbackTable);
 builder.Services.AddSingleton<IEmailKey>(new KeyVaultEmailKey(Vault(options.EmailKeySecretUri), emailKey.Name));
 builder.Services.AddSingleton<IGitHub>(provider => new GitHubApp(
     options,

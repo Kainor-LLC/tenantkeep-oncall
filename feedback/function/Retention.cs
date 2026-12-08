@@ -11,30 +11,41 @@ namespace Kainor.TenantKeep.Feedback;
 ///   reopened issue keeps its record, and its 90 days start again when it is closed again.
 ///   A record whose issue GitHub cannot be asked about is kept: a failure deletes nothing.
 ///   When GitHub cannot be reached or is limiting, the records not yet asked about are kept
-///   too, until the next run.
+///   too, until the next run, and the next run starts with them (a cursor, below).
 ///   A record whose issue GitHub says was deleted (410) is deleted at once, as the issue it
 ///   maps to is gone, but only once GitHub has also said, in the same run, that the repository
 ///   answers at its configured name with issues turned on, since a repository with issues
-///   turned off answers 410 for every issue. A record whose issue GitHub answers 404 (which a
-///   wrong repository or a lost access also answers) or 301 (which a renamed repository also
-///   answers) is kept and logged every run, so a misconfiguration deletes nothing;
+///   turned off answers 410 for every issue. The repository is asked at most once a run, a
+///   failed ask included. A record whose issue GitHub answers 404 (which a wrong repository
+///   or a lost access also answers) or 301 (which a renamed repository also answers) is kept
+///   and logged every run, and the first such answer is stored with it (MissingSince); 180
+///   days after that first answer, with every answer since a 404 or 301 or a failure, the
+///   record is deleted, so a repository that moved for good does not keep records forever,
+///   while a misconfiguration has half a year of warnings before it deletes. Any other answer
+///   clears the stored date;
 /// - a used challenge a day after it expired, when it can no longer be taken anyway;
 /// - an App Attest key no assertion has used for 180 days (the table's Timestamp, written by
 ///   every counter update), unless one uses it while the run is deciding.
 ///
+/// The reports are gone through in token hash order, starting after the last record the
+/// previous run went through (IRetentionState's cursor) and going round once, so a table larger
+/// than one run's share of GitHub's rate limit is reached end to end over successive runs.
+///
 /// The private issue itself is never deleted here; that is Connor's.
 /// </summary>
-public sealed class Retention(IFeedbackStore reports, IAttestStore attest, IGitHub github, TimeProvider time, ILogger<Retention> log)
+public sealed class Retention(IFeedbackStore reports, IRetentionState state, IAttestStore attest, IGitHub github, TimeProvider time, ILogger<Retention> log)
 {
     public static readonly TimeSpan AfterClose = TimeSpan.FromDays(90);
+    public static readonly TimeSpan MissingKept = TimeSpan.FromDays(180);
     public static readonly TimeSpan ChallengeKept = TimeSpan.FromDays(1);
     public static readonly TimeSpan KeyUnused = TimeSpan.FromDays(180);
 
     /// <summary>
-    /// How many of each were deleted (<paramref name="Gone"/>: reports whose issue was deleted),
-    /// and how many reports were kept because GitHub could not be asked or did not show the issue.
+    /// How many of each were deleted (<paramref name="Gone"/>: reports whose issue was deleted;
+    /// <paramref name="Lost"/>: reports whose issue answered 404 or 301 for 180 days), and how
+    /// many reports were kept because GitHub could not be asked or did not show the issue.
     /// </summary>
-    public sealed record Outcome(int Reports, int Unread, int Challenges, int Keys, int Gone = 0);
+    public sealed record Outcome(int Reports, int Unread, int Challenges, int Keys, int Gone = 0, int Lost = 0);
 
     /// <summary>
     /// Whether a report's record goes, given its issue as GitHub answered: closed, with a
@@ -47,16 +58,16 @@ public sealed class Retention(IFeedbackStore reports, IAttestStore attest, IGitH
     public async Task<Outcome> RunAsync(CancellationToken cancel)
     {
         var now = time.GetUtcNow();
-        var (deleted, gone, unread) = await ReportsAsync(now, cancel);
+        var (deleted, gone, lost, unread) = await ReportsAsync(now, cancel);
         var challenges = await ChallengesAsync(now, cancel);
         var keys = await KeysAsync(now, cancel);
         // Counts only: one line a day that says the run happened and what it did.
-        log.LogInformation("Retention reports={Reports} gone={Gone} unread={Unread} challenges={Challenges} keys={Keys}",
-            deleted, gone, unread, challenges, keys);
-        return new Outcome(deleted, unread, challenges, keys, gone);
+        log.LogInformation("Retention reports={Reports} gone={Gone} lost={Lost} unread={Unread} challenges={Challenges} keys={Keys}",
+            deleted, gone, lost, unread, challenges, keys);
+        return new Outcome(deleted, unread, challenges, keys, gone, lost);
     }
 
-    async Task<(int Deleted, int Gone, int Unread)> ReportsAsync(DateTimeOffset now, CancellationToken cancel)
+    async Task<(int Deleted, int Gone, int Lost, int Unread)> ReportsAsync(DateTimeOffset now, CancellationToken cancel)
     {
         IReadOnlyList<FeedbackRecord> records;
         try
@@ -66,9 +77,9 @@ public sealed class Retention(IFeedbackStore reports, IAttestStore attest, IGitH
         catch (Exception e) when (e is not OperationCanceledException)
         {
             log.LogWarning("Retention could not list the reports: {Failure}.", e.GetType().Name);
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         }
-        if (records.Count == 0) return (0, 0, 0);
+        if (records.Count == 0) return (0, 0, 0, 0);
 
         IGitHubRepository repository;
         try
@@ -78,59 +89,145 @@ public sealed class Retention(IFeedbackStore reports, IAttestStore attest, IGitH
         catch (Exception e) when (e is not OperationCanceledException)
         {
             log.LogWarning("Retention kept every report: GitHub could not be opened, {Failure}, GitHub status {Status}.", e.GetType().Name, (e as GitHubException)?.Status);
-            return (0, 0, records.Count);
+            return (0, 0, 0, records.Count);
         }
 
-        int deleted = 0, gone = 0, unread = 0;
-        bool? issuesOn = null;
-        for (var i = 0; i < records.Count; i++)
+        // In token hash order, starting after the record the last run went through.
+        var ordered = records.OrderBy(r => r.RowKey, StringComparer.Ordinal).ToList();
+        string? cursor = null;
+        try
         {
-            var record = records[i];
-            IssueRead read;
-            try
+            cursor = await state.CursorAsync(cancel);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.LogWarning("Retention starts at the first report: where the last run stopped could not be read, {Failure}.", e.GetType().Name);
+        }
+        var start = cursor is null ? 0 : Math.Max(0, ordered.FindIndex(r => string.CompareOrdinal(r.RowKey, cursor) > 0));
+
+        int deleted = 0, gone = 0, lost = 0, unread = 0;
+        bool? issuesOn = null;
+        var repositoryAsked = false;
+        // The last record gone through, which the next run starts after. A record left because
+        // GitHub cannot be reached or is limiting is not gone through: the next run starts with it.
+        string? last = null;
+        try
+        {
+            for (var k = 0; k < ordered.Count; k++)
             {
-                read = await repository.ReadIssueAsync(record.IssueNumber, cancel);
-                // Asked once a run, and only when an issue reads as deleted.
-                if (read is { Issue: null, Status: 410 }) issuesOn ??= await repository.IssuesEnabledAsync(cancel);
-            }
-            catch (Exception e) when (e is not OperationCanceledException)
-            {
-                var status = (e as GitHubException)?.Status;
-                unread++;
-                if (status is 0 or 429)
+                var record = ordered[(start + k) % ordered.Count];
+                IssueRead read;
+                try
                 {
-                    // GitHub cannot be reached or is limiting: the rest are kept until
-                    // tomorrow rather than asked for one by one.
-                    log.LogWarning("Retention kept {Reference} and {Left} more: GitHub could not be asked, {Failure}, GitHub status {Status}.",
-                        record.Reference, records.Count - i - 1, e.GetType().Name, status);
-                    return (deleted, gone, unread + records.Count - i - 1);
+                    read = await repository.ReadIssueAsync(record.IssueNumber, cancel);
+                    // Asked once a run, only when an issue reads as deleted, and not again when the ask failed.
+                    if (read is { Issue: null, Status: 410 } && !repositoryAsked)
+                    {
+                        repositoryAsked = true;
+                        issuesOn = await repository.IssuesEnabledAsync(cancel);
+                    }
                 }
-                log.LogWarning("Retention kept {Reference}: GitHub could not be asked, {Failure}, GitHub status {Status}.", record.Reference, e.GetType().Name, status);
-                continue;
-            }
-            var issueGone = false;
-            if (read.Issue is null)
-            {
-                if (read.Status != 410 || issuesOn != true)
+                catch (Exception e) when (e is not OperationCanceledException)
                 {
+                    var status = (e as GitHubException)?.Status;
                     unread++;
-                    log.LogWarning("Retention kept {Reference}: GitHub does not show its issue, GitHub status {Status}, issues turned on {IssuesOn}.", record.Reference, read.Status, issuesOn);
+                    if (status is 0 or 429)
+                    {
+                        // GitHub cannot be reached or is limiting: the rest are kept until
+                        // tomorrow rather than asked for one by one.
+                        var left = ordered.Count - k - 1;
+                        log.LogWarning("Retention kept {Reference} and {Left} more: GitHub could not be asked, {Failure}, GitHub status {Status}.",
+                            record.Reference, left, e.GetType().Name, status);
+                        return (deleted, gone, lost, unread + left);
+                    }
+                    log.LogWarning("Retention kept {Reference}: GitHub could not be asked, {Failure}, GitHub status {Status}.", record.Reference, e.GetType().Name, status);
+                    last = record.RowKey;
                     continue;
                 }
-                issueGone = true;
+                last = record.RowKey;
+
+                var missing = read.Issue is null && read.Status is 404 or 301;
+                if (!missing && record.MissingSince is not null)
+                {
+                    // Any other answer ends a run of 404 and 301.
+                    record.MissingSince = null;
+                    await MarkAsync(record, cancel);
+                }
+
+                var issueGone = false;
+                var issueLost = false;
+                if (missing)
+                {
+                    if (record.MissingSince is { } since && now - since >= MissingKept)
+                    {
+                        issueLost = true;
+                    }
+                    else
+                    {
+                        if (record.MissingSince is null)
+                        {
+                            record.MissingSince = now;
+                            await MarkAsync(record, cancel);
+                        }
+                        unread++;
+                        log.LogWarning("Retention kept {Reference}: GitHub does not show its issue, GitHub status {Status}, since {MissingSince}.", record.Reference, read.Status, record.MissingSince);
+                        continue;
+                    }
+                }
+                else if (read.Issue is null)
+                {
+                    if (read.Status != 410 || issuesOn != true)
+                    {
+                        unread++;
+                        log.LogWarning("Retention kept {Reference}: GitHub does not show its issue, GitHub status {Status}, issues turned on {IssuesOn}.", record.Reference, read.Status, issuesOn);
+                        continue;
+                    }
+                    issueGone = true;
+                }
+                else if (!ReportExpired(read.Issue, now)) continue;
+                try
+                {
+                    await reports.DeleteAsync(record.RowKey, cancel);
+                    if (issueGone) gone++; else if (issueLost) lost++; else deleted++;
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    log.LogWarning("Retention could not delete the record for {Reference}: {Failure}.", record.Reference, e.GetType().Name);
+                }
             }
-            else if (!ReportExpired(read.Issue, now)) continue;
-            try
-            {
-                await reports.DeleteAsync(record.RowKey, cancel);
-                if (issueGone) gone++; else deleted++;
-            }
-            catch (Exception e) when (e is not OperationCanceledException)
-            {
-                log.LogWarning("Retention could not delete the record for {Reference}: {Failure}.", record.Reference, e.GetType().Name);
-            }
+            return (deleted, gone, lost, unread);
         }
-        return (deleted, gone, unread);
+        finally
+        {
+            // Stored however the run ends, a cancelled one included, so the next starts after it.
+            if (last is not null) await SaveCursorAsync(last);
+        }
+    }
+
+    /// <summary>Stores the record's MissingSince. A failure is logged and the run goes on; the next run tries again.</summary>
+    async Task MarkAsync(FeedbackRecord record, CancellationToken cancel)
+    {
+        try
+        {
+            await state.UpdateAsync(record, cancel);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.LogWarning("Retention could not store when {Reference}'s issue went missing: {Failure}.", record.Reference, e.GetType().Name);
+        }
+    }
+
+    async Task SaveCursorAsync(string after)
+    {
+        try
+        {
+            // Not the run's token: a cancelled run still stores how far it got.
+            await state.SaveCursorAsync(after, CancellationToken.None);
+        }
+        catch (Exception e)
+        {
+            log.LogWarning("Retention could not store where it stopped: {Failure}.", e.GetType().Name);
+        }
     }
 
     async Task<int> ChallengesAsync(DateTimeOffset now, CancellationToken cancel)

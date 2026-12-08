@@ -19,7 +19,7 @@ public sealed class RetentionTests
     readonly FakeGitHub _github = new();
     readonly CapturedLog _log = new();
 
-    Retention Make() => new(_reports, _attest, _github, _clock, _log);
+    Retention Make() => new(_reports, _reports, _attest, _github, _clock, _log);
 
     /// <summary>A report's record and its issue; the record's token hash is "hash" and the issue number.</summary>
     string Report(int issue, bool closed, DateTimeOffset? closedAt, bool issueExists = true)
@@ -179,7 +179,7 @@ public sealed class RetentionTests
         await Make().RunAsync(default);
 
         var line = Assert.Single(_log.Lines, l => l.StartsWith("Retention reports="));
-        Assert.StartsWith("Retention reports=1 gone=1 unread=0 challenges=1 keys=0", line);
+        Assert.StartsWith("Retention reports=1 gone=1 lost=0 unread=0 challenges=1 keys=0", line);
         Assert.DoesNotContain("hash", line);
         Assert.DoesNotContain("hmac", line);
     }
@@ -267,6 +267,252 @@ public sealed class RetentionTests
         Assert.Equal(0, _github.Opened);
     }
 
+    // The repository check (R2-2).
+
+    [Theory]
+    [InlineData(301)]
+    [InlineData(403)]
+    [InlineData(500)]
+    public async Task AFailedRepositoryCheckIsAskedOnceARunNotForEachDeletedIssue(int status)
+    {
+        var first = Report(142, closed: false, closedAt: null, issueExists: false);
+        var second = Report(143, closed: false, closedAt: null, issueExists: false);
+        var third = Report(144, closed: false, closedAt: null, issueExists: false);
+        _github.Missing[142] = 410;
+        _github.Missing[143] = 410;
+        _github.Missing[144] = 410;
+        _github.Fails = op => op == "repository" ? new GitHubException(status, "failed") : null;
+
+        var outcome = await Make().RunAsync(default);
+
+        Assert.Equal(1, _github.RepositoryAsked);
+        Assert.Equal([142, 143, 144], _github.Asked);
+        Assert.True(_reports.Rows.ContainsKey(first));
+        Assert.True(_reports.Rows.ContainsKey(second));
+        Assert.True(_reports.Rows.ContainsKey(third));
+        Assert.Equal((0, 0, 3), (outcome.Reports, outcome.Gone, outcome.Unread));
+    }
+
+    // Where the run starts (R2-3).
+
+    /// <summary>GitHub answers the first <paramref name="budget"/> reads of each run, then limits.</summary>
+    Func<int, Exception?> Budget(int budget)
+    {
+        var asked = 0;
+        _github.Asked.Clear();
+        return _ => ++asked > budget ? new GitHubException(429, "limited") : null;
+    }
+
+    [Fact]
+    public async Task EachRunStartsWhereTheLastStoppedSoEveryRecordIsReachedOverSuccessiveRuns()
+    {
+        // Five records, open issues so each is kept, and GitHub answers two reads a run.
+        foreach (var issue in new[] { 142, 143, 144, 145, 146 }) Report(issue, closed: false, closedAt: null);
+        var reached = new List<int>();
+
+        _github.GetFails = Budget(2);
+        await Make().RunAsync(default);
+        Assert.Equal([142, 143], _github.Asked.Take(2));
+        Assert.Equal("hash143", _reports.Cursor);
+        reached.AddRange(_github.Asked.Take(2));
+
+        _github.GetFails = Budget(2);
+        await Make().RunAsync(default);
+        Assert.Equal([144, 145], _github.Asked.Take(2));
+        reached.AddRange(_github.Asked.Take(2));
+
+        // The third run reaches the last record, then goes round to the first.
+        _github.GetFails = Budget(2);
+        await Make().RunAsync(default);
+        Assert.Equal([146, 142], _github.Asked.Take(2));
+        reached.AddRange(_github.Asked.Take(2));
+
+        Assert.Equal([142, 143, 144, 145, 146], reached.Distinct().Order());
+    }
+
+    [Fact]
+    public async Task ARunThatIsNotLimitedGoesRoundOnceFromTheCursor()
+    {
+        foreach (var issue in new[] { 142, 143, 144, 145 }) Report(issue, closed: false, closedAt: null);
+        _reports.Cursor = "hash143";
+
+        await Make().RunAsync(default);
+
+        Assert.Equal([144, 145, 142, 143], _github.Asked);
+        Assert.Equal("hash143", _reports.Cursor);
+    }
+
+    [Fact]
+    public async Task ACursorPastTheLastRecordStartsAtTheFirst()
+    {
+        // The record it named was deleted, and none sorts after it.
+        foreach (var issue in new[] { 142, 143 }) Report(issue, closed: false, closedAt: null);
+        _reports.Cursor = "hash999";
+
+        await Make().RunAsync(default);
+
+        Assert.Equal([142, 143], _github.Asked);
+    }
+
+    [Fact]
+    public async Task ARecordThatCouldNotBeReadForAnotherReasonIsGoneThroughAndTheLimitedOneIsNot()
+    {
+        foreach (var issue in new[] { 142, 143, 144 }) Report(issue, closed: false, closedAt: null);
+        _github.GetFails = issue => issue switch
+        {
+            142 => new GitHubException(500, "failed"),
+            143 => new GitHubException(429, "limited"),
+            _ => null,
+        };
+
+        await Make().RunAsync(default);
+
+        Assert.Equal("hash142", _reports.Cursor);
+    }
+
+    [Fact]
+    public async Task AStoredCursorThatCannotBeReadStartsAtTheFirstAndTheRunGoesOn()
+    {
+        var expired = Report(142, closed: true, closedAt: Now - TimeSpan.FromDays(200));
+        _reports.CursorFails = new RequestFailedException(500, "failed");
+
+        var outcome = await Make().RunAsync(default);
+
+        Assert.False(_reports.Rows.ContainsKey(expired));
+        Assert.Equal(1, outcome.Reports);
+        Assert.Contains("where the last run stopped could not be read", _log.All);
+    }
+
+    [Fact]
+    public async Task ACancelledRunStoresHowFarItGot()
+    {
+        foreach (var issue in new[] { 142, 143, 144 }) Report(issue, closed: false, closedAt: null);
+        _github.GetFails = issue => issue == 144 ? new OperationCanceledException() : null;
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => Make().RunAsync(default));
+
+        Assert.Equal("hash143", _reports.Cursor);
+    }
+
+    [Fact]
+    public async Task ARunLimitedAtItsFirstRecordLeavesTheCursorWhereItWas()
+    {
+        foreach (var issue in new[] { 142, 143 }) Report(issue, closed: false, closedAt: null);
+        _reports.Cursor = "hash142";
+        _github.GetFails = _ => new GitHubException(429, "limited");
+
+        await Make().RunAsync(default);
+
+        Assert.Equal([143], _github.Asked);
+        Assert.Equal("hash142", _reports.Cursor);
+    }
+
+    // An issue answering 404 or 301 for 180 days.
+
+    [Theory]
+    [InlineData(404)]
+    [InlineData(301)]
+    public async Task TheFirst404Or301IsStoredWithTheRecord(int status)
+    {
+        var hash = Report(142, closed: false, closedAt: null, issueExists: false);
+        _github.Missing[142] = status;
+
+        await Make().RunAsync(default);
+
+        Assert.Equal(Now, _reports.Rows[hash].MissingSince);
+        Assert.Equal(1, _reports.Updated);
+    }
+
+    [Theory]
+    [InlineData(404)]
+    [InlineData(301)]
+    public async Task ARecordWhoseIssueAnswered404Or301For180DaysIsDeletedAndAt179IsKept(int status)
+    {
+        var lost = Report(142, closed: false, closedAt: null, issueExists: false);
+        var almost = Report(143, closed: false, closedAt: null, issueExists: false);
+        _github.Missing[142] = status;
+        _github.Missing[143] = status;
+        _reports.Rows[lost].MissingSince = Now - TimeSpan.FromDays(180);
+        _reports.Rows[almost].MissingSince = Now - TimeSpan.FromDays(180) + TimeSpan.FromSeconds(1);
+
+        var outcome = await Make().RunAsync(default);
+
+        Assert.False(_reports.Rows.ContainsKey(lost));
+        Assert.True(_reports.Rows.ContainsKey(almost));
+        // The first answer's date is kept, not moved on by later answers.
+        Assert.Equal(Now - TimeSpan.FromDays(180) + TimeSpan.FromSeconds(1), _reports.Rows[almost].MissingSince);
+        Assert.Equal((0, 0, 1, 1), (outcome.Reports, outcome.Gone, outcome.Lost, outcome.Unread));
+        Assert.Equal(0, _reports.Updated);
+        var line = Assert.Single(_log.Lines, l => l.StartsWith("Retention reports="));
+        Assert.StartsWith("Retention reports=0 gone=0 lost=1 unread=1", line);
+    }
+
+    [Fact]
+    public async Task AnIssueThatAnswersAgainClearsTheStoredDate()
+    {
+        // A repository setting put right: the issue is there and open again.
+        var back = Report(142, closed: false, closedAt: null);
+        _reports.Rows[back].MissingSince = Now - TimeSpan.FromDays(170);
+
+        await Make().RunAsync(default);
+
+        Assert.Null(_reports.Rows[back].MissingSince);
+
+        // Should it answer 404 again later, its 180 days start from then.
+        _github.Issues.Remove(142);
+        _clock.Now = Now + TimeSpan.FromDays(20);
+        await Make().RunAsync(default);
+
+        Assert.True(_reports.Rows.ContainsKey(back));
+        Assert.Equal(Now + TimeSpan.FromDays(20), _reports.Rows[back].MissingSince);
+    }
+
+    [Fact]
+    public async Task A410ClearsTheStoredDate()
+    {
+        // Issues turned off answers 410: not a 404 or 301, so the run of them has ended.
+        var hash = Report(142, closed: false, closedAt: null, issueExists: false);
+        _github.Missing[142] = 410;
+        _github.IssuesOn = false;
+        _reports.Rows[hash].MissingSince = Now - TimeSpan.FromDays(200);
+
+        await Make().RunAsync(default);
+
+        Assert.True(_reports.Rows.ContainsKey(hash));
+        Assert.Null(_reports.Rows[hash].MissingSince);
+    }
+
+    [Fact]
+    public async Task AFailedReadLeavesTheStoredDateAsItWas()
+    {
+        var hash = Report(142, closed: false, closedAt: null, issueExists: false);
+        _reports.Rows[hash].MissingSince = Now - TimeSpan.FromDays(100);
+        _github.GetFails = _ => new GitHubException(500, "failed");
+
+        await Make().RunAsync(default);
+
+        Assert.Equal(Now - TimeSpan.FromDays(100), _reports.Rows[hash].MissingSince);
+        Assert.Equal(0, _reports.Updated);
+    }
+
+    [Fact]
+    public async Task AFailureToStoreTheDateKeepsTheRecordAndIsLoggedWithTheReferenceOnly()
+    {
+        var hash = Report(142, closed: false, closedAt: null, issueExists: false);
+        var expired = Report(143, closed: true, closedAt: Now - TimeSpan.FromDays(200));
+        _reports.UpdateFails = new RequestFailedException(500, "hash142 hmac142 quoted");
+
+        var outcome = await Make().RunAsync(default);
+
+        Assert.True(_reports.Rows.ContainsKey(hash));
+        Assert.Null(_reports.Rows[hash].MissingSince);
+        Assert.False(_reports.Rows.ContainsKey(expired));
+        Assert.Equal(1, outcome.Reports);
+        Assert.Contains("TK-142", _log.All);
+        Assert.DoesNotContain("hash142", _log.All);
+        Assert.DoesNotContain("hmac142", _log.All);
+    }
+
     // Used challenges.
 
     [Fact]
@@ -346,6 +592,30 @@ public sealed class RetentionTests
     }
 
     [Fact]
+    public async Task TheTableStoreKeepsTheCursorInItsOwnPartitionAndWritesARecordBackOnlyIfItIsThere()
+    {
+        var table = new QueryTable();
+        var store = new TableFeedbackStore(table);
+        await store.AddAsync(new FeedbackRecord { RowKey = "r1", IssueNumber = 1, Reference = "TK-1" }, default);
+
+        Assert.Null(await store.CursorAsync(default));
+        await store.SaveCursorAsync("r1", default);
+        await store.SaveCursorAsync("r2", default);
+        Assert.Equal("r2", await store.CursorAsync(default));
+        // The cursor is not a report.
+        Assert.Equal(["r1"], (await store.AllAsync(default)).Select(r => r.RowKey));
+
+        var record = Assert.Single(await store.AllAsync(default));
+        record.MissingSince = Now;
+        await store.UpdateAsync(record, default);
+        Assert.Equal(Now, ((FeedbackRecord)table.Rows["report:r1"].Entity).MissingSince);
+
+        await store.DeleteAsync("r1", default);
+        await Assert.ThrowsAsync<RequestFailedException>(() => store.UpdateAsync(record, default));
+        Assert.Equal(["retention:cursor"], table.Rows.Keys);
+    }
+
+    [Fact]
     public async Task TheTableStoreDeletesAKeyOnlyIfUnchangedSinceItWasRead()
     {
         var table = new QueryTable();
@@ -391,6 +661,21 @@ public sealed class RetentionTests
         {
             if (Rows.ContainsKey(Id(entity.PartitionKey, entity.RowKey))) throw new RequestFailedException(409, "There already.");
             Rows[Id(entity.PartitionKey, entity.RowKey)] = (entity, new ETag((++_version).ToString()));
+            return Task.FromResult<Response>(new Answer(204));
+        }
+
+        public override Task<Response> UpsertEntityAsync<T>(T entity, TableUpdateMode mode = TableUpdateMode.Merge, CancellationToken cancellationToken = default)
+        {
+            Rows[Id(entity.PartitionKey, entity.RowKey)] = (entity, new ETag((++_version).ToString()));
+            return Task.FromResult<Response>(new Answer(204));
+        }
+
+        public override Task<Response> UpdateEntityAsync<T>(T entity, ETag ifMatch, TableUpdateMode mode = TableUpdateMode.Merge, CancellationToken cancellationToken = default)
+        {
+            var id = Id(entity.PartitionKey, entity.RowKey);
+            if (!Rows.TryGetValue(id, out var held)) throw new RequestFailedException(404, "Not there.");
+            if (ifMatch != ETag.All && ifMatch != held.ETag) throw new RequestFailedException(412, "Changed.");
+            Rows[id] = (entity, new ETag((++_version).ToString()));
             return Task.FromResult<Response>(new Answer(204));
         }
 

@@ -22,7 +22,7 @@ sealed class Attest(bool genuine) : IAppAttest
 }
 
 /// <summary>The table in memory.</summary>
-sealed class MemoryStore : IFeedbackStore
+sealed class MemoryStore : IFeedbackStore, IRetentionState
 {
     public Dictionary<string, FeedbackRecord> Rows { get; } = [];
     public Exception? AddFails { get; set; }
@@ -53,13 +53,48 @@ sealed class MemoryStore : IFeedbackStore
 
     public Exception? DeleteFails { get; set; }
 
+    /// <summary>Copies, as the table reads them, so a change the caller makes is stored only by UpdateAsync.</summary>
     public Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel) =>
-        Task.FromResult<IReadOnlyList<FeedbackRecord>>([.. Rows.Values]);
+        Task.FromResult<IReadOnlyList<FeedbackRecord>>([.. Rows.Values.Select(Copy)]);
+
+    static FeedbackRecord Copy(FeedbackRecord r) => new()
+    {
+        RowKey = r.RowKey, IssueNumber = r.IssueNumber, Reference = r.Reference,
+        EmailHmac = r.EmailHmac, Created = r.Created, MissingSince = r.MissingSince,
+    };
 
     public Task DeleteAsync(string tokenHash, CancellationToken cancel)
     {
         if (DeleteFails is { } e) throw e;
         Rows.Remove(tokenHash);
+        return Task.CompletedTask;
+    }
+
+    // What Retention keeps beside the records (IRetentionState).
+
+    /// <summary>The stored cursor; and how often a record was written back.</summary>
+    public string? Cursor { get; set; }
+    public int Updated { get; private set; }
+    public Exception? UpdateFails { get; set; }
+    public Exception? CursorFails { get; set; }
+
+    /// <summary>Stores a copy, as the table does, so a test sees only what was written.</summary>
+    public Task UpdateAsync(FeedbackRecord record, CancellationToken cancel)
+    {
+        if (UpdateFails is { } e) throw e;
+        if (!Rows.ContainsKey(record.RowKey)) throw new Azure.RequestFailedException(404, "not there");
+        Rows[record.RowKey] = Copy(record);
+        Updated++;
+        return Task.CompletedTask;
+    }
+
+    public Task<string?> CursorAsync(CancellationToken cancel) =>
+        CursorFails is { } e ? throw e : Task.FromResult(Cursor);
+
+    public Task SaveCursorAsync(string after, CancellationToken cancel)
+    {
+        if (CursorFails is { } e) throw e;
+        Cursor = after;
         return Task.CompletedTask;
     }
 }

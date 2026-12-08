@@ -26,6 +26,28 @@ public sealed class FeedbackRecord : ITableEntity
     /// <summary>HMAC-SHA256 of the reply email under the service's key, lowercase hex; empty when none was given.</summary>
     public string EmailHmac { get; set; } = "";
     public DateTimeOffset Created { get; set; }
+    /// <summary>
+    /// When GitHub first answered 404 or 301 for the issue, in the run of such answers still
+    /// going; null otherwise. Retention deletes the record 180 days after it (Retention.cs).
+    /// </summary>
+    public DateTimeOffset? MissingSince { get; set; }
+}
+
+/// <summary>
+/// Where the last Retention run stopped: the token hash of the last record it went through,
+/// in its own partition of the same table, so the next run starts after it.
+/// </summary>
+public sealed class RetentionCursor : ITableEntity
+{
+    public const string Partition = "retention";
+    public const string Row = "cursor";
+
+    public string PartitionKey { get; set; } = Partition;
+    public string RowKey { get; set; } = Row;
+    public DateTimeOffset? Timestamp { get; set; }
+    public ETag ETag { get; set; }
+
+    public string After { get; set; } = "";
 }
 
 public interface IFeedbackStore
@@ -40,8 +62,19 @@ public interface IFeedbackStore
     Task DeleteAsync(string tokenHash, CancellationToken cancel);
 }
 
+/// <summary>What only the daily Retention run writes to the same table (Retention.cs).</summary>
+public interface IRetentionState
+{
+    /// <summary>Writes the record as given over the one stored, for its MissingSince. Throws when it is no longer there.</summary>
+    Task UpdateAsync(FeedbackRecord record, CancellationToken cancel);
+    /// <summary>The token hash the last run stopped after, or null when none is stored.</summary>
+    Task<string?> CursorAsync(CancellationToken cancel);
+    /// <summary>Stores the token hash the next run starts after.</summary>
+    Task SaveCursorAsync(string after, CancellationToken cancel);
+}
+
 /// <summary>The feedback table in Azure Table Storage, reached by the function's identity.</summary>
-public sealed class TableFeedbackStore : IFeedbackStore
+public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState
 {
     public const string TableName = "feedback";
 
@@ -94,5 +127,29 @@ public sealed class TableFeedbackStore : IFeedbackStore
     {
         await EnsureAsync(cancel);
         await _table.DeleteEntityAsync(FeedbackRecord.Partition, tokenHash, ETag.All, cancel);
+    }
+
+    /// <summary>
+    /// Only if the record is still there: a record deleted in the meantime is not written
+    /// back (the table answers 404, which throws).
+    /// </summary>
+    public async Task UpdateAsync(FeedbackRecord record, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        await _table.UpdateEntityAsync(record, ETag.All, TableUpdateMode.Replace, cancel);
+    }
+
+    public async Task<string?> CursorAsync(CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        await foreach (var cursor in _table.QueryAsync<RetentionCursor>(r => r.PartitionKey == RetentionCursor.Partition && r.RowKey == RetentionCursor.Row, cancellationToken: cancel))
+            return cursor.After.Length == 0 ? null : cursor.After;
+        return null;
+    }
+
+    public async Task SaveCursorAsync(string after, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        await _table.UpsertEntityAsync(new RetentionCursor { After = after }, TableUpdateMode.Replace, cancel);
     }
 }
