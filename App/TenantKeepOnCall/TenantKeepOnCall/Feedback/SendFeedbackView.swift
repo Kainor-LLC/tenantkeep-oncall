@@ -1,0 +1,401 @@
+import SwiftUI
+import Observation
+import AuthKit
+import DiagnosticsKit
+import ManagedConfigKit
+
+// Settings, Help, Send Feedback, and the same screen from Diagnostics (release 2.1, loop F3).
+// A bug, a feature request, a question or a security problem, sent to Kainor's feedback
+// service from the app, with email as the fallback: when the organization has turned it off
+// (`feedback.disabled`), when this build has no service address, when the device cannot use
+// App Attest, and after a send fails. The reply email is never filled in from the signed-in
+// account: the screen is not given one.
+
+@MainActor
+@Observable
+final class SendFeedbackModel {
+    nonisolated deinit {} // DeinitPathTests
+
+    enum State: Equatable {
+        case editing
+        case sending
+        case sent(reference: String, kept: Bool)
+        case failed(FeedbackFailure)
+    }
+
+    var kind: FeedbackKind = .bug {
+        didSet { if kind != oldValue { attachReport = kind.attachesReportByDefault } }
+    }
+    var text = ""
+    var attachReport = FeedbackKind.bug.attachesReportByDefault
+    /// Empty until the person types one.
+    var email = ""
+    /// The diagnostic report, built when the screen opens. What the preview shows is what is sent.
+    private(set) var report: String?
+    private(set) var state: State = .editing
+
+    let route: FeedbackRoute
+    @ObservationIgnored private let sender: FeedbackSender?
+
+    init(route: FeedbackRoute, sender: FeedbackSender?) {
+        self.route = route
+        self.sender = sender
+    }
+
+    /// The model the app uses: the organization's setting, this build's service address and
+    /// the device's App Attest. `config` is for the tests; nil reads the organization's.
+    static func live(config: ManagedConfiguration? = nil) -> SendFeedbackModel {
+        let attest = DeviceAppAttest()
+        let config = config ?? ManagedConfigStore.shared.config
+        let route = FeedbackRoute.decide(feedbackDisabled: config.feedbackDisabled,
+                                         serviceAddress: FeedbackRoute.bundledAddress,
+                                         attestSupported: attest.isSupported)
+        if case .inApp(let base) = route {
+            return SendFeedbackModel(route: route, sender: FeedbackSender(base: base, attest: attest))
+        }
+        return SendFeedbackModel(route: route, sender: nil)
+    }
+
+    func setReport(_ report: String?) { self.report = report }
+
+    var draft: FeedbackDraft {
+        FeedbackDraft(kind: kind, text: text, report: attachReport ? report : nil, email: email)
+    }
+
+    /// Whether Send is offered: the route sends from the app and nothing has been sent yet.
+    var sendOffered: Bool {
+        guard case .inApp = route, sender != nil else { return false }
+        if case .sent = state { return false }
+        return true
+    }
+
+    /// Why email is offered instead, in one line, or nil while sending from the app is open.
+    var emailReason: FeedbackEmailReason? {
+        if case .emailOnly(let reason) = route { return reason }
+        if case .failed(let failure) = state { return .sendFailed(failure) }
+        return nil
+    }
+
+    var canSend: Bool { sendOffered && state != .sending && draft.canSend }
+
+    func send() async {
+        guard canSend, let sender else { return }
+        state = .sending
+        switch await sender.send(draft) {
+        case .sent(let reference, let kept): state = .sent(reference: reference, kept: kept)
+        case .failed(let failure): state = .failed(failure)
+        }
+    }
+
+    /// Whether the reply email field is shown: only the send from the app carries it. An email
+    /// is answered at the address it is sent from.
+    var showsReplyEmail: Bool {
+        if case .inApp = route { return true }
+        return false
+    }
+
+    /// The preview Preview opens: the send from the app while it is on offer, the email when
+    /// email is the only way. After a failed send both are on offer, and the email has its
+    /// own preview beside Email instead.
+    var previewChannel: FeedbackChannel { sendOffered ? .app : .email }
+
+    /// What the preview lists for `channel`, field by field, in the order they are sent.
+    func previewFields(_ channel: FeedbackChannel, appVersion: String) -> [(title: String, value: String)] {
+        let draft = draft
+        switch channel {
+        case .app:
+            return [("Kind", draft.kind.label),
+                    ("Text", draft.text),
+                    ("Reply Email", draft.sentEmail ?? "None"),
+                    ("Diagnostic Report", draft.sentReport ?? "Not attached")]
+        case .email:
+            return [("To", DiagnosticsExport.supportAddress),
+                    ("Subject", FeedbackEmail.subject(kind: draft.kind, appVersion: appVersion)),
+                    ("Kind", draft.kind.label),
+                    ("Text", draft.text),
+                    ("Diagnostic Report", FeedbackEmail.report(draft) ?? "Not attached")]
+        }
+    }
+
+    static func previewTitle(_ channel: FeedbackChannel) -> String {
+        switch channel {
+        case .app: "This Is Exactly What Is Sent"
+        case .email: "This Is What the Email Holds"
+        }
+    }
+
+    static func alsoSent(_ channel: FeedbackChannel) -> String {
+        switch channel {
+        case .app: alsoSentFromTheApp
+        case .email: alsoSentByEmail
+        }
+    }
+
+    static let alsoSentFromTheApp = "Sent with it: a random reply token made on this phone for this request, so a reply can find it, and Apple's App Attest proof that this is the genuine app. Nothing else: not your account, your organization or this device's name."
+
+    static let alsoSentByEmail = "Your mail app opens with this filled in, and you can change it there before sending. It goes from your own email address, so Kainor answers that address. No reply token and no App Attest proof go with an email."
+
+    static let doNotInclude = "Don't include passwords, keys, or the names of people, devices or organizations."
+}
+
+/// The diagnostic report attached to feedback: the same report as Diagnostics, without the
+/// tenant ID, with the last sign-in failure, the configuration clashes and failed sends.
+enum FeedbackReport {
+    static func build(lastAuthFailure: (() async -> AuthFailureDetail?)?) async -> String {
+        var text = await DiagnosticsRecorder.shared.buildReport(environment: DiagnosticsExport.environment(tenantId: nil),
+                                                                includeTenantId: false)
+        if let detail = await lastAuthFailure?() {
+            text += "\n\nLast sign-in or token failure\n  \(detail.reportFragment)"
+        }
+        let clashes = ManagedConfigStore.read().reportLines
+        if !clashes.isEmpty { text += "\n\n" + clashes.joined(separator: "\n") }
+        let failures = await FeedbackFailureLog.shared.reportLines()
+        if !failures.isEmpty { text += "\n\n" + failures.joined(separator: "\n") }
+        return fitted(text)
+    }
+
+    /// Within the service's 200 KB: the report trimmed as for email when it is over.
+    static func fitted(_ text: String) -> String {
+        guard text.utf8.count > FeedbackLimits.reportBytes else { return text }
+        let trimmed = DiagnosticsExport.trimmedForEmail(text, limit: 100)
+        guard trimmed.utf8.count > FeedbackLimits.reportBytes else { return trimmed }
+        return String(decoding: Data(trimmed.utf8).prefix(FeedbackLimits.reportBytes - 4), as: UTF8.self)
+    }
+}
+
+struct SendFeedbackView: View {
+    var lastAuthFailure: (() async -> AuthFailureDetail?)? = nil
+
+    @State private var model: SendFeedbackModel
+    @State private var previewing: FeedbackChannel?
+    @State private var showingReport = false
+    @State private var mailError: String?
+    @Environment(\.openURL) private var openURL
+
+    init(lastAuthFailure: (() async -> AuthFailureDetail?)? = nil, model: SendFeedbackModel? = nil) {
+        self.lastAuthFailure = lastAuthFailure
+        _model = State(initialValue: model ?? SendFeedbackModel.live())
+    }
+
+    var body: some View {
+        Form {
+            if case .sent(let reference, let kept) = model.state {
+                sentSection(reference: reference, kept: kept)
+            } else {
+                requestSection
+                messageSection
+                reportSection
+                if model.showsReplyEmail { emailSection }
+                sendSection
+            }
+        }
+        .navigationTitle("Send Feedback")
+        .task {
+            if model.report == nil { model.setReport(await FeedbackReport.build(lastAuthFailure: lastAuthFailure)) }
+        }
+        .sheet(item: $previewing) { channel in preview(channel) }
+        .sheet(isPresented: $showingReport) { reportPreview }
+    }
+
+    private var requestSection: some View {
+        Section {
+            Picker("Kind", selection: $model.kind) {
+                ForEach(FeedbackKind.allCases) { kind in
+                    Text(kind.label).tag(kind)
+                }
+            }
+            .accessibilityHint("Choose whether this is a bug, a feature request, a question or a security problem.")
+        } header: {
+            Text("Request")
+        }
+    }
+
+    private var messageSection: some View {
+        Section {
+            Text(SendFeedbackModel.doNotInclude)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            TextEditor(text: $model.text)
+                .frame(minHeight: 160)
+                .accessibilityLabel("Message")
+                .accessibilityHint(SendFeedbackModel.doNotInclude)
+        } header: {
+            Text("Message")
+        } footer: {
+            Text(model.draft.textIsTooLong
+                 ? "Over the limit of \(FeedbackLimits.textCharacters.formatted()) characters."
+                 : "\(model.text.count.formatted()) of \(FeedbackLimits.textCharacters.formatted()) characters")
+        }
+    }
+
+    private var reportSection: some View {
+        Section {
+            Toggle("Attach diagnostic report", isOn: $model.attachReport)
+            Button {
+                showingReport = true
+            } label: {
+                Label("Review the report", systemImage: "doc.text.magnifyingglass")
+            }
+            .disabled(model.report == nil)
+            .accessibilityHint("Shows the diagnostic report exactly as it would be attached.")
+        } header: {
+            Text("Diagnostic Report")
+        } footer: {
+            Text(SettingsDiagnosticsPage.whatItCollects)
+        }
+    }
+
+    private var emailSection: some View {
+        Section {
+            TextField("Email (optional)", text: $model.email)
+                .keyboardType(.emailAddress)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityLabel("Reply email, optional")
+        } header: {
+            Text("Reply Email")
+        } footer: {
+            Text(model.draft.emailIsAcceptable
+                 ? (model.emailReason == nil
+                    ? "Optional. Kainor uses it only to answer this request."
+                    : "Optional. Kainor uses it only to answer this request. It goes only with a send from the app: an email is answered at the address it comes from.")
+                 : "That isn't an email address.")
+        }
+    }
+
+    private var sendSection: some View {
+        Section {
+            Button {
+                previewing = model.previewChannel
+            } label: {
+                Label("Preview", systemImage: "eye")
+            }
+            .disabled(model.draft.textIsEmpty)
+            .accessibilityHint(model.previewChannel == .app ? "Shows exactly what is sent." : "Shows what the email holds.")
+
+            if model.sendOffered {
+                Button {
+                    Task { await model.send() }
+                } label: {
+                    if model.state == .sending {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Sending…")
+                        }
+                    } else {
+                        Label(model.emailReason == nil ? "Send" : "Try again", systemImage: "paperplane")
+                    }
+                }
+                .disabled(!model.canSend)
+            }
+
+            if let reason = model.emailReason {
+                Text(reason.line)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button {
+                    emailInstead()
+                } label: {
+                    Label("Email instead", systemImage: "envelope")
+                }
+                .disabled(model.draft.textIsEmpty)
+                if model.previewChannel == .app {
+                    Button {
+                        previewing = .email
+                    } label: {
+                        Label("Preview the email", systemImage: "eye")
+                    }
+                    .disabled(model.draft.textIsEmpty)
+                    .accessibilityHint("Shows what the email holds.")
+                }
+                if let mailError {
+                    Text(mailError)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func sentSection(reference: String, kept: Bool) -> some View {
+        Section {
+            LabeledContent("Reference", value: reference)
+                .textSelection(.enabled)
+                .accessibilityLabel("Reference, \(reference)")
+            if !kept {
+                Text("This phone couldn't keep the reference, so note it down.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Sent")
+        } footer: {
+            Text("Kainor has your request. Quote the reference if you write about it.")
+        }
+    }
+
+    private func preview(_ channel: FeedbackChannel) -> some View {
+        NavigationStack {
+            List {
+                ForEach(model.previewFields(channel, appVersion: SettingsView.versionString), id: \.title) { field in
+                    Section {
+                        Text(field.value)
+                            .font(field.title == "Diagnostic Report" ? .system(.caption, design: .monospaced) : .body)
+                            .textSelection(.enabled)
+                    } header: {
+                        Text(field.title)
+                    }
+                }
+                Section {
+                    Text(SendFeedbackModel.alsoSent(channel))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle(SendFeedbackModel.previewTitle(channel))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { previewing = nil }
+                }
+            }
+        }
+    }
+
+    private var reportPreview: some View {
+        NavigationStack {
+            ScrollView {
+                Text(model.report ?? "")
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+            .navigationTitle("Diagnostic Report")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showingReport = false }
+                }
+            }
+        }
+    }
+
+    /// The support email path Diagnostics uses, with the person's text and, when attached,
+    /// the report trimmed for a mailto link.
+    private func emailInstead() {
+        mailError = nil
+        guard let url = DiagnosticsExport.mailtoURL(
+            subject: FeedbackEmail.subject(kind: model.kind, appVersion: SettingsView.versionString),
+            body: FeedbackEmail.body(model.draft)
+        ) else {
+            mailError = "Couldn't build the email. Send it to \(DiagnosticsExport.supportAddress) instead."
+            return
+        }
+        openURL(url) { accepted in
+            if !accepted {
+                mailError = "No mail app is set up on this device. Send it to \(DiagnosticsExport.supportAddress) instead."
+            }
+        }
+    }
+}

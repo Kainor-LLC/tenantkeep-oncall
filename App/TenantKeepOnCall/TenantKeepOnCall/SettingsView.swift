@@ -288,7 +288,7 @@ struct SettingsView: View {
                 }
                 freeTierSection
                 pagesSection
-                SettingsHelpSection(replay: $tourReplay, tour: tour)
+                SettingsHelpSection(replay: $tourReplay, tour: tour, lastAuthFailure: lastAuthFailure)
                 // The plan stays on the first page, where App Review has to find the
                 // purchase without knowing where to look; below the pages, because the
                 // plans arrive late and pushed the page rows down under a finger.

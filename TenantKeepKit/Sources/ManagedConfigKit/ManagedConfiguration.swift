@@ -50,6 +50,8 @@ public struct ManagedConfiguration: Sendable, Equatable {
     /// While an Intune app protection policy is in force the phone keeps tenant data off
     /// the Apple Watch, which that policy cannot reach. True lets it through again.
     public var watchAllowed = false
+    /// True turns off Send Feedback's sending from the app: the screen offers email only.
+    public var feedbackDisabled = false
 
     /// Keys that were present, in the order the Settings summary lists them.
     public private(set) var appliedKeys: [String] = []
@@ -129,7 +131,8 @@ public struct ManagedConfiguration: Sendable, Equatable {
 
     /// The keys in the order they are parsed and listed.
     static let keyOrder = ["modules.disabled", "confirmation.level", "groupWrite.scope", "groupWrite.administrativeUnit",
-                           "groupWrite.prefix", "tenant.pin", "appLock.required", "breakGlass.upns", "watch.allowed"]
+                           "groupWrite.prefix", "tenant.pin", "appLock.required", "breakGlass.upns", "watch.allowed",
+                           "feedback.disabled"]
 
     static func parse(_ dictionary: [String: Any]?, from channel: Channel) -> ManagedConfiguration {
         var config = parse(dictionary)
@@ -195,6 +198,7 @@ public struct ManagedConfiguration: Sendable, Equatable {
         config.disabledIds = sources.reduce(into: Set<String>()) { $0.formUnion($1.disabledIds) }
         config.confirmationLevel = sources.contains { $0.confirmationLevel == .strict } ? .strict : .standard
         config.appLockRequired = sources.contains { $0.appLockRequired }
+        config.feedbackDisabled = sources.contains { $0.feedbackDisabled }
 
         let watch = setting("watch.allowed").map(\.watchAllowed)
         config.watchAllowed = !watch.isEmpty && watch.allSatisfy { $0 }
@@ -238,7 +242,7 @@ public struct ManagedConfiguration: Sendable, Equatable {
 
     /// The families TenantKeep's keys belong to. A key from Intune's app channel counts as
     /// TenantKeep's only when it begins with one of these.
-    public static let keyFamilies = ["modules.", "confirmation.", "groupWrite.", "tenant.", "appLock.", "breakGlass.", "watch."]
+    public static let keyFamilies = ["modules.", "confirmation.", "groupWrite.", "tenant.", "appLock.", "breakGlass.", "watch.", "feedback."]
 
     /// What to keep from what Intune's app channel hands over: a list of dictionaries, one
     /// for each configuration policy that reaches the person, the organization-wide default
@@ -377,6 +381,15 @@ public struct ManagedConfiguration: Sendable, Equatable {
             }
         }
 
+        if let raw = dictionary["feedback.disabled"] {
+            if let value = bool(raw) {
+                config.feedbackDisabled = value
+                config.appliedKeys.append("feedback.disabled")
+            } else {
+                config.problems.append("feedback.disabled: expected true or false")
+            }
+        }
+
         let known = Set(keyOrder)
         // Intune adds its own tokens ({{userprincipalname}} and the like) under keys the
         // admin names; anything else unknown is listed so a typo is visible.
@@ -411,6 +424,8 @@ public struct ManagedConfiguration: Sendable, Equatable {
                 lines.append(breakGlassUPNs.count == 1 ? "1 break-glass account watched" : "\(breakGlassUPNs.count) break-glass accounts watched")
             case "watch.allowed":
                 lines.append(watchAllowed ? "Apple Watch allowed under app protection" : "Apple Watch kept empty under app protection")
+            case "feedback.disabled":
+                lines.append(feedbackDisabled ? "Feedback by email only" : "Feedback from the app allowed")
             default:
                 break
             }

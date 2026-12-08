@@ -1,0 +1,372 @@
+import Foundation
+
+// Sending one request to Kainor's feedback service (`feedback/README.md`), with App Attest.
+//
+// 1. The install's App Attest key: made once and its ID kept in the seventh Keychain item
+//    before anything else, then attested over a challenge from `POST /feedback/attest/challenge`
+//    at `POST /feedback/attest`. A refused challenge gets a new one; a key App Attest no longer
+//    knows (the app was deleted and installed again, which keeps the Keychain item but not
+//    the key) is made again.
+// 2. `POST /feedback` with an assertion over "POST /feedback", a line feed and the body. A
+//    `401 not_genuine` gets one new assertion, as the README says, since the service cannot
+//    tell a write it retried from a replay.
+// 3. A send whose answer was lost (a dropped connection) keeps its reply token, so sending the
+//    same draft again sends the same token. The service then answers `409 token_used`, and the
+//    reference is looked up with `GET /feedback/threads` before a new token is made, so the
+//    report is not filed twice.
+//
+// One call at a time: the service needs a key's assertions in the order they were made.
+// Nothing here logs. A failure is recorded by kind in `FeedbackFailureLog`, never the text.
+
+/// Why a send did not go, by kind. The only thing about a failed send that is recorded.
+nonisolated enum FeedbackFailure: String, CaseIterable, Sendable {
+    /// App Attest, or the service's check of it, refused.
+    case attestRefused
+    /// The service's limit for this install or address.
+    case rateLimited
+    /// No answer from the service.
+    case network
+    /// The service answered with something else: unavailable, or a request it would not take.
+    case service
+    /// The Keychain item could not be read, so nothing was sent.
+    case keychain
+
+    var line: String {
+        switch self {
+        case .attestRefused:
+            "The feedback service couldn't confirm this is the genuine app, so email it to Kainor instead."
+        case .rateLimited:
+            "This phone has sent too many requests for now. Try again later, or email it to Kainor instead."
+        case .network:
+            "The feedback service couldn't be reached. Check the connection and try again, or email it to Kainor instead."
+        case .service:
+            "The feedback service couldn't take it just now. Try again shortly, or email it to Kainor instead."
+        case .keychain:
+            "This phone couldn't read where it keeps your requests, so nothing was sent. Email it to Kainor instead."
+        }
+    }
+}
+
+nonisolated enum FeedbackSendOutcome: Equatable, Sendable {
+    /// Sent, with the service's reference. `kept` is false when the Keychain would not take it.
+    case sent(reference: String, kept: Bool)
+    case failed(FeedbackFailure)
+}
+
+/// The service's routes (`feedback/README.md`), written without the leading slash, which the
+/// address and the signed client data add.
+nonisolated enum FeedbackPath {
+    static let send = "feedback"
+    static let threads = "feedback/threads"
+    static let challenge = "feedback/attest/challenge"
+    static let attest = "feedback/attest"
+}
+
+protocol FeedbackTransport: Sendable {
+    /// The answer's body and HTTP status. Throws when there was no answer.
+    func perform(_ request: URLRequest) async throws -> (Data, Int)
+}
+
+/// An ephemeral session: no cookies, no cache, nothing kept on disk.
+nonisolated struct URLSessionFeedbackTransport: FeedbackTransport {
+    static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 30
+        return URLSession(configuration: configuration)
+    }()
+
+    func perform(_ request: URLRequest) async throws -> (Data, Int) {
+        let (data, response) = try await Self.session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return (data, http.statusCode)
+    }
+}
+
+@MainActor
+final class FeedbackSender {
+    nonisolated deinit {} // DeinitPathTests
+
+    static let tokensHeader = "X-Feedback-Tokens"
+    static let keyHeader = "X-Attest-Key-Id"
+    static let assertionHeader = "X-Attest-Assertion"
+
+    private let base: URL
+    private let transport: any FeedbackTransport
+    private let attest: any FeedbackAttesting
+    private let store: any FeedbackRecordStoring
+    private let failures: FeedbackFailureLog
+    private let now: () -> Date
+
+    /// The draft whose send got no answer, and the token it went with. In memory only.
+    private var pending: (draft: FeedbackDraft, token: String)?
+
+    init(base: URL, transport: any FeedbackTransport = URLSessionFeedbackTransport(), attest: any FeedbackAttesting = DeviceAppAttest(),
+         store: any FeedbackRecordStoring = KeychainFeedbackStore(), failures: FeedbackFailureLog = .shared, now: @escaping () -> Date = Date.init) {
+        self.base = base
+        self.transport = transport
+        self.attest = attest
+        self.store = store
+        self.failures = failures
+        self.now = now
+    }
+
+    private struct Stop: Error {
+        let failure: FeedbackFailure
+        var http: Int? = nil
+    }
+
+    /// App Attest no longer knows the key.
+    private struct KeyGone: Error {}
+
+    private struct Answer {
+        let status: Int
+        let body: Data
+        var code: String? { (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["error"] as? String }
+        func string(_ name: String) -> String? { (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?[name] as? String }
+    }
+
+    func send(_ draft: FeedbackDraft) async -> FeedbackSendOutcome {
+        do {
+            return try await sendChecked(draft)
+        } catch let stop as Stop {
+            await failures.record(stop.failure, httpStatus: stop.http)
+            return .failed(stop.failure)
+        } catch {
+            await failures.record(.service, httpStatus: nil)
+            return .failed(.service)
+        }
+    }
+
+    private func sendChecked(_ draft: FeedbackDraft) async throws -> FeedbackSendOutcome {
+        var record: FeedbackKeychainRecord
+        do { record = try store.load() } catch { throw Stop(failure: .keychain) }
+
+        var token = try (pending?.draft == draft ? pending?.token : nil) ?? newToken()
+        pending = (draft, token)
+        var keyRenewed = false
+        var tokenRenewed = false
+
+        while true {
+            let keyId = try await attestedKey(&record)
+            let body: Data
+            do { body = try FeedbackSendBody(draft: draft, token: token).encoded() } catch { throw Stop(failure: .service) }
+            let answer: Answer
+            do {
+                answer = try await asserted(method: "POST", path: FeedbackPath.send, body: body, signed: body, headers: [:], keyId: keyId, record: &record)
+            } catch is KeyGone {
+                guard !keyRenewed else { throw Stop(failure: .attestRefused) }
+                keyRenewed = true
+                record.forgetAttestKey()
+                try save(record)
+                continue
+            }
+            switch answer.status {
+            case 201:
+                guard let reference = answer.string("reference"), !reference.isEmpty else { throw Stop(failure: .service, http: 201) }
+                return finish(reference: reference, token: token, record: &record)
+            case 409 where answer.code == "token_used":
+                // The first try of this send may have landed: ask which request holds the token.
+                if let reference = try await lookUp(token: token, keyId: keyId, record: &record) {
+                    return finish(reference: reference, token: token, record: &record)
+                }
+                guard !tokenRenewed else { throw Stop(failure: .service, http: 409) }
+                tokenRenewed = true
+                token = try newToken()
+                pending = (draft, token)
+            default:
+                throw Self.stop(for: answer)
+            }
+        }
+    }
+
+    private func finish(reference: String, token: String, record: inout FeedbackKeychainRecord) -> FeedbackSendOutcome {
+        pending = nil
+        record.add(.init(reference: reference, token: token, sent: now()))
+        let kept = (try? store.save(record)) != nil
+        return .sent(reference: reference, kept: kept)
+    }
+
+    private func newToken() throws -> String {
+        guard let token = FeedbackToken.make() else { throw Stop(failure: .service) }
+        return token
+    }
+
+    private func save(_ record: FeedbackKeychainRecord) throws {
+        do { try store.save(record) } catch { throw Stop(failure: .keychain) }
+    }
+
+    private static func stop(for answer: Answer) -> Stop {
+        switch answer.status {
+        case 429: Stop(failure: .rateLimited, http: 429)
+        case 401: Stop(failure: .attestRefused, http: 401)
+        default: Stop(failure: .service, http: answer.status)
+        }
+    }
+
+    /// The reference of the request that holds `token`, or nil when the service knows none.
+    private func lookUp(token: String, keyId: String, record: inout FeedbackKeychainRecord) async throws -> String? {
+        let answer: Answer
+        do {
+            answer = try await asserted(method: "GET", path: FeedbackPath.threads, body: nil, signed: Data(token.utf8),
+                                        headers: [Self.tokensHeader: token], keyId: keyId, record: &record)
+        } catch is KeyGone {
+            throw Stop(failure: .attestRefused)
+        }
+        guard answer.status == 200 else { throw Self.stop(for: answer) }
+        guard let object = try? JSONSerialization.jsonObject(with: answer.body) as? [String: Any],
+              let threads = object["threads"] as? [[String: Any]] else { throw Stop(failure: .service, http: 200) }
+        return threads.compactMap { $0["reference"] as? String }.first { !$0.isEmpty }
+    }
+
+    // MARK: - App Attest
+
+    /// The install's attested key, made and attested first when there is none.
+    private func attestedKey(_ record: inout FeedbackKeychainRecord) async throws -> String {
+        if let keyId = record.attestKeyId, record.attestKeyAttested { return keyId }
+        // A key made in this send that App Attest has not yet attested. Refused on its first
+        // attestation, there is no point making another: the device will not attest.
+        var freshUnattested = false
+        for _ in 0..<3 {
+            let keyId: String
+            if let kept = record.attestKeyId {
+                keyId = kept
+            } else {
+                do { keyId = try await attest.generateKey() } catch { throw Self.stop(for: error) }
+                freshUnattested = true
+                record.attestKeyId = keyId
+                record.attestKeyAttested = false
+                try save(record)
+            }
+
+            let challengeAnswer = try await perform(path: FeedbackPath.challenge, method: "POST", body: Data(), headers: [:])
+            guard challengeAnswer.status == 200 else { throw Self.stop(for: challengeAnswer) }
+            guard let challenge = challengeAnswer.string("challenge"), !challenge.isEmpty else { throw Stop(failure: .service, http: 200) }
+
+            let attestation: Data
+            do {
+                attestation = try await attest.attestKey(keyId, clientDataHash: FeedbackClientData.challengeHash(challenge))
+            } catch FeedbackAttestError.invalidKey {
+                // Gone, or attested already by an earlier try the service did not take
+                // (`challenge_refused`, in this send or an earlier one): a new key.
+                guard !freshUnattested else { throw Stop(failure: .attestRefused) }
+                record.forgetAttestKey()
+                try save(record)
+                continue
+            } catch FeedbackAttestError.unavailable {
+                // Apple's server, for now: the key is kept for the next try.
+                throw Stop(failure: .network)
+            } catch {
+                // Any other refusal: Apple's guidance is to discard the key, so the next send
+                // makes a new one instead of trying this one again.
+                record.forgetAttestKey()
+                try? store.save(record)
+                throw Stop(failure: .attestRefused)
+            }
+            freshUnattested = false
+
+            let body = try JSONSerialization.data(withJSONObject: ["keyId": keyId, "challenge": challenge,
+                                                                   "attestation": attestation.base64EncodedString()],
+                                                  options: [.sortedKeys])
+            let answer = try await perform(path: FeedbackPath.attest, method: "POST", body: body, headers: [:])
+            switch answer.status {
+            case 201:
+                record.attestKeyAttested = true
+                try save(record)
+                return keyId
+            case 401 where answer.code == "challenge_refused":
+                continue
+            case 401:
+                record.forgetAttestKey()
+                try save(record)
+                throw Stop(failure: .attestRefused, http: 401)
+            default:
+                throw Self.stop(for: answer)
+            }
+        }
+        throw Stop(failure: .attestRefused)
+    }
+
+    private static func stop(for attestError: Error) -> Stop {
+        (attestError as? FeedbackAttestError) == .unavailable ? Stop(failure: .network) : Stop(failure: .attestRefused)
+    }
+
+    /// One call with an assertion, and one more with a new assertion after `401 not_genuine`.
+    /// After the second, the key is marked as not attested, so the next send attests it again.
+    private func asserted(method: String, path: String, body: Data?, signed: Data, headers: [String: String], keyId: String,
+                          record: inout FeedbackKeychainRecord) async throws -> Answer {
+        let hash = FeedbackClientData.hash(method: method, path: path, signed: signed)
+        var answer: Answer?
+        for _ in 0..<2 {
+            let assertion: Data
+            do {
+                assertion = try await attest.generateAssertion(keyId, clientDataHash: hash)
+            } catch FeedbackAttestError.invalidKey {
+                throw KeyGone()
+            } catch {
+                throw Self.stop(for: error)
+            }
+            var all = headers
+            all[Self.keyHeader] = keyId
+            all[Self.assertionHeader] = assertion.base64EncodedString()
+            let next = try await perform(path: path, method: method, body: body, headers: all)
+            answer = next
+            guard next.status == 401, next.code == "not_genuine" else { return next }
+        }
+        record.attestKeyAttested = false
+        try? store.save(record)
+        return answer!
+    }
+
+    private func perform(path: String, method: String, body: Data?, headers: [String: String]) async throws -> Answer {
+        var request = URLRequest(url: base.appendingPathComponent(path))
+        request.httpMethod = method
+        request.httpBody = body
+        if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        do {
+            let (data, status) = try await transport.perform(request)
+            return Answer(status: status, body: data)
+        } catch {
+            throw Stop(failure: .network)
+        }
+    }
+}
+
+// MARK: - diagnostics
+
+/// Failed sends, by kind and HTTP status, for the diagnostic report. In memory only, like
+/// `DiagnosticsRecorder`, and never the text, the report, the email or a token.
+actor FeedbackFailureLog {
+    static let shared = FeedbackFailureLog()
+
+    nonisolated struct Entry: Equatable, Sendable {
+        let time: Date
+        let failure: FeedbackFailure
+        let httpStatus: Int?
+    }
+
+    private(set) var entries: [Entry] = []
+    private let capacity: Int
+
+    init(capacity: Int = 20) { self.capacity = max(1, capacity) }
+
+    func record(_ failure: FeedbackFailure, httpStatus: Int?) {
+        entries.append(Entry(time: Date(), failure: failure, httpStatus: httpStatus))
+        if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
+    }
+
+    /// The report's section, or nothing when no send failed.
+    func reportLines() -> [String] {
+        guard !entries.isEmpty else { return [] }
+        let formatter = ISO8601DateFormatter()
+        return ["Send Feedback failures"] + entries.map { entry in
+            var line = "  " + formatter.string(from: entry.time) + "  " + entry.failure.rawValue
+            if let status = entry.httpStatus { line += "  http=" + String(status) }
+            return line
+        }
+    }
+}

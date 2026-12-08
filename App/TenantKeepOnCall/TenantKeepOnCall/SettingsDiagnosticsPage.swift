@@ -26,6 +26,14 @@ struct SettingsDiagnosticsPage: View {
     var body: some View {
         Form {
             diagnosticsSection
+            Section {
+                NavigationLink {
+                    SendFeedbackView(lastAuthFailure: lastAuthFailure)
+                } label: {
+                    Label("Send Feedback", systemImage: "bubble.left.and.text.bubble.right")
+                }
+                .accessibilityHint("Send Kainor a bug, a feature request, a question or a security problem, with this report if you choose.")
+            }
         }
         .navigationTitle("Diagnostics")
         // On the page, not the Section, for the same reason as the role activation sheet.
@@ -197,6 +205,11 @@ struct SettingsDiagnosticsPage: View {
         let clashes = ManagedConfigStore.read().reportLines
         if !clashes.isEmpty {
             text += "\n\n" + clashes.joined(separator: "\n")
+        }
+        // Failed sends from Send Feedback, by kind and HTTP status only.
+        let feedbackFailures = await FeedbackFailureLog.shared.reportLines()
+        if !feedbackFailures.isEmpty {
+            text += "\n\n" + feedbackFailures.joined(separator: "\n")
         }
         report = text
         reportGeneratedAt = Date()

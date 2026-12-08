@@ -61,6 +61,8 @@
 		<string>scmx</string>
 		<string>intunemam-mtd</string>
 	</array>
+	<key>TKFeedbackServiceURL</key>
+	<string></string>
 	<key>TKAppIdentifierPrefix</key>
 	<string>$(AppIdentifierPrefix)</string>
 	<key>UIApplicationSceneManifest</key>
