@@ -262,10 +262,11 @@ public actor ApprovalsService: ApprovalsProviding {
     /// How long a stage found at sheet open is used before it is looked up again.
     static let preparedFor: TimeInterval = 120
     /// Microsoft's end of the session, once this service has heard it: by a stage lookup when
-    /// a decision sheet opened or at a tap (loop task 42c), or by a decision's own token
-    /// (loop task 43b). Every later decision fails with it and asks for no token: once the end
-    /// is heard the sign-in is left, and asking again would find nobody signed in, which
-    /// GraphClient reads as consent required.
+    /// a decision sheet opened or at a tap (loop task 42c), by a decision's own token
+    /// (loop task 43b), by either list's read, or elsewhere in the process, as the client's
+    /// record of the end has it (loop task C5, 19a). Every later decision fails with it and
+    /// asks for no token: once the end is heard the sign-in is left, and asking again would
+    /// find nobody signed in, which GraphClient reads as consent required.
     ///
     /// Kept for the service's life, which is safe because the service belongs to one
     /// session: `LiveSession` builds one, and a sign-in, a restore or a tenant switch builds
@@ -342,7 +343,10 @@ public actor ApprovalsService: ApprovalsProviding {
         } catch let error as GraphError {
             switch error {
             case .consentRequired: return .failure(.consentRequired)
-            case .sessionEnded(let heard): return .failure(.sessionEnded(heard))
+            case .sessionEnded(let heard):
+                // Kept, so the next decision says the end rather than consent required (19a).
+                heardEnd = heard
+                return .failure(.sessionEnded(heard))
             case .signInRenewal(let renewal): return .failure(.signInRenewal(renewal))
             case .notAuthorized, .unauthorized: return .failure(.notAuthorized)
             default:               return .failure(.unavailable)
@@ -392,7 +396,10 @@ public actor ApprovalsService: ApprovalsProviding {
         } catch let error as GraphError {
             switch error {
             case .consentRequired: return .failure(.consentRequired)
-            case .sessionEnded(let heard): return .failure(.sessionEnded(heard))
+            case .sessionEnded(let heard):
+                // Kept, so the next decision says the end rather than consent required (19a).
+                heardEnd = heard
+                return .failure(.sessionEnded(heard))
             case .signInRenewal(let renewal): return .failure(.signInRenewal(renewal))
             case .notAuthorized, .unauthorized: return .failure(.notAuthorized)
             default:               return .failure(.unavailable)
@@ -430,24 +437,36 @@ public actor ApprovalsService: ApprovalsProviding {
         case ended(SessionEndHeard)
     }
 
-    /// What a failed stage lookup met, as the decision's outcome, worded by the screens'
-    /// existing lines for it (loop task 43b). Nothing was sent and nothing is retried. Read
-    /// as `ActionRunner` reads the same errors on a write, except where the lookup is a read:
-    /// a 403, or a 401 with no challenge (which every module reads as its not authorized), is
-    /// Microsoft refusing this approver, the outcome a write's 403 gives (`notAuthorized`),
-    /// not a transport failure or a missing permission; and a claims challenge on the read is
-    /// the challenge, which both screens already word.
+    /// What a lookup Microsoft refused says: a 403, or a 401 with no challenge. Microsoft
+    /// does not say why, so this does not say the account isn't an approver (loop task C5,
+    /// 19e); a write's own 403 still says that, as the gate reads it.
+    public static let lookupRefusedLine = "Microsoft refused to let your account read this request's approval, so your decision wasn't sent."
+    /// What a lookup Microsoft answered with a server error, or with something unreadable,
+    /// says. Only the lookup, a read, went out, so the decision was not carried out
+    /// (loop task C5, 19d).
+    public static let lookupFailedLine = "Microsoft Entra couldn't show this request's approval just now, so your decision wasn't sent. Try again shortly."
+    /// What a lookup the connection cut off says, for the same reason (loop task C5, 19d).
+    public static let lookupCutOffLine = "The connection failed before TenantKeep could read this request's approval, so your decision wasn't sent. Try again."
+
+    /// What a failed stage lookup met, as the decision's outcome (loop task 43b). Nothing was
+    /// sent and nothing is retried. Read as `ActionRunner` reads the same errors on a write,
+    /// except where the lookup is a read: a claims challenge on the read is the challenge,
+    /// which both screens already word; a 403, or a 401 with no challenge, is a refusal of the
+    /// read whose reason Microsoft does not give (`lookupRefusedLine`, C5 19e); and a server
+    /// error, an unreadable answer or a cut-off connection says the decision wasn't sent
+    /// (`lookupFailedLine`, `lookupCutOffLine`, C5 19d), never a write's "may not have been
+    /// carried out". Those three are `refused`, whose reason every screen shows as it is.
     static func lookupOutcome(_ error: Error) -> ActionOutcome {
-        guard let error = error as? GraphError else { return .failed(.transport(status: -1)) }
+        guard let error = error as? GraphError else { return .failed(.refused(reason: lookupCutOffLine)) }
         switch error {
         case .notFound:                       return .failed(.notFound)
         case .consentRequired:                return .failed(.consentRequired)
-        case .notAuthorized, .unauthorized:   return .notAuthorized(eligible: [])
+        case .notAuthorized, .unauthorized:   return .failed(.refused(reason: lookupRefusedLine))
         case .signInRenewal(let renewal):     return .challenged(renewal.challenge)
         case .throttled(let retryAfter):      return .failed(.throttled(retryAfter: retryAfter))
-        case .serviceUnavailable(let status): return .failed(.serviceUnavailable(status: status))
-        case .transport(let status):          return .failed(.transport(status: status))
-        case .decodeFailure:                  return .failed(.transport(status: -1))
+        case .serviceUnavailable:             return .failed(.refused(reason: lookupFailedLine))
+        case .transport(let status):          return .failed(.refused(reason: status > 0 ? lookupFailedLine : lookupCutOffLine))
+        case .decodeFailure:                  return .failed(.refused(reason: lookupFailedLine))
         case .badRequest(let code):           return .failed(.badRequest(code: code))
         case .cancelled:                      return .failed(.cancelled)
         case .differentAccount:               return .failed(.differentAccount)
@@ -477,9 +496,16 @@ public actor ApprovalsService: ApprovalsProviding {
         return .mine(path: route.base + "/" + route.collection + "/" + mine.id)
     }
 
+    /// The end this service has heard, or failing that one heard elsewhere in the process,
+    /// which is then kept (loop task C5, 19a).
+    private func endHeard() -> SessionEndHeard? {
+        if heardEnd == nil, let elsewhere = graph.sessionEndHeardInProcess { heardEnd = elsewhere }
+        return heardEnd
+    }
+
     public func prepare(_ approval: PendingApproval) async -> ApprovalsError? {
         // The end already heard: nothing is looked up, and the decision says so.
-        guard heardEnd == nil else { return nil }
+        guard endHeard() == nil else { return nil }
         switch await lookUpStage(approval) {
         case .mine(let path):
             prepared[approval.id] = (path, now())
@@ -503,9 +529,10 @@ public actor ApprovalsService: ApprovalsProviding {
     /// changed meanwhile fails the write as it always could; it is never sent twice.
     public func decide(_ approval: PendingApproval, _ decision: ApprovalDecision, justification: String) async -> ActionOutcome {
         // Microsoft ended the session, heard by this service at a sheet's lookup, at a tap's,
-        // or by a decision's token: nothing is looked up or sent, no token is asked for, and
-        // the decision says the sign-in ended (loop tasks 42c and 43b).
-        if let heardEnd {
+        // by a decision's token, by a list's read, or elsewhere in the process: nothing is
+        // looked up or sent, no token is asked for, and the decision says the sign-in ended
+        // (loop tasks 42c, 43b and C5).
+        if let heardEnd = endHeard() {
             return await notSent(approval, decision, justification: justification, heard: heardEnd)
         }
         let stagePath: String

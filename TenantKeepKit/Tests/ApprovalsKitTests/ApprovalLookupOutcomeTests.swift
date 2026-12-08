@@ -114,9 +114,20 @@ final class ApprovalLookupOutcomeTests: XCTestCase {
         XCTAssertEqual(StageStub.sent, [], "refused at the token")
     }
 
-    func testARefusedLookupSaysMicrosoftRefusedThisApprover() async {
+    /// Loop task C5, 19e: a 403 on the lookup, a read, does not say the account isn't an
+    /// approver, which Microsoft did not say; it says the read was refused and nothing was sent.
+    func testARefusedLookupSaysTheReadWasRefusedNotThatTheAccountIsntAnApprover() async {
         let outcome = await decide(answering: .init(status: 403, body: #"{"error":{"code":"Forbidden"}}"#))
-        XCTAssertEqual(outcome, .notAuthorized(eligible: []))
+        XCTAssertEqual(outcome, .failed(.refused(reason: ApprovalsService.lookupRefusedLine)))
+        XCTAssertEqual(ApprovalsService.lookupRefusedLine,
+                       "Microsoft refused to let your account read this request's approval, so your decision wasn't sent.")
+        XCTAssertFalse(ApprovalsService.lookupRefusedLine.contains("approver"))
+    }
+
+    /// A 401 with no challenge on the lookup: the same refusal, not a permission.
+    func testAnUnauthorizedLookupSaysTheReadWasRefused() async {
+        let outcome = await decide(answering: .init(status: 401))
+        XCTAssertEqual(outcome, .failed(.refused(reason: ApprovalsService.lookupRefusedLine)))
     }
 
     func testAThrottledLookupSaysSo() async {
@@ -125,15 +136,45 @@ final class ApprovalLookupOutcomeTests: XCTestCase {
         XCTAssertEqual(StageStub.sent, ["GET"], "not retried")
     }
 
-    func testALookupMicrosoftFailedSaysSo() async {
-        let outcome = await decide(answering: .init(status: 503))
-        XCTAssertEqual(outcome, .failed(.serviceUnavailable(status: 503)))
-        XCTAssertEqual(StageStub.sent, ["GET"], "not retried")
+    /// Loop task C5, 19d: a lookup Microsoft failed says the decision wasn't sent, never a
+    /// write's "may not have been carried out": only the read went out.
+    func testALookupMicrosoftFailedSaysTheDecisionWasntSent() async {
+        for status in [500, 502, 503, 504] {
+            let outcome = await decide(answering: .init(status: status))
+            XCTAssertEqual(outcome, .failed(.refused(reason: ApprovalsService.lookupFailedLine)), "\(status)")
+            XCTAssertEqual(StageStub.sent, ["GET"], "not retried")
+        }
+        XCTAssertEqual(ApprovalsService.lookupFailedLine,
+                       "Microsoft Entra couldn't show this request's approval just now, so your decision wasn't sent. Try again shortly.")
     }
 
-    func testALookupCutOffOnTheNetworkSaysSo() async {
+    func testALookupCutOffOnTheNetworkSaysTheDecisionWasntSent() async {
         let outcome = await decide(answering: nil)
-        guard case .failed(.transport) = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertEqual(outcome, .failed(.refused(reason: ApprovalsService.lookupCutOffLine)))
+        XCTAssertEqual(ApprovalsService.lookupCutOffLine,
+                       "The connection failed before TenantKeep could read this request's approval, so your decision wasn't sent. Try again.")
+    }
+
+    /// A 200 the lookup cannot read: Microsoft answered, so the failed line, not the cut-off one.
+    func testALookupAnswerThatCannotBeReadSaysTheDecisionWasntSent() async {
+        let outcome = await decide(answering: .init(status: 200, body: "not json"))
+        XCTAssertEqual(outcome, .failed(.refused(reason: ApprovalsService.lookupFailedLine)))
+    }
+
+    /// No lookup failure borrows a write's lines: none may have happened, and none says the
+    /// request may have arrived (19d).
+    func testNoLookupFailureSaysTheDecisionMayHaveBeenCarriedOut() async {
+        let replies: [(StageStub.Reply?, [AuthError?])] = [
+            (.init(status: 500), []), (.init(status: 503), []), (.init(status: 418), []), (nil, []),
+            (.init(status: 200, body: "not json"), []), (.init(status: 403), []),
+        ]
+        for (reply, auth) in replies {
+            let outcome = await decide(answering: reply, auth: auth)
+            guard case .failed(let failure) = outcome else { XCTFail("\(outcome)"); continue }
+            XCTAssertFalse(failure.mayHaveHappened, "\(String(describing: reply?.status))")
+            XCTAssertFalse(failure.description.contains("may not have been carried out"), failure.description)
+            XCTAssertFalse(failure.description.contains("may still have arrived"), failure.description)
+        }
     }
 
     func testALookupWhoseSignInWasClosedIsCancelled() async {

@@ -155,7 +155,8 @@ public enum GraphError: Error, Sendable, Equatable, SignInRenewalCarrying, Sessi
     /// account, and nothing was sent. Recorded as a tenant mismatch, as the sign-in, the
     /// device list, the device page and an activation record it. Until loop task 43 this was
     /// `cancelled`, so a module recorded the guard's refusal as a closed prompt. Never sent
-    /// again: like `cancelled`, a write that meets it fails as cancelled.
+    /// again: a write that meets it fails as `ActionFailure.differentAccount` (loop task 43b),
+    /// is logged "not sent: different account", and is not offered to resume.
     case differentAccount
 
     public var signInRenewal: SignInRenewal? {
@@ -442,6 +443,17 @@ public final class GraphClient: Sendable {
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         cfg.timeoutIntervalForRequest = timeout
         return URLSession(configuration: cfg)
+    }
+
+    /// Microsoft's end of the last session to end in this client's ledger, as this client's
+    /// record of the end kept it, while nobody has signed in or restored since
+    /// (`SessionEndRecord.endHeard(since:)`): what a service that belongs to that session
+    /// says for a decision, though its own requests heard nothing, because a token asked for
+    /// now would find nobody signed in, which reads as consent required (loop task C5, 19a).
+    /// Nil when no end was heard in this process, when the session ended by a sign-out or an
+    /// erase, and once a new session has begun.
+    public var sessionEndHeardInProcess: SessionEndHeard? {
+        sessionEnds.endHeard(since: ledger)
     }
 
     // MARK: - building

@@ -175,7 +175,10 @@ final class ApprovalLookupAndDifferentAccountTests: XCTestCase {
         }
         XCTAssertEqual(auth.calls, 1)
 
-        for (status, failure) in [(503, ActionFailure.serviceUnavailable(status: 503)), (404, .notFound)] {
+        // A lookup Microsoft failed or refused says the decision wasn't sent, never a write's
+        // "may not have been carried out" or "not an approver" (loop task C5, 19d and 19e).
+        for (status, failure) in [(503, ActionFailure.refused(reason: ApprovalsService.lookupFailedLine)),
+                                  (403, .refused(reason: ApprovalsService.lookupRefusedLine)), (404, .notFound)] {
             let q = parts(OtherAccountAtThePrompt(), status: status)
             let fresh = ApprovalsService(graph: q.graph, runner: q.runner, log: q.log, tenantId: { [tenant] in tenant })
             let reply = await WatchHandlers.decide(fresh, id: approval.id, approve: false, reason: "Not on the rota", known: [approval])
