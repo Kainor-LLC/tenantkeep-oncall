@@ -98,7 +98,7 @@ sealed class TestDevice : IDisposable
 
     /// <summary>The attestation object, base64, as DCAppAttestService.attestKey would return it for SHA-256(challenge).</summary>
     public string Attestation(TestAuthority authority, string challenge, string appId = OnCall, byte[]? aaguid = null,
-        uint counter = 0, byte[]? credentialId = null, string? nonceChallenge = null, string format = "apple-appattest", bool withIntermediate = true)
+        uint counter = 0, byte[]? credentialId = null, string? nonceChallenge = null, string format = "apple-appattest", bool withIntermediate = true, int extraCertificates = 0)
     {
         var authData = AttestedAuthData(appId, aaguid ?? AppAttestService.ProductionAaguid, counter, credentialId ?? KeyIdBytes);
         var nonce = SHA256.HashData([.. authData, .. SHA256.HashData(Encoding.UTF8.GetBytes(nonceChallenge ?? challenge))]);
@@ -109,9 +109,10 @@ sealed class TestDevice : IDisposable
         writer.WriteTextString("attStmt");
         writer.WriteStartMap(2);
         writer.WriteTextString("x5c");
-        writer.WriteStartArray(withIntermediate ? 2 : 1);
+        writer.WriteStartArray((withIntermediate ? 2 : 1) + extraCertificates);
         writer.WriteByteString(authority.CredentialCertificate(Key, nonce));
         if (withIntermediate) writer.WriteByteString(authority.Intermediate.RawData);
+        for (var i = 0; i < extraCertificates; i++) writer.WriteByteString(authority.Intermediate.RawData);
         writer.WriteEndArray();
         writer.WriteTextString("receipt");
         writer.WriteByteString([1, 2, 3]);
@@ -211,7 +212,46 @@ sealed class MemoryAttestStore : IAttestStore
         Keys[keyId].ETag = new ETag((++_version).ToString());
     }
 
-    public Task<bool> UseChallengeAsync(string id, DateTimeOffset expires, CancellationToken cancel) => Task.FromResult(Used.Add(id));
+    public Task<bool> UseChallengeAsync(string id, DateTimeOffset expires, CancellationToken cancel)
+    {
+        if (!Used.Add(id)) return Task.FromResult(false);
+        Expiries[id] = expires;
+        return Task.FromResult(true);
+    }
+
+    /// <summary>Each used challenge's expiry.</summary>
+    public Dictionary<string, DateTimeOffset> Expiries { get; } = [];
+    /// <summary>The table's Timestamp for each key, as the service would set it on its last write; set by a test.</summary>
+    public Dictionary<string, DateTimeOffset> LastWritten { get; } = [];
+
+    public Task<IReadOnlyList<AttestedKey>> KeysAsync(CancellationToken cancel) =>
+        Task.FromResult<IReadOnlyList<AttestedKey>>([.. Keys.Values.Select(k =>
+        {
+            var copy = Copy(k);
+            copy.Timestamp = LastWritten.TryGetValue(k.RowKey, out var at) ? at : null;
+            return copy;
+        })]);
+
+    public Task<IReadOnlyList<UsedChallenge>> ChallengesAsync(CancellationToken cancel) =>
+        Task.FromResult<IReadOnlyList<UsedChallenge>>([.. Used.Select(id => new UsedChallenge { RowKey = id, Expires = Expiries.GetValueOrDefault(id) })]);
+
+    /// <summary>Runs before a key is deleted, so a test can have an assertion use it first.</summary>
+    public Action<AttestedKey> BeforeDelete { get; set; } = _ => { };
+
+    public Task<bool> DeleteKeyAsync(AttestedKey key, CancellationToken cancel)
+    {
+        BeforeDelete(key);
+        if (!Keys.TryGetValue(key.RowKey, out var held) || held.ETag != key.ETag) return Task.FromResult(false);
+        Keys.Remove(key.RowKey);
+        return Task.FromResult(true);
+    }
+
+    public Task DeleteChallengeAsync(string id, CancellationToken cancel)
+    {
+        Used.Remove(id);
+        Expiries.Remove(id);
+        return Task.CompletedTask;
+    }
 }
 
 sealed class FixedChallengeKey : IChallengeKey

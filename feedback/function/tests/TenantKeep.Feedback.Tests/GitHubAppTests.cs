@@ -63,7 +63,8 @@ public sealed class GitHubAppTests : IDisposable
         if (path.EndsWith("/issues") && request.Method == HttpMethod.Post) return Ok(new { number = 142 }, HttpStatusCode.Created);
         if (path.EndsWith("/comments") && request.Method == HttpMethod.Post) return Ok(new { id = 1 }, HttpStatusCode.Created);
         if (path.EndsWith("/issues/404")) return new HttpResponseMessage(HttpStatusCode.NotFound);
-        if (path.EndsWith("/issues/142")) return Ok(new { number = 142, state = "closed", state_reason = "not_planned", labels = new[] { new { name = "bug" }, new { name = "status:planned" } } });
+        if (path.EndsWith("/issues/142")) return Ok(new { number = 142, state = "closed", state_reason = "not_planned", closed_at = "2026-09-08T09:30:00Z", labels = new[] { new { name = "bug" }, new { name = "status:planned" } } });
+        if (path.EndsWith("/issues/143")) return Ok(new { number = 143, state = "open", state_reason = "reopened", closed_at = (string?)null, labels = Array.Empty<object>() });
         if (path.EndsWith("/issues/142/comments"))
             return Ok(new object[]
             {
@@ -137,7 +138,19 @@ public sealed class GitHubAppTests : IDisposable
         Assert.True(issue.Closed);
         Assert.Equal("not_planned", issue.StateReason);
         Assert.Equal(["bug", "status:planned"], issue.Labels);
+        Assert.Equal(new DateTimeOffset(2026, 9, 8, 9, 30, 0, TimeSpan.Zero), issue.ClosedAt);
         Assert.Equal([("From Connor", "OWNER", (long?)null), ("From the App", "NONE", 123456L)], comments.Select(c => (c.Body, c.Association, c.ViaAppId)));
+    }
+
+    [Fact]
+    public async Task AReopenedIssueIsOpenWithNoClosedDate()
+    {
+        _answer = Routed;
+        var repository = await Make().App.OpenAsync(default);
+        var issue = await repository.GetIssueAsync(143, default);
+        Assert.NotNull(issue);
+        Assert.False(issue.Closed);
+        Assert.Null(issue.ClosedAt);
     }
 
     [Fact]
@@ -169,6 +182,50 @@ public sealed class GitHubAppTests : IDisposable
             : new HttpResponseMessage(HttpStatusCode.MovedPermanently) { Headers = { Location = new Uri("https://api.github.com/repositories/9/issues/1") } };
         var repository = await Make().App.OpenAsync(default);
         Assert.Null(await repository.GetIssueAsync(142, default));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Gone, 410)]
+    [InlineData(HttpStatusCode.MovedPermanently, 301)]
+    [InlineData(HttpStatusCode.NotFound, 404)]
+    public async Task AnIssueGitHubDoesNotShowReadsWithItsStatus(HttpStatusCode answer, int status)
+    {
+        _answer = r => r.RequestUri!.AbsolutePath.EndsWith("/access_tokens")
+            ? Ok(new { token = "installation-token" }, HttpStatusCode.Created)
+            : new HttpResponseMessage(answer);
+        var repository = await Make().App.OpenAsync(default);
+
+        var read = await repository.ReadIssueAsync(142, default);
+
+        Assert.Null(read.Issue);
+        Assert.Equal(status, read.Status);
+        Assert.Null(await repository.GetIssueAsync(142, default));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IssuesTurnedOnIsReadFromTheConfiguredRepository(bool on)
+    {
+        _answer = r => r.RequestUri!.AbsolutePath.EndsWith("/access_tokens")
+            ? Ok(new { token = "installation-token" }, HttpStatusCode.Created)
+            : Ok(new { has_issues = on });
+        var repository = await Make().App.OpenAsync(default);
+
+        Assert.Equal(on, await repository.IssuesEnabledAsync(default));
+        Assert.Equal("https://api.github.com/repos/Kainor-LLC/tenantkeep-feedback-private", _asked[^1].Uri);
+    }
+
+    [Fact]
+    public async Task ARenamedRepositoryIsNotReadAsIssuesTurnedOn()
+    {
+        _answer = r => r.RequestUri!.AbsolutePath.EndsWith("/access_tokens")
+            ? Ok(new { token = "installation-token" }, HttpStatusCode.Created)
+            : new HttpResponseMessage(HttpStatusCode.MovedPermanently);
+        var repository = await Make().App.OpenAsync(default);
+
+        var e = await Assert.ThrowsAsync<GitHubException>(() => repository.IssuesEnabledAsync(default));
+        Assert.Equal(301, e.Status);
     }
 
     [Theory]

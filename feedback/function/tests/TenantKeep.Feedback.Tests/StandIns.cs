@@ -50,6 +50,18 @@ sealed class MemoryStore : IFeedbackStore
         }
         return Task.FromResult(Rows.TryAdd(record.RowKey, record));
     }
+
+    public Exception? DeleteFails { get; set; }
+
+    public Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel) =>
+        Task.FromResult<IReadOnlyList<FeedbackRecord>>([.. Rows.Values]);
+
+    public Task DeleteAsync(string tokenHash, CancellationToken cancel)
+    {
+        if (DeleteFails is { } e) throw e;
+        Rows.Remove(tokenHash);
+        return Task.CompletedTask;
+    }
 }
 
 sealed class EmailKey : IEmailKey
@@ -74,6 +86,7 @@ sealed class FakeGitHub : IGitHub, IGitHubRepository
         public required string Body { get; init; }
         public required List<string> Labels { get; init; }
         public bool Closed { get; set; }
+        public DateTimeOffset? ClosedAt { get; set; }
         public string? StateReason { get; set; }
         public List<GitHubComment> Comments { get; } = [];
     }
@@ -110,10 +123,35 @@ sealed class FakeGitHub : IGitHub, IGitHubRepository
         return Task.CompletedTask;
     }
 
-    public Task<GitHubIssue?> GetIssueAsync(int issue, CancellationToken cancel)
+    /// <summary>Every issue asked for, in order.</summary>
+    public List<int> Asked { get; } = [];
+    /// <summary>A failure for one issue's read only.</summary>
+    public Func<int, Exception?> GetFails { get; set; } = _ => null;
+
+    /// <summary>The status GitHub gives for an issue it does not have: 404 unless a test sets 410 or 301.</summary>
+    public Dictionary<int, int> Missing { get; } = [];
+    /// <summary>The repository's has_issues; and how often it was asked.</summary>
+    public bool IssuesOn { get; set; } = true;
+    public int RepositoryAsked { get; private set; }
+
+    public async Task<GitHubIssue?> GetIssueAsync(int issue, CancellationToken cancel) =>
+        (await ReadIssueAsync(issue, cancel)).Issue;
+
+    public Task<IssueRead> ReadIssueAsync(int issue, CancellationToken cancel)
     {
+        Asked.Add(issue);
         if (Fails("get") is { } e) throw e;
-        return Task.FromResult(Issues.TryGetValue(issue, out var i) ? new GitHubIssue(issue, i.Closed, i.StateReason, i.Labels) : null);
+        if (GetFails(issue) is { } one) throw one;
+        return Task.FromResult(Issues.TryGetValue(issue, out var i)
+            ? new IssueRead(new GitHubIssue(issue, i.Closed, i.StateReason, i.Labels, i.ClosedAt), 200)
+            : new IssueRead(null, Missing.GetValueOrDefault(issue, 404)));
+    }
+
+    public Task<bool> IssuesEnabledAsync(CancellationToken cancel)
+    {
+        RepositoryAsked++;
+        if (Fails("repository") is { } e) throw e;
+        return Task.FromResult(IssuesOn);
     }
 
     public Task<IReadOnlyList<GitHubComment>> CommentsAsync(int issue, CancellationToken cancel) =>
@@ -121,7 +159,7 @@ sealed class FakeGitHub : IGitHub, IGitHubRepository
 }
 
 /// <summary>Every line the handler logs, written out with its values as a log sink would.</summary>
-sealed class CapturedLog : ILogger<FeedbackHandler>
+sealed class CapturedLog : ILogger<FeedbackHandler>, ILogger<Retention>
 {
     public List<string> Lines { get; } = [];
     public string All => string.Join("\n", Lines);

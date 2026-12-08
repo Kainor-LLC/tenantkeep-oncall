@@ -174,7 +174,7 @@ public sealed class AppAttestTests : IDisposable
     public async Task AChainToAnotherRootIsRefused()
     {
         // The service as it runs, pinned to Apple's root, refuses the stand-in authority's chain.
-        var pinned = new AppAttestService(_store, _challengeKey, _clock);
+        var pinned = new AppAttestService(_store, _challengeKey, _clock, allowDevelopment: true);
         Assert.Equal(AttestationOutcome.NotGenuine, await Attest(pinned, _device, c => _device.Attestation(_authority, c)));
 
         // And a chain from another authority is refused by a service pinned to this one.

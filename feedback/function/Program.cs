@@ -13,6 +13,8 @@ builder.ConfigureFunctionsWebApplication();
 
 // Warning and above only, and the code never logs anything a request carried.
 builder.Logging.SetMinimumLevel(LogLevel.Warning);
+// Except Retention's one run line a day, which carries counts only.
+builder.Logging.AddFilter("Kainor.TenantKeep.Feedback.Retention", LogLevel.Information);
 
 var options = FeedbackOptions.FromEnvironment();
 TokenCredential identity = new ManagedIdentityCredential(ManagedIdentityId.SystemAssigned);
@@ -37,11 +39,16 @@ builder.Services.AddSingleton<IGitHub>(provider => new GitHubApp(
     provider.GetRequiredService<TimeProvider>()));
 // App Attest (loop F2b): Apple's root is pinned in AppleAppAttestRoot.cs and no setting turns
 // the check off. Challenges are signed with a key derived from the email key, so any instance
-// can check a challenge another issued.
+// can check a challenge another issued. The development environment is refused in production
+// (APP_ATTEST_ALLOW_DEVELOPMENT, FeedbackOptions.cs).
+builder.Services.AddSingleton<IAttestStore>(new TableAttestStore(options, identity));
 builder.Services.AddSingleton<IAppAttest>(provider => new AppAttestService(
-    new TableAttestStore(options, identity),
+    provider.GetRequiredService<IAttestStore>(),
     new DerivedChallengeKey(provider.GetRequiredService<IEmailKey>()),
-    provider.GetRequiredService<TimeProvider>()));
+    provider.GetRequiredService<TimeProvider>(),
+    options.AllowDevelopmentAppAttest));
 builder.Services.AddSingleton<FeedbackHandler>();
+// Retention (loop F2c): once a day, what the service keeps is deleted when its time is up.
+builder.Services.AddSingleton<Retention>();
 
 builder.Build().Run();

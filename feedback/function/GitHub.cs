@@ -6,8 +6,19 @@ using System.Text.Json.Nodes;
 
 namespace Kainor.TenantKeep.Feedback;
 
-/// <summary>An issue as the service reads it: its state and its labels, nothing of its text.</summary>
-public sealed record GitHubIssue(int Number, bool Closed, string? StateReason, IReadOnlyList<string> Labels);
+/// <summary>
+/// An issue as the service reads it: its state, its labels and when it was last closed, nothing
+/// of its text. <paramref name="ClosedAt"/> is GitHub's closed_at, null while the issue is open.
+/// </summary>
+public sealed record GitHubIssue(int Number, bool Closed, string? StateReason, IReadOnlyList<string> Labels, DateTimeOffset? ClosedAt = null);
+
+/// <summary>
+/// An issue as GitHub answered for it: the issue, or, when GitHub does not show it, GitHub's
+/// status. 410 is an issue deleted from the repository (or a repository with issues turned
+/// off), 301 an issue transferred to another repository (or a renamed repository), 404 an
+/// issue GitHub will not show (or a wrong repository, or a lost access).
+/// </summary>
+public sealed record IssueRead(GitHubIssue? Issue, int Status);
 
 /// <summary>
 /// A comment as the service reads it. <paramref name="Association"/> is GitHub's
@@ -34,6 +45,13 @@ public interface IGitHubRepository
     Task AddCommentAsync(int issue, string body, CancellationToken cancel);
     /// <summary>The issue, or null when GitHub says it is not there (deleted or transferred).</summary>
     Task<GitHubIssue?> GetIssueAsync(int issue, CancellationToken cancel);
+    /// <summary>The issue, or GitHub's status for one it does not show (see <see cref="IssueRead"/>).</summary>
+    Task<IssueRead> ReadIssueAsync(int issue, CancellationToken cancel);
+    /// <summary>
+    /// Whether the repository answers at its configured name with issues turned on (GitHub's
+    /// has_issues). Throws when it cannot be read, a 301 for a renamed repository included.
+    /// </summary>
+    Task<bool> IssuesEnabledAsync(CancellationToken cancel);
     Task<IReadOnlyList<GitHubComment>> CommentsAsync(int issue, CancellationToken cancel);
 }
 
@@ -134,7 +152,11 @@ public sealed class GitHubApp : IGitHub
     /// GitHub's rate limit (it carries Retry-After, or no requests remaining) throws as 429,
     /// so it is not taken for a refusal.
     /// </summary>
-    static async Task<JsonNode?> SendAsync(HttpClient http, HttpRequestMessage request, CancellationToken cancel, bool notFoundIsNull = false)
+    static async Task<JsonNode?> SendAsync(HttpClient http, HttpRequestMessage request, CancellationToken cancel, bool notFoundIsNull = false) =>
+        (await SendWithStatusAsync(http, request, cancel, notFoundIsNull)).Json;
+
+    /// <summary>As <see cref="SendAsync"/>, with the status GitHub answered.</summary>
+    static async Task<(int Status, JsonNode? Json)> SendWithStatusAsync(HttpClient http, HttpRequestMessage request, CancellationToken cancel, bool notFoundIsNull)
     {
         HttpResponseMessage response;
         try
@@ -152,11 +174,11 @@ public sealed class GitHubApp : IGitHub
         using (response)
         {
             var status = (int)response.StatusCode;
-            if (notFoundIsNull && status is 301 or 404 or 410) return null;
+            if (notFoundIsNull && status is 301 or 404 or 410) return (status, null);
             if (status == 403 && IsRateLimit(response)) status = 429;
             if (status is < 200 or > 299) throw new GitHubException(status, "GitHub answered " + status + ".");
             var text = await response.Content.ReadAsStringAsync(cancel);
-            return text.Length == 0 ? null : JsonNode.Parse(text);
+            return (status, text.Length == 0 ? null : JsonNode.Parse(text));
         }
     }
 
@@ -191,13 +213,25 @@ public sealed class GitHubApp : IGitHub
             await SendAsync(http, request, cancel);
         }
 
-        public async Task<GitHubIssue?> GetIssueAsync(int issue, CancellationToken cancel)
+        public async Task<GitHubIssue?> GetIssueAsync(int issue, CancellationToken cancel) =>
+            (await ReadIssueAsync(issue, cancel)).Issue;
+
+        public async Task<IssueRead> ReadIssueAsync(int issue, CancellationToken cancel)
         {
             using var request = Request(HttpMethod.Get, $"{root}/issues/{issue}", token);
-            var answer = await SendAsync(http, request, cancel, notFoundIsNull: true);
-            if (answer is null) return null;
+            var (status, answer) = await SendWithStatusAsync(http, request, cancel, notFoundIsNull: true);
+            if (answer is null) return new IssueRead(null, status is 301 or 410 ? status : 404);
             var labels = answer["labels"]?.AsArray().Select(l => l?["name"]?.GetValue<string>()).OfType<string>().ToList() ?? [];
-            return new GitHubIssue(issue, answer["state"]?.GetValue<string>() == "closed", answer["state_reason"]?.GetValue<string>(), labels);
+            var closed = answer["state"]?.GetValue<string>() == "closed";
+            DateTimeOffset? closedAt = closed && answer["closed_at"] is JsonValue at && at.TryGetValue<DateTimeOffset>(out var when) ? when : null;
+            return new IssueRead(new GitHubIssue(issue, closed, answer["state_reason"]?.GetValue<string>(), labels, closedAt), status);
+        }
+
+        public async Task<bool> IssuesEnabledAsync(CancellationToken cancel)
+        {
+            using var request = Request(HttpMethod.Get, root, token);
+            var answer = await SendAsync(http, request, cancel);
+            return answer?["has_issues"] is JsonValue on && on.TryGetValue<bool>(out var enabled) && enabled;
         }
 
         /// <summary>Up to 300 comments, oldest first, three pages of GitHub's largest page.</summary>

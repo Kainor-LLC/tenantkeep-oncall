@@ -96,24 +96,36 @@ public sealed class AppAttestService : IAppAttest
     const int ChallengeRandomBytes = 16;
     /// <summary>How often a counter write that lost a race with another call of the same key is tried again.</summary>
     const int CounterAttempts = 3;
+    /// <summary>
+    /// The most certificates an attestation may carry. Apple's carries two, the credential
+    /// certificate and its intermediate; more is refused before any is loaded or a chain built.
+    /// </summary>
+    public const int MaxCertificates = 4;
 
     readonly IAttestStore _store;
     readonly IChallengeKey _challengeKey;
     readonly TimeProvider _time;
     readonly X509Certificate2 _root;
     readonly IReadOnlyList<string> _appIds;
+    readonly bool _allowDevelopment;
 
-    public AppAttestService(IAttestStore store, IChallengeKey challengeKey, TimeProvider time)
-        : this(store, challengeKey, time, AppleAppAttestRoot.Load(), KainorAppIds) { }
+    /// <param name="allowDevelopment">
+    /// Whether App Attest's development environment (an Xcode build's keys) is taken, from
+    /// <see cref="FeedbackOptions.AllowDevelopmentAppAttest"/>: refused in production unless
+    /// the setting says otherwise.
+    /// </param>
+    public AppAttestService(IAttestStore store, IChallengeKey challengeKey, TimeProvider time, bool allowDevelopment)
+        : this(store, challengeKey, time, AppleAppAttestRoot.Load(), KainorAppIds, allowDevelopment) { }
 
     /// <summary>Another root and app IDs, so a test can attest with keys and certificates it made.</summary>
-    internal AppAttestService(IAttestStore store, IChallengeKey challengeKey, TimeProvider time, X509Certificate2 root, IReadOnlyList<string> appIds)
+    internal AppAttestService(IAttestStore store, IChallengeKey challengeKey, TimeProvider time, X509Certificate2 root, IReadOnlyList<string> appIds, bool allowDevelopment = true)
     {
         _store = store;
         _challengeKey = challengeKey;
         _time = time;
         _root = root;
         _appIds = appIds;
+        _allowDevelopment = allowDevelopment;
     }
 
     /// <summary>
@@ -179,7 +191,7 @@ public sealed class AppAttestService : IAppAttest
         // 1. The chain, from the credential certificate through Apple's intermediate to the
         //    pinned root, at the service's time. No other root and no revocation check: Apple
         //    publishes none for App Attest.
-        var certificates = attestation.Certificates.Select(c => X509CertificateLoader.LoadCertificate(c)).ToList();
+        var certificates = LoadAll(attestation.Certificates, X509CertificateLoader.LoadCertificate);
         try
         {
             var leaf = certificates[0];
@@ -207,6 +219,7 @@ public sealed class AppAttestService : IAppAttest
                 : data.Aaguid.AsSpan().SequenceEqual(DevelopmentAaguid) ? "development"
                 : null;
             if (environment is null || !data.CredentialId!.AsSpan().SequenceEqual(keyId)) return null;
+            if (environment == "development" && !_allowDevelopment) return null;
 
             return new AttestedKey
             {
@@ -221,6 +234,25 @@ public sealed class AppAttestService : IAppAttest
         finally
         {
             foreach (var c in certificates) c.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Every certificate, loaded. When one fails to load, the ones already loaded are disposed
+    /// before the failure goes on to the caller.
+    /// </summary>
+    internal static List<X509Certificate2> LoadAll(IReadOnlyList<byte[]> raw, Func<byte[], X509Certificate2> load)
+    {
+        var loaded = new List<X509Certificate2>(raw.Count);
+        try
+        {
+            foreach (var bytes in raw) loaded.Add(load(bytes));
+            return loaded;
+        }
+        catch
+        {
+            foreach (var c in loaded) c.Dispose();
+            throw;
         }
     }
 
@@ -262,6 +294,8 @@ public sealed class AppAttestService : IAppAttest
         var keyId = Convert.ToHexStringLower(keyIdBytes);
         var key = await _store.FindKeyAsync(keyId, cancel);
         if (key is null) return refused;
+        // A key attested in the development environment while that was allowed is refused once it is not.
+        if (key.Environment == "development" && !_allowDevelopment) return refused;
 
         // The signature is ECDSA P-256 with SHA-256 over the nonce, SHA-256(authenticator data
         // || SHA-256(client data)), as Apple's step 3 has it: the nonce is the signed message.

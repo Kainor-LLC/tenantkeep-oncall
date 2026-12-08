@@ -4,6 +4,7 @@
     "logLevel": {
       "default": "Warning",
       "Function": "Warning",
+      "Function.Retention.User": "Information",
       "Host.Results": "Error",
       "Host.Aggregator": "Error",
       "Microsoft": "Warning",

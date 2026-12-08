@@ -54,7 +54,11 @@ public static class AppAttestFormat
                         {
                             certificates = [];
                             reader.ReadStartArray();
-                            while (reader.PeekState() != CborReaderState.EndArray) certificates.Add(reader.ReadByteString());
+                            while (reader.PeekState() != CborReaderState.EndArray)
+                            {
+                                if (certificates.Count == AppAttestService.MaxCertificates) throw new FormatException("More certificates than an attestation carries.");
+                                certificates.Add(reader.ReadByteString());
+                            }
                             reader.ReadEndArray();
                         }
                         else reader.SkipValue();

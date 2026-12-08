@@ -298,6 +298,8 @@ public sealed class AppAttestHandlerTests : IDisposable
         public Task<FeedbackRecord?> FindAsync(string tokenHash, CancellationToken cancel) =>
             _looks++ == 0 ? Task.FromResult<FeedbackRecord?>(null) : inner.FindAsync(tokenHash, cancel);
         public Task<bool> AddAsync(FeedbackRecord record, CancellationToken cancel) => inner.AddAsync(record, cancel);
+        public Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel) => inner.AllAsync(cancel);
+        public Task DeleteAsync(string tokenHash, CancellationToken cancel) => inner.DeleteAsync(tokenHash, cancel);
     }
 
     [Fact]
@@ -323,6 +325,8 @@ public sealed class AppAttestHandlerTests : IDisposable
             _added = true;
             return Task.FromResult(false);
         }
+        public Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel) => throw new NotSupportedException();
+        public Task DeleteAsync(string tokenHash, CancellationToken cancel) => throw new NotSupportedException();
     }
 
     // The table store for keys and challenges.

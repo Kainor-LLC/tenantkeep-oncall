@@ -1,12 +1,12 @@
 # TenantKeep Feedback Service
 
-Feedback from inside the app: a bug, a feature request, a question or a security problem, sent from Send Feedback, kept as an issue in Kainor's private GitHub repository, with Kainor's replies coming back to the app. The plan is `FEEDBACK-PLAN.md` in the private repository; this is loop F2, the service's core, with App Attest from loop F2b.
+Feedback from inside the app: a bug, a feature request, a question or a security problem, sent from Send Feedback, kept as an issue in Kainor's private GitHub repository, with Kainor's replies coming back to the app. The plan is `FEEDBACK-PLAN.md` in the private repository; this is loop F2, the service's core, with App Attest from loop F2b and what is deleted when from loop F2c.
 
 It is not published, and nothing here has been run against Azure, GitHub or a real App Attest key. Recovery by email (F5) and push for replies (F7) are later loops, and so is the app's side of App Attest (F3, F6).
 
 ## What It Does
 
-An Azure Functions app (.NET 10 isolated, Flex Consumption), in the same shape as `relay/function` and `watch/function`. Five endpoints:
+An Azure Functions app (.NET 10 isolated, Flex Consumption), in the same shape as `relay/function` and `watch/function`. Five endpoints, and once a day a timer function, Retention, that deletes what the service keeps when its time is up (see How Long It Is Kept):
 
 | Endpoint | What it does |
 |---|---|
@@ -43,7 +43,7 @@ The replies a person sees are:
 
 Nothing else: not the report's comments, not the automation's comments, not a collaborator's or anyone else's. Two things here are from GitHub's documentation and not yet checked against the real repository (verify): that a comment the App posts carries the App's ID in `performed_via_github_app`, and that a member whose membership of Kainor-LLC is private still shows as `MEMBER` to the App.
 
-Status comes from the issue: closed as not planned, or closed with `status:wont-do`, is `wontDo`; closed otherwise is `done`. An open issue is `done`, `wontDo`, `inProgress` or `planned` by the labels `status:done`, `status:wont-do`, `status:in-progress` and `status:planned`, in that order, and `received` with none of them. A deleted issue is `unavailable`. F8's status sync from the public issue sets those labels.
+Status comes from the issue: closed as not planned, or closed with `status:wont-do`, is `wontDo`; closed otherwise is `done`. An open issue is `done`, `wontDo`, `inProgress` or `planned` by the labels `status:done`, `status:wont-do`, `status:in-progress` and `status:planned`, in that order, and `received` with none of them. A deleted issue is `unavailable` until the next Retention run deletes its record (How Long It Is Kept); after that the token finds nothing. F8's status sync from the public issue sets those labels.
 
 ## What It Stores, and What It Does Not
 
@@ -67,11 +67,22 @@ And for each challenge that has been used, a row (partition `challenge`) with th
 
 It never stores the text, the report or the email: they live only in the private issue. It never receives or stores a tenant, account or device identifier of its own; anything of that kind is only what a person chose to write or attach, and it goes to the issue and nowhere else.
 
-The 90-day deletion after an issue closes (decision 2 in the plan) is not built yet, and nothing deletes used challenges or the keys of installs long gone either.
+## How Long It Is Kept
+
+Once a day, at 03:30 UTC, the Retention function (`Retention.cs`) deletes:
+
+- **A report's record, 90 days after its private issue was closed.** The record is the one row above: the token hash, the email HMAC, the issue number and reference, and the push address once F7 adds one. The service asks GitHub for each record's issue through the same GitHub App and interface as everything else, and goes by GitHub's `closed_at`, the last time the issue was closed. A record whose issue is open is never deleted, however old. A reopened issue is open, so it keeps its record, and when it is closed again its 90 days start from that close. A reply from the app is a comment and does not reopen the issue, so only reopening it starts the 90 days again.
+- **A report's record whose issue was deleted, at the next run.** When GitHub answers `410 Gone` for the issue, the record maps to nothing and is deleted, however recently the issue was closed and even if it never was. A repository with issues turned off also answers 410 for every issue, so the service first asks GitHub, once in that run, whether the repository answers at its configured name with issues turned on, and deletes nothing on a 410 unless it does.
+- **A used challenge, a day after it expired.** By then it can no longer be taken anyway, since a challenge is only good for five minutes.
+- **An App Attest key that no call has used for 180 days.** Every call that passes App Attest writes the key's counter, and the table stamps the row with the time of that write; a key whose last write is 180 days old is deleted, unless a call writes it while the run is deciding, which keeps it. After that, the install's calls are answered `401 not_genuine` until the app makes a new key and attests it (F3).
+
+A failure deletes nothing. If GitHub cannot be opened, every record is kept. If one issue cannot be read, its record is kept and the run goes on to the next. If GitHub cannot be reached or says it is limiting, that record and every one not yet asked about are kept until the next day's run. A record whose issue GitHub answers `404` or `301` for is kept and logged with its reference every run: a wrong `GITHUB_REPOSITORY` or a lost access also answers 404, and a renamed repository also answers 301, so neither may delete. An issue moved to another repository (301) therefore keeps its record until the issue is deleted there or the record is removed by hand.
+
+The private issue itself, with the text, the report and the email, is not deleted by the service: it stays in the private repository until Connor deletes it.
 
 ## What It Logs
 
-Warnings and errors only, and only a failure's kind, GitHub's status and a reference such as TK-142. Never a request body, the text, the report, the email, a token or its hash, and never an exception's message, because client libraries can quote what was sent in theirs. The rate limiter keeps its counters in memory, keyed by an HMAC of the address or the key ID under a key made when the process starts, as the relay does. Run `watch/infra/Set-LogLocationBlanking.ps1` on the service's workspace so Application Insights keeps no city or country.
+Warnings and errors only, and only a failure's kind, GitHub's status and a reference such as TK-142. The one exception is Retention's line once a day, at Information, with counts only: `Retention reports= gone= unread= challenges= keys=` (records deleted 90 days after close, records whose issue was deleted, records kept because GitHub could not be asked or did not show the issue, used challenges and unused keys deleted). Never a request body, the text, the report, the email, a token or its hash, and never an exception's message, because client libraries can quote what was sent in theirs. The rate limiter keeps its counters in memory, keyed by an HMAC of the address or the key ID under a key made when the process starts, as the relay does. Run `watch/infra/Set-LogLocationBlanking.ps1` on the service's workspace so Application Insights keeps no city or country.
 
 ## Limits
 
@@ -91,11 +102,11 @@ Every request must come from Kainor's apps, the iPhone app `com.kainor.tenantkee
 **Once per install, the attestation.** The app asks `POST /feedback/attest/challenge`, has `DCAppAttestService.attestKey` attest its key with the SHA-256 of the challenge's UTF-8 as the client data hash, and posts the key ID, the challenge and the attestation object (base64) to `POST /feedback/attest`. The service checks, in order:
 
 1. The challenge is one it issued (an HMAC under the challenge key), has not expired (with 30 seconds' allowance for an issuing instance whose clock is ahead), and has not been used; it is then used, whatever the attestation turns out to be. Otherwise `401 challenge_refused`, and the app asks for a new one.
-2. The attestation object, parsed with Microsoft's `System.Formats.Cbor` (part of the ASP.NET Core shared framework the function already runs on; no package is added), is `apple-appattest` with a certificate chain.
+2. The attestation object, parsed with Microsoft's `System.Formats.Cbor` (part of the ASP.NET Core shared framework the function already runs on; no package is added), is `apple-appattest` with a certificate chain of two to four certificates (Apple's has two). One with more is refused while it is read, before any certificate is loaded or a chain built. If one certificate cannot be loaded, the ones loaded before it are disposed.
 3. The chain runs from the credential certificate through Apple's intermediate to Apple's App Attest root, pinned in `AppleAppAttestRoot.cs` with where it came from and its fingerprint, at the service's clock, with no other root trusted. The chain is built only from the attestation's own certificates and the pinned root: certificate downloads are turned off, so an address in a caller's certificate is never fetched.
 4. The credential certificate's extension `1.2.840.113635.100.8.2` holds SHA-256(authenticator data, then SHA-256(challenge)).
 5. The key ID is the SHA-256 of the certificate's public key, and is the credential ID in the authenticator data.
-6. The authenticator data's app ID hash is one of the two app IDs above, its counter is 0, and its AAGUID is App Attest's production one (`appattest` and seven zero bytes) or development one (`appattestdevelop`).
+6. The authenticator data's app ID hash is one of the two app IDs above, its counter is 0, and its AAGUID is App Attest's production one (`appattest` and seven zero bytes) or development one (`appattestdevelop`). The development one, which keys from an Xcode build carry, is refused unless the setting `APP_ATTEST_ALLOW_DEVELOPMENT` is `true`. When that setting is not there, it is allowed only where `AZURE_FUNCTIONS_ENVIRONMENT` is `Development` (the local Functions host), so the service in Azure refuses it. A key attested in development while that was allowed is refused on every call once it is not. Any other value of the setting stops the service starting.
 
 Any other failure is `401 not_genuine`. The key is then stored (see What It Stores). Attesting a key that is already stored again answers `201` and leaves its counter alone.
 
@@ -107,9 +118,9 @@ Any other failure is `401 not_genuine`. The key is then stored (see What It Stor
 | `GET /feedback/threads` | `GET /feedback/threads`, a line feed, the `X-Feedback-Tokens` header's value exactly as sent |
 | `POST /feedback/threads/{ref}/reply` | `POST /feedback/threads/TK-142/reply` (the reference as in the path), a line feed, the body |
 
-The service checks that the key is stored, that the stored public key verifies the assertion's signature (ECDSA P-256 with SHA-256 over SHA-256(authenticator data, then SHA-256(client data))), that the authenticator data's app ID hash is the key's app's, and that the counter is above the stored one. It stores the new counter, written only if no other call wrote the key meanwhile, before the call goes on, so one assertion is taken once. Calls with one key must therefore reach the service in the order their assertions were made: the app should make one call at a time.
+The service checks that the key is stored (and is not a development key while those are refused), that the stored public key verifies the assertion's signature (ECDSA P-256 with SHA-256 over SHA-256(authenticator data, then SHA-256(client data))), that the authenticator data's app ID hash is the key's app's, and that the counter is above the stored one. It stores the new counter, written only if no other call wrote the key meanwhile, before the call goes on, so one assertion is taken once. Calls with one key must therefore reach the service in the order their assertions were made: the app should make one call at a time.
 
-**For the app's side (F3).** The table client retries a write whose answer was lost, and the retry can be answered as a conflict. For a challenge, a retried write reads as already used, so a genuine attestation can be answered `401 challenge_refused`: the app asks for a new challenge and attests again. Whether Apple attests the same key a second time is not known (verify); if it does not, the app makes a new key. For a counter, a retried write reads as another call having taken it, and that cannot be told apart from a replay, so the service refuses with `401 not_genuine`. On a call, `not_genuine` therefore means make a new assertion and try once more, not that the key is dead. A `503` after a challenge was sent means the challenge is spent: ask for a new one.
+**For the app's side (F3).** The table client retries a write whose answer was lost, and the retry can be answered as a conflict. For a challenge, a retried write reads as already used, so a genuine attestation can be answered `401 challenge_refused`: the app asks for a new challenge and attests again. Whether Apple attests the same key a second time is not known (verify); if it does not, the app makes a new key. For a counter, a retried write reads as another call having taken it, and that cannot be told apart from a replay, so the service refuses with `401 not_genuine`. On a call, `not_genuine` therefore means make a new assertion and try once more, not that the key is dead. If the second try is `not_genuine` too, the key may have been deleted after 180 days unused (How Long It Is Kept): make a new key and attest it. A `503` after a challenge was sent means the challenge is spent: ask for a new one.
 
 **The challenge key** is derived with HKDF-SHA256 from the email HMAC's key in Key Vault, under its own label, so any instance of the service can check a challenge another issued, and no new secret or setting is needed.
 
@@ -117,7 +128,7 @@ Not yet checked against a real device (verify): the tests use keys and certifica
 
 ## GitHub
 
-The GitHub App "TenantKeep Feedback", owned by Kainor-LLC, installed on the two feedback repositories only, with Issues read and write and Metadata read. For each request the function reads the App's private key from Key Vault with its managed identity, signs a JWT for at most ten minutes, and asks for an installation token limited to the one configured repository and to Issues. The token is used for that request only and never stored or logged. Every call is behind `IGitHub` and `IGitHubRepository` (`GitHub.cs`); the owner and repository come from the settings, never from a request. A write to GitHub is never retried on its own. The client follows no redirect, so every call stays in the configured repository; an issue GitHub answers `301` for (moved to another repository) is treated as gone. A `403` that carries GitHub's rate limit (`Retry-After`, or no requests remaining) is answered `503 unavailable`, not `409 thread_closed`.
+The GitHub App "TenantKeep Feedback", owned by Kainor-LLC, installed on the two feedback repositories only, with Issues read and write and Metadata read. For each request the function reads the App's private key from Key Vault with its managed identity, signs a JWT for at most ten minutes, and asks for an installation token limited to the one configured repository and to Issues. The token is used for that request only and never stored or logged. Every call is behind `IGitHub` and `IGitHubRepository` (`GitHub.cs`); the owner and repository come from the settings, never from a request. A write to GitHub is never retried on its own. The client follows no redirect, so every call stays in the configured repository; an issue GitHub answers `301` for (moved to another repository) is treated as gone by the threads and reply endpoints, while Retention keeps its record (How Long It Is Kept). Retention also reads the repository itself for `has_issues`, which GitHub serves under Metadata read; that an installation token asked for with Issues only still carries Metadata read is not checked against GitHub (verify), and if it does not, a deleted issue's record is kept. A `403` that carries GitHub's rate limit (`Retry-After`, or no requests remaining) is answered `503 unavailable`, not `409 thread_closed`.
 
 ## Setup
 
@@ -131,7 +142,7 @@ pwsh ./watch/infra/Set-LogLocationBlanking.ps1 -ResourceGroup kainor-feedback-pr
 
 Before it, by hand and on Connor's word: create the GitHub App and the two repositories (plan, "GitHub"), and the labels `bug`, `feature`, `question`, `security` and the four `status:` labels in the private repository. After it, publishing the code is a separate step, on Connor's word.
 
-The app settings, all read by `FeedbackOptions.cs`: `FEEDBACK_STORAGE_ACCOUNT`, `GITHUB_APP_ID`, `GITHUB_INSTALLATION_ID`, `GITHUB_OWNER`, `GITHUB_REPOSITORY`, `GITHUB_KEY_SECRET_URI`, `EMAIL_KEY_SECRET_URI`.
+The app settings, all read by `FeedbackOptions.cs`: `FEEDBACK_STORAGE_ACCOUNT`, `GITHUB_APP_ID`, `GITHUB_INSTALLATION_ID`, `GITHUB_OWNER`, `GITHUB_REPOSITORY`, `GITHUB_KEY_SECRET_URI`, `EMAIL_KEY_SECRET_URI`. One more is optional and the script does not write it: `APP_ATTEST_ALLOW_DEVELOPMENT` (`true` or `false`, see App Attest), left out so the service in Azure refuses development keys. Set it to `true` only for a test against the service from an Xcode build. The Retention timer keeps its schedule's state in the storage account through `AzureWebJobsStorage`, which the script already sets.
 
 ## Tests
 
@@ -140,4 +151,4 @@ dotnet test feedback/function/tests/TenantKeep.Feedback.Tests
 pwsh -NoProfile -Command 'Invoke-Pester ./feedback/infra/tests'
 ```
 
-The function's tests run every endpoint against stand-ins for GitHub, the table and the email key, with App Attest both as a stand-in and as it runs, over attestations and assertions made by the tests with generated keys and a stand-in for Apple's certificate authority (no real device's data), and the GitHub App client against a stand-in for api.github.com; nothing leaves the machine. The script's tests run it against a fake Azure CLI and a fake Key Vault.
+The function's tests run every endpoint and the Retention run against stand-ins for GitHub, the table and the email key, with App Attest both as a stand-in and as it runs, over attestations and assertions made by the tests with generated keys and a stand-in for Apple's certificate authority (no real device's data), and the GitHub App client against a stand-in for api.github.com; nothing leaves the machine. The script's tests run it against a fake Azure CLI and a fake Key Vault.

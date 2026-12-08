@@ -56,6 +56,17 @@ public interface IAttestStore
     Task<bool> UpdateKeyAsync(AttestedKey key, CancellationToken cancel);
     /// <summary>Records the challenge as used. False when it was used already.</summary>
     Task<bool> UseChallengeAsync(string id, DateTimeOffset expires, CancellationToken cancel);
+    /// <summary>Every stored key, with the table's Timestamp (its last write), for the daily retention run.</summary>
+    Task<IReadOnlyList<AttestedKey>> KeysAsync(CancellationToken cancel);
+    /// <summary>Every used challenge, for the daily retention run.</summary>
+    Task<IReadOnlyList<UsedChallenge>> ChallengesAsync(CancellationToken cancel);
+    /// <summary>
+    /// Deletes the key if nobody has written it since it was read (its ETag), so a key an
+    /// assertion used meanwhile stays. False when it was written meanwhile.
+    /// </summary>
+    Task<bool> DeleteKeyAsync(AttestedKey key, CancellationToken cancel);
+    /// <summary>Deletes the used challenge. Nothing happens when it is not there.</summary>
+    Task DeleteChallengeAsync(string id, CancellationToken cancel);
 }
 
 /// <summary>
@@ -106,6 +117,42 @@ public sealed class TableAttestStore : IAttestStore
 
     public async Task<bool> UseChallengeAsync(string id, DateTimeOffset expires, CancellationToken cancel) =>
         await AddAsync(new UsedChallenge { RowKey = id, Expires = expires }, cancel);
+
+    public async Task<IReadOnlyList<AttestedKey>> KeysAsync(CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        var all = new List<AttestedKey>();
+        await foreach (var key in _table.QueryAsync<AttestedKey>(k => k.PartitionKey == AttestedKey.Partition, cancellationToken: cancel)) all.Add(key);
+        return all;
+    }
+
+    public async Task<IReadOnlyList<UsedChallenge>> ChallengesAsync(CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        var all = new List<UsedChallenge>();
+        await foreach (var used in _table.QueryAsync<UsedChallenge>(c => c.PartitionKey == UsedChallenge.Partition, cancellationToken: cancel)) all.Add(used);
+        return all;
+    }
+
+    public async Task<bool> DeleteKeyAsync(AttestedKey key, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        try
+        {
+            await _table.DeleteEntityAsync(AttestedKey.Partition, key.RowKey, key.ETag, cancel);
+            return true;
+        }
+        catch (RequestFailedException e) when (e.Status == 412)
+        {
+            return false;
+        }
+    }
+
+    public async Task DeleteChallengeAsync(string id, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        await _table.DeleteEntityAsync(UsedChallenge.Partition, id, ETag.All, cancel);
+    }
 
     async Task<bool> AddAsync<T>(T entity, CancellationToken cancel) where T : class, ITableEntity
     {

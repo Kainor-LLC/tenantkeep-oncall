@@ -21,6 +21,13 @@ public sealed class FeedbackOptions
     public required string GitHubKeySecretUri { get; init; }
     /// <summary>The Key Vault secret that holds the key for the email HMAC, base64, by its full URI.</summary>
     public required string EmailKeySecretUri { get; init; }
+    /// <summary>
+    /// Whether App Attest's development environment (keys from an Xcode build) is taken. The
+    /// setting APP_ATTEST_ALLOW_DEVELOPMENT, true or false; when it is not set, true only where
+    /// AZURE_FUNCTIONS_ENVIRONMENT is Development (the local Functions host), so production
+    /// refuses it.
+    /// </summary>
+    public bool AllowDevelopmentAppAttest { get; init; }
 
     public static FeedbackOptions FromEnvironment() => new()
     {
@@ -33,7 +40,21 @@ public sealed class FeedbackOptions
         GitHubRepository = Required("GITHUB_REPOSITORY"),
         GitHubKeySecretUri = Required("GITHUB_KEY_SECRET_URI"),
         EmailKeySecretUri = Required("EMAIL_KEY_SECRET_URI"),
+        AllowDevelopmentAppAttest = AllowDevelopment(
+            Environment.GetEnvironmentVariable("APP_ATTEST_ALLOW_DEVELOPMENT"),
+            Environment.GetEnvironmentVariable("AZURE_FUNCTIONS_ENVIRONMENT")),
     };
+
+    /// <summary>
+    /// The setting's value when it is true or false; when it is empty, whether the Functions
+    /// host says it is Development. Anything else stops the service starting.
+    /// </summary>
+    internal static bool AllowDevelopment(string? setting, string? functionsEnvironment) =>
+        string.IsNullOrWhiteSpace(setting)
+            ? string.Equals(functionsEnvironment, "Development", StringComparison.OrdinalIgnoreCase)
+            : bool.TryParse(setting.Trim(), out var allow)
+                ? allow
+                : throw new InvalidOperationException("The app setting APP_ATTEST_ALLOW_DEVELOPMENT is not true or false.");
 
     static string Required(string name) =>
         Environment.GetEnvironmentVariable(name) is { Length: > 0 } value

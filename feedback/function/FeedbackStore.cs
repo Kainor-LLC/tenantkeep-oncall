@@ -34,6 +34,10 @@ public interface IFeedbackStore
     Task<FeedbackRecord?> FindAsync(string tokenHash, CancellationToken cancel);
     /// <summary>Adds the record. False when a record with the same token hash is already there.</summary>
     Task<bool> AddAsync(FeedbackRecord record, CancellationToken cancel);
+    /// <summary>Every report's record, for the daily retention run (Retention.cs).</summary>
+    Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel);
+    /// <summary>Deletes the record whose reply token has this hash. Nothing happens when it is not there.</summary>
+    Task DeleteAsync(string tokenHash, CancellationToken cancel);
 }
 
 /// <summary>The feedback table in Azure Table Storage, reached by the function's identity.</summary>
@@ -76,5 +80,19 @@ public sealed class TableFeedbackStore : IFeedbackStore
         {
             return false;
         }
+    }
+
+    public async Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        var all = new List<FeedbackRecord>();
+        await foreach (var record in _table.QueryAsync<FeedbackRecord>(r => r.PartitionKey == FeedbackRecord.Partition, cancellationToken: cancel)) all.Add(record);
+        return all;
+    }
+
+    public async Task DeleteAsync(string tokenHash, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        await _table.DeleteEntityAsync(FeedbackRecord.Partition, tokenHash, ETag.All, cancel);
     }
 }
