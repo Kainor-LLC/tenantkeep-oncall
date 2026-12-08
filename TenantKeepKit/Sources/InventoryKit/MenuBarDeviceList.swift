@@ -58,6 +58,18 @@ public final class MenuBarDeviceList {
         try await walk(onPage: onPage)
     }
 
+    /// The session this list belongs to has ended, on a sign-out, Microsoft's end of the
+    /// session, or the erase: the inventory's cache is emptied, as
+    /// `DeviceInventoryProviding.reset()` says it must be, and the list forgets what it
+    /// showed. Returns once the cache is empty. As on the iPhone, where `LiveSession`'s end
+    /// is followed by the inventory's reset (C1).
+    public func endSession() async {
+        devices = []
+        unfinished = false
+        readsFromTheStart = true
+        await inventory.reset()
+    }
+
     /// Try again, Load the rest, and the read after Sign in again: carries on from the
     /// next-page link the last walk stopped at, or reads from the first page when that is
     /// what carrying on means (`readsFromTheStart`).

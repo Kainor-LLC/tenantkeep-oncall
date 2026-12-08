@@ -87,6 +87,28 @@ final class MenuBarDeviceListTests: XCTestCase {
         XCTAssertEqual(names(list), ["A1", "A2", "B1", "B2", "C1", "C2"])
     }
 
+    /// C1: the Mac's sign-out (`MacModel.forgetSession`) ends the list's session, which
+    /// empties the inventory's cache, as `DeviceInventoryProviding.reset()` says the
+    /// teardown must, rather than only letting the list go.
+    func testTheSessionsEndEmptiesTheInventorysCache() async throws {
+        let inventory = PagedInventory(pages: threePages(), failures: [3: [InventoryError.serviceUnavailable(status: 503)]])
+        let list = MenuBarDeviceList(inventory: inventory)
+        try? await list.refresh { _ in true }
+        let held = try await inventory.cachedDevices().count
+        XCTAssertEqual(held, 4, "two pages loaded before the end")
+        XCTAssertTrue(list.unfinished)
+
+        await list.endSession()
+
+        let left = try await inventory.cachedDevices()
+        XCTAssertEqual(left, [], "nothing of the session that ended stays in the inventory")
+        let more = try await inventory.hasMore()
+        XCTAssertFalse(more, "no next-page link of the session that ended is kept")
+        XCTAssertEqual(names(list), [])
+        XCTAssertFalse(list.unfinished)
+        XCTAssertTrue(list.readsFromTheStart, "a read after the end starts from the first page")
+    }
+
     func testALinkGraphRefusedIsReadFromTheStart() async throws {
         let inventory = PagedInventory(pages: threePages(), failures: [3: [InventoryError.transport(status: 400)]])
         let list = MenuBarDeviceList(inventory: inventory)

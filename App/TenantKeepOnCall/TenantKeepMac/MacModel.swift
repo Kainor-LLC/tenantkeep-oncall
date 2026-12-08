@@ -318,6 +318,9 @@ final class MacModel {
         mode = .signedOut
         account = nil
         activationRouteSettled = false
+        // The device cache goes with the session, as on the iPhone (DeviceInventoryProviding,
+        // spec section 7): the list let go of here empties its inventory first (C1).
+        if let ending = deviceList { Task { await ending.endSession() } }
         deviceList = nil
         pulse = nil
         privileged = nil

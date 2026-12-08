@@ -20,9 +20,11 @@ public struct SessionConnectionEnded: Error, Sendable, Equatable {
 }
 
 public final class SessionConnection: @unchecked Sendable {
-    /// The URLSession underneath. Send through `data(for:)`, never through this, so a request
-    /// cannot be created after `end()`.
-    public let urlSession: URLSession
+    /// The URLSession underneath. Private, so nothing outside this type can create a request
+    /// on it: every request goes through `data(for:)`, which creates none after `end()`. A
+    /// reader that sent through it directly could start one on the invalidated URLSession
+    /// and stop the app (loop task 35's review; C1).
+    private let urlSession: URLSession
     private let lock = NSLock()
     private var ended = false
 

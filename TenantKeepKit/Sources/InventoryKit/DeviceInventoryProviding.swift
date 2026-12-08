@@ -35,7 +35,9 @@ public protocol DeviceInventoryProviding: Sendable {
     func cachedDevices() async throws -> [ManagedDeviceSummary]
     /// Whether another page exists.
     func hasMore() async throws -> Bool
-    /// Full teardown, called on sign-out and account switch (§7).
+    /// Full teardown, called on sign-out and account switch (§7): on the iPhone after
+    /// `LiveSession.end()`, on the Mac by `MenuBarDeviceList.endSession()`. Releasing the
+    /// provider is not the teardown.
     func reset() async
     /// Devices the source finds for what was typed, for while the list is still loading
     /// and the devices loaded match nothing. Best effort: nothing on failure.
