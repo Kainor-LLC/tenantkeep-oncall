@@ -244,7 +244,7 @@ final class MenuBarActivationTests: XCTestCase {
         let lines = [MenuBarActivation.ticketNumberLine]
             + [PrivilegedAccessError.transport, .cancelled, .sessionEnded(scopes: [], heard: .home), .signInDidNotFinish(.userCancelled),
                .signInDidNotFinish(.noAccount), .signInDidNotFinish(.interactionRequired), .notAuthorized].map(MenuBarActivation.line(for:))
-            + [PrivilegedAccessError.consentRequired, .notAuthorized, .transport, .decodeFailure].compactMap(MenuBarActivation.eligibleReadLine(for:))
+            + [PrivilegedAccessError.consentRequired, .notAuthorized, .transport, .decodeFailure].compactMap { MenuBarActivation.eligibleReadLine(for: $0) }
         for line in lines {
             XCTAssertFalse(line.contains("\u{2014}"), "no em dash: " + line)
             XCTAssertFalse(line.contains("!"), "no exclamation mark: " + line)

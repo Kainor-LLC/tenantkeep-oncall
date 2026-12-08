@@ -304,6 +304,10 @@ enum WatchHandlers {
         ManagedConfigStore.read().isDisabled(AppModule.privilegedAccess.rawValue)
     }
 
+    /// An activation from the wrist whose read of what can be activated was cut off before
+    /// Microsoft answered (C3).
+    static let eligibleReadInterruptedMessage = "Reading what you can activate was interrupted before Microsoft answered, so nothing was activated. Try again."
+
     static let privilegedAccessOffMessage = "Your organization has turned off Privileged Access in TenantKeep."
 
     /// Approve from the wrist under strict: not sent (V2.1-PLAN.md, item 5, D4).
@@ -448,7 +452,17 @@ enum WatchHandlers {
                     return WatchReply(outcome: .failed, message: "Turn on role activation in Settings on your iPhone, under Actions and Permissions, first.")
                 }
                 var known = memory.eligible.first(where: { $0.id == id })
-                if known == nil { known = (try? await privileged.eligibleAccess())?.first(where: { $0.id == id }) }
+                if known == nil {
+                    do {
+                        known = try await privileged.eligibleAccess().first(where: { $0.id == id })
+                    } catch PrivilegedAccessError.cancelled {
+                        // Cut off before Microsoft answered: not "no longer eligible", which
+                        // would be a guess (C3). Nothing was sent.
+                        return WatchReply(outcome: .failed, message: eligibleReadInterruptedMessage)
+                    } catch {
+                        // Any other failure says what it said before.
+                    }
+                }
                 guard let access = known else {
                     return WatchReply(outcome: .failed, message: "That access is no longer eligible.")
                 }
@@ -485,6 +499,10 @@ enum WatchHandlers {
             // Cut off before Microsoft answered: it may have arrived, so this does not say it
             // was not activated, and nothing sends it again (loop task 37).
             return WatchReply(outcome: .failed, message: "Activating " + name + " was interrupted before Microsoft answered, so it may or may not be active. Check your active roles before you try again.")
+        case .notSent?:
+            // Stopped before it was sent, as when the session ended first: nothing reached
+            // Microsoft (C3).
+            return WatchReply(outcome: .failed, message: "TenantKeep stopped before sending the activation, so " + name + " was not activated.")
         default:
             return WatchReply(outcome: .failed, message: "Couldn't activate " + name + ". Your policy may need a ticket number; use your iPhone.")
         }

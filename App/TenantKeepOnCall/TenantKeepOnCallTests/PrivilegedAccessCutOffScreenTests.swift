@@ -153,6 +153,7 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         XCTAssertEqual(failure.explanation, "The request was cut off before Microsoft answered, so TenantKeep can't tell whether it was activated. Microsoft may have received it. Check My roles in Privileged Identity Management, in the Microsoft Entra admin center, before you try again.")
         XCTAssertFalse(failure.explanation.contains("Nothing was changed"), "it may have arrived")
         XCTAssertNotEqual(failure.title, PrivilegedFailure(.transport).title)
+        XCTAssertEqual(failure.header, "Activation Not Confirmed", "C3: not Couldn't Activate over a write that may have arrived")
         XCTAssertNil(state.outcome)
         XCTAssertEqual(state.phase, .ready, "Activate is the person's to tap again, after they check")
         XCTAssertEqual(CutOffGraph.posts, 1, "a write cut off is never sent again")
@@ -167,23 +168,113 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         XCTAssertEqual(failure.title, "Couldn't reach Microsoft")
         XCTAssertEqual(failure.explanation, "Check the connection and try again. Nothing was changed.")
         XCTAssertEqual(failure, PrivilegedFailure(.transport))
+        XCTAssertEqual(failure.header, "Couldn't Activate")
         XCTAssertEqual(CutOffGraph.posts, 1)
     }
 
-    // MARK: - the reads say nothing
+    /// C3: the session ended before Activate was sent. The form says it was not sent and
+    /// nothing was activated, under "Couldn't Activate", never that Microsoft may have it.
+    func testAnActivationAfterTheSessionEndedSaysItWasNotSent() async throws {
+        let connection = SessionConnection(CutOffGraph.session())
+        service = PrivilegedAccessService(auth: TokenAuth(), connection: connection)
+        connection.end()
+        let state = readyForm()
+        await state.activate(using: send)
 
-    func testAReadOfWhatCanBeActivatedCutOffSaysNothing() async {
+        let failure = try XCTUnwrap(state.failure)
+        XCTAssertEqual(failure.title, "The activation wasn't sent")
+        XCTAssertEqual(failure.explanation, "TenantKeep stopped before sending the activation, so Microsoft did not receive it. Nothing was activated.")
+        XCTAssertEqual(failure.header, "Couldn't Activate")
+        XCTAssertFalse(failure.explanation.contains("may have received"))
+        XCTAssertNotEqual(failure, PrivilegedFailure(.cancelled))
+        XCTAssertNil(state.outcome)
+        XCTAssertEqual(state.phase, .ready)
+        XCTAssertEqual(CutOffGraph.posts, 0, "nothing sent")
+    }
+
+    /// C3: every refusal keeps "Couldn't Activate"; only an activation cut off before
+    /// Microsoft answered reads "Activation Not Confirmed".
+    func testOnlyACutOffActivationIsHeadedNotConfirmed() {
+        let refusals: [PrivilegedAccessError] = [
+            .notSent, .transport, .notAuthorized, .consentRequired, .noEligibleAccess, .alreadyActive, .decodeFailure,
+            .serviceError(status: 400, code: nil), .serviceError(status: 503, code: nil),
+            .signInDidNotFinish(.userCancelled), .sessionEnded(scopes: ["x"], heard: .home),
+        ]
+        for refusal in refusals {
+            XCTAssertEqual(PrivilegedFailure(refusal).header, "Couldn't Activate", "\(refusal)")
+        }
+        XCTAssertEqual(PrivilegedFailure(.cancelled).header, "Activation Not Confirmed")
+        XCTAssertEqual(PrivilegedFailure.readInterrupted.header, "Couldn't Activate")
+        for line in ["Activation Not Confirmed", PrivilegedFailure.activationNotSentLine, PrivilegedFailure.readInterruptedLine,
+                     "The activation wasn't sent", "The check was interrupted"] {
+            XCTAssertFalse(line.contains("\u{2014}"), "no em dash: " + line)
+            XCTAssertFalse(line.contains("!"), "no exclamation mark: " + line)
+        }
+    }
+
+    // MARK: - the reads
+
+    /// C3: a first read cut off says it was interrupted, with Try again, never an empty form,
+    /// which reads as nothing eligible. Not the connection line, and not "Nothing to activate".
+    func testAFirstReadOfWhatCanBeActivatedCutOffSaysItWasInterrupted() async throws {
         CutOffGraph.reset(["filterByCurrentUser": [.fail(.cancelled), .fail(.cancelled)]])
         let state = ActivateFormState()
         await state.load(reads, defaultJustification: "On-call work")
-        XCTAssertNil(state.failure, "no connection line")
+        let failure = try XCTUnwrap(state.failure)
+        XCTAssertEqual(failure, PrivilegedFailure.readInterrupted)
+        XCTAssertEqual(failure.title, "The check was interrupted")
+        XCTAssertEqual(failure.explanation, "Checking what you can activate was cut off before Microsoft answered, so TenantKeep doesn't know yet. Try again.")
+        XCTAssertTrue(failure.isReadInterrupted, "the form offers Try again")
+        XCTAssertNotEqual(failure, PrivilegedFailure(.transport), "no connection line")
+        XCTAssertNotEqual(failure, PrivilegedFailure(.noEligibleAccess))
         XCTAssertEqual(state.phase, .ready, "not left saying it is checking")
         XCTAssertFalse(state.hasLoaded, "the next visit reads again")
 
-        // A dropped connection still says so.
+        // Cut off again: still interrupted.
+        CutOffGraph.reset(["filterByCurrentUser": [.fail(.cancelled), .fail(.cancelled)]])
+        await state.load(reads, defaultJustification: "On-call work")
+        XCTAssertEqual(state.failure, PrivilegedFailure.readInterrupted)
+
+        // Try again, answered: the list, and the line gone.
+        CutOffGraph.reset(["filterByCurrentUser": [.body(roleList), .body(roleList)]])
+        await state.load(reads, defaultJustification: "On-call work")
+        XCTAssertNil(state.failure)
+        XCTAssertEqual(state.eligible.map(\.id), ["s1"])
+        XCTAssertTrue(state.hasLoaded)
+    }
+
+    /// C3: one surface cut off and the other empty is not "Nothing to activate".
+    func testAFirstReadWithOneSurfaceCutOffAndTheOtherEmptySaysItWasInterrupted() async {
+        CutOffGraph.reset(["roleEligibilitySchedules": [.fail(.cancelled)],
+                           "group/eligibilitySchedules": [.body(#"{"value":[]}"#)]])
+        let state = ActivateFormState()
+        await state.load(reads, defaultJustification: "On-call work")
+        XCTAssertEqual(state.failure, PrivilegedFailure.readInterrupted)
+    }
+
+    func testADroppedFirstReadStillSaysTheConnectionLine() async {
         CutOffGraph.reset(["filterByCurrentUser": [.fail(.networkConnectionLost), .fail(.networkConnectionLost)]])
+        let state = ActivateFormState()
         await state.load(reads, defaultJustification: "On-call work")
         XCTAssertEqual(state.failure, PrivilegedFailure(.transport))
+    }
+
+    /// C3: the cancelled branch goes back to what the form said only while it still says it
+    /// is checking. If something spoke while the read was out (here the phase moved on), a
+    /// cut-off read changes nothing.
+    func testACutOffReadLeavesAFormThatMovedOnWhileItWasOut() async {
+        let state = ActivateFormState()
+        let reads = ActivateFormReads(
+            eligible: { [state] in
+                state.phase = .finished
+                state.outcome = .activated(until: nil)
+                return .failure(.cancelled)
+            },
+            policy: { _ in .unknown })
+        await state.load(reads, defaultJustification: "On-call work")
+        XCTAssertEqual(state.phase, .finished, "not put back to ready")
+        XCTAssertNil(state.failure, "and no interrupted line over the outcome")
+        XCTAssertEqual(state.outcome, .activated(until: nil))
     }
 
     func testAReadCutOffKeepsWhatTheFormAlreadySaid() async {
@@ -241,6 +332,34 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
     }
 
     // MARK: - the watch
+
+    /// C3: the wrist's activation, when its read of what can be activated is cut off, says
+    /// the read was interrupted, not "That access is no longer eligible", and sends nothing.
+    func testTheWatchSaysACutOffReadWasInterruptedNotNoLongerEligible() async {
+        CutOffGraph.reset(["filterByCurrentUser": [.fail(.cancelled), .fail(.cancelled)]])
+        let auth = TokenAuth()
+        let graph = GraphClient(auth: auth, session: CutOffGraph.session(), retryPolicy: .none)
+        let handlers = WatchHandlers.live(
+            graph: graph, privileged: service, tenant: "contoso.com",
+            approvals: NoApprovals(), tenantPulse: TenantPulseService(graph: graph), security: SecurityService(graph: graph),
+            activationEnabled: true, windowEnd: { nil })
+        let reply = await handlers.activate("s1", "On-call work", 1)
+        XCTAssertEqual(reply.outcome, .failed)
+        XCTAssertEqual(reply.message, "Reading what you can activate was interrupted before Microsoft answered, so nothing was activated. Try again.")
+        XCTAssertEqual(CutOffGraph.posts, 0)
+
+        // Answered without it: still no longer eligible.
+        CutOffGraph.reset(["filterByCurrentUser": [.body(roleList), .body(roleList)]])
+        let gone = await handlers.activate("s9", "On-call work", 1)
+        XCTAssertEqual(gone.message, "That access is no longer eligible.")
+    }
+
+    /// C3: an activation stopped before it was sent says so on the wrist.
+    func testTheWatchSaysAnActivationThatWasNotSentWasNotActivated() {
+        let reply = WatchHandlers.activationFailed(PrivilegedAccessError.notSent, name: "Reports Reader")
+        XCTAssertEqual(reply.outcome, .failed)
+        XCTAssertEqual(reply.message, "TenantKeep stopped before sending the activation, so Reports Reader was not activated.")
+    }
 
     func testTheWatchSaysACutOffActivationMayHaveArrivedAndSendsItOnce() async {
         CutOffGraph.reset(["filterByCurrentUser": [.body(roleList), .body(roleList)],

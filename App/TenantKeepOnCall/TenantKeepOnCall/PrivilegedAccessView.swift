@@ -442,8 +442,13 @@ struct PrivilegedAccessView: View {
             // Reading what can be activated, or Activate's own sign-in, met a refused
             // refresh: Microsoft ended the session. What the session check gives.
             if problem.endedScopes != nil { endedSignInButton }
+            // The first read of what can be activated was cut off: nothing is known yet, so
+            // a way to read it again, beside pull to refresh (C3).
+            if problem.isReadInterrupted {
+                Button("Try again") { Task { await load() } }
+            }
         } header: {
-            Text("Couldn't Activate")
+            Text(problem.header)
         }
     }
 
@@ -720,13 +725,19 @@ final class ActivateFormState {
             phase = .ready
             if let only = selected { await loadPolicy(for: only, using: reads.policy) }
         case .failure(.cancelled):
-            // Cut off, or refused because the session ended: nothing to say. The form goes
-            // back to what it said, as for a load the screen cancelled, and the next visit
-            // reads again (loop task 37). Never left saying it is checking: a first read cut
-            // off leaves the form empty, and a pull to refresh reads again.
-            phase = beforeLoad.phase == .loading ? .ready : beforeLoad.phase
-            failure = beforeLoad.failure
-            recheckEndedScopes = beforeLoad.recheckEnded
+            // Cut off, or refused because the session ended. The form goes back to what it
+            // said, as for a load the screen cancelled, unless Activate has spoken since, and
+            // the next visit reads again (loop task 37). Never left saying it is checking. A
+            // first read cut off, with nothing to go back to, says it was interrupted and
+            // offers Try again: an empty form would read as nothing eligible (C3).
+            if phase == .loading {
+                phase = beforeLoad.phase == .loading ? .ready : beforeLoad.phase
+                failure = beforeLoad.failure
+                recheckEndedScopes = beforeLoad.recheckEnded
+                if eligible.isEmpty, failure == nil, outcome == nil, recheckEndedScopes == nil {
+                    failure = .readInterrupted
+                }
+            }
             return
         case .failure(let error):
             if let endedBefore {
@@ -838,6 +849,18 @@ struct PrivilegedFailure: Equatable {
     /// as the person could tell nobody signed in (fix 3's first review, R1-11).
     static let activationStillRefusedLine = "TenantKeep asked Microsoft for a new sign-in and sent the activation once more, and Microsoft still asked for one, so TenantKeep stopped. Nothing was activated. Sign out and sign in again, or ask an administrator."
 
+    /// Activate stopped before it was sent, as when the session ended first (C3).
+    static let activationNotSentLine = "TenantKeep stopped before sending the activation, so Microsoft did not receive it. Nothing was activated."
+
+    /// The first read of what can be activated cut off before Microsoft answered (C3).
+    static let readInterruptedLine = "Checking what you can activate was cut off before Microsoft answered, so TenantKeep doesn't know yet. Try again."
+
+    /// The first read of what can be activated, cut off: said as interrupted, with Try again,
+    /// never as an empty form (C3).
+    static var readInterrupted: PrivilegedFailure {
+        PrivilegedFailure(title: "The check was interrupted", explanation: readInterruptedLine, isReadInterrupted: true)
+    }
+
     /// Activate's request cut off before Microsoft answered (loop task 37).
     static let activationCutOffLine = "The request was cut off before Microsoft answered, so TenantKeep can't tell whether it was activated. Microsoft may have received it. Check My roles in Privileged Identity Management, in the Microsoft Entra admin center, before you try again."
 
@@ -890,6 +913,20 @@ struct PrivilegedFailure: Equatable {
     var endedScopes: [String]?
     /// Where the end was heard, beside `endedScopes`, so a reload says the same (L5).
     var endedHeard: SessionEndHeard = .home
+    /// True when the first read of what can be activated was cut off, so the form offers Try
+    /// again (C3).
+    var isReadInterrupted = false
+    /// The section's header: "Activation Not Confirmed" over an activation cut off before
+    /// Microsoft answered, which may have arrived (Connor, 2026-12-07); "Couldn't Activate"
+    /// for everything else.
+    var header = "Couldn't Activate"
+
+    private init(title: String, explanation: String, isReadInterrupted: Bool) {
+        self.title = title
+        self.explanation = explanation
+        self.isConsent = false
+        self.isReadInterrupted = isReadInterrupted
+    }
 
     /// Reading what can be activated met a claims challenge. `line` says whether Sign in
     /// again is offered or was done and Microsoft still refused.
@@ -997,6 +1034,12 @@ struct PrivilegedFailure: Equatable {
             // the form says nothing for it.
             title = "The activation was interrupted"
             explanation = Self.activationCutOffLine
+            header = "Activation Not Confirmed"
+        case .notSent:
+            // Stopped before it was sent, as when the session ended first: nothing reached
+            // Microsoft, so this says so, not that it may have arrived (C3).
+            title = "The activation wasn't sent"
+            explanation = Self.activationNotSentLine
         case .decodeFailure:
             title = "Microsoft returned something unexpected"
             explanation = "Nothing was changed. Please report this with a diagnostics report from Settings."

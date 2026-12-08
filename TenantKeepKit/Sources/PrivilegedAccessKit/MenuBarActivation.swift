@@ -79,6 +79,8 @@ public enum MenuBarActivation {
             return "Couldn't reach Microsoft. Check the connection and try again. Nothing was activated."
         case .cancelled:
             return cutOffLine
+        case .notSent:
+            return notSentLine
         default:
             return ticketNumberLine
         }
@@ -88,6 +90,15 @@ public enum MenuBarActivation {
     /// not say nothing was activated, and nothing sends it again (loop task 37).
     static let cutOffLine = "The activation was interrupted before Microsoft answered, so TenantKeep can't tell whether it was activated. Check My roles in Privileged Identity Management before you activate again."
 
+    /// An activation stopped before it was sent, as when the session ended first. Nothing
+    /// reached Microsoft, so this says so (C3).
+    static let notSentLine = "TenantKeep stopped before sending the activation, so Microsoft did not receive it. Nothing was activated."
+
+    /// A read of the eligible roles cut off before Microsoft answered, with none listed yet:
+    /// not "Nothing eligible to activate.", which would be a guess (C3). The Roles view
+    /// offers Try again under it.
+    public static let interruptedReadLine = "Reading your eligible roles was interrupted before Microsoft answered. Try again."
+
     static let ticketNumberLine = "Couldn't activate. Your policy may need a ticket number; use the iPhone or iPad app for that."
 
     /// What the Roles view says when reading what can be activated failed, and nil when
@@ -95,13 +106,17 @@ public enum MenuBarActivation {
     /// claims challenge is not here: the view offers Sign in again for it
     /// (`SignInRenewalOffer`). Until fix 6 every failure said to turn on role activation on
     /// the phone, a refused refresh included (fix 3's last review, R2-3).
-    public static func eligibleReadLine(for error: Error) -> String? {
+    ///
+    /// `listed` is whether the view already lists eligible roles from an earlier read.
+    public static func eligibleReadLine(for error: Error, listed: Bool = false) -> String? {
         switch error as? PrivilegedAccessError {
         case .noEligibleAccess?:
             return nil
-        // Cut off, or refused because the session ended: nothing to say (loop task 37).
+        // Cut off, or refused because the session ended: nothing to say over a list already
+        // read (loop task 37). With nothing listed, the empty list would say there is nothing
+        // eligible, so it says the read was interrupted (C3).
         case .cancelled?:
-            return nil
+            return listed ? nil : interruptedReadLine
         case .sessionEnded(_, let heard)?:
             return SessionStanding.endedSentence(heard: heard)
         case .consentRequired?:

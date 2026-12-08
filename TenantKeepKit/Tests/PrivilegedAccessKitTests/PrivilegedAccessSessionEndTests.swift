@@ -63,7 +63,8 @@ final class PrivilegedAccessSessionEndTests: XCTestCase {
             _ = try await service.activate(role, justification: "Ticket 42", policy: .unknown)
             XCTFail("an ended session activates nothing")
         } catch {
-            XCTAssertEqual(error as? PrivilegedAccessError, .cancelled, "\(error)")
+            // Not sent, and said so: not the cut-off line, which says it may have arrived (C3).
+            XCTAssertEqual(error as? PrivilegedAccessError, .notSent, "\(error)")
         }
         do {
             _ = try await service.status(ofRequest: "r1", for: role)

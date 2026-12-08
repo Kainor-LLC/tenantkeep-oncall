@@ -410,7 +410,13 @@ final class AppRootModel {
         /// What the session's one connection is made from. The app never changes it; the
         /// root's tests put a stand-in for Microsoft Graph here, so a request cut off or
         /// dropped reaches the root's own recording by value (loop task 37, review R1-1).
+        /// Settable in Debug builds only, which the tests run: a Release build, the one that
+        /// ships, has no seam here, only the one session (C3).
+        #if DEBUG
         nonisolated(unsafe) static var makeConnectionSession: () -> URLSession = { GraphClient.makeSession() }
+        #else
+        static func makeConnectionSession() -> URLSession { GraphClient.makeSession() }
+        #endif
 
         /// - sessionEnds: where Microsoft's end of a session is kept, which the session's
         ///   Graph client reads when the ledger says a read's session has ended: the root's
@@ -2419,6 +2425,9 @@ final class AppRootModel {
             // Cut off before an answer, recorded as a cancellation, as the device list
             // records one (loop task 37).
             case .cancelled: return .userCancelled
+            // Stopped before it was sent, as when the session ended first: still recorded
+            // as a cancellation (C3).
+            case .notSent: return .userCancelled
             case .decodeFailure: return .decodeFailure
             case .serviceError(let status, _): return status < 500 ? .badRequest : .serviceUnavailable
             }

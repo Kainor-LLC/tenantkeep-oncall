@@ -1745,7 +1745,8 @@ final class PrivilegedAccessAfterTheEndOnTheRootTests: RootModelSeamTestCase {
 
         let before = Set(await DiagnosticsRecorder.shared.recentEvents().map(\.id))
         let activated = await root.activatePrivilegedAccess(role, justification: "On-call work", ticketNumber: nil, duration: "PT1H")
-        XCTAssertEqual(activated, .failure(.cancelled))
+        // Not sent, and said so (C3); still recorded as a cancellation.
+        XCTAssertEqual(activated, .failure(.notSent))
         let recorded = await DiagnosticsRecorder.shared.recentEvents()
             .filter { !before.contains($0.id) && $0.operation == .roleActivation }
         XCTAssertEqual(recorded.map(\.outcome), [.userCancelled], "the cancellation outcome, not transportError")
@@ -1756,11 +1757,13 @@ final class PrivilegedAccessAfterTheEndOnTheRootTests: RootModelSeamTestCase {
         let status = await root.recheckPrivilegedRequest("r1", for: role)
         XCTAssertEqual(status, .failure(.cancelled))
 
-        // What the form then says: nothing for the read, the interrupted line for Activate.
+        // What the form then says: a first read cut off says it was interrupted, not an empty
+        // form (C3); Activate says it was not sent.
         let state = ActivateFormState()
         await state.load(ActivateFormReads(eligible: { await self.root.loadEligibleAccess() }, policy: { _ in .unknown }),
                          defaultJustification: "On-call work")
-        XCTAssertNil(state.failure, "said as nothing: the session is ending")
+        XCTAssertEqual(state.failure, PrivilegedFailure.readInterrupted)
+        XCTAssertEqual(PrivilegedFailure(.notSent).explanation, PrivilegedFailure.activationNotSentLine)
     }
 
     /// The URL system's code reaches the activation's event, through the root's own

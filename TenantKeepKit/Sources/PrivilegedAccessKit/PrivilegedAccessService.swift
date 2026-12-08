@@ -91,7 +91,13 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
             let combined = ActivationRequest.combined(
                 roles: (try? roles.get()) ?? [],
                 groups: (try? groups.get()) ?? [])
-            guard !combined.isEmpty else { throw PrivilegedAccessError.noEligibleAccess }
+            guard !combined.isEmpty else {
+                // One surface cut off and the other empty is not "nothing eligible": what the
+                // cut-off one holds is not known (C3).
+                if case .failure(.cancelled) = roles { throw PrivilegedAccessError.cancelled }
+                if case .failure(.cancelled) = groups { throw PrivilegedAccessError.cancelled }
+                throw PrivilegedAccessError.noEligibleAccess
+            }
             return combined
         }
     }
@@ -289,9 +295,9 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
             // The screen says why rather than "Couldn't reach Microsoft" (fix 3).
             throw PrivilegedAccessError.signInDidNotFinish(error)
         } catch is CancellationError {
-            // Cut off while the sign-in was asked for. Never sent again from here: an
-            // activation is a write (loop task 37).
-            throw PrivilegedAccessError.cancelled
+            // Cut off while the sign-in was asked for, so the request it was for was not
+            // sent (C3). Never sent again from here: an activation is a write (loop task 37).
+            throw PrivilegedAccessError.notSent
         }
     }
 
@@ -328,15 +334,16 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
     private func post(_ prepared: ActivationRequest.Prepared, claims: String?) async throws -> ActivationOutcome {
         // Interactive: activation is an explicit user action, and the consent prompt for the
         // activation scope belongs here rather than at app launch. Never after the session
-        // ended: no prompt for a session that has gone.
-        try ensureOpen()
+        // ended: no prompt for a session that has gone, and the screen says it was not sent
+        // rather than that Microsoft may have received it (C3).
+        if connection.hasEnded { throw PrivilegedAccessError.notSent }
         let token = try await auth.token(
             scopes: PrivilegedAccessGraph.activateScopes,
             claims: claims,
             allowInteractive: true)
 
         let body = try JSONSerialization.data(withJSONObject: prepared.json)
-        let (data, response) = try await send(.post(url(prepared.path, []), token: token, body: body))
+        let (data, response) = try await send(.post(url(prepared.path, []), token: token, body: body), ended: .notSent)
         let json = try decode(data, response)
         return ActivationRequest.outcome(from: json)
     }
@@ -395,7 +402,10 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         if connection.hasEnded { throw PrivilegedAccessError.cancelled }
     }
 
-    private func send(_ request: Request) async throws -> (Data, HTTPURLResponse) {
+    /// `ended` is what a request the session's end stopped before it was sent fails with:
+    /// `cancelled` for a read, which says nothing; `notSent` for the activation, which says
+    /// nothing reached Microsoft (C3).
+    private func send(_ request: Request, ended: PrivilegedAccessError = .cancelled) async throws -> (Data, HTTPURLResponse) {
         do {
             let (data, response) = try await connection.data(for: request.urlRequest)
             guard let http = response as? HTTPURLResponse else { throw PrivilegedAccessError.transport }
@@ -404,7 +414,7 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
             throw error
         } catch is SessionConnectionEnded {
             // The session ended before this was sent: nothing went (loop task 35).
-            throw PrivilegedAccessError.cancelled
+            throw ended
         } catch is CancellationError {
             throw PrivilegedAccessError.cancelled
         } catch let error as URLError where error.code == .cancelled {

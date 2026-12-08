@@ -200,6 +200,10 @@ struct MacRolesView: View {
             } else if let error = model.rolesError {
                 Text(error).font(.caption).foregroundStyle(.secondary)
                 MacSignInAgain(model: model, read: .roles)
+                // A first read cut off: nothing is known yet, so a way to read it again (C3).
+                if error == MenuBarActivation.interruptedReadLine {
+                    Button("Try again") { Task { await model.loadRoles() } }
+                }
             } else if model.eligible.isEmpty {
                 Text("Nothing eligible to activate.").font(.caption).foregroundStyle(.secondary)
             }

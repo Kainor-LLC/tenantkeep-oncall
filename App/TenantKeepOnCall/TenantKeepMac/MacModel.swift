@@ -602,7 +602,7 @@ final class MacModel {
             guard generation == started else { return }
             // Nothing eligible is an empty list, not a failure.
             if (error as? PrivilegedAccessError) == .noEligibleAccess { eligible = [] }
-            rolesError = readFailed(.roles, error) ?? MenuBarActivation.eligibleReadLine(for: error)
+            rolesError = readFailed(.roles, error) ?? MenuBarActivation.eligibleReadLine(for: error, listed: !eligible.isEmpty)
         }
     }
 

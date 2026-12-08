@@ -253,13 +253,15 @@ final class PrivilegedAccessCutOffTests: XCTestCase {
         XCTAssertEqual(posts, 1)
     }
 
-    func testTheMacRolesReadSaysNothingForACutOffRead() async {
+    func testTheMacRolesReadSaysNothingForACutOffReadOverAListAlreadyRead() async {
         CutOffProtocol.failures = ["filterByCurrentUser": .cancelled]
         do {
             _ = try await service.eligibleAccess()
             XCTFail("cut off")
         } catch {
-            XCTAssertNil(MenuBarActivation.eligibleReadLine(for: error))
+            XCTAssertNil(MenuBarActivation.eligibleReadLine(for: error, listed: true))
+            // With nothing listed yet, it says the read was interrupted (C3).
+            XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: error), MenuBarActivation.interruptedReadLine)
         }
         CutOffProtocol.failures = ["filterByCurrentUser": .networkConnectionLost]
         do {
