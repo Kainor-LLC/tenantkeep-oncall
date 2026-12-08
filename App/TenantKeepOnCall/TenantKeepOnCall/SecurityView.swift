@@ -169,6 +169,14 @@ final class SecurityListModel {
             hasLoaded = true
             signInAgain.readAnswered()
             await Self.record(.success, since: started)
+            // On a fresh screen a change of filter while this read was out started no load of
+            // its own, so this answer is the old filter's: read the new one now, rather than
+            // leave these rows under a footer naming it until the next appearance (L9 review
+            // R1-4). The rows stay meanwhile, as for any change of filter after a load. Not
+            // when a newer load is already out: a change made after this one ended starts its own.
+            if filter != asked, !loads.isLoading, !Task.isCancelled {
+                await load()
+            }
         } catch {
             guard loads.ended(mine) else { return }
             // Rows the lean list painted above may be on screen without their alerts.

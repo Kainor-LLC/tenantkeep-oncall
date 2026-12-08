@@ -872,12 +872,15 @@ final class GroupPageModel {
         // Not when the run stopped at Microsoft's end of the session: a read now would meet
         // the end too, and the page's line already says it (item 18g). Nor when it stopped at
         // consent required after the window heard the end elsewhere, which the line says as
-        // well: a read now would find nobody signed in too (C6 review R1-4).
+        // well: a read now would find nobody signed in too (C6 review R1-4). Nor when an
+        // earlier change was requested and a later one stopped at the end: the requested
+        // change is shown from here, and the read would only add the ended sentence to the
+        // About section and the members list beside the run's own (L9 review R2-1).
         let endedTheRun = endHeardElsewhere != nil
             || run.stoppedBy.map { if case .failed(let failure) = $0 { return failure.sessionEndHeard != nil }; return false } ?? false
         // The change shows at once; the read again replaces the list once it is in.
         if !requested.isEmpty { setMembers(members) }
-        if !requested.isEmpty || (everyOneFailed && !endedTheRun) {
+        if (!requested.isEmpty || everyOneFailed) && !endedTheRun {
             readPage()
             readMembers(rereading: !members.isEmpty)
         }

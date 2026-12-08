@@ -295,6 +295,15 @@ final class ConditionalAccessDetailModel {
         }
     }
 
+    /// The read after the person granted the audit-log permission. The consent line is no
+    /// longer true, so it is not what a read cut off now puts back: with nothing read, that
+    /// read says the cancelled line with Try again (L9 review R1-2).
+    func loadChangesAfterConsent() async {
+        changesError = nil
+        changesNeedConsent = false
+        await loadChanges()
+    }
+
     /// What the audit trail says when the account cannot read the audit log: the roles that
     /// can (verify against Microsoft's page for `directoryAudits`).
     static let auditLogNotAuthorizedLine = "Your account can't read the audit log, so who changed this policy can't be shown. Reports Reader, Security Reader or Global Reader can read it."
@@ -723,7 +732,7 @@ struct ConditionalAccessDetailView: View {
                 if model.changesNeedConsent, let requestChangesConsent {
                     ConsentRequestButton(request: requestChangesConsent) { refusal in
                         consentMessage = refusal
-                        if refusal == nil { await model.loadChanges() }
+                        if refusal == nil { await model.loadChangesAfterConsent() }
                     }
                     if let consentMessage {
                         Text(consentMessage).font(.footnote).foregroundStyle(.secondary)
