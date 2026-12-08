@@ -266,16 +266,18 @@ quoting a token from the diagnostics screen is quoting something unambiguous.
 |---|---|---|
 | `free` |, | Metered reveals (5 per rolling 30 days), full search, browse, detail, metadata. |
 | `pro` | Individual Pro | Unlimited reveals, copy to clipboard, BitLocker rotation, recents and favorites, biometric app lock. |
-| `enterprise` | Enterprise, tenant-keyed | Everything in `pro`, for one tenant. |
-| `msp` | MSP org, tenant-keyed | Everything in `pro`, plus tenant switching. See §7.4. |
+| `enterprise` | Org Pro, tenant-keyed | Everything in `pro`, for one tenant. |
+| `msp` | Org MSP, tenant-keyed | Everything in `pro`, plus tenant switching. See §7.4. |
 
 **An unrecognized `tier` is treated as `free`.** Failing to the metered tier, never to the
 unlocked one, is the only safe direction for a value that arrives over a network.
 
-**There is no seat count and no device count in the token, on purpose.** The $299 tier is
-sold for up to 500 devices, but enforcing that would mean the app reporting a device count
-to a Kainor server, which is exactly the telemetry the product promises not to collect.
-Device and seat limits are contract terms, checked against an invoice, not against a token.
+**There is no seat count and no device count in the token, on purpose.** No plan is sold by
+device count: Org Pro ($500 a year) covers one tenant with any number of devices, and Org MSP
+($900 a year) covers one MSP's technicians across any number of customer tenants. Selling a
+device band would mean the app reporting a device count to a Kainor server, which is exactly
+the telemetry the product promises not to collect. Seat limits, where a contract has any, are
+contract terms, checked against an invoice, not against a token.
 The same reasoning that makes App Attest phase 2 applies here: seat undercounting is an
 audit problem and no client-side mechanism honestly solves it.
 
@@ -284,7 +286,7 @@ audit problem and no client-side mechanism honestly solves it.
 30 days, so **revocation lags up to 30 days**, a customer who cancels keeps Pro features
 until their current token expires, and with the offline grace in §7.5 that stretches to 37.
 
-That is accepted. At $1.99/month and $299/year, a mechanism to shorten it would need
+That is accepted. At $4.99 a month and $500 a year, a mechanism to shorten it would need
 either more frequent check-ins (more of a phone-home for a product whose pitch is that it
 barely has one) or a revocation list (server state keyed to tenants, checked often enough
 to matter, which reintroduces the check-in). Thirty days of leakage on a canceled
@@ -441,7 +443,7 @@ rather than discovered in the code.
   mismatch, or a successfully received `free` token.
 - Clock manipulation defeats the grace window and the expiry both. That is accepted, for the
   same reason the reveal meter accepts it: **this is a nudge, not DRM.** Someone rolling
-  their phone's clock back monthly to avoid $1.99 was never a customer, and chasing them
+  their phone's clock back monthly to avoid $4.99 was never a customer, and chasing them
   costs more than they are worth.
 
 ### 7.6 Failure behavior
@@ -501,7 +503,7 @@ One row per paying customer, in Azure Table Storage:
 | Tier | What was sold. |
 | Term start and end | When it lapses. |
 | Order reference | The payment processor's identifier for the sale. |
-| Plan | Which price band was sold when two bands grant one tier (Enterprise 500 devices vs unlimited). Informational; the entitlement never reads it. |
+| Plan | The plan name from the Payment Link, kept as sold. Since 2026-12-08 one plan grants each tier; a row from a link made before then may say `enterprise500`, the retired 500-device band, which grants `enterprise`. Informational; the entitlement never reads it. |
 
 That is the entire schema. Specifically **not** in it:
 
@@ -598,8 +600,9 @@ Three properties worth a reviewer's attention:
   bounded, recoverable. It could not refund, charge, or read a customer record.
 - **Signature-verified, closed-vocabulary tier.** Every event's signature is checked, and
   the tier comes from Payment Link metadata validated against a closed list, `pro`, `msp`,
-  `enterprise`, and the price-band name `enterprise500`, which maps to `enterprise`;
-  anything else grants nothing rather than defaulting to a paid tier.
+  `enterprise`, and the price-band name `enterprise500`, which maps to `enterprise`.
+  `enterprise500` is no longer sold; it stays accepted so a licence sold through a Payment Link
+  made before 2026-12-08 still grants its tier. Anything else grants nothing rather than defaulting to a paid tier.
 - **§8.2 applies unchanged.** The webhook logs the Stripe event type, event ID and an outcome
   word. Never the tenant, the domain, or any customer detail.
 
@@ -664,7 +667,7 @@ this contract prevents that, and nothing could: it is their bundle identifier, t
 their device.
 
 What such a build cannot do is read a password they were not already entitled to read, for
-the reason in §9.2. The people who would compile an iOS app from source to avoid $1.99 a
+the reason in §9.2. The people who would compile an iOS app from source to avoid $4.99 a
 month are not the buyers, and the enterprise buyers who are cannot deploy an unsigned
 sideloaded build through Intune anyway.
 

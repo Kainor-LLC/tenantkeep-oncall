@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TenantKeep On-Call pricing · Kainor LLC</title>
-<meta name="description" content="TenantKeep On-Call is free to evaluate with five credential reveals a month. Pro is in the app. Enterprise and MSP organisation licences are bought here, keyed to your Entra tenant, with no per-user setup.">
+<meta name="description" content="TenantKeep On-Call is free to evaluate with five credential reveals a month. Pro is in the app from $4.99 a month. Org Pro ($500 a year) and Org MSP ($900 a year) licences are bought here, keyed to your Entra tenant, with no per-user setup.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23131E2E'/%3E%3Ctext x='32' y='45' font-family='Arial Narrow, Arial, sans-serif' font-size='38' font-weight='700' fill='%23D9480F' text-anchor='middle'%3EK%3C/text%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -56,7 +56,7 @@
     padding:2px 5px;border-radius:3px;overflow-wrap:anywhere}
 
   /* Direct-purchase cards */
-  .plans{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin:8px 0 12px}
+  .plans{display:grid;grid-template-columns:repeat(2,1fr);gap:18px;margin:8px 0 12px}
   @media (max-width:820px){ .plans{grid-template-columns:1fr} }
   .plan{background:var(--card);border:1px solid var(--line);border-radius:10px;
     padding:26px 24px 24px;display:flex;flex-direction:column}
@@ -129,7 +129,7 @@
       <span class="eyebrow">TenantKeep On-Call</span>
       <h1 class="display">Pricing</h1>
       <p class="lede">Free to evaluate against your own tenant, with five credential reveals a month. Pay when it is doing real work. Organisation licences are keyed to your Entra tenant, so there is nothing to roll out to each admin.</p>
-      <p class="updated">Prices in USD · Updated 4 September 2026</p>
+      <p class="updated">Prices in USD · Updated 8 December 2026</p>
     </div>
   </div>
 </header>
@@ -137,63 +137,48 @@
 <main>
   <div class="wrap">
 
-    <h2 class="sec">For organisations</h2>
+    <h2 class="sec">For Organisations</h2>
     <p class="sec-sub">One licence covers everyone who signs in from your tenant. Bought here, not in the app. Enter your Entra tenant domain at checkout and the licence is active the moment an admin taps <strong>Activate license</strong> in Settings.</p>
 
     <div class="plans">
 
-      <section class="plan" aria-labelledby="plan-e500">
-        <span class="eyebrow">Enterprise</span>
-        <h3 id="plan-e500">Up to 500 devices</h3>
-        <p class="who">One Entra tenant with 500 or fewer Windows devices in Intune.</p>
-        <div class="price"><span class="amt">$299</span><span class="per">/ year</span></div>
+      <section class="plan featured" aria-labelledby="plan-ent">
+        <span class="eyebrow">Organisation</span>
+        <h3 id="plan-ent">Org Pro</h3>
+        <p class="who">One Entra tenant, any number of devices and admins.</p>
+        <div class="price"><span class="amt">$500</span><span class="per">/ year</span></div>
         <p class="price-note">Billed annually · applicable sales tax added at checkout</p>
         <ul>
           <li>Unlimited LAPS, BitLocker and FileVault reveals</li>
           <li>Every admin in the tenant, no seat count</li>
+          <li>No device count to track or true up</li>
           <li>People, Groups, Security incidents, saved searches, notifications and Instant alerts</li>
           <li>Nothing to install or configure server-side</li>
         </ul>
         <div class="spacer"></div>
-        <a class="buy" href="https://buy.stripe.com/7sY14m5Qg18L7II7FY1VK05">Buy Enterprise · 500 devices</a>
-      </section>
-
-      <section class="plan featured" aria-labelledby="plan-ent">
-        <span class="eyebrow">Enterprise</span>
-        <h3 id="plan-ent">Unlimited devices</h3>
-        <p class="who">One Entra tenant, any number of devices.</p>
-        <div class="price"><span class="amt">$599</span><span class="per">/ year</span></div>
-        <p class="price-note">Billed annually · applicable sales tax added at checkout</p>
-        <ul>
-          <li>Everything in Enterprise 500</li>
-          <li>No device ceiling to track or true up</li>
-          <li>Every admin in the tenant, no seat count</li>
-          <li>Nothing to install or configure server-side</li>
-        </ul>
-        <div class="spacer"></div>
-        <a class="buy" href="https://buy.stripe.com/dRmcN40vWg3F8MM0dw1VK04">Buy Enterprise · unlimited</a>
+        <a class="buy" href="https://buy.stripe.com/14AfZg6UkbNp5AAf8q1VK0e">Buy Org Pro</a>
       </section>
 
       <section class="plan" aria-labelledby="plan-msp">
         <span class="eyebrow">Managed service provider</span>
-        <h3 id="plan-msp">MSP organisation</h3>
+        <h3 id="plan-msp">Org MSP</h3>
         <p class="who">All technicians at one MSP, across any number of customer tenants.</p>
-        <div class="price"><span class="amt">$899</span><span class="per">/ year</span></div>
+        <div class="price"><span class="amt">$900</span><span class="per">/ year</span></div>
         <p class="price-note">Billed annually · applicable sales tax added at checkout</p>
         <ul>
-          <li>Everything in Enterprise, for every technician</li>
+          <li>Everything in Org Pro, for every technician</li>
           <li>Switch between customer tenants, and run a saved search across all of them</li>
           <li>Keyed to your MSP's own tenant, not each customer's</li>
           <li>Add technicians and customers without telling us</li>
         </ul>
         <div class="spacer"></div>
-        <a class="buy" href="https://buy.stripe.com/4gMbJ03I8cRt2oo0dw1VK03">Buy MSP organisation</a>
+        <a class="buy" href="https://buy.stripe.com/cNi9ASdiIaJl2oo3pI1VK0f">Buy Org MSP</a>
       </section>
 
     </div>
     <p class="fine">Checkout is hosted by Stripe. Kainor never sees your card number. Need an invoice, a purchase order number, ACH or net-30 terms instead? Email <a href="mailto:support@kainor.com">support@kainor.com</a> and we will invoice you directly.</p>
 
-    <h2 class="sec">For individuals</h2>
+    <h2 class="sec">For Individuals</h2>
     <p class="sec-sub">Free covers evaluation and light use. Pro is a subscription bought inside <a href="https://apps.apple.com/app/id6841737617">the app</a> through the App Store, with a free trial.</p>
 
     <div class="table-scroll">
@@ -210,23 +195,23 @@
           </tr>
           <tr>
             <td><strong>Pro</strong></td>
-            <td class="num">$1.99 / mo<br>$19.99 / yr</td>
+            <td class="num">$4.99 / mo<br>$39.99 / yr</td>
             <td>Unlimited reveals. People, with why a sign-in failed. Groups, with their members and owners. Security incidents and email investigation. Saved searches, notifications, and Instant alerts within minutes of a break-glass sign-in. For one admin, on their own devices.</td>
             <td>In the app</td>
           </tr>
           <tr>
             <td><strong>MSP Pro</strong></td>
-            <td class="num">$49.99 / yr</td>
+            <td class="num">$79.99 / yr</td>
             <td>Everything in Pro plus switching between customer tenants and running a saved search across all of them. For an individual technician; per technician.</td>
             <td>In the app</td>
           </tr>
         </tbody>
       </table>
     </div>
-    <p class="fine">Individual subscriptions are managed entirely by Apple: billing, cancellation and refunds go through your App Store account.</p>
+    <p class="fine">Individual subscriptions are managed entirely by Apple: billing, cancellation and refunds go through your App Store account. If you already subscribe, you keep the price you signed up at.</p>
 
     <div class="narrow">
-      <h2 class="sec">What happens after you buy an organisation licence</h2>
+      <h2 class="sec">What Happens After You Buy an Organisation Licence</h2>
       <ol class="steps">
         <li>
           <h3>You enter your tenant at checkout</h3>
@@ -249,9 +234,6 @@
       <div class="faq">
         <h3>Why is the licence keyed to a tenant instead of to users?</h3>
         <p>Because it is the only key that requires nothing from you. The app already knows which tenant it is signed into. Keying on that means no seats to count, no user list to send us, and no personal data on our side. A tenant GUID identifies an organisation, not a person.</p>
-
-        <h3>We have 520 devices. Which Enterprise band?</h3>
-        <p>Unlimited. The 500-device band is on the honour system: nothing in the app counts your devices, and nothing reports the count to us. If you outgrow it, email us and we will move you to unlimited for the difference.</p>
 
         <h3>What does the licence check actually send?</h3>
         <p>Your tenant GUID, roughly once a month, over HTTPS, to a single Azure Function that returns a signed tier. Not device names, not user names, not how often anyone revealed a password. The full request and response contract is published as <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/ENTITLEMENT-API.md">ENTITLEMENT-API.md</a>, and the <a href="/how-it-works/">how it works</a> page explains how to verify it yourself.</p>
