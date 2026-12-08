@@ -21,17 +21,27 @@ public struct ApprovalProbe: Sendable {
     public static let scope = "Directory.Read.All"
 
     private let graph: GraphClient
+    private let source: RegistrationSource
 
-    public init(graph: GraphClient) {
+    /// - Parameter source: whose registrations to look up. Kainor's by default.
+    public init(graph: GraphClient, source: RegistrationSource = .kainor) {
         self.graph = graph
+        self.source = source
     }
 
     /// The permissions this organization has approved for everyone on each of
     /// `registrations`, lowercased. A registration absent from the organization has an
-    /// empty set. Nil when the organization's approvals cannot be read at all.
+    /// empty set, and so has one the source has no app for. Nil when the organization's
+    /// approvals cannot be read at all.
+    ///
+    /// Under an organization's own configuration every write registration is the one write
+    /// app, so each of them is given that app's approvals.
     public func approvedScopes(for registrations: [AppRegistration]) async -> [AppRegistration: Set<String>]? {
         guard !registrations.isEmpty else { return [:] }
-        let ids = registrations.map { "'" + $0.clientId + "'" }.joined(separator: ",")
+        var unique: [String] = []
+        for id in registrations.compactMap(source.clientId(for:)) where !unique.contains(id) { unique.append(id) }
+        guard !unique.isEmpty else { return Dictionary(uniqueKeysWithValues: registrations.map { ($0, []) }) }
+        let ids = unique.map { "'" + $0 + "'" }.joined(separator: ",")
         let principals = GraphRequest(
             path: "/servicePrincipals",
             query: [URLQueryItem(name: "$filter", value: "appId in (" + ids + ")"),
@@ -41,14 +51,16 @@ public struct ApprovalProbe: Sendable {
 
         var approved: [AppRegistration: Set<String>] = Dictionary(uniqueKeysWithValues: registrations.map { ($0, []) })
         for principal in found {
-            guard let registration = registrations.first(where: { $0.clientId.lowercased() == principal.appId?.lowercased() }) else { continue }
+            let matching = source.registrations(withClientId: principal.appId ?? "", among: registrations)
+            guard !matching.isEmpty else { continue }
             let grants = GraphRequest(
                 path: "/servicePrincipals/" + principal.id + "/oauth2PermissionGrants",
                 template: "/servicePrincipals/{id}/oauth2PermissionGrants",
                 query: [URLQueryItem(name: "$select", value: "consentType,scope")],
                 scopes: [Self.scope])
             guard let items = try? await graph.collection(Grant.self, from: grants, maxPages: 2).items else { return nil }
-            approved[registration] = Self.organizationWide(items)
+            let scopes = Self.organizationWide(items)
+            for registration in matching { approved[registration] = scopes }
         }
         return approved
     }

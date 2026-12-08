@@ -55,7 +55,13 @@ public enum AppRegistration: String, CaseIterable, Sendable {
     public static let separateWrites: [AppRegistration] =
         [.roleActivation, .deviceActions, .userActions, .accountRecovery, .groupMembership]
 
-    /// Not a secret: a client ID is in every authorization request by design.
+    /// Kainor's client ID for this registration. Not a secret: a client ID is in every
+    /// authorization request by design.
+    ///
+    /// For signing in, approving or looking up an approval, ask `RegistrationSource`, which
+    /// returns this with no organization configuration and the organization's own app with
+    /// one. `ownScopes` reads this directly because `.alerts` is Kainor's under any
+    /// configuration.
     public var clientId: String {
         switch self {
         case .read:            return "e5b148e7-9689-40b2-9b09-9d0bef133049"
