@@ -105,10 +105,17 @@ final class F4Clock: @unchecked Sendable {
 enum F4 {
     static let base = URL(string: "https://feedback.example.test")!
 
-    static func request(_ number: Int, kind: FeedbackKind? = .bug, seen: Int = 0) -> FeedbackKeychainRecord.Request {
+    static func request(_ number: Int, kind: FeedbackKind? = .bug, seen: FeedbackSeenMark? = nil,
+                        legacySeenCount: Int? = nil) -> FeedbackKeychainRecord.Request {
         .init(reference: "TK-" + String(number), token: "token-" + String(number),
-              sent: Date(timeIntervalSince1970: 1_700_000_000 + Double(number) * 60), kind: kind?.rawValue, seenReplies: seen)
+              sent: Date(timeIntervalSince1970: 1_700_000_000 + Double(number) * 60), kind: kind?.rawValue, seen: seen,
+              legacySeenCount: legacySeenCount)
     }
+
+    /// A reply from Kainor at a time the service would write.
+    static func kainor(_ text: String, at: String) -> [String: Any] { ["from": "kainor", "text": text, "at": at] }
+
+    static func time(_ raw: String) -> Date { FeedbackTime.parse(raw)! }
 
     static func store(_ requests: [FeedbackKeychainRecord.Request]) -> F4Store {
         F4Store(FeedbackKeychainRecord(requests: requests, attestKeyId: "kept-key", attestKeyAttested: true))
@@ -333,10 +340,11 @@ final class FeedbackThreadsTests: XCTestCase {
         let seen = Task { await inbox.markSeen("TK-1") }
         for _ in 0..<20 { await Task.yield() }
         XCTAssertEqual(inbox.unseen("TK-1"), 0, "the badge clears at once")
-        XCTAssertEqual(store.record.requests.first { $0.reference == "TK-1" }?.seenReplies, 0, "the item is not written while the call is out")
+        XCTAssertNil(store.record.requests.first { $0.reference == "TK-1" }?.seen, "the item is not written while the call is out")
         gate.leave()
         await seen.value
-        XCTAssertEqual(store.record.requests.first { $0.reference == "TK-1" }?.seenReplies, 1)
+        XCTAssertEqual(store.record.requests.first { $0.reference == "TK-1" }?.seen,
+                       FeedbackSeenMark(through: F4.time("2026-12-08T10:00:00Z"), atThatTime: 1))
 
         await gate.enter()
         let remove = Task { await inbox.remove("TK-2") }

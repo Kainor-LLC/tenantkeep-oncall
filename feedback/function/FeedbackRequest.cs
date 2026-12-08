@@ -12,8 +12,12 @@ public enum FeedbackKind { Bug, Feature, Question, Security }
 /// <summary>POST /feedback, as parsed and checked.</summary>
 public sealed record SendRequest(FeedbackKind Kind, string Text, string? Report, string? Email, string Token);
 
-/// <summary>POST /feedback/threads/{ref}/reply, as parsed and checked.</summary>
-public sealed record ReplyRequest(string Token, string Text);
+/// <summary>
+/// POST /feedback/threads/{ref}/reply, as parsed and checked. <paramref name="ReplyId"/> is the
+/// phone's own random value for this one answer, the same on every try of it, so a try whose
+/// answer was lost is not posted twice.
+/// </summary>
+public sealed record ReplyRequest(string Token, string Text, string ReplyId);
 
 /// <summary>
 /// The rules for what a request may carry, and how its parts are written into GitHub. The
@@ -101,7 +105,8 @@ public static partial class FeedbackRequest
         if (!TryObject(body, out var root)) return (null, "bad_request");
         if (CheckText(Str(root, "text")) is { } textProblem) return (null, textProblem);
         if (!ValidToken(Str(root, "token"))) return (null, "bad_request");
-        return (new ReplyRequest(Str(root, "token")!, Str(root, "text")!), null);
+        if (!ValidToken(Str(root, "replyId"))) return (null, "bad_request");
+        return (new ReplyRequest(Str(root, "token")!, Str(root, "text")!, Str(root, "replyId")!), null);
     }
 
     /// <summary>
@@ -257,7 +262,34 @@ public static partial class FeedbackRequest
         return [.. parts.Select((part, i) => ReportMarker + "\n### Diagnostic Report" + (parts.Count > 1 ? $" ({i + 1} of {parts.Count})" : "") + "\n\n" + Fence(part) + "\n")];
     }
 
-    public static string ReplyBody(string text) => ReplyMarker + "\n**Reply from the app**\n\n" + Fence(text) + "\n";
+    /// <summary>
+    /// The comment for a reply: the marker, then, when the reply came with one, a hidden line
+    /// with the SHA-256 of its reply ID (never the ID), by which a second try is recognized.
+    /// </summary>
+    public static string ReplyBody(string text, string? replyId = null) =>
+        ReplyMarker + "\n" + (replyId is null ? "" : ReplyIdLine(replyId) + "\n") + "**Reply from the app**\n\n" + Fence(text) + "\n";
+
+    const string ReplyIdPrefix = "<!-- tenantkeep-feedback:reply-id ";
+    const string ReplyIdSuffix = " -->";
+
+    static string ReplyIdLine(string replyId) => ReplyIdPrefix + TokenHash(replyId) + ReplyIdSuffix;
+
+    /// <summary>The reply ID's hash a reply the service posted carries, or null when the body has none.</summary>
+    public static string? ReplyIdHash(string body)
+    {
+        if (!body.StartsWith(ReplyMarker, StringComparison.Ordinal)) return null;
+        var lines = body.Replace("\r\n", "\n").Split('\n');
+        if (lines.Length < 2 || !lines[1].StartsWith(ReplyIdPrefix, StringComparison.Ordinal) || !lines[1].EndsWith(ReplyIdSuffix, StringComparison.Ordinal)) return null;
+        var hash = lines[1][ReplyIdPrefix.Length..^ReplyIdSuffix.Length];
+        return hash.Length == 64 && hash.All(char.IsAsciiHexDigitLower) ? hash : null;
+    }
+
+    /// <summary>Whether a reply with this reply ID is among the comments the service posted itself.</summary>
+    public static bool ReplyPosted(IEnumerable<GitHubComment> comments, long appId, string replyId)
+    {
+        var hash = TokenHash(replyId);
+        return comments.Any(c => c.ViaAppId == appId && ReplyIdHash(c.Body) == hash);
+    }
 
     /// <summary>The text of a reply the service posted, or null when the body is not one.</summary>
     public static string? ReplyText(string body)

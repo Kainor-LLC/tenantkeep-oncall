@@ -12,7 +12,7 @@ import ManagedConfigKit
 // while the device cannot use App Attest (the same `FeedbackRoute` as Send Feedback), and
 // nothing is sent when no request is kept.
 //
-// What is kept: the requests and how many of Kainor's replies were opened, in the Keychain item.
+// What is kept: the requests and which of Kainor's replies were opened, in the Keychain item.
 // Replies, answers and status are in memory only, read again each time.
 
 @MainActor
@@ -129,6 +129,7 @@ final class FeedbackInbox {
             self.inFlight = nil
             self.reading = false
             self.apply(result)
+            await self.keepCountsAsMarks()
         }
         inFlight = read
         await read.value
@@ -141,8 +142,11 @@ final class FeedbackInbox {
             threads[key] = thread
             notOnRecord.remove(key)
             sentAnswers[key] = nil
-            // The service has it after all: an answer refused as not on record may go again.
-            if answerBlocks[key] == .notOnRecord { answerBlocks[key] = nil }
+            // A later read that returns the thread lifts a refusal kept from an answer: the
+            // service has it after all (not on record), Kainor may have opened it again
+            // (closed), or its issue is there again (gone). While the read says unavailable,
+            // `answerBlock` still closes the box from the status (review note R2-1 of F4).
+            answerBlocks[key] = nil
         }
         let returned = Set(read.threads.map { FeedbackReference.key($0.reference) })
         for request in requests where read.answered.contains(request.token) {
@@ -191,10 +195,16 @@ final class FeedbackInbox {
 
     // MARK: - the badge
 
-    /// Kainor's replies on `reference` the person has not opened.
+    /// Kainor's replies on `reference` the person has not opened: those after the newest one
+    /// opened, by time, not by count (review note R1-6 of F4). A count kept by F4's build is
+    /// read as the mark it stands for until it is kept as one.
     func unseen(_ reference: String) -> Int {
         guard let thread = thread(reference), let request = request(reference) else { return 0 }
-        return max(0, thread.kainorReplies - request.seenReplies)
+        return thread.unseen(after: Self.mark(request, on: thread))
+    }
+
+    private static func mark(_ request: FeedbackKeychainRecord.Request, on thread: FeedbackThread) -> FeedbackSeenMark? {
+        request.seen ?? request.legacySeenCount.flatMap(thread.mark(seenCount:))
     }
 
     /// Every request's, for the Help row.
@@ -204,16 +214,38 @@ final class FeedbackInbox {
     /// Keychain item with the request. The badge clears even when the item will not take it.
     func markSeen(_ reference: String) async {
         guard let thread = thread(reference), unseen(reference) > 0 else { return }
-        let count = thread.kainorReplies
+        let mark = thread.newestMark
         for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) {
-            requests[index].seenReplies = count
+            requests[index].seen = mark
+            requests[index].legacySeenCount = nil
         }
         await gate.enter()
         defer { gate.leave() }
         guard var record = try? store.load() else { return }
-        record.markSeen(reference, count: count)
+        record.markSeen(reference, through: mark)
         // Read back once kept, so a list loaded while this waited for the gate is not left behind.
         if (try? store.save(record)) != nil { reload() }
+    }
+
+    /// Keeps each count F4's build left as the mark it stands for, once its thread is read, so
+    /// a reply deleted and another posted before the thread is next opened still shows.
+    private func keepCountsAsMarks() async {
+        let marks = requests.compactMap { request -> (String, FeedbackSeenMark?)? in
+            guard request.legacySeenCount != nil, let thread = thread(request.reference) else { return nil }
+            return (request.reference, Self.mark(request, on: thread))
+        }
+        guard !marks.isEmpty else { return }
+        await gate.enter()
+        defer { gate.leave() }
+        guard var record = try? store.load() else { return }
+        var changed = false
+        for (reference, mark) in marks {
+            // Only a count still kept: a thread opened meanwhile has its own mark.
+            guard record.requests.contains(where: { FeedbackReference.same($0.reference, reference) && $0.legacySeenCount != nil }) else { continue }
+            record.markSeen(reference, through: mark)
+            changed = true
+        }
+        if changed, (try? store.save(record)) != nil { reload() }
     }
 
     // MARK: - answers

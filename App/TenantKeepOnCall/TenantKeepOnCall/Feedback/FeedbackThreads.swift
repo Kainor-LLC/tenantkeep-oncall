@@ -79,7 +79,38 @@ nonisolated struct FeedbackThread: Equatable, Sendable {
     let replies: [FeedbackReply]
 
     /// Kainor's replies, the ones the badge counts.
-    var kainorReplies: Int { replies.filter { $0.from == .kainor }.count }
+    var kainorReplies: Int { kainor.count }
+
+    private var kainor: [FeedbackReply] { replies.filter { $0.from == .kainor } }
+
+    /// The times of Kainor's replies, in order. A thread view marks them seen again whenever
+    /// this changes, which a reply deleted and another posted does though the count does not.
+    var kainorTimes: [Date?] { kainor.map(\.at) }
+
+    /// The mark that covers every one of Kainor's replies here.
+    var newestMark: FeedbackSeenMark { Self.mark(covering: kainor) }
+
+    /// The mark for the first `seenCount` of Kainor's replies, in the service's order: how F4's
+    /// build's count reads today. Nil when it counted none.
+    func mark(seenCount: Int) -> FeedbackSeenMark? {
+        seenCount > 0 ? Self.mark(covering: Array(kainor.prefix(seenCount))) : nil
+    }
+
+    /// Kainor's replies `mark` does not cover: each after its time, and those at its time beyond
+    /// the number it counted there. All of them when nothing was opened yet. A reply whose time
+    /// could not be read counts only until the thread is first opened.
+    func unseen(after mark: FeedbackSeenMark?) -> Int {
+        guard let mark else { return kainorReplies }
+        let newer = kainor.filter { ($0.at ?? .distantPast) > mark.through }.count
+        let atTheMark = kainor.filter { $0.at == mark.through }.count
+        return newer + max(0, atTheMark - mark.atThatTime)
+    }
+
+    private static func mark(covering replies: [FeedbackReply]) -> FeedbackSeenMark {
+        let times = replies.compactMap(\.at)
+        guard let newest = times.max() else { return .opened }
+        return FeedbackSeenMark(through: newest, atThatTime: times.filter { $0 == newest }.count)
+    }
 
     /// The answer's threads, or nil when it is not the shape the service answers with. A
     /// thread without a reference is left out, and so is a reply from anyone but `kainor` or
@@ -156,10 +187,13 @@ nonisolated enum FeedbackAnswerOutcome: Equatable, Sendable {
     }
 }
 
-/// The body of `POST /feedback/threads/{ref}/reply`, `{"text","token"}`.
+/// The body of `POST /feedback/threads/{ref}/reply`, `{"replyId","text","token"}`. `replyId` is
+/// this answer's own random value, the same on each try of it, so the service can tell a try
+/// whose answer was lost from a new answer (F4b, review note R1-8 of F4).
 nonisolated struct FeedbackReplyBody: Encodable, Equatable {
     let text: String
     let token: String
+    let replyId: String
 
     /// The bytes sent, and the bytes the assertion signs. Encoded once, so the two are the same.
     func encoded() throws -> Data {

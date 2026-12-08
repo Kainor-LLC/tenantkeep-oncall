@@ -15,7 +15,9 @@ import Foundation
 //    reference is looked up with `GET /feedback/threads` before a new token is made, so the
 //    report is not filed twice.
 // 4. My Requests (loop F4): `GET /feedback/threads` for the kept tokens and
-//    `POST /feedback/threads/{ref}/reply` for an answer, with the same key.
+//    `POST /feedback/threads/{ref}/reply` for an answer, with the same key. An answer whose
+//    response was lost keeps its reply ID, so trying the same text again sends the same ID; the
+//    service then answers `409 reply_used` instead of posting it twice, which is taken as sent.
 //
 // One call at a time, across every sender in the process (`FeedbackCallGate`): the service
 // needs a key's assertions in the order they were made.
@@ -124,6 +126,11 @@ final class FeedbackSender {
     /// token is kept for trying the same draft again. Any failure after the Keychain read,
     /// not only a lost answer (review note R1-3 of F3c).
     var hasUnansweredSend: Bool { pending != nil }
+
+    /// For each request, by `FeedbackReference.key`, the last answer that did not get a
+    /// settled answer from the service and the reply ID it went with, so the same text tried
+    /// again goes with the same ID and the service does not post it twice. In memory only.
+    private var pendingReplies: [String: (text: String, replyId: String)] = [:]
 
     init(base: URL, transport: any FeedbackTransport = URLSessionFeedbackTransport(), attest: any FeedbackAttesting = DeviceAppAttest(),
          store: any FeedbackRecordStoring = KeychainFeedbackStore(), failures: FeedbackFailureLog = .shared, now: @escaping () -> Date = Date.init,
@@ -311,6 +318,8 @@ final class FeedbackSender {
             let stop = error as? Stop ?? Stop(failure: .service)
             (outcome, http) = (.failed(stop.failure), stop.http)
         }
+        // A failure may have reached the issue, so its reply ID is kept for trying again.
+        if case .failed = outcome {} else { pendingReplies[FeedbackReference.key(reference)] = nil }
         if let kind = outcome.recordedKind {
             await failures.record(kind, httpStatus: http, operation: .answer)
         }
@@ -321,8 +330,16 @@ final class FeedbackSender {
         guard let path = FeedbackPath.reply(reference) else { return (.notOnRecord, nil) }
         var record: FeedbackKeychainRecord
         do { record = try store.load() } catch { throw Stop(failure: .keychain) }
+        let key = FeedbackReference.key(reference)
+        let replyId: String
+        if let pending = pendingReplies[key], pending.text == text {
+            replyId = pending.replyId
+        } else {
+            replyId = try newToken()
+        }
+        pendingReplies[key] = (text, replyId)
         let body: Data
-        do { body = try FeedbackReplyBody(text: text, token: token).encoded() } catch { throw Stop(failure: .service) }
+        do { body = try FeedbackReplyBody(text: text, token: token, replyId: replyId).encoded() } catch { throw Stop(failure: .service) }
         var keyRenewed = false
         while true {
             let keyId = try await attestedKey(&record)
@@ -338,8 +355,11 @@ final class FeedbackSender {
             }
             switch answer.status {
             case 201: return (.sent, 201)
+            // An earlier try of this same answer reached the issue, though its answer was lost.
+            case 409 where answer.code == "reply_used": return (.sent, 409)
             case 409 where answer.code == "thread_closed": return (.closed, 409)
-            case 410: return (.gone, 410)
+            // The service's own 410 only, as with 404: any other leaves the box open (R2-2).
+            case 410 where answer.code == "thread_gone": return (.gone, 410)
             // The service's own 404 only. Any other (a host without the route, something in
             // front of the service) is a failure that leaves the box open and offers no
             // removal, so the only copy of the token is not given up on it (R1-2).

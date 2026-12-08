@@ -8,6 +8,7 @@ namespace Kainor.TenantKeep.Feedback.Tests;
 public sealed class FeedbackHandlerTests
 {
     const string Token = "tokenAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjj";
+    const string ReplyId = "replyAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjj";
     const string OtherToken = "otherAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjj";
     const string Email = "Person.Name@Example.invalid";
     const string Text = "The device list stops at 50. @someone #12 ```not markup``` look";
@@ -227,8 +228,8 @@ public sealed class FeedbackHandlerTests
         for (var i = 0; i < RateLimiter.ThreadsPerKey; i++) await handler.ThreadsAsync(Token, From(), default);
         Assert.Equal(429, (await handler.ThreadsAsync(Token, From(), default)).Status);
 
-        for (var i = 0; i < RateLimiter.ReplyPerKey; i++) await handler.ReplyAsync("TK-1", Body(new { token = Token, text = "x" }), From(), default);
-        Assert.Equal(429, (await handler.ReplyAsync("TK-1", Body(new { token = Token, text = "x" }), From(), default)).Status);
+        for (var i = 0; i < RateLimiter.ReplyPerKey; i++) await handler.ReplyAsync("TK-1", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default);
+        Assert.Equal(429, (await handler.ReplyAsync("TK-1", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default)).Status);
     }
 
     [Fact]
@@ -239,7 +240,7 @@ public sealed class FeedbackHandlerTests
         var body = SendBody();
         await handler.SendAsync(body, new FeedbackHandler.Caller(Address, "the-key", "the-assertion"), default);
         await handler.ThreadsAsync(Token + "," + OtherToken, From(), default);
-        var reply = Body(new { token = Token, text = "x" });
+        var reply = Body(new { token = Token, replyId = ReplyId, text = "x" });
         await handler.ReplyAsync("TK-142", reply, From(), default);
 
         Assert.Equal(3, attest.Asked.Count);
@@ -329,7 +330,7 @@ public sealed class FeedbackHandlerTests
     public async Task AReplyWithAnUnreadableStringIsABadRequest()
     {
         await Sent(Token);
-        var body = """{"token":"TOKEN","text":"a\ud800"}""".Replace("TOKEN", Token);
+        var body = """{"token":"TOKEN","replyId":"REPLY","text":"a\ud800"}""".Replace("TOKEN", Token).Replace("REPLY", ReplyId);
         var answer = await Handler().ReplyAsync("TK-142", Encoding.UTF8.GetBytes(body), From(), default);
         Assert.Equal(400, answer.Status);
         Assert.Empty(_github.Issues[142].Comments);
@@ -471,7 +472,7 @@ public sealed class FeedbackHandlerTests
     public async Task AReplyIsPostedAsTheAppsCommentAndShowsInTheThread()
     {
         var issue = await Sent(Token);
-        var answer = await Handler().ReplyAsync("tk-142", Body(new { token = Token, text = "It is @everyone's problem" }), From(), default);
+        var answer = await Handler().ReplyAsync("tk-142", Body(new { token = Token, replyId = ReplyId, text = "It is @everyone's problem" }), From(), default);
 
         Assert.Equal(201, answer.Status);
         var comment = Assert.Single(_github.Issues[issue].Comments);
@@ -483,14 +484,75 @@ public sealed class FeedbackHandlerTests
     }
 
     [Fact]
+    public async Task AReplyTriedAgainWithTheSameReplyIdIsNotPostedTwice()
+    {
+        var issue = await Sent(Token);
+        var reply = Body(new { token = Token, replyId = ReplyId, text = "Still happening" });
+
+        Assert.Equal(201, (await Handler().ReplyAsync("TK-142", reply, From(), default)).Status);
+        // The phone lost that answer and tries the same answer again.
+        var again = await Handler().ReplyAsync("TK-142", reply, From(), default);
+        Assert.Equal(409, again.Status);
+        Assert.Equal("reply_used", Json(again).GetProperty("error").GetString());
+        var comment = Assert.Single(_github.Issues[issue].Comments);
+        Assert.Contains(FeedbackRequest.TokenHash(ReplyId), comment.Body);
+        Assert.DoesNotContain(ReplyId, comment.Body);
+
+        // Another answer, even with the same words, is posted.
+        var other = Body(new { token = Token, replyId = "otherReplyAAAAbbbbCCCCddddEEEEffffGGGGhhhhII", text = "Still happening" });
+        Assert.Equal(201, (await Handler().ReplyAsync("TK-142", other, From(), default)).Status);
+        Assert.Equal(2, _github.Issues[issue].Comments.Count);
+        var thread = Json(await Handler().ThreadsAsync(Token, From(), default)).GetProperty("threads")[0];
+        Assert.Equal(["Still happening", "Still happening"], thread.GetProperty("replies").EnumerateArray().Select(r => r.GetProperty("text").GetString()));
+    }
+
+    [Fact]
+    public async Task OnlyTheServicesOwnCommentCountsAsTheReplyAlreadyPosted()
+    {
+        var issue = await Sent(Token);
+        var at = DateTimeOffset.UnixEpoch;
+        // The same hidden line in a comment by another app or by a person is not the service's.
+        _github.Issues[issue].Comments.Add(new GitHubComment(FeedbackRequest.ReplyBody("copied", ReplyId), at, "NONE", 15368));
+        _github.Issues[issue].Comments.Add(new GitHubComment(FeedbackRequest.ReplyBody("copied", ReplyId), at, "OWNER", null));
+        // A reply the service posted before replies carried an ID.
+        _github.Issues[issue].Comments.Add(new GitHubComment(FeedbackRequest.ReplyBody("older"), at, "NONE", FakeGitHub.OurApp));
+
+        Assert.Equal(201, (await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default)).Status);
+        Assert.Equal(4, _github.Issues[issue].Comments.Count);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("short")]
+    [InlineData("has spaces AAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjj")]
+    public async Task AReplyWithoutAUsableReplyIdIsABadRequest(string? replyId)
+    {
+        await Sent(Token);
+        var answer = await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId, text = "x" }), From(), default);
+        Assert.Equal(400, answer.Status);
+        Assert.Equal("bad_request", Json(answer).GetProperty("error").GetString());
+        Assert.Empty(_github.Issues[142].Comments);
+    }
+
+    [Fact]
+    public async Task AReplyWhoseCommentsCannotBeReadIsNotPosted()
+    {
+        await Sent(Token);
+        _github.Fails = step => step == "comments" ? new GitHubException(500, "no") : null;
+        Assert.Equal(503, (await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default)).Status);
+        Assert.Empty(_github.Issues[142].Comments);
+    }
+
+    [Fact]
     public async Task AReplyToAnotherReportOrWithAnUnknownTokenIsNotFound()
     {
         await Sent(Token);
         await Sent(OtherToken);
 
-        Assert.Equal(404, (await Handler().ReplyAsync("TK-143", Body(new { token = Token, text = "x" }), From(), default)).Status);
-        Assert.Equal(404, (await Handler().ReplyAsync("TK-142", Body(new { token = "unknownAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIj", text = "x" }), From(), default)).Status);
-        Assert.Equal(404, (await Handler().ReplyAsync("142", Body(new { token = Token, text = "x" }), From(), default)).Status);
+        Assert.Equal(404, (await Handler().ReplyAsync("TK-143", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default)).Status);
+        Assert.Equal(404, (await Handler().ReplyAsync("TK-142", Body(new { token = "unknownAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIj", replyId = ReplyId, text = "x" }), From(), default)).Status);
+        Assert.Equal(404, (await Handler().ReplyAsync("142", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default)).Status);
         Assert.All(_github.Issues.Values, i => Assert.Empty(i.Comments));
     }
 
@@ -498,7 +560,7 @@ public sealed class FeedbackHandlerTests
     public async Task AReplyOverTheLimitIsRefused()
     {
         await Sent(Token);
-        var answer = await Handler().ReplyAsync("TK-142", Body(new { token = Token, text = new string('x', 5001) }), From(), default);
+        var answer = await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = ReplyId, text = new string('x', 5001) }), From(), default);
         Assert.Equal(413, answer.Status);
     }
 
@@ -507,7 +569,7 @@ public sealed class FeedbackHandlerTests
     {
         var issue = await Sent(Token);
         _github.Issues.Remove(issue);
-        Assert.Equal(410, (await Handler().ReplyAsync("TK-142", Body(new { token = Token, text = "x" }), From(), default)).Status);
+        Assert.Equal(410, (await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default)).Status);
     }
 
     [Fact]
@@ -515,7 +577,7 @@ public sealed class FeedbackHandlerTests
     {
         await Sent(Token);
         _github.Fails = step => step == "comment" ? new GitHubException(403, "locked") : null;
-        var answer = await Handler().ReplyAsync("TK-142", Body(new { token = Token, text = "x" }), From(), default);
+        var answer = await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default);
         Assert.Equal(409, answer.Status);
         Assert.Equal("thread_closed", Json(answer).GetProperty("error").GetString());
     }
@@ -527,7 +589,7 @@ public sealed class FeedbackHandlerTests
     {
         await Sent(Token);
         _github.Fails = step => step == "comment" ? new GitHubException(github, "no") : null;
-        Assert.Equal(status, (await Handler().ReplyAsync("TK-142", Body(new { token = Token, text = "x" }), From(), default)).Status);
+        Assert.Equal(status, (await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default)).Status);
     }
 
     [Fact]
@@ -541,17 +603,17 @@ public sealed class FeedbackHandlerTests
         _github.Fails = step => step == "comment" ? Quoting(step) : null;
         await Handler().SendAsync(SendBody(report: report, token: OtherToken), From("192.0.2.1"), default);
         await Handler().ThreadsAsync(Token, From(), default);
-        await Handler().ReplyAsync("TK-142", Body(new { token = Token, text = Text }), From(), default);
+        await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = ReplyId, text = Text }), From(), default);
         _github.Fails = Quoting;
         await Handler().SendAsync(SendBody(report: report, token: Token[..^1] + "Q"), From("192.0.2.2"), default);
         await Handler().ThreadsAsync(Token, From(), default);
-        await Handler().ReplyAsync("TK-142", Body(new { token = Token, text = Text }), From(), default);
+        await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = ReplyId, text = Text }), From(), default);
         _store.AddFails = new InvalidOperationException($"table refused {Token} {Email}");
         _github.Fails = _ => null;
         await Handler().SendAsync(SendBody(report: report, token: Token[..^1] + "R"), From("192.0.2.3"), default);
 
         Assert.NotEmpty(_log.Lines);
-        foreach (var secret in new[] { Text, "device list", Email, "example.invalid", Token, FeedbackRequest.TokenHash(Token), "LAPTOP-SECRET", "0000-report", "failed for" })
+        foreach (var secret in new[] { Text, "device list", Email, "example.invalid", Token, FeedbackRequest.TokenHash(Token), ReplyId, FeedbackRequest.TokenHash(ReplyId), "LAPTOP-SECRET", "0000-report", "failed for" })
             Assert.DoesNotContain(secret, _log.All, StringComparison.OrdinalIgnoreCase);
     }
 }

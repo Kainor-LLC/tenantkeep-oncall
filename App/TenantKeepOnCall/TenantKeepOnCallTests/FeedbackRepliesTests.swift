@@ -42,8 +42,11 @@ final class FeedbackRepliesTests: XCTestCase {
         let post = try XCTUnwrap(posts.first)
         XCTAssertEqual(post.httpMethod, "POST")
         let body = try XCTUnwrap(post.httpBody)
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: String])
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: String])
+        let replyId = try XCTUnwrap(object.removeValue(forKey: "replyId"))
         XCTAssertEqual(object, ["text": answerText, "token": "token-142"])
+        XCTAssertEqual(replyId.count, 43, "32 random bytes, base64url, as the service takes a reply token")
+        XCTAssertTrue(replyId.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }, replyId)
         XCTAssertEqual(post.value(forHTTPHeaderField: "X-Attest-Key-Id"), "kept-key")
         let expected = F4.sha(Data("POST /feedback/threads/TK-142/reply\n".utf8) + body)
         XCTAssertEqual(attest.asserted.last, expected, "signed over the route with the reference as in the path, a line feed and the body")
@@ -73,6 +76,141 @@ final class FeedbackRepliesTests: XCTestCase {
             XCTAssertFalse(again)
             XCTAssertEqual(service.requests(to: "/feedback/threads/TK-142/reply").count, 1, "nothing more is sent")
         }
+    }
+
+    // MARK: - a refusal lifted by a later read (F4b, review note R2-1 of F4)
+
+    func testAClosedOrGoneRefusalIsLiftedWhenALaterReadShowsTheIssueOpen() async {
+        let cases: [(status: Int, code: String, block: FeedbackAnswerBlock)] = [
+            (409, "thread_closed", .closed), (410, "thread_gone", .gone),
+        ]
+        for item in cases {
+            let service = F4Service()
+            var threadStatus = "received"
+            var replyAnswer: (Int, Any) = (item.status, ["error": item.code])
+            service.answer = { request, _ in
+                if request.url!.path == "/feedback/threads" {
+                    return F4Service.threadsAnswer(["token-142": F4.thread("TK-142", status: threadStatus)])(request)
+                }
+                return replyAnswer
+            }
+            let inbox = F4.inbox(service, F4.store([F4.request(142)]))
+            await inbox.refresh(.opened)
+            await inbox.answer("TK-142", text: answerText)
+            XCTAssertEqual(inbox.answerBlock("TK-142"), item.block)
+
+            if item.block == .gone {
+                // Still gone in the read: the box stays closed, from the status.
+                threadStatus = "unavailable"
+                await inbox.refresh(.opened)
+                XCTAssertEqual(inbox.answerBlock("TK-142"), .gone)
+                XCTAssertFalse(inbox.canAnswer("TK-142"))
+            }
+
+            // Kainor opens the issue again.
+            threadStatus = "planned"
+            await inbox.refresh(.opened)
+            XCTAssertNil(inbox.answerBlock("TK-142"), "\(item.code)")
+            XCTAssertNil(inbox.answerLine("TK-142"))
+            XCTAssertTrue(inbox.canAnswer("TK-142"))
+            replyAnswer = (201, ["reference": "TK-142"])
+            let sent = await inbox.answer("TK-142", text: answerText)
+            XCTAssertTrue(sent, "\(item.code)")
+        }
+    }
+
+    func testAReadThatFailsLiftsNoRefusal() async {
+        let service = F4Service()
+        let (inbox, _) = await readInbox(service) { _ in (409, ["error": "thread_closed"]) }
+        await inbox.answer("TK-142", text: answerText)
+        service.answer = { _, _ in (503, ["error": "unavailable"]) }
+        await inbox.refresh(.opened)
+        XCTAssertEqual(inbox.answerBlock("TK-142"), .closed)
+    }
+
+    // MARK: - only the service's own 410 (F4b, review note R2-2 of F4)
+
+    func testA410ThatIsNotTheServicesKeepsTheBoxOpenAndSaysWhatItIs() async {
+        for body in [[String: Any](), ["error": "gone_elsewhere"]] {
+            let service = F4Service()
+            let log = FeedbackFailureLog()
+            let (inbox, _) = await readInbox(service, log: log) { _ in (410, body) }
+            let sent = await inbox.answer("TK-142", text: answerText)
+            XCTAssertFalse(sent)
+            XCTAssertNil(inbox.answerBlock("TK-142"), "\(body)")
+            XCTAssertTrue(inbox.canAnswer("TK-142"))
+            XCTAssertFalse(inbox.offersRemoval("TK-142"))
+            XCTAssertEqual(inbox.answerLine("TK-142"), FeedbackFailure.service.answerLine)
+            let entries = await log.entries
+            XCTAssertEqual(entries.map(\.failure), [.service])
+            XCTAssertEqual(entries.map(\.httpStatus), [410])
+        }
+    }
+
+    // MARK: - an answer tried again is not posted twice (F4b, review note R1-8 of F4)
+
+    private static func replyId(_ request: URLRequest) -> String? {
+        request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] }?["replyId"]
+    }
+
+    func testAnAnswerTriedAgainAfterALostResponseGoesWithTheSameReplyIdAndIsNotPostedTwice() async {
+        // The service as built: posts an answer once per reply ID, and answers a second try
+        // `409 reply_used`. The first try's answer is lost on the way back.
+        let service = F4Service()
+        let log = FeedbackFailureLog()
+        var posted: [String] = []
+        var loseNextAnswer = true
+        let (inbox, _) = await readInbox(service, log: log) { request in
+            let id = Self.replyId(request) ?? ""
+            if posted.contains(id) { return (409, ["error": "reply_used"]) }
+            posted.append(id)
+            return (201, ["reference": "TK-142"])
+        }
+        let reply = service.answer
+        service.answer = { request, count in
+            let answer = try reply(request, count)
+            if request.url!.path != "/feedback/threads", loseNextAnswer {
+                loseNextAnswer = false
+                throw URLError(.networkConnectionLost)
+            }
+            return answer
+        }
+
+        let first = await inbox.answer("TK-142", text: answerText)
+        XCTAssertFalse(first)
+        XCTAssertEqual(inbox.answerLine("TK-142"), FeedbackFailure.network.answerLine)
+        XCTAssertEqual(posted.count, 1, "the service took it")
+
+        let again = await inbox.answer("TK-142", text: answerText)
+        XCTAssertTrue(again, "reply_used is taken as sent")
+        let posts = service.requests(to: "/feedback/threads/TK-142/reply")
+        XCTAssertEqual(posts.count, 2)
+        XCTAssertEqual(Set(posts.compactMap(Self.replyId)).count, 1, "the same reply ID on both tries")
+        XCTAssertEqual(posted.count, 1, "posted once")
+        XCTAssertEqual(inbox.replies("TK-142").filter { $0.from == .you }.map(\.text), [answerText], "shown once")
+        XCTAssertNil(inbox.answerLine("TK-142"))
+        let entries = await log.entries
+        XCTAssertEqual(entries.map(\.failure), [.network], "only the lost answer is a failure")
+
+        // The next answer, even in the same words, is a new one.
+        let next = await inbox.answer("TK-142", text: answerText)
+        XCTAssertTrue(next)
+        XCTAssertEqual(posted.count, 2)
+        let ids = service.requests(to: "/feedback/threads/TK-142/reply").compactMap(Self.replyId)
+        XCTAssertEqual(ids.count, 3)
+        XCTAssertNotEqual(ids[2], ids[0])
+    }
+
+    func testAnAnswerChangedAfterAFailureGoesWithANewReplyId() async {
+        let service = F4Service()
+        let (inbox, _) = await readInbox(service) { _ in (503, ["error": "unavailable"]) }
+        await inbox.answer("TK-142", text: answerText)
+        await inbox.answer("TK-142", text: answerText)
+        await inbox.answer("TK-142", text: answerText + ", every time")
+        let ids = service.requests(to: "/feedback/threads/TK-142/reply").compactMap(Self.replyId)
+        XCTAssertEqual(ids.count, 3)
+        XCTAssertEqual(ids[0], ids[1], "the same text, the same reply ID")
+        XCTAssertNotEqual(ids[1], ids[2], "other words are another answer")
     }
 
     func testNotFoundSaysTheRequestIsNoLongerOnRecordAndOffersToRemoveIt() async {

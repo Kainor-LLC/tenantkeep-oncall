@@ -75,8 +75,9 @@ struct FeedbackThreadView: View {
             answerSection
         }
         .navigationTitle(reference)
-        // Again whenever a read brings more of Kainor's replies while it is open.
-        .task(id: inbox.thread(reference)?.kainorReplies ?? 0) {
+        // Again whenever a read brings a new reply of Kainor's while it is open, even one that
+        // follows a deleted one and leaves the count as it was.
+        .task(id: inbox.thread(reference)?.kainorTimes ?? []) {
             await inbox.markSeen(reference)
         }
         .confirmationDialog("Remove \(reference) from My Requests?", isPresented: $confirmingRemoval, titleVisibility: .visible) {

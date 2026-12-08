@@ -14,6 +14,7 @@ namespace Kainor.TenantKeep.Feedback.Tests;
 public sealed class AppAttestHandlerTests : IDisposable
 {
     const string Token = "tokenAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjj";
+    const string ReplyId = "replyAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjj";
     const string Address = "203.0.113.7";
 
     readonly Clock _clock = new(new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero));
@@ -76,7 +77,7 @@ public sealed class AppAttestHandlerTests : IDisposable
         Assert.Equal(200, threads.Status);
         Assert.Equal("TK-142", Json(threads).GetProperty("threads")[0].GetProperty("reference").GetString());
 
-        var reply = JsonSerializer.SerializeToUtf8Bytes(new { token = Token, text = "Still there" });
+        var reply = JsonSerializer.SerializeToUtf8Bytes(new { token = Token, replyId = ReplyId, text = "Still there" });
         Assert.Equal(201, (await _handler.ReplyAsync("TK-142", reply, Asserting("POST /feedback/threads/TK-142/reply", reply), default)).Status);
         Assert.Single(_github.Issues[142].Comments);
     }
@@ -88,7 +89,7 @@ public sealed class AppAttestHandlerTests : IDisposable
         var body = SendBody();
         Assert.Equal(401, (await _handler.SendAsync(body, Asserting("POST /feedback", body), default)).Status);
         Assert.Equal(401, (await _handler.ThreadsAsync(Token, Asserting("GET /feedback/threads", Encoding.UTF8.GetBytes(Token)), default)).Status);
-        var reply = JsonSerializer.SerializeToUtf8Bytes(new { token = Token, text = "x" });
+        var reply = JsonSerializer.SerializeToUtf8Bytes(new { token = Token, replyId = ReplyId, text = "x" });
         var answer = await _handler.ReplyAsync("TK-142", reply, Asserting("POST /feedback/threads/TK-142/reply", reply), default);
         Assert.Equal(401, answer.Status);
         Assert.Equal("not_genuine", Json(answer).GetProperty("error").GetString());
@@ -122,7 +123,7 @@ public sealed class AppAttestHandlerTests : IDisposable
         Assert.Equal(201, (await AttestOnce(_device)).Status);
         var body = SendBody();
         await _handler.SendAsync(body, Asserting("POST /feedback", body), default);
-        var reply = JsonSerializer.SerializeToUtf8Bytes(new { token = Token, text = "x" });
+        var reply = JsonSerializer.SerializeToUtf8Bytes(new { token = Token, replyId = ReplyId, text = "x" });
 
         Assert.Equal(401, (await _handler.ReplyAsync("TK-142", reply, Asserting("POST /feedback/threads/TK-143/reply", reply), default)).Status);
         Assert.Empty(_github.Issues[142].Comments);

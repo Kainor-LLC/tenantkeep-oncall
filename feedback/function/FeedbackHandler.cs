@@ -216,7 +216,12 @@ public sealed class FeedbackHandler
         try
         {
             var repository = await _github.OpenAsync(cancel);
-            await repository.AddCommentAsync(record.IssueNumber, FeedbackRequest.ReplyBody(request.Text), cancel);
+            // A second try of the same answer, after a first whose answer the phone lost: the
+            // comment is already there, so it is not posted again. The phone sends one call at
+            // a time, so two tries do not arrive together.
+            if (FeedbackRequest.ReplyPosted(await repository.CommentsAsync(record.IssueNumber, cancel), _github.AppId, request.ReplyId))
+                return Error(409, "reply_used", "This answer is already posted.");
+            await repository.AddCommentAsync(record.IssueNumber, FeedbackRequest.ReplyBody(request.Text, request.ReplyId), cancel);
         }
         catch (GitHubException e) when (e.Status is 301 or 404 or 410)
         {

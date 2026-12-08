@@ -14,7 +14,7 @@ An Azure Functions app (.NET 10 isolated, Flex Consumption), in the same shape a
 | `POST /feedback/attest` | An install's one-time attestation of its App Attest key, `{"keyId":"...","challenge":"...","attestation":"..."}`. Answers `201` `{"attested":true}`. |
 | `POST /feedback` | Takes a kind, the text, an optional diagnostic report, an optional reply email and the phone's reply token. Opens an issue in the private repository through the GitHub App, labelled with the kind (`bug`, `feature`, `question`, `security`). Answers `201` with a reference, `{"reference":"TK-142","reportAttached":true}`. |
 | `GET /feedback/threads` | For the reply tokens in the `X-Feedback-Tokens` header (1 to 50, separated by commas): each request's status and its replies. A token the service does not know is left out of the answer. |
-| `POST /feedback/threads/{ref}/reply` | The person's answer, `{"token":"...","text":"..."}`, posted on the issue as a comment by the GitHub App. A reference and a token that do not belong together are answered `404`, the same as an unknown token. |
+| `POST /feedback/threads/{ref}/reply` | The person's answer, `{"token":"...","replyId":"...","text":"..."}`, posted on the issue as a comment by the GitHub App. A reference and a token that do not belong together are answered `404`, the same as an unknown token. `replyId` is the phone's own random value for this one answer, in the same form as a reply token, and the same on every try of it; an answer already posted with it is answered `409 reply_used` and not posted again (Threads and Status). |
 
 The body of a send:
 
@@ -24,7 +24,7 @@ The body of a send:
 
 `kind` is `bug`, `feature`, `question` or `security`. `report` and `email` may be left out. `token` is the phone's own random value, base64url, 43 to 128 characters (at least 256 bits); the phone keeps it and the reference in its Keychain (loop F3).
 
-The three calls after the attestation each carry an App Attest assertion (see App Attest below). Errors are JSON, `{"error":"code","message":"..."}`: `400 bad_request`, `400 bad_email`, `401 not_genuine`, `401 challenge_refused`, `404 not_found`, `409 token_used`, `409 thread_closed`, `410 thread_gone`, `413 too_large`, `413 text_too_long`, `413 report_too_large`, `429 rate_limited` (with `Retry-After`), `503 unavailable`.
+The three calls after the attestation each carry an App Attest assertion (see App Attest below). Errors are JSON, `{"error":"code","message":"..."}`: `400 bad_request`, `400 bad_email`, `401 not_genuine`, `401 challenge_refused`, `404 not_found`, `409 token_used`, `409 thread_closed`, `409 reply_used`, `410 thread_gone`, `413 too_large`, `413 text_too_long`, `413 report_too_large`, `429 rate_limited` (with `Retry-After`), `503 unavailable`.
 
 ### The Issue
 
@@ -40,6 +40,8 @@ The replies a person sees are:
 
 - comments by the organization's owners and members (GitHub's `author_association` of `OWNER` or `MEMBER`), not posted through an app, except one that starts with `/`, which is an instruction to the repository's automation (such as `/public` in F8) and is never shown;
 - the person's own replies, which the service posted through the App, each starting with the hidden line `<!-- tenantkeep-feedback:reply -->`.
+
+A reply's comment also carries, on its second line, the hidden line `<!-- tenantkeep-feedback:reply-id ... -->` with the SHA-256 of its `replyId` (never the ID itself). Before it posts an answer, the service reads the issue's comments, and if one it posted through the App carries the same hash, it answers `409 reply_used` and posts nothing: the phone sent the same answer again after losing the service's answer to the first try, and takes `reply_used` as sent. Only the comments the service reads for a thread are checked, the first 300, so on an issue with more than that a second try could be posted again. The phone sends one call at a time, so two tries of one answer do not arrive together. A comment the service posted before replies carried an ID has no such line and matches nothing.
 
 Nothing else: not the report's comments, not the automation's comments, not a collaborator's or anyone else's. Two things here are from GitHub's documentation and not yet checked against the real repository (verify): that a comment the App posts carries the App's ID in `performed_via_github_app`, and that a member whose membership of Kainor-LLC is private still shows as `MEMBER` to the App.
 

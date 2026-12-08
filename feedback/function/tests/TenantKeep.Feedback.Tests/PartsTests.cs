@@ -15,6 +15,18 @@ public sealed class PartsTests
     public void AReplyComesBackAsItWasSent(string text)
     {
         Assert.Equal(text, FeedbackRequest.ReplyText(FeedbackRequest.ReplyBody(text)));
+        Assert.Equal(text, FeedbackRequest.ReplyText(FeedbackRequest.ReplyBody(text, "replyAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjj")));
+    }
+
+    [Fact]
+    public void AReplyCarriesItsReplyIdsHashAndOnlyAsItsSecondLine()
+    {
+        const string id = "replyAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjj";
+        Assert.Equal(FeedbackRequest.TokenHash(id), FeedbackRequest.ReplyIdHash(FeedbackRequest.ReplyBody("x", id)));
+        Assert.Null(FeedbackRequest.ReplyIdHash(FeedbackRequest.ReplyBody("x")));
+        // The hidden line typed into the text is inside the fence, not the second line.
+        Assert.Null(FeedbackRequest.ReplyIdHash(FeedbackRequest.ReplyBody("<!-- tenantkeep-feedback:reply-id " + FeedbackRequest.TokenHash(id) + " -->")));
+        Assert.Null(FeedbackRequest.ReplyIdHash("```text\n" + FeedbackRequest.ReplyBody("x", id)));
     }
 
     [Fact]

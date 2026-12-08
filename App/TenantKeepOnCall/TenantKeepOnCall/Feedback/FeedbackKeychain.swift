@@ -3,14 +3,26 @@ import Security
 
 // The seventh Keychain item, `com.kainor.tenantkeep.oncall.feedback` (approved by Connor on
 // 2026-12-07, FEEDBACK-PLAN.md): the references of the requests this phone has sent with their
-// reply tokens, kinds and how many of Kainor's replies have been opened (loop F4), and the App
-// Attest key ID. Kainor's replies and the person's answers are read from the service each time
+// reply tokens, kinds and which of Kainor's replies have been opened (loop F4: the time of the
+// newest one opened, F4b), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
 // and held in memory only. After first unlock, this device only, never
 // synchronized. Nothing a person wrote is in it: not the text, the report or the email.
 //
 // It is not cleared at sign-out, like the other items that belong to the install. Whether an
 // organization's erase (`OrganizationErase`) clears it is not decided yet: today it does not.
 // That is Connor's decision to record (loop F3, review finding R1-2).
+
+/// Which of Kainor's replies on a request the person has opened: the time of the newest one,
+/// and how many of Kainor's replies carry exactly that time, since two can share a second. A
+/// reply is told by its time rather than counted, so one deleted and another posted after it
+/// still shows as new (review note R1-6 of F4). `opened` is the mark of a thread opened when
+/// none of Kainor's replies had a time the app could read.
+nonisolated struct FeedbackSeenMark: Codable, Equatable, Sendable {
+    var through: Date
+    var atThatTime: Int
+
+    static let opened = FeedbackSeenMark(through: .distantPast, atThatTime: 0)
+}
 
 /// What the item holds.
 nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
@@ -24,18 +36,28 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         /// The kind as the service names it (`bug`, `feature`, `question`, `security`): the
         /// person's choice, not anything they wrote. Nil for a request kept by F3's build.
         var kind: String?
-        /// How many of Kainor's replies the person has opened, for the badge (loop F4).
-        var seenReplies: Int
+        /// Which of Kainor's replies the person has opened, for the badge. Nil until the
+        /// thread is first opened.
+        var seen: FeedbackSeenMark?
+        /// How many of Kainor's replies had been opened, as F4's build kept it. Turned into
+        /// `seen` at the next read of the thread (`FeedbackThread.mark(seenCount:)`), then
+        /// dropped. Nil for a request kept since.
+        var legacySeenCount: Int?
 
-        init(reference: String, token: String, sent: Date, kind: String? = nil, seenReplies: Int = 0) {
+        init(reference: String, token: String, sent: Date, kind: String? = nil, seen: FeedbackSeenMark? = nil,
+             legacySeenCount: Int? = nil) {
             self.reference = reference
             self.token = token
             self.sent = sent
             self.kind = kind
-            self.seenReplies = seenReplies
+            self.seen = seen
+            self.legacySeenCount = legacySeenCount
         }
 
-        enum CodingKeys: String, CodingKey { case reference, token, sent, kind, seenReplies }
+        enum CodingKeys: String, CodingKey {
+            case reference, token, sent, kind, seen
+            case legacySeenCount = "seenReplies"
+        }
 
         /// A request kept before a field was added reads with its default.
         init(from decoder: Decoder) throws {
@@ -44,7 +66,20 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             token = try container.decode(String.self, forKey: .token)
             sent = try container.decode(Date.self, forKey: .sent)
             kind = try container.decodeIfPresent(String.self, forKey: .kind)
-            seenReplies = try container.decodeIfPresent(Int.self, forKey: .seenReplies) ?? 0
+            seen = try container.decodeIfPresent(FeedbackSeenMark.self, forKey: .seen)
+            legacySeenCount = try container.decodeIfPresent(Int.self, forKey: .legacySeenCount)
+        }
+
+        /// Writes only what is there, so the count an earlier build kept goes once it is turned
+        /// into a mark.
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(reference, forKey: .reference)
+            try container.encode(token, forKey: .token)
+            try container.encode(sent, forKey: .sent)
+            try container.encodeIfPresent(kind, forKey: .kind)
+            try container.encodeIfPresent(seen, forKey: .seen)
+            try container.encodeIfPresent(legacySeenCount, forKey: .legacySeenCount)
         }
     }
 
@@ -70,22 +105,26 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         attestKeyAttested = try container.decodeIfPresent(Bool.self, forKey: .attestKeyAttested) ?? false
     }
 
-    /// Adds a request once; the same reference again replaces the earlier entry, keeping how
-    /// many of Kainor's replies were opened on it, so the `409 token_used` lookup does not bring
+    /// Adds a request once; the same reference again replaces the earlier entry, keeping which
+    /// of Kainor's replies were opened on it, so the `409 token_used` lookup does not bring
     /// back a badge already cleared (review note R1-6 of F4).
     mutating func add(_ request: Request) {
         var request = request
-        if let earlier = requests.first(where: { $0.reference == request.reference }) {
-            request.seenReplies = max(request.seenReplies, earlier.seenReplies)
+        if let earlier = requests.first(where: { $0.reference == request.reference }),
+           request.seen == nil, request.legacySeenCount == nil {
+            request.seen = earlier.seen
+            request.legacySeenCount = earlier.legacySeenCount
         }
         requests.removeAll { $0.reference == request.reference }
         requests.append(request)
     }
 
-    /// Records that the person has opened `count` of Kainor's replies on `reference`.
-    mutating func markSeen(_ reference: String, count: Int) {
+    /// Records which of Kainor's replies on `reference` the person has opened, in place of any
+    /// count an earlier build kept.
+    mutating func markSeen(_ reference: String, through mark: FeedbackSeenMark?) {
         for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) {
-            requests[index].seenReplies = max(0, count)
+            requests[index].seen = mark
+            requests[index].legacySeenCount = nil
         }
     }
 

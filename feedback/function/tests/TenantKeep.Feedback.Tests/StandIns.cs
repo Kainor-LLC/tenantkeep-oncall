@@ -189,8 +189,12 @@ sealed class FakeGitHub : IGitHub, IGitHubRepository
         return Task.FromResult(IssuesOn);
     }
 
-    public Task<IReadOnlyList<GitHubComment>> CommentsAsync(int issue, CancellationToken cancel) =>
-        Task.FromResult<IReadOnlyList<GitHubComment>>(Issues[issue].Comments);
+    /// <summary>As GitHub's client does, an issue it does not have reads as no comments.</summary>
+    public Task<IReadOnlyList<GitHubComment>> CommentsAsync(int issue, CancellationToken cancel)
+    {
+        if (Fails("comments") is { } e) throw e;
+        return Task.FromResult<IReadOnlyList<GitHubComment>>(Issues.TryGetValue(issue, out var found) ? [.. found.Comments] : []);
+    }
 }
 
 /// <summary>Every line the handler logs, written out with its values as a log sink would.</summary>
