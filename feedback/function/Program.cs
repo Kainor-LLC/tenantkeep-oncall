@@ -35,9 +35,13 @@ builder.Services.AddSingleton<IGitHub>(provider => new GitHubApp(
     new KeyVaultPrivateKey(Vault(options.GitHubKeySecretUri), githubKey.Name),
     GitHubApp.NewHttpClient(),
     provider.GetRequiredService<TimeProvider>()));
-// App Attest is loop F2b. Until it is built, every request is refused here, and no setting
-// changes that.
-builder.Services.AddSingleton<IAppAttest, AppAttestNotBuilt>();
+// App Attest (loop F2b): Apple's root is pinned in AppleAppAttestRoot.cs and no setting turns
+// the check off. Challenges are signed with a key derived from the email key, so any instance
+// can check a challenge another issued.
+builder.Services.AddSingleton<IAppAttest>(provider => new AppAttestService(
+    new TableAttestStore(options, identity),
+    new DerivedChallengeKey(provider.GetRequiredService<IEmailKey>()),
+    provider.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton<FeedbackHandler>();
 
 builder.Build().Run();

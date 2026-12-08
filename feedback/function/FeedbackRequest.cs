@@ -104,6 +104,25 @@ public static partial class FeedbackRequest
         return (new ReplyRequest(Str(root, "token")!, Str(root, "text")!), null);
     }
 
+    /// <summary>
+    /// POST /feedback/attest: the key ID, the challenge and the attestation object, each a
+    /// string; null when one is missing or the body is not a JSON object. Their content is
+    /// App Attest's to check.
+    /// </summary>
+    public static AttestationInput? ParseAttest(byte[] body)
+    {
+        try
+        {
+            if (!TryObject(body, out var root)) return null;
+            var (keyId, challenge, attestation) = (Str(root, "keyId"), Str(root, "challenge"), Str(root, "attestation"));
+            return keyId is { Length: > 0 } && challenge is { Length: > 0 } && attestation is { Length: > 0 } ? new AttestationInput(keyId, challenge, attestation) : null;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>The tokens in the X-Feedback-Tokens header, comma separated, or null when the header is not acceptable.</summary>
     public static IReadOnlyList<string>? ParseTokens(string? header)
     {

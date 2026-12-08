@@ -6,16 +6,24 @@ namespace Kainor.TenantKeep.Feedback;
 /// <summary>
 /// Counters in memory only, as the relay keeps them (docs/RELAY-API.md section 8): keyed by an
 /// HMAC of the caller under a random key made when the process starts, so memory never holds
-/// an address in the clear, and nothing survives a restart. Per instance and approximate on
-/// purpose. Each endpoint has its own budget per caller over ten minutes, and sending has a
-/// ceiling for the whole service, so a flood cannot fill the private repository.
-/// The caller is the address for now; App Attest's key once F2b builds it.
+/// an address or a key ID in the clear, and nothing survives a restart. Per instance and
+/// approximate on purpose. Each endpoint has its own budget over ten minutes per attested App
+/// Attest key, and a larger one per address as a backstop: the address may be shared, and it
+/// is counted before App Attest has looked at the request. The challenge and attestation
+/// endpoints come before a key is attested, so they count by address only. Sending and
+/// attesting each have a ceiling for the whole service, so a flood cannot fill the private
+/// repository or the table.
 /// </summary>
 public sealed class RateLimiter
 {
-    public enum Kind { Send, Threads, Reply }
+    public enum Kind { Send, Threads, Reply, Challenge, Attest }
 
-    public const int SendPerCaller = 5, ThreadsPerCaller = 60, ReplyPerCaller = 20, SendPerService = 200;
+    /// <summary>Per attested key.</summary>
+    public const int SendPerKey = 5, ThreadsPerKey = 60, ReplyPerKey = 20;
+    /// <summary>Per address: the backstop for the three above, and the only limit for a challenge and an attestation.</summary>
+    public const int SendPerAddress = 20, ThreadsPerAddress = 240, ReplyPerAddress = 80, ChallengePerAddress = 20, AttestPerAddress = 10;
+    /// <summary>For the whole service, per instance.</summary>
+    public const int SendPerService = 200, AttestPerService = 1_000;
     public const int WindowSeconds = 600;
     const int MaxKeys = 50_000;
 
@@ -27,21 +35,47 @@ public sealed class RateLimiter
     public RateLimiter(TimeProvider time) { _time = time; }
 
     /// <summary>
-    /// True when the caller is within its own budget. The caller's counter counts every
-    /// request, refused or not, so a caller past its limit stays refused.
+    /// True when the address is within its budget. The counter counts every request, refused
+    /// or not, so a caller past its limit stays refused.
     /// </summary>
-    public bool TryAcquire(Kind kind, string? caller)
+    public bool TryAcquireAddress(Kind kind, string? address)
     {
-        var limit = kind switch { Kind.Send => SendPerCaller, Kind.Threads => ThreadsPerCaller, _ => ReplyPerCaller };
-        return Count(kind + ":" + Hash(caller ?? "unknown"), limit);
+        var limit = kind switch
+        {
+            Kind.Send => SendPerAddress,
+            Kind.Threads => ThreadsPerAddress,
+            Kind.Reply => ReplyPerAddress,
+            Kind.Challenge => ChallengePerAddress,
+            _ => AttestPerAddress,
+        };
+        return Count("a:" + kind + ":" + Hash(address ?? "unknown"), limit);
+    }
+
+    /// <summary>
+    /// True when the attested key is within its budget. Asked only once App Attest has verified
+    /// the key, so nobody can spend another install's budget by naming its key ID.
+    /// </summary>
+    public bool TryAcquireKey(Kind kind, string key)
+    {
+        var limit = kind switch
+        {
+            Kind.Send => SendPerKey,
+            Kind.Threads => ThreadsPerKey,
+            Kind.Reply => ReplyPerKey,
+            _ => throw new ArgumentOutOfRangeException(nameof(kind), "Only calls made with an attested key are counted by key."),
+        };
+        return Count("k:" + kind + ":" + Hash(key), limit);
     }
 
     /// <summary>
     /// True when the whole service may take one more send. Asked only for a send that is
-    /// within its caller's budget and has passed App Attest, so one caller's refused requests
-    /// cannot use up everyone's ceiling.
+    /// within its key's and its address's budgets and has passed App Attest, so one caller's
+    /// refused requests cannot use up everyone's ceiling.
     /// </summary>
     public bool TryAcquireServiceSend() => Count("s:send", SendPerService);
+
+    /// <summary>True when the whole service may take one more attestation; asked once the address is within its budget.</summary>
+    public bool TryAcquireServiceAttest() => Count("s:attest", AttestPerService);
 
     public int SecondsUntilNextWindow => WindowSeconds - (int)(_time.GetUtcNow().ToUnixTimeSeconds() % WindowSeconds);
 

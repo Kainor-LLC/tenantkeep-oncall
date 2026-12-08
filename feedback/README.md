@@ -1,15 +1,17 @@
 # TenantKeep Feedback Service
 
-Feedback from inside the app: a bug, a feature request, a question or a security problem, sent from Send Feedback, kept as an issue in Kainor's private GitHub repository, with Kainor's replies coming back to the app. The plan is `FEEDBACK-PLAN.md` in the private repository; this is loop F2, the service's core.
+Feedback from inside the app: a bug, a feature request, a question or a security problem, sent from Send Feedback, kept as an issue in Kainor's private GitHub repository, with Kainor's replies coming back to the app. The plan is `FEEDBACK-PLAN.md` in the private repository; this is loop F2, the service's core, with App Attest from loop F2b.
 
-It is not published, and nothing here has been run against Azure or GitHub. App Attest (F2b), recovery by email (F5) and push for replies (F7) are later loops.
+It is not published, and nothing here has been run against Azure, GitHub or a real App Attest key. Recovery by email (F5) and push for replies (F7) are later loops, and so is the app's side of App Attest (F3, F6).
 
 ## What It Does
 
-An Azure Functions app (.NET 10 isolated, Flex Consumption), in the same shape as `relay/function` and `watch/function`. Three endpoints:
+An Azure Functions app (.NET 10 isolated, Flex Consumption), in the same shape as `relay/function` and `watch/function`. Five endpoints:
 
 | Endpoint | What it does |
 |---|---|
+| `POST /feedback/attest/challenge` | A challenge for App Attest, `{"challenge":"...","expiresIn":300}`. Single use, valid for five minutes. |
+| `POST /feedback/attest` | An install's one-time attestation of its App Attest key, `{"keyId":"...","challenge":"...","attestation":"..."}`. Answers `201` `{"attested":true}`. |
 | `POST /feedback` | Takes a kind, the text, an optional diagnostic report, an optional reply email and the phone's reply token. Opens an issue in the private repository through the GitHub App, labelled with the kind (`bug`, `feature`, `question`, `security`). Answers `201` with a reference, `{"reference":"TK-142","reportAttached":true}`. |
 | `GET /feedback/threads` | For the reply tokens in the `X-Feedback-Tokens` header (1 to 50, separated by commas): each request's status and its replies. A token the service does not know is left out of the answer. |
 | `POST /feedback/threads/{ref}/reply` | The person's answer, `{"token":"...","text":"..."}`, posted on the issue as a comment by the GitHub App. A reference and a token that do not belong together are answered `404`, the same as an unknown token. |
@@ -22,7 +24,7 @@ The body of a send:
 
 `kind` is `bug`, `feature`, `question` or `security`. `report` and `email` may be left out. `token` is the phone's own random value, base64url, 43 to 128 characters (at least 256 bits); the phone keeps it and the reference in its Keychain (loop F3).
 
-Errors are JSON, `{"error":"code","message":"..."}`: `400 bad_request`, `400 bad_email`, `401 not_genuine`, `404 not_found`, `409 token_used`, `409 thread_closed`, `410 thread_gone`, `413 too_large`, `413 text_too_long`, `413 report_too_large`, `429 rate_limited` (with `Retry-After`), `503 unavailable`.
+The three calls after the attestation each carry an App Attest assertion (see App Attest below). Errors are JSON, `{"error":"code","message":"..."}`: `400 bad_request`, `400 bad_email`, `401 not_genuine`, `401 challenge_refused`, `404 not_found`, `409 token_used`, `409 thread_closed`, `410 thread_gone`, `413 too_large`, `413 text_too_long`, `413 report_too_large`, `429 rate_limited` (with `Retry-After`), `503 unavailable`.
 
 ### The Issue
 
@@ -52,13 +54,24 @@ One row per report in the `feedback` table, keyed by the SHA-256 of the reply to
 - the issue number and the reference;
 - when it was sent.
 
+For each install's App Attest key, a row in the same table (partition `attestkey`), keyed by Apple's key ID:
+
+- the key ID (the SHA-256 of the key's public half, which the phone makes for this app alone);
+- the public key, the 65-byte P-256 point;
+- the counter of the last assertion taken;
+- which app it was attested for (`72C7PQBP52.com.kainor.tenantkeep.oncall` or `72C7PQBP52.com.kainor.tenantkeep.menubar`), whether App Attest's production or development environment, and when.
+
+Not the attestation's certificates and not Apple's receipt. Nothing in the row is a device identifier: App Attest's key is made by the app, is not tied to the phone's identity or to a person, and a new install makes a new one. Nothing joins a key to a report either: a report's row does not name the key that sent it.
+
+And for each challenge that has been used, a row (partition `challenge`) with the challenge's random part and when it expires, so it cannot be used twice. Issuing a challenge stores nothing.
+
 It never stores the text, the report or the email: they live only in the private issue. It never receives or stores a tenant, account or device identifier of its own; anything of that kind is only what a person chose to write or attach, and it goes to the issue and nowhere else.
 
-The 90-day deletion after an issue closes (decision 2 in the plan) is not built yet.
+The 90-day deletion after an issue closes (decision 2 in the plan) is not built yet, and nothing deletes used challenges or the keys of installs long gone either.
 
 ## What It Logs
 
-Warnings and errors only, and only a failure's kind, GitHub's status and a reference such as TK-142. Never a request body, the text, the report, the email, a token or its hash, and never an exception's message, because client libraries can quote what was sent in theirs. The rate limiter keeps its counters in memory, keyed by an HMAC of the caller under a key made when the process starts, as the relay does. Run `watch/infra/Set-LogLocationBlanking.ps1` on the service's workspace so Application Insights keeps no city or country.
+Warnings and errors only, and only a failure's kind, GitHub's status and a reference such as TK-142. Never a request body, the text, the report, the email, a token or its hash, and never an exception's message, because client libraries can quote what was sent in theirs. The rate limiter keeps its counters in memory, keyed by an HMAC of the address or the key ID under a key made when the process starts, as the relay does. Run `watch/infra/Set-LogLocationBlanking.ps1` on the service's workspace so Application Insights keeps no city or country.
 
 ## Limits
 
@@ -66,11 +79,41 @@ Warnings and errors only, and only a failure's kind, GitHub's status and a refer
 - Diagnostic report: 200 KB (204,800 bytes of UTF-8).
 - Reply email: 254 characters.
 - The whole body: 1 MB.
-- Per caller over ten minutes: 5 sends, 60 thread reads, 20 replies; and 200 sends for the whole service, per instance. The service's 200 counts only sends that are within their caller's 5 and pass App Attest, so one caller's refused requests cannot use it up. The caller is the address the request came from until App Attest (F2b), then the attested key as well. The address is the one the worker sees for the connection; whether that is the phone's address or the Functions host's own on Flex Consumption is not yet checked (verify). If it is the host's, every caller shares one budget of 5 sends per instance.
+- Per attested App Attest key over ten minutes: 5 sends, 60 thread reads, 20 replies. A key is counted only once its assertion has been verified, so naming another install's key ID spends nothing of its budget.
+- Per address over ten minutes, as a backstop counted before App Attest has looked: 20 sends, 240 thread reads, 80 replies, 20 challenges, 10 attestations. The challenge and attestation endpoints, which come before a key exists, have only this limit.
+- For the whole service, per instance: 200 sends, counting only sends within their key's and address's budgets that pass App Attest, so one caller's refused requests cannot use it up; and 1,000 attestations. The attestation ceiling counts every request within its address's budget, before the body is read, so malformed or refused attestations spend it too: about 100 addresses sending junk can use it up, and new installs on that instance then cannot attest until the window turns. Counting later would not cure that, since anyone can have a challenge, so it is a known limit, not a defect.
+- The address is the one the worker sees for the connection; whether that is the phone's address or the Functions host's own on Flex Consumption is not yet checked (verify). If it is the host's, every caller shares the address budgets per instance, and the per-key limits are what tell installs apart.
 
 ## App Attest
 
-Every endpoint asks `IAppAttest` (in `AppAttest.cs`) whether the request comes from the genuine app, with the headers `X-Attest-Key-Id` and `X-Attest-Assertion` and the body. Until F2b builds it, the service runs `AppAttestNotBuilt`, which refuses every request with `401 not_genuine`. There is no setting that turns this off; only the tests hand the handler a stand-in that accepts.
+Every request must come from Kainor's apps, the iPhone app `com.kainor.tenantkeep.oncall` or the Mac menu bar app `com.kainor.tenantkeep.menubar`, under Kainor's team ID `72C7PQBP52`. The service checks it with Apple's App Attest (`AppAttest.cs`), following Apple's "Validating apps that connect to your server". No setting turns it off.
+
+**Once per install, the attestation.** The app asks `POST /feedback/attest/challenge`, has `DCAppAttestService.attestKey` attest its key with the SHA-256 of the challenge's UTF-8 as the client data hash, and posts the key ID, the challenge and the attestation object (base64) to `POST /feedback/attest`. The service checks, in order:
+
+1. The challenge is one it issued (an HMAC under the challenge key), has not expired (with 30 seconds' allowance for an issuing instance whose clock is ahead), and has not been used; it is then used, whatever the attestation turns out to be. Otherwise `401 challenge_refused`, and the app asks for a new one.
+2. The attestation object, parsed with Microsoft's `System.Formats.Cbor` (part of the ASP.NET Core shared framework the function already runs on; no package is added), is `apple-appattest` with a certificate chain.
+3. The chain runs from the credential certificate through Apple's intermediate to Apple's App Attest root, pinned in `AppleAppAttestRoot.cs` with where it came from and its fingerprint, at the service's clock, with no other root trusted. The chain is built only from the attestation's own certificates and the pinned root: certificate downloads are turned off, so an address in a caller's certificate is never fetched.
+4. The credential certificate's extension `1.2.840.113635.100.8.2` holds SHA-256(authenticator data, then SHA-256(challenge)).
+5. The key ID is the SHA-256 of the certificate's public key, and is the credential ID in the authenticator data.
+6. The authenticator data's app ID hash is one of the two app IDs above, its counter is 0, and its AAGUID is App Attest's production one (`appattest` and seven zero bytes) or development one (`appattestdevelop`).
+
+Any other failure is `401 not_genuine`. The key is then stored (see What It Stores). Attesting a key that is already stored again answers `201` and leaves its counter alone.
+
+**On every call after that, an assertion.** The app sends its key ID in `X-Attest-Key-Id` and, in `X-Attest-Assertion`, the assertion `DCAppAttestService.generateAssertion` returns for the SHA-256 of the call's client data, base64. The client data is the method and path, a line feed, then the signed bytes:
+
+| Call | Client data |
+|---|---|
+| `POST /feedback` | `POST /feedback`, a line feed, the body |
+| `GET /feedback/threads` | `GET /feedback/threads`, a line feed, the `X-Feedback-Tokens` header's value exactly as sent |
+| `POST /feedback/threads/{ref}/reply` | `POST /feedback/threads/TK-142/reply` (the reference as in the path), a line feed, the body |
+
+The service checks that the key is stored, that the stored public key verifies the assertion's signature (ECDSA P-256 with SHA-256 over SHA-256(authenticator data, then SHA-256(client data))), that the authenticator data's app ID hash is the key's app's, and that the counter is above the stored one. It stores the new counter, written only if no other call wrote the key meanwhile, before the call goes on, so one assertion is taken once. Calls with one key must therefore reach the service in the order their assertions were made: the app should make one call at a time.
+
+**For the app's side (F3).** The table client retries a write whose answer was lost, and the retry can be answered as a conflict. For a challenge, a retried write reads as already used, so a genuine attestation can be answered `401 challenge_refused`: the app asks for a new challenge and attests again. Whether Apple attests the same key a second time is not known (verify); if it does not, the app makes a new key. For a counter, a retried write reads as another call having taken it, and that cannot be told apart from a replay, so the service refuses with `401 not_genuine`. On a call, `not_genuine` therefore means make a new assertion and try once more, not that the key is dead. A `503` after a challenge was sent means the challenge is spent: ask for a new one.
+
+**The challenge key** is derived with HKDF-SHA256 from the email HMAC's key in Key Vault, under its own label, so any instance of the service can check a challenge another issued, and no new secret or setting is needed.
+
+Not yet checked against a real device (verify): the tests use keys and certificates made by the tests themselves in Apple's formats, so whether a real `generateAssertion` signature verifies as above (the nonce as the signed message, hashed once more by ECDSA with SHA-256, as Apple's step 3 and the published implementations have it), and whether the Mac's App Attest attestations carry the same app ID and AAGUIDs, is first seen in F3 and F6. Apple's fraud metric (the receipt) is not used.
 
 ## GitHub
 
@@ -97,4 +140,4 @@ dotnet test feedback/function/tests/TenantKeep.Feedback.Tests
 pwsh -NoProfile -Command 'Invoke-Pester ./feedback/infra/tests'
 ```
 
-The function's tests run every endpoint against stand-ins for GitHub, the table, the email key and App Attest, and the GitHub App client against a stand-in for api.github.com; nothing leaves the machine. The script's tests run it against a fake Azure CLI and a fake Key Vault.
+The function's tests run every endpoint against stand-ins for GitHub, the table and the email key, with App Attest both as a stand-in and as it runs, over attestations and assertions made by the tests with generated keys and a stand-in for Apple's certificate authority (no real device's data), and the GitHub App client against a stand-in for api.github.com; nothing leaves the machine. The script's tests run it against a fake Azure CLI and a fake Key Vault.

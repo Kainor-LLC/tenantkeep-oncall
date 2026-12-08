@@ -21,7 +21,8 @@ public sealed class FeedbackHandlerTests
     FeedbackHandler Handler(bool genuine = true, RateLimiter? limiter = null) =>
         new(new Attest(genuine), limiter ?? new RateLimiter(_clock), _store, _github, new EmailKey(), _clock, _log);
 
-    static FeedbackHandler.Caller From(string address = Address) => new(address, "key", "assertion");
+    /// A caller at an address, with a key of its own unless the test names one.
+    static FeedbackHandler.Caller From(string address = Address, string? key = null) => new(address, key ?? "key-" + address, "assertion");
 
     static byte[] Body(object value) => JsonSerializer.SerializeToUtf8Bytes(value);
 
@@ -172,13 +173,13 @@ public sealed class FeedbackHandlerTests
     public async Task ACallerOverItsLimitIsRefusedAndOthersAreNot()
     {
         var handler = Handler();
-        for (var i = 0; i < RateLimiter.SendPerCaller; i++)
+        for (var i = 0; i < RateLimiter.SendPerKey; i++)
             Assert.Equal(201, (await handler.SendAsync(SendBody(token: Token[..^2] + i.ToString("00")), From(), default)).Status);
 
         var limited = await handler.SendAsync(SendBody(token: OtherToken), From(), default);
         Assert.Equal(429, limited.Status);
         Assert.NotNull(limited.RetryAfter);
-        Assert.Equal(RateLimiter.SendPerCaller, _github.Issues.Count);
+        Assert.Equal(RateLimiter.SendPerKey, _github.Issues.Count);
 
         Assert.Equal(201, (await handler.SendAsync(SendBody(token: OtherToken), From("198.51.100.9"), default)).Status);
 
@@ -223,37 +224,33 @@ public sealed class FeedbackHandlerTests
     {
         var limiter = new RateLimiter(_clock);
         var handler = Handler(limiter: limiter);
-        for (var i = 0; i < RateLimiter.ThreadsPerCaller; i++) await handler.ThreadsAsync(Token, From(), default);
+        for (var i = 0; i < RateLimiter.ThreadsPerKey; i++) await handler.ThreadsAsync(Token, From(), default);
         Assert.Equal(429, (await handler.ThreadsAsync(Token, From(), default)).Status);
 
-        for (var i = 0; i < RateLimiter.ReplyPerCaller; i++) await handler.ReplyAsync("TK-1", Body(new { token = Token, text = "x" }), From(), default);
+        for (var i = 0; i < RateLimiter.ReplyPerKey; i++) await handler.ReplyAsync("TK-1", Body(new { token = Token, text = "x" }), From(), default);
         Assert.Equal(429, (await handler.ReplyAsync("TK-1", Body(new { token = Token, text = "x" }), From(), default)).Status);
     }
 
     [Fact]
-    public async Task UntilAppAttestIsBuiltEveryEndpointRefusesEveryone()
-    {
-        var notBuilt = new AppAttestNotBuilt();
-        var handler = new FeedbackHandler(notBuilt, new RateLimiter(_clock), _store, _github, new EmailKey(), _clock, _log);
-
-        Assert.Equal(401, (await handler.SendAsync(SendBody(), From(), default)).Status);
-        Assert.Equal(401, (await handler.ThreadsAsync(Token, From(), default)).Status);
-        Assert.Equal(401, (await handler.ReplyAsync("TK-142", Body(new { token = Token, text = "x" }), From(), default)).Status);
-        Assert.Equal(0, _github.Opened);
-        Assert.Empty(_store.Rows);
-    }
-
-    [Fact]
-    public async Task AppAttestIsGivenTheHeadersAndTheBody()
+    public async Task AppAttestIsGivenEachCallsRequestAndWhatItSigns()
     {
         var attest = new Attest(true);
         var handler = new FeedbackHandler(attest, new RateLimiter(_clock), _store, _github, new EmailKey(), _clock, _log);
         var body = SendBody();
         await handler.SendAsync(body, new FeedbackHandler.Caller(Address, "the-key", "the-assertion"), default);
+        await handler.ThreadsAsync(Token + "," + OtherToken, From(), default);
+        var reply = Body(new { token = Token, text = "x" });
+        await handler.ReplyAsync("TK-142", reply, From(), default);
 
-        var asked = Assert.Single(attest.Asked);
-        Assert.Equal(("the-key", "the-assertion", "feedback"), (asked.KeyId, asked.Assertion, asked.Route));
-        Assert.Equal(body, asked.Body);
+        Assert.Equal(3, attest.Asked.Count);
+        Assert.Equal(("the-key", "the-assertion", "POST /feedback"), (attest.Asked[0].KeyId, attest.Asked[0].Assertion, attest.Asked[0].Request));
+        Assert.Equal(body, attest.Asked[0].Signed);
+        // The tokens are what a threads call signs, so an assertion made for one set of tokens
+        // cannot read another's.
+        Assert.Equal("GET /feedback/threads", attest.Asked[1].Request);
+        Assert.Equal(Encoding.UTF8.GetBytes(Token + "," + OtherToken), attest.Asked[1].Signed);
+        Assert.Equal("POST /feedback/threads/TK-142/reply", attest.Asked[2].Request);
+        Assert.Equal(reply, attest.Asked[2].Signed);
     }
 
     [Fact]

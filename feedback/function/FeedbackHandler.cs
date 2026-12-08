@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 
@@ -5,8 +6,10 @@ namespace Kainor.TenantKeep.Feedback;
 
 /// <summary>
 /// The service's whole job, outside the Functions runtime so it can be tested. In order, for
-/// each endpoint: the body's size, the caller's rate limit, App Attest (refusing everyone
-/// until F2b), the request's own checks, then the table and GitHub.
+/// each endpoint: the body's size, the address's rate limit, App Attest's assertion, the
+/// attested key's rate limit, the request's own checks, then the table and GitHub. Before
+/// those, an install attests its key once: POST /feedback/attest/challenge, then
+/// POST /feedback/attest.
 ///
 /// What it logs is a failure's kind and GitHub's status, never anything a request carried:
 /// not the text, the report, the email, a token or its hash. An exception's message is never
@@ -48,7 +51,7 @@ public sealed class FeedbackHandler
     /// <summary>POST /feedback.</summary>
     public async Task<Answer> SendAsync(byte[] body, Caller caller, CancellationToken cancel)
     {
-        if (await Admit(RateLimiter.Kind.Send, "feedback", body, caller, cancel) is { } refused) return refused;
+        if (await Admit(RateLimiter.Kind.Send, "POST /feedback", body, body, caller, cancel) is { } refused) return refused;
         var (request, problem) = FeedbackRequest.ParseSend(body);
         if (request is null) return Problem(problem);
 
@@ -90,9 +93,25 @@ public sealed class FeedbackHandler
             var record = new FeedbackRecord { RowKey = hash, IssueNumber = issue, Reference = reference, EmailHmac = emailHmac, Created = _time.GetUtcNow() };
             if (!await _store.AddAsync(record, CancellationToken.None))
             {
-                _log.LogWarning("The record for {Reference} was not stored: its token was taken meanwhile.", reference);
-                await MarkOrphan(repository, issue, reference, FeedbackRequest.OrphanTokenTaken);
-                return Error(409, "token_used", "This reply token is already in use. Make a new one.");
+                // The table client retries a write whose answer was lost, and the retry then
+                // finds the row its own first try stored. So the row is read back: only one
+                // for another issue means the token was taken meanwhile.
+                FeedbackRecord? held;
+                try
+                {
+                    held = await _store.FindAsync(hash, CancellationToken.None);
+                }
+                catch (Exception e)
+                {
+                    _log.LogWarning("The record for {Reference} could not be read back: {Failure}.", reference, e.GetType().Name);
+                    return Unavailable;
+                }
+                if (held?.IssueNumber != issue)
+                {
+                    _log.LogWarning("The record for {Reference} was not stored: its token was taken meanwhile.", reference);
+                    await MarkOrphan(repository, issue, reference, FeedbackRequest.OrphanTokenTaken);
+                    return Error(409, "token_used", "This reply token is already in use. Make a new one.");
+                }
             }
         }
         catch (Exception e)
@@ -138,7 +157,8 @@ public sealed class FeedbackHandler
     /// <summary>GET /feedback/threads, for the tokens in the X-Feedback-Tokens header.</summary>
     public async Task<Answer> ThreadsAsync(string? tokensHeader, Caller caller, CancellationToken cancel)
     {
-        if (await Admit(RateLimiter.Kind.Threads, "feedback/threads", [], caller, cancel) is { } refused) return refused;
+        var signed = Encoding.UTF8.GetBytes(tokensHeader ?? "");
+        if (await Admit(RateLimiter.Kind.Threads, "GET /feedback/threads", [], signed, caller, cancel) is { } refused) return refused;
         var tokens = FeedbackRequest.ParseTokens(tokensHeader);
         if (tokens is null) return Error(400, "bad_request", $"Send from 1 to {FeedbackRequest.MaxTokens} reply tokens in X-Feedback-Tokens, separated by commas.");
 
@@ -175,7 +195,7 @@ public sealed class FeedbackHandler
     /// <summary>POST /feedback/threads/{ref}/reply.</summary>
     public async Task<Answer> ReplyAsync(string reference, byte[] body, Caller caller, CancellationToken cancel)
     {
-        if (await Admit(RateLimiter.Kind.Reply, "feedback/threads/reply", body, caller, cancel) is { } refused) return refused;
+        if (await Admit(RateLimiter.Kind.Reply, "POST /feedback/threads/" + reference + "/reply", body, body, caller, cancel) is { } refused) return refused;
         if (FeedbackRequest.IssueFromReference(reference) is null) return NotFound();
         var (request, problem) = FeedbackRequest.ParseReply(body);
         if (request is null) return Problem(problem);
@@ -215,23 +235,65 @@ public sealed class FeedbackHandler
         return Json(201, new { reference = record.Reference });
     }
 
-    async Task<Answer?> Admit(RateLimiter.Kind kind, string route, byte[] body, Caller caller, CancellationToken cancel)
+    /// <summary>POST /feedback/attest/challenge: a challenge for the attestation that follows.</summary>
+    public async Task<Answer> ChallengeAsync(Caller caller, CancellationToken cancel)
+    {
+        if (!_limiter.TryAcquireAddress(RateLimiter.Kind.Challenge, caller.Address)) return RateLimited();
+        try
+        {
+            return Json(200, new { challenge = await _attest.NewChallengeAsync(cancel), expiresIn = AppAttestService.ChallengeSeconds });
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.LogWarning("A challenge could not be made: {Failure}.", e.GetType().Name);
+            return Unavailable;
+        }
+    }
+
+    /// <summary>POST /feedback/attest: an install's one-time attestation of its App Attest key.</summary>
+    public async Task<Answer> AttestAsync(byte[] body, Caller caller, CancellationToken cancel)
     {
         if (body.Length > FeedbackRequest.BodyLimit) return Error(413, "too_large", "The request is over 1 MB.");
-        if (!_limiter.TryAcquire(kind, caller.Address)) return RateLimited();
+        if (!_limiter.TryAcquireAddress(RateLimiter.Kind.Attest, caller.Address) || !_limiter.TryAcquireServiceAttest()) return RateLimited();
+        if (FeedbackRequest.ParseAttest(body) is not { } input) return Error(400, "bad_request", "The request is not one this service takes.");
+        AttestationOutcome outcome;
+        try
+        {
+            outcome = await _attest.AttestAsync(input, cancel);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.LogWarning("An attestation could not be checked: {Failure}.", e.GetType().Name);
+            return Unavailable;
+        }
+        return outcome switch
+        {
+            AttestationOutcome.Attested => Json(201, new { attested = true }),
+            AttestationOutcome.ChallengeRefused => Error(401, "challenge_refused", "The challenge has expired or was used. Ask for a new one."),
+            _ => NotGenuine,
+        };
+    }
+
+    static readonly Answer NotGenuine = Error(401, "not_genuine", "This service takes requests from the TenantKeep apps only.");
+
+    async Task<Answer?> Admit(RateLimiter.Kind kind, string request, byte[] body, byte[] signed, Caller caller, CancellationToken cancel)
+    {
+        if (body.Length > FeedbackRequest.BodyLimit) return Error(413, "too_large", "The request is over 1 MB.");
+        if (!_limiter.TryAcquireAddress(kind, caller.Address)) return RateLimited();
         AttestVerdict verdict;
         try
         {
-            verdict = await _attest.VerifyAsync(new AttestInput(caller.AttestKeyId, caller.Assertion, route, body), cancel);
+            verdict = await _attest.VerifyAsync(new AttestInput(caller.AttestKeyId, caller.Assertion, request, signed), cancel);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             _log.LogWarning("App Attest could not be checked: {Failure}.", e.GetType().Name);
             return Unavailable;
         }
-        if (!verdict.Genuine) return Error(401, "not_genuine", "This service takes requests from the TenantKeep apps only.");
+        if (!verdict.Genuine || verdict.CallerKey is null) return NotGenuine;
+        if (!_limiter.TryAcquireKey(kind, verdict.CallerKey)) return RateLimited();
         // The service's ceiling protects the repository from issues, so it counts only sends
-        // that would open one: within their caller's budget and genuine.
+        // that would open one: within their key's and address's budgets and genuine.
         if (kind == RateLimiter.Kind.Send && !_limiter.TryAcquireServiceSend()) return RateLimited();
         return null;
     }

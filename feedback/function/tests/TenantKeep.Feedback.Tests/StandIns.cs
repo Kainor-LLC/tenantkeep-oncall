@@ -4,15 +4,21 @@ using Microsoft.Extensions.Logging;
 
 namespace Kainor.TenantKeep.Feedback.Tests;
 
-/// <summary>App Attest's seam, answering as the test says.</summary>
+/// <summary>
+/// App Attest's seam, answering as the test says. A genuine call's key is the key ID it
+/// named, so the rate limit counts each named key apart.
+/// </summary>
 sealed class Attest(bool genuine) : IAppAttest
 {
     public List<AttestInput> Asked { get; } = [];
     public Task<AttestVerdict> VerifyAsync(AttestInput input, CancellationToken cancel)
     {
         Asked.Add(input);
-        return Task.FromResult(new AttestVerdict(genuine));
+        return Task.FromResult(genuine ? new AttestVerdict(true, input.KeyId) : new AttestVerdict(false));
     }
+    public Task<string> NewChallengeAsync(CancellationToken cancel) => Task.FromResult("challenge");
+    public Task<AttestationOutcome> AttestAsync(AttestationInput input, CancellationToken cancel) =>
+        Task.FromResult(genuine ? AttestationOutcome.Attested : AttestationOutcome.NotGenuine);
 }
 
 /// <summary>The table in memory.</summary>
@@ -22,6 +28,11 @@ sealed class MemoryStore : IFeedbackStore
     public Exception? AddFails { get; set; }
     /// <summary>Another send with the same token is stored between the handler's check and its write.</summary>
     public bool AddTaken { get; set; }
+    /// <summary>
+    /// The table client retried an add whose first answer was lost: the first try stored the
+    /// row, and the retry is answered 409.
+    /// </summary>
+    public bool AddRetried { get; set; }
 
     public Task<FeedbackRecord?> FindAsync(string tokenHash, CancellationToken cancel) =>
         Task.FromResult(Rows.TryGetValue(tokenHash, out var r) ? r : null);
@@ -32,6 +43,11 @@ sealed class MemoryStore : IFeedbackStore
         cancel.ThrowIfCancellationRequested();
         if (AddFails is { } e) throw e;
         if (AddTaken) return Task.FromResult(false);
+        if (AddRetried)
+        {
+            Rows.TryAdd(record.RowKey, record);
+            return Task.FromResult(false);
+        }
         return Task.FromResult(Rows.TryAdd(record.RowKey, record));
     }
 }

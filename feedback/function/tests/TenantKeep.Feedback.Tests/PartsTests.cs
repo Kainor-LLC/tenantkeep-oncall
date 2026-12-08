@@ -4,7 +4,7 @@ using Kainor.TenantKeep.Feedback;
 
 namespace Kainor.TenantKeep.Feedback.Tests;
 
-/// <summary>The fence, the reply's round trip, the table store and the seam's default.</summary>
+/// <summary>The fence, the reply's round trip and the table store.</summary>
 public sealed class PartsTests
 {
     [Theory]
@@ -51,13 +51,6 @@ public sealed class PartsTests
     public void AReferenceNamesAnIssueNumber(string reference, int? issue)
     {
         Assert.Equal(issue, FeedbackRequest.IssueFromReference(reference));
-    }
-
-    [Fact]
-    public async Task TheSeamRefusesUntilAppAttestIsBuilt()
-    {
-        var verdict = await new AppAttestNotBuilt().VerifyAsync(new AttestInput("key", "assertion", "feedback", [1]), default);
-        Assert.False(verdict.Genuine);
     }
 
     sealed class Answer(int status) : Response
