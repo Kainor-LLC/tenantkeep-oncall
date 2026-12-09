@@ -152,6 +152,15 @@ final class ConditionalAccessListModel {
         }
     }
 
+    /// The read after the person granted the permission. The consent line is no longer true,
+    /// so it is not what a read cut off now keeps: policies on screen stay with no line over
+    /// them, and an empty screen with no answer says the cancelled line with Try again, as the
+    /// audit trail does after its own permission (L12 item 2, L14 item 1).
+    func loadAfterConsent() async {
+        failure = nil
+        await load()
+    }
+
     /// Fills in names for every reference across the loaded policies. Silent on failure:
     /// the ids are already on screen.
     private func resolveNames() async {
@@ -205,6 +214,9 @@ final class ConditionalAccessListModel {
 
     static func describe(_ error: Error) -> String {
         guard let e = error as? ConditionalAccessError else {
+            // A cancellation that arrives as the URL system's or a task's says what it is, as
+            // ConditionalAccessError.cancelled does, not the connection line (L12 review R1-4).
+            if isCancellation(error) { return describe(ConditionalAccessError.cancelled) }
             return "Couldn't load Conditional Access policies. Check your connection and try again."
         }
         switch e {
@@ -370,8 +382,17 @@ struct ConditionalAccessListView: View {
                 // A refresh failed with policies on screen: said here, above them, with what
                 // fits. It used to show nothing at all.
                 if let problem = model.problemOverRows {
+                    // The row calls this after a granted permission as well as for Try again.
+                    // While the problem is the missing permission and the row offers to ask
+                    // for it, only the permission reaches it (L14 item 1).
                     RowsProblemRow(message: problem, signIn: model.signInAgain,
-                                   consentRequired: model.lastFailureWasConsent, requestConsent: requestConsent) { await model.load() }
+                                   consentRequired: model.lastFailureWasConsent, requestConsent: requestConsent) {
+                        if model.lastFailureWasConsent, requestConsent != nil {
+                            await model.loadAfterConsent()
+                        } else {
+                            await model.load()
+                        }
+                    }
                 }
                 ForEach(model.visible) { policy in
                     NavigationLink(value: policy.id) {
@@ -423,7 +444,7 @@ struct ConditionalAccessListView: View {
             if model.lastFailureWasConsent, let requestConsent {
                 ConsentRequestButton(request: requestConsent) { refusal in
                     consentMessage = refusal
-                    if refusal == nil { await model.load() }
+                    if refusal == nil { await model.loadAfterConsent() }
                 }
             }
             // A claims challenge needs the sign-in renewed; Try again would send the token

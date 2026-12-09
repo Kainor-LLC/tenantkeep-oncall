@@ -82,6 +82,9 @@ final class SecurityListModel {
     /// The query `visible` was searched with: `query` once typing pauses.
     @ObservationIgnored private var appliedQuery = ""
     @ObservationIgnored private var searchTask: Task<Void, Never>?
+    /// How many times the filter has changed, so a load that answered knows whether a change
+    /// made after it set `hasLoaded` has started a load of its own (L12 review R1-1).
+    @ObservationIgnored private var filterChanges = 0
 
     init(provider: any SecurityProviding) {
         self.provider = provider
@@ -100,6 +103,7 @@ final class SecurityListModel {
     /// only" off has to fetch the resolved incidents it never asked for. What is loaded
     /// is refiltered at once meanwhile.
     private func filterChanged() {
+        filterChanges += 1
         refilter()
         guard hasLoaded else { return }
         Task { await load() }
@@ -168,13 +172,17 @@ final class SecurityListModel {
             alertsMissing = false
             hasLoaded = true
             signInAgain.readAnswered()
+            // Taken before the recorder's await: a change of filter from here on starts its own
+            // load, which may not have begun when the recorder answers (L12 review R1-1).
+            let changesAtAnswer = filterChanges
             await Self.record(.success, since: started)
             // On a fresh screen a change of filter while this read was out started no load of
             // its own, so this answer is the old filter's: read the new one now, rather than
             // leave these rows under a footer naming it until the next appearance (L9 review
             // R1-4). The rows stay meanwhile, as for any change of filter after a load. Not
-            // when a newer load is already out: a change made after this one ended starts its own.
-            if filter != asked, !loads.isLoading, !Task.isCancelled {
+            // when a newer load is already out, or when the filter changed during the recorder's
+            // await: a change made after this one ended starts its own.
+            if filter != asked, filterChanges == changesAtAnswer, !loads.isLoading, !Task.isCancelled {
                 await load()
             }
         } catch {

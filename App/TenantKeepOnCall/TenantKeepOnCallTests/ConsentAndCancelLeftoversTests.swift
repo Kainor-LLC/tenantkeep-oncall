@@ -1,0 +1,394 @@
+import XCTest
+import SwiftUI
+import AuthKit
+import ConditionalAccessKit
+import SecurityKit
+@testable import TenantKeepOnCall
+
+// Loop task L14, Conditional Access consent and cancel leftovers from L12.
+//
+// 1: the policies list's own permission request, granted, and the read after it cut off: the
+// consent line is not put back. On an empty screen the cancelled line with Try again; with
+// policies on screen, the policies and no line over them. Through the real list view, its
+// button tapped as VoiceOver would.
+//
+// 2 (L12 review R1-4): a cancellation that arrives as the URL system's or a task's error says
+// "Cancelled.", on the trail and on the list, not the connection line.
+//
+// 3 (L12 review R1-3): the trail's permission button, tapped in the real detail view, reads
+// through loadChangesAfterConsent(): a read cut off after it says the cancelled line.
+//
+// 4 (L12 review R1-1): on Security, a change of filter during the recorder's await after the
+// first full read answers starts its own load, and that answer starts no second one.
+
+// MARK: - stand-ins
+
+/// Conditional Access whose policy reads and trail reads each answer with the next scripted
+/// answer, counting the reads.
+private final class ScriptedConditionalAccess: ConditionalAccessProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var policyAnswers: [Result<[ConditionalAccessPolicy], Error>]
+    private var changeAnswers: [Result<[PolicyChange], Error>]
+    private var policyReads = 0
+    private var changeReads = 0
+
+    init(policies: [Result<[ConditionalAccessPolicy], Error>] = [],
+         changes: [Result<[PolicyChange], Error>] = []) {
+        policyAnswers = policies
+        changeAnswers = changes
+    }
+
+    var policiesRead: Int { lock.withLock { policyReads } }
+    var changesRead: Int { lock.withLock { changeReads } }
+
+    func policies() async throws -> [ConditionalAccessPolicy] {
+        try lock.withLock { () -> Result<[ConditionalAccessPolicy], Error> in
+            policyReads += 1
+            return policyAnswers.removeFirst()
+        }.get()
+    }
+    func names(for references: Set<DirectoryReference>) async throws -> [DirectoryReference: String] { [:] }
+    func changes(forPolicyId policyId: String) async throws -> [PolicyChange] {
+        try lock.withLock { () -> Result<[PolicyChange], Error> in
+            changeReads += 1
+            return changeAnswers.removeFirst()
+        }.get()
+    }
+    func reset() async {}
+}
+
+/// Security whose first full read waits until released. Each read answers with the rows that
+/// match the filter asked, and the full reads record it.
+private final class HeldFirstFullSecurity: SecurityProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var fullFilters: [SecurityFilter] = []
+    private let release: AsyncStream<Void>
+    private let releaser: AsyncStream<Void>.Continuation
+
+    init() { (release, releaser) = AsyncStream<Void>.makeStream() }
+
+    var fullAsked: [SecurityFilter] { lock.withLock { fullFilters } }
+    func letTheFirstFullReadAnswer() { releaser.yield() }
+
+    static let open = SecurityIncident(id: "i-open", displayName: "Suspicious sign-in", severity: .high, status: .active)
+    static let resolved = SecurityIncident(id: "i-resolved", displayName: "Malware detected", severity: .medium, status: .resolved)
+    static func rows(_ filter: SecurityFilter) -> [SecurityIncident] { filter.openOnly ? [open] : [open, resolved] }
+
+    func incidents() async throws -> [SecurityIncident] { throw SecurityError.cancelled }
+    func incidents(matching filter: SecurityFilter) async throws -> IncidentList {
+        let first = lock.withLock { () -> Bool in
+            fullFilters.append(filter)
+            return fullFilters.count == 1
+        }
+        if first {
+            for await _ in release { break }
+        }
+        return IncidentList(incidents: Self.rows(filter), more: nil)
+    }
+    func incidentSummaries(matching filter: SecurityFilter) async throws -> IncidentList? {
+        IncidentList(incidents: Self.rows(filter).map {
+            SecurityIncident(id: $0.id, displayName: $0.displayName, severity: $0.severity, status: $0.status, alertsIncluded: false)
+        }, more: nil)
+    }
+    func incident(id: String) async throws -> SecurityIncident { throw SecurityError.cancelled }
+    func reset() async {}
+}
+
+@MainActor
+final class ConsentAndCancelLeftoversTests: XCTestCase {
+    private var windows: [UIWindow] = []
+    private var savedOpenOnly: Any?
+    private var savedSeverity: Any?
+
+    override func setUp() async throws {
+        await resetManagedConfiguration()
+        savedOpenOnly = UserDefaults.standard.object(forKey: SecurityListModel.openOnlyKey)
+        savedSeverity = UserDefaults.standard.object(forKey: SecurityListModel.severityKey)
+    }
+
+    override func tearDown() async throws {
+        windows.forEach { $0.isHidden = true }
+        windows = []
+        UserDefaults.standard.set(savedOpenOnly, forKey: SecurityListModel.openOnlyKey)
+        UserDefaults.standard.set(savedSeverity, forKey: SecurityListModel.severityKey)
+        await resetManagedConfiguration()
+    }
+
+    // MARK: - helpers
+
+    private static let cancelledLine = ConditionalAccessListModel.describe(ConditionalAccessError.cancelled)
+    private static let connectionLine = "Couldn't load Conditional Access policies. Check your connection and try again."
+
+    private func withAccessibility(_ body: () async throws -> Void) async throws {
+        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW), "libAccessibility")
+        typealias Enabled = @convention(c) () -> Bool
+        typealias SetEnabled = @convention(c) (Bool) -> Void
+        let enabled = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSApplicationAccessibilityEnabled")), to: Enabled.self)
+        let setEnabled = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSApplicationAccessibilitySetEnabled")), to: SetEnabled.self)
+        let wasEnabled = enabled()
+        setEnabled(true)
+        defer { setEnabled(wasEnabled) }
+        try await body()
+    }
+
+    /// `view` in a window as wide as this simulator's screen and tall enough that every
+    /// section of a policy's detail is laid out.
+    private func host(_ view: some View) throws -> UIWindow {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: scene.screen.bounds.width, height: 4000)
+        window.rootViewController = UIHostingController(rootView: view.dynamicTypeSize(.large))
+        window.isHidden = false
+        window.layoutIfNeeded()
+        windows.append(window)
+        return window
+    }
+
+    private func elements(_ object: NSObject, labelled label: String) -> [NSObject] {
+        var all: [NSObject] = []
+        if object.accessibilityLabel == label { all.append(object) }
+        for element in (object.accessibilityElements ?? []).compactMap({ $0 as? NSObject }) { all += elements(element, labelled: label) }
+        if let view = object as? UIView { for subview in view.subviews { all += elements(subview, labelled: label) } }
+        return all
+    }
+
+    private func labels(_ object: NSObject) -> [String] {
+        var all: [String] = []
+        if let label = object.accessibilityLabel, !label.isEmpty { all.append(label) }
+        for element in (object.accessibilityElements ?? []).compactMap({ $0 as? NSObject }) { all += labels(element) }
+        if let view = object as? UIView { for subview in view.subviews { all += labels(subview) } }
+        return all
+    }
+
+    /// Waits, a little at a time, until `done` holds or five seconds pass, letting the window
+    /// lay out meanwhile.
+    private func settle(_ done: () -> Bool) async {
+        for _ in 0..<100 where !done() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+    }
+
+    /// Taps the one control labelled `label` in `window`, as VoiceOver would.
+    private func tap(_ label: String, in window: UIWindow, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let root = try XCTUnwrap(window.rootViewController?.view, file: file, line: line)
+        await settle { !elements(root, labelled: label).isEmpty }
+        let control = try XCTUnwrap(elements(root, labelled: label).first, "\(label) is on screen: \(labels(root))",
+                                    file: file, line: line)
+        XCTAssertTrue(control.accessibilityActivate(), "\(label) takes the tap", file: file, line: line)
+    }
+
+    private func policies() async throws -> [ConditionalAccessPolicy] {
+        try await DemoConditionalAccessProvider(latency: .milliseconds(1)).policies()
+    }
+
+    private func listModel(_ provider: ScriptedConditionalAccess) -> ConditionalAccessListModel {
+        let model = ConditionalAccessListModel(provider: provider)
+        // No end heard in this window, whatever another test kept in the app's record.
+        model.signInAgain.windowEnd = { nil }
+        return model
+    }
+
+    private func trailModel(_ provider: ScriptedConditionalAccess) async throws -> ConditionalAccessDetailModel {
+        let model = ConditionalAccessDetailModel(policy: try await policies()[0], provider: provider)
+        model.signInAgain.windowEnd = { nil }
+        return model
+    }
+
+    private func listView(_ model: ConditionalAccessListModel, granted: @escaping () -> Void) -> some View {
+        NavigationStack {
+            ConditionalAccessListView(model: model, isDemo: false, selection: .constant(nil),
+                                      requestConsent: { granted(); return nil })
+        }
+    }
+
+    // MARK: - 1: the policies list's permission request, then a read cut off
+
+    /// The list's first read refused for the permission, the permission requested from the
+    /// error state and granted, and the read after it cut off: the cancelled line with Try
+    /// again, not the consent line and its request.
+    func testTheListsRequestGrantedThenACutOffReadSaysTheCancelledLine() async throws {
+        try await withAccessibility {
+            let provider = ScriptedConditionalAccess(policies: [.failure(ConditionalAccessError.consentRequired),
+                                                                .failure(ConditionalAccessError.cancelled)])
+            let model = listModel(provider)
+            var granted = 0
+            let window = try host(listView(model) { granted += 1 })
+            await settle { provider.policiesRead == 1 && model.lastFailureWasConsent }
+            XCTAssertTrue(model.lastFailureWasConsent, "the screen's own first read is refused for the permission")
+            let consentLine = model.errorMessage
+
+            try await tap("Request permission", in: window)
+            await settle { provider.policiesRead == 2 && !model.isLoading }
+
+            XCTAssertEqual(granted, 1)
+            XCTAssertEqual(model.errorMessage, Self.cancelledLine)
+            XCTAssertNotEqual(model.errorMessage, consentLine)
+            XCTAssertFalse(model.lastFailureWasConsent, "no request for a permission already granted")
+            XCTAssertFalse(model.showsLoading, "not left loading with nothing in flight")
+            XCTAssertTrue(model.policies.isEmpty)
+        }
+    }
+
+    /// Policies on screen, a refresh refused for the permission, the permission requested from
+    /// the line over the rows and granted, and the read after it cut off: the policies stay,
+    /// with no line over them.
+    func testTheRowsRequestGrantedThenACutOffReadLeavesThePoliciesWithNoLine() async throws {
+        try await withAccessibility {
+            let read = try await policies()
+            let provider = ScriptedConditionalAccess(policies: [.success(read),
+                                                                .failure(ConditionalAccessError.consentRequired),
+                                                                .failure(ConditionalAccessError.cancelled)])
+            let model = listModel(provider)
+            await model.load()
+            await model.load()
+            XCTAssertNotNil(model.problemOverRows)
+            XCTAssertTrue(model.lastFailureWasConsent)
+            var granted = 0
+            let window = try host(listView(model) { granted += 1 })
+
+            try await tap("Request permission", in: window)
+            await settle { provider.policiesRead == 3 && !model.isLoading }
+
+            XCTAssertEqual(granted, 1)
+            XCTAssertEqual(provider.policiesRead, 3, "the appearance read nothing: policies were on screen")
+            XCTAssertNil(model.problemOverRows, "the consent line is not put back over the rows")
+            XCTAssertNil(model.errorMessage)
+            XCTAssertFalse(model.lastFailureWasConsent)
+            XCTAssertEqual(model.policies.map(\.id), read.map(\.id))
+        }
+    }
+
+    /// The model's side, unchanged: a plain load cut off after a consent refusal keeps the
+    /// consent line, since nothing said the permission was granted.
+    func testAPlainLoadCutOffAfterAConsentRefusalKeepsTheConsentLine() async throws {
+        let provider = ScriptedConditionalAccess(policies: [.failure(ConditionalAccessError.consentRequired),
+                                                            .failure(ConditionalAccessError.cancelled)])
+        let model = listModel(provider)
+        await model.load()
+        let consentLine = model.errorMessage
+
+        await model.load()
+
+        XCTAssertEqual(model.errorMessage, consentLine)
+        XCTAssertTrue(model.lastFailureWasConsent)
+    }
+
+    /// The same read answered after the permission: the policies, with no line.
+    func testTheListsReadAnsweredAfterConsentShowsThePolicies() async throws {
+        let read = try await policies()
+        let provider = ScriptedConditionalAccess(policies: [.failure(ConditionalAccessError.consentRequired), .success(read)])
+        let model = listModel(provider)
+        await model.load()
+
+        await model.loadAfterConsent()
+
+        XCTAssertEqual(model.policies.map(\.id), read.map(\.id))
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.lastFailureWasConsent)
+    }
+
+    // MARK: - 2: a cancellation of another error type
+
+    /// The trail's first read cut off by the URL system, nothing read and no line yet: the
+    /// cancelled line, not the connection line.
+    func testATrailReadCutOffByTheURLSystemSaysCancelled() async throws {
+        let model = try await trailModel(ScriptedConditionalAccess(changes: [.failure(URLError(.cancelled))]))
+        await model.loadChanges()
+        XCTAssertEqual(model.changesError, Self.cancelledLine)
+        XCTAssertNotEqual(model.changesError, Self.connectionLine)
+        XCTAssertFalse(model.changesNeedConsent)
+        XCTAssertNil(model.changes)
+    }
+
+    /// The same for a cancelled task.
+    func testATrailReadCutOffAsATaskSaysCancelled() async throws {
+        let model = try await trailModel(ScriptedConditionalAccess(changes: [.failure(CancellationError())]))
+        await model.loadChanges()
+        XCTAssertEqual(model.changesError, Self.cancelledLine)
+    }
+
+    /// The list's first read cut off by the URL system says the same.
+    func testAListReadCutOffByTheURLSystemSaysCancelled() async throws {
+        let model = listModel(ScriptedConditionalAccess(policies: [.failure(URLError(.cancelled))]))
+        await model.load()
+        XCTAssertEqual(model.errorMessage, Self.cancelledLine)
+    }
+
+    /// A real connection failure still says the connection line.
+    func testATrailReadThatLostTheConnectionSaysTheConnectionLine() async throws {
+        let model = try await trailModel(ScriptedConditionalAccess(changes: [.failure(URLError(.notConnectedToInternet))]))
+        await model.loadChanges()
+        XCTAssertEqual(model.changesError, Self.connectionLine)
+    }
+
+    // MARK: - 3: the trail's permission button, tapped
+
+    /// The trail refused for the permission, its button tapped in the real detail view and the
+    /// permission granted, and the read after it cut off: the cancelled line with no request,
+    /// which only loadChangesAfterConsent() gives (loadChanges() puts the consent line back).
+    func testTheTrailsRequestButtonReadsAfterConsent() async throws {
+        try await withAccessibility {
+            let provider = ScriptedConditionalAccess(changes: [.failure(ConditionalAccessError.consentRequired),
+                                                               .failure(ConditionalAccessError.cancelled)])
+            let model = try await trailModel(provider)
+            await model.loadChanges()
+            XCTAssertTrue(model.changesNeedConsent)
+            var granted = 0
+            let window = try host(NavigationStack {
+                ConditionalAccessDetailView(model: model, name: { $0.id }, isDemo: false,
+                                            requestChangesConsent: { granted += 1; return nil })
+            })
+
+            try await tap("Request permission", in: window)
+            await settle { provider.changesRead == 2 && !model.isLoadingChanges }
+
+            XCTAssertEqual(granted, 1)
+            XCTAssertEqual(provider.changesRead, 2)
+            XCTAssertEqual(model.changesError, Self.cancelledLine)
+            XCTAssertFalse(model.changesNeedConsent)
+        }
+    }
+
+    // MARK: - 4: Security, a filter changed during the recorder's await
+
+    /// A fresh screen's full read answers; while its success is being recorded, "Open only" is
+    /// turned off, which starts a load of its own. That load reads the new filter once, and
+    /// the answered load does not read it again.
+    ///
+    /// The change is made from a task started the moment `hasLoaded` is set, so it runs at the
+    /// recorder's await, the load's first suspension after that. It waits on the main thread
+    /// until the recorder has answered before changing the filter, so the answered load
+    /// resumes before the change's own load has begun: the order in which it used to read the
+    /// new filter a second time.
+    func testAFilterChangedWhileTheAnswerIsRecordedIsReadOnce() async {
+        let provider = HeldFirstFullSecurity()
+        let model = SecurityListModel(provider: provider)
+        model.openOnly = true
+        model.severity = .all
+
+        let load = Task { await model.load() }
+        await settle { provider.fullAsked.count == 1 }
+        withObservationTracking {
+            _ = model.hasLoaded
+        } onChange: {
+            Task { @MainActor in
+                Thread.sleep(forTimeInterval: 0.3)
+                model.openOnly = false
+            }
+        }
+        provider.letTheFirstFullReadAnswer()
+        await load.value
+        await settle { provider.fullAsked.count >= 2 && !model.isLoading }
+        // Room for a third read, if one were coming.
+        try? await Task.sleep(for: .milliseconds(300))
+        await settle { !model.isLoading }
+
+        XCTAssertEqual(provider.fullAsked, [SecurityFilter(openOnly: true, severity: .all),
+                                            SecurityFilter(openOnly: false, severity: .all)],
+                       "the new filter is read once")
+        XCTAssertEqual(model.incidents.map(\.id), ["i-open", "i-resolved"])
+        XCTAssertFalse(model.needsLoad)
+        XCTAssertNil(model.errorMessage)
+    }
+}
