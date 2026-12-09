@@ -361,33 +361,54 @@ final class AppRegistrationTests: XCTestCase {
     /// Scopes written in the source that no registration holds, each with its reason. A
     /// permission added to a module without a home in `AppRegistration` fails the test below.
     private static let notRouted: [String: String] = [
-        "SecurityAlert.Read.All": "defined in SecurityKit, held in reserve, never requested",
-        "User.Read": "allowed on an organization's read app (RegistrationChecks, Connor 2026-12-09), never requested"
+        "SecurityAlert.Read.All": "defined in SecurityKit, held in reserve, never requested"
     ]
 
-    func testEveryPermissionWrittenInTheSourceHasARegistration() throws {
+    /// Scopes that no registration holds and that may be written in one file only, each with
+    /// that file and its reason. Anywhere else the name is homeless like any other, so a
+    /// module that later requests it fails the test below.
+    private static let notRoutedOnlyIn: [String: (file: String, reason: String)] = [
+        "User.Read": ("RegistrationChecks.swift",
+                      "allowed on an organization's read app by the read app's checks (Connor 2026-12-09), never requested")
+    ]
+
+    /// Every permission name written in `text`, outside a comment line, and those of them
+    /// with no registration, as "file: name".
+    private static func scan(file: String, text: String) throws -> (found: Set<String>, homeless: [String]) {
         let scope = try NSRegularExpression(
             pattern: #""([A-Z][A-Za-z-]+\.(?:Read|ReadWrite|ReadBasic|RevokeSessions|EnableDisableAccount|PrivilegedOperations)(?:\.[A-Za-z]+)*)""#)
         var found: Set<String> = []
+        var homeless: [String] = []
+        for line in text.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("//") { continue }
+            for match in scope.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
+                guard let range = Range(match.range(at: 1), in: line) else { continue }
+                let name = String(line[range])
+                found.insert(name)
+                if notRouted[name] != nil { continue }
+                if notRoutedOnlyIn[name]?.file == file { continue }
+                if (try? ScopeRouter.registration(for: [name])) == nil {
+                    homeless.append(file + ": " + name)
+                }
+            }
+        }
+        return (found, homeless)
+    }
+
+    func testEveryPermissionWrittenInTheSourceHasARegistration() throws {
+        var found: Set<String> = []
+        var foundIn: [String: Set<String>] = [:]
         var homeless: [String] = []
         for folder in ["TenantKeepKit/Sources", "App"] {
             let files = FileManager.default.enumerator(at: repositoryRoot.appendingPathComponent(folder), includingPropertiesForKeys: nil)
             while let file = files?.nextObject() as? URL {
                 guard file.pathExtension == "swift" else { continue }
                 let text = try String(contentsOf: file, encoding: .utf8)
-                for line in text.components(separatedBy: "\n") {
-                    let trimmed = line.trimmingCharacters(in: .whitespaces)
-                    if trimmed.hasPrefix("//") { continue }
-                    for match in scope.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
-                        guard let range = Range(match.range(at: 1), in: line) else { continue }
-                        let name = String(line[range])
-                        found.insert(name)
-                        if Self.notRouted[name] != nil { continue }
-                        if (try? ScopeRouter.registration(for: [name])) == nil {
-                            homeless.append(file.lastPathComponent + ": " + name)
-                        }
-                    }
-                }
+                let result = try Self.scan(file: file.lastPathComponent, text: text)
+                found.formUnion(result.found)
+                for name in result.found { foundIn[name, default: []].insert(file.lastPathComponent) }
+                homeless += result.homeless
             }
         }
         XCTAssertGreaterThan(found.count, 25, "the source scan found too little; the pattern is probably broken")
@@ -395,5 +416,22 @@ final class AppRegistrationTests: XCTestCase {
         for name in Self.notRouted.keys {
             XCTAssertTrue(found.contains(name), name + " is no longer in the source; remove it from notRouted")
         }
+        for (name, allowed) in Self.notRoutedOnlyIn {
+            XCTAssertTrue(foundIn[name, default: []].contains(allowed.file),
+                          name + " is no longer in " + allowed.file + "; remove it from notRoutedOnlyIn")
+        }
+    }
+
+    /// User.Read is allowed in the read app's checks and nowhere else (A8a R2-3): a module
+    /// that writes it, to request it, is caught.
+    func testUserReadIsAllowedOnlyInTheReadAppsChecks() throws {
+        let line = "    static let wanted = [" + "\"User.Read\"" + "]\n"
+        let inChecks = try Self.scan(file: "RegistrationChecks.swift", text: line)
+        XCTAssertEqual(inChecks.found, ["User.Read"])
+        XCTAssertEqual(inChecks.homeless, [])
+        let inAModule = try Self.scan(file: "PeopleService.swift", text: line)
+        XCTAssertEqual(inAModule.homeless, ["PeopleService.swift: User.Read"])
+        let inTheApp = try Self.scan(file: "SettingsView.swift", text: line)
+        XCTAssertEqual(inTheApp.homeless, ["SettingsView.swift: User.Read"])
     }
 }

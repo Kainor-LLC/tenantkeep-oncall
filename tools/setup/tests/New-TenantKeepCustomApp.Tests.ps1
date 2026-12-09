@@ -7,6 +7,10 @@
     function, and every run checks that first. The stand-ins record every call that would
     create or grant something, so a test says by value what the script would do.
 
+    The answers to -Confirm prompts come from a PowerShell host written here, which answers
+    each prompt from a list and records what it was asked. A run that needs one is made in a
+    runspace of its own on that host, with the same stand-ins and the same recorded state.
+
     The permission lists are held to TenantKeepKit's allow-list through
     fixtures/read-app-allow-list.json, which CustomAppScriptFixtureTests holds the Swift side
     to. The link and its QR code are held to fixtures/registration-link-qr.txt, which the same
@@ -51,6 +55,9 @@ BeforeAll {
     $script:StandIns = 'Connect-MgGraph', 'Get-MgContext', 'Disconnect-MgGraph', 'Get-MgApplication',
     'Get-MgServicePrincipal', 'New-MgApplication', 'New-MgServicePrincipal', 'Invoke-MgGraphRequest'
 
+    # The calls that create or grant something. Without -Apply none of them may run.
+    $script:CreateCalls = 'New-MgApplication', 'New-MgServicePrincipal', 'Invoke-MgGraphRequest'
+
     function script:Assert-StandIns {
         foreach ($name in $script:StandIns) {
             $found = Get-Command $name
@@ -89,6 +96,99 @@ BeforeAll {
         try { & $script:Script @args *>&1 | Out-Null } finally { Stop-Transcript | Out-Null }
         $esc = [char]27
         ((Get-Content -Raw $path) -replace "$esc\[[0-9;]*m", '') -replace "\r?\n", ''
+    }
+
+    # A host that answers each -Confirm prompt from a list, in order, and records each
+    # prompt's text. A prompt with no answer left fails the run.
+    if (-not ('TenantKeepTests.AnsweringHost' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Management.Automation;
+using System.Management.Automation.Host;
+using System.Security;
+
+namespace TenantKeepTests {
+    public class AnsweringHost : PSHost {
+        private readonly AnsweringUI ui;
+        private readonly Guid id = Guid.NewGuid();
+        public AnsweringHost(string[] answers) { ui = new AnsweringUI(answers); }
+        public List<string> Asked { get { return ui.Asked; } }
+        public override CultureInfo CurrentCulture { get { return CultureInfo.InvariantCulture; } }
+        public override CultureInfo CurrentUICulture { get { return CultureInfo.InvariantCulture; } }
+        public override Guid InstanceId { get { return id; } }
+        public override string Name { get { return "TenantKeepTests.AnsweringHost"; } }
+        public override PSHostUserInterface UI { get { return ui; } }
+        public override Version Version { get { return new Version(1, 0); } }
+        public override void EnterNestedPrompt() { throw new NotSupportedException(); }
+        public override void ExitNestedPrompt() { throw new NotSupportedException(); }
+        public override void NotifyBeginApplication() { }
+        public override void NotifyEndApplication() { }
+        public override void SetShouldExit(int exitCode) { }
+    }
+
+    public class AnsweringUI : PSHostUserInterface {
+        private readonly Queue<string> answers;
+        public readonly List<string> Asked = new List<string>();
+        public AnsweringUI(string[] answers) { this.answers = new Queue<string>(answers); }
+        public override PSHostRawUserInterface RawUI { get { return null; } }
+        public override int PromptForChoice(string caption, string message, Collection<ChoiceDescription> choices, int defaultChoice) {
+            Asked.Add(message);
+            if (answers.Count == 0) { throw new InvalidOperationException("No answer left for the prompt: " + message); }
+            string wanted = answers.Dequeue();
+            for (int i = 0; i < choices.Count; i++) {
+                if (choices[i].Label.Replace("&", "") == wanted) { return i; }
+            }
+            throw new InvalidOperationException("The prompt has no choice " + wanted);
+        }
+        public override Dictionary<string, PSObject> Prompt(string caption, string message, Collection<FieldDescription> descriptions) { throw new NotSupportedException(); }
+        public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName) { throw new NotSupportedException(); }
+        public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName, PSCredentialTypes allowedCredentialTypes, PSCredentialUIOptions options) { throw new NotSupportedException(); }
+        public override string ReadLine() { throw new NotSupportedException(); }
+        public override SecureString ReadLineAsSecureString() { throw new NotSupportedException(); }
+        public override void Write(string value) { }
+        public override void Write(ConsoleColor foregroundColor, ConsoleColor backgroundColor, string value) { }
+        public override void WriteDebugLine(string message) { }
+        public override void WriteErrorLine(string value) { }
+        public override void WriteLine(string value) { }
+        public override void WriteProgress(long sourceId, ProgressRecord record) { }
+        public override void WriteVerboseLine(string message) { }
+        public override void WriteWarningLine(string message) { }
+    }
+}
+'@
+    }
+
+    # Runs the script with -Confirm on that host, in a runspace of its own holding the same
+    # stand-ins and sharing $global:FakeGraph. Each answer is a choice's label: 'Yes', 'No'.
+    function script:Invoke-CustomConfirm([string[]] $Answers, [hashtable] $Parameters) {
+        $answeringHost = [TenantKeepTests.AnsweringHost]::new($Answers)
+        $runspace = [runspacefactory]::CreateRunspace($answeringHost)
+        $runspace.Open()
+        try {
+            $runspace.SessionStateProxy.SetVariable('FakeGraph', $global:FakeGraph)
+            $setup = foreach ($name in $script:StandIns) {
+                "function global:Fake_$name { $((Get-Command "Fake_$name").Definition) }"
+                "Set-Alias -Name '$name' -Value 'Fake_$name' -Scope Global -Force"
+                "if ((Get-Command '$name').CommandType -ne 'Alias') { throw '$name is not the stand-in, so the script is not run.' }"
+            }
+            $ps = [powershell]::Create()
+            $ps.Runspace = $runspace
+            $null = $ps.AddScript($setup -join "`n").Invoke()
+            $ps.Commands.Clear()
+            $null = $ps.AddCommand($script:Script).AddParameters($Parameters).AddParameter('Confirm', $true)
+            $failed = $null
+            try { $null = $ps.Invoke() } catch { $failed = $_ }
+            if (-not $failed -and $ps.Streams.Error.Count -gt 0) { $failed = $ps.Streams.Error[0] }
+            [pscustomobject]@{
+                Out   = (@($ps.Streams.Information | ForEach-Object { "$($_.MessageData)" }) -join "`n")
+                Error = $failed
+                Asked = @($answeringHost.Asked)
+            }
+        }
+        finally { $runspace.Dispose() }
     }
 
     function script:Get-Link([string] $Output) {
@@ -152,8 +252,11 @@ BeforeAll {
         throw "The stand-in has no answer for Get-MgServicePrincipal -Filter $Filter"
     }
 
+    # Each create cmdlet records its call in Calls before anything else, so a test can say no
+    # create was called at all, failed or not.
     function global:Fake_New-MgApplication {
-        [CmdletBinding()] param([string] $DisplayName, $SignInAudience, $PublicClient, $RequiredResourceAccess, $Notes)
+        [CmdletBinding()] param([string] $DisplayName, $SignInAudience, $IsFallbackPublicClient, $PublicClient, $RequiredResourceAccess, $Notes)
+        $global:FakeGraph.Calls.Add('New-MgApplication')
         if ($DisplayName -eq $global:FakeGraph.FailApp) { throw 'Stand-in: Request_Throttled' }
         $made =[pscustomobject]@{ Id = "object-$DisplayName"; AppId = ('22222222-0000-0000-0000-{0:D12}' -f ($global:FakeGraph.Apps.Count + 1)); DisplayName = $DisplayName }
         $global:FakeGraph.Apps.Add($made)
@@ -162,6 +265,7 @@ BeforeAll {
     }
     function global:Fake_New-MgServicePrincipal {
         [CmdletBinding()] param([string] $AppId)
+        $global:FakeGraph.Calls.Add('New-MgServicePrincipal')
         $app = @($global:FakeGraph.Apps | Where-Object AppId -EQ $AppId)[0]
         if ($app.DisplayName -eq $global:FakeGraph.FailPrincipal) { throw 'Stand-in: network drop' }
         $global:FakeGraph.Changes.Add([pscustomobject]@{ Kind = 'Principal'; Name = $AppId; Params = @{} + $PSBoundParameters })
@@ -169,6 +273,7 @@ BeforeAll {
     }
     function global:Fake_Invoke-MgGraphRequest {
         [CmdletBinding()] param([string] $Method, [string] $Uri, $Body)
+        $global:FakeGraph.Calls.Add('Invoke-MgGraphRequest')
         $global:FakeGraph.Changes.Add([pscustomobject]@{ Kind = 'Request'; Name = "$Method $Uri"; Params = @{} + $PSBoundParameters })
         $failFor = @($global:FakeGraph.Apps | Where-Object DisplayName -EQ $global:FakeGraph.FailConsent | ForEach-Object { "sp-$($_.AppId)" })
         if ($failFor -contains $Body.clientId) { throw 'Stand-in: the service principal does not exist yet' }
@@ -190,6 +295,7 @@ Describe 'New-TenantKeepCustomApp.ps1' {
         $global:FakeGraph = @{
             Apps       = [System.Collections.Generic.List[object]]::new()
             Changes    = [System.Collections.Generic.List[object]]::new()
+            Calls      = [System.Collections.Generic.List[string]]::new()
             Asked      = [System.Collections.Generic.List[string]]::new()
             ScopeNames = @{}
             GraphScopes = $script:GraphScopes
@@ -206,9 +312,66 @@ Describe 'New-TenantKeepCustomApp.ps1' {
         $global:FakeGraph.ScopeNames['mam-scope'] = 'DeviceManagementManagedApps.ReadWrite'
     }
 
-    Context '-WhatIf' {
+    Context 'Without -Apply' {
+        It 'calls no create cmdlet, signs in to read only, checks every name, and prints no link' {
+            $out = Invoke-Custom -WriteApp -AppProtectionApp -MacApp -GrantConsent
+            @($global:FakeGraph.Calls | Where-Object { $script:CreateCalls -contains $_ }) | Should -BeNullOrEmpty
+            $global:FakeGraph.Changes | Should -BeNullOrEmpty
+            $global:FakeGraph.Scopes | Should -Be @('Application.Read.All')
+            @($global:FakeGraph.Asked) | Should -Be @('TenantKeep On-Call Read', 'TenantKeep On-Call Write', 'TenantKeep On-Call App Protection')
+            $out | Should -Match ([regex]::Escape('Nothing was created. Run again with -Apply to create these.'))
+            $out | Should -Not -Match 'tenantkeep-oncall://'
+            $out | Should -Not -Match 'signIn\.'
+        }
+
+        It 'says in full, by value, each app it would create and each consent it would grant' {
+            $out = Invoke-Custom -WriteApp -AppProtectionApp -MacApp -GrantConsent
+            $readList = (Get-Distinct ((Get-List $script:RealList 'read') + $script:Adds)) -join ', '
+            $writeList = (Get-Distinct (Get-List $script:RealList 'actions')) -join ', '
+            $both = "$($script:Ios), $($script:Mac)"
+            $out | Should -Match ([regex]::Escape("PLAN Create 'TenantKeep On-Call Read' in tenant $($script:Tenant) (single tenant, public client with public client flows allowed, no secret, redirect $both, delegated $readList) on Microsoft Graph, with its service principal."))
+            $out | Should -Match ([regex]::Escape("PLAN Create 'TenantKeep On-Call Write' in tenant $($script:Tenant) (single tenant, public client with public client flows allowed, no secret, redirect $both, delegated $writeList) on Microsoft Graph, with its service principal."))
+            $out | Should -Match ([regex]::Escape("PLAN Create 'TenantKeep On-Call App Protection' in tenant $($script:Tenant) (single tenant, public client with public client flows allowed, no secret, redirect $($script:Ios), delegated DeviceManagementManagedApps.ReadWrite) on Microsoft Mobile Application Management, with its service principal."))
+            $out | Should -Match ([regex]::Escape("PLAN Grant admin consent for the whole organization to $readList on Microsoft Graph, for 'TenantKeep On-Call Read'."))
+            $out | Should -Match ([regex]::Escape("PLAN Grant admin consent for the whole organization to $writeList on Microsoft Graph, for 'TenantKeep On-Call Write'."))
+            $out | Should -Match ([regex]::Escape("PLAN Grant admin consent for the whole organization to DeviceManagementManagedApps.ReadWrite on Microsoft Mobile Application Management, for 'TenantKeep On-Call App Protection'."))
+            ([regex]::Matches($out, 'PLAN Create ')).Count | Should -Be 3
+            ([regex]::Matches($out, 'PLAN Grant admin consent')).Count | Should -Be 3
+        }
+
+        It 'without -GrantConsent plans no consent and says so' {
+            $out = Invoke-Custom -WriteApp
+            ([regex]::Matches($out, 'PLAN Create ')).Count | Should -Be 2
+            $out | Should -Not -Match 'PLAN Grant admin consent'
+            $out | Should -Match 'PLAN Grant no admin consent'
+            $global:FakeGraph.Calls | Should -BeNullOrEmpty
+        }
+
+        It 'with -WhatIf alone, still calls no create cmdlet and prints the plan' {
+            $out = Invoke-Custom -WriteApp -GrantConsent -WhatIf
+            @($global:FakeGraph.Calls | Where-Object { $script:CreateCalls -contains $_ }) | Should -BeNullOrEmpty
+            ([regex]::Matches($out, 'PLAN Create ')).Count | Should -Be 2
+        }
+
+        It 'with -Confirm alone, asks nothing and calls no create cmdlet' {
+            $run = Invoke-CustomConfirm @() @{ WriteApp = $true; GrantConsent = $true }
+            $run.Error | Should -BeNullOrEmpty
+            $run.Asked | Should -BeNullOrEmpty
+            @($global:FakeGraph.Calls | Where-Object { $script:CreateCalls -contains $_ }) | Should -BeNullOrEmpty
+            $run.Out | Should -Match 'Nothing was created. Run again with -Apply'
+        }
+
+        It 'still refuses a name already taken, before the plan' {
+            $global:FakeGraph.Apps.Add([pscustomobject]@{ Id = 'object-old'; AppId = '33333333-0000-0000-0000-000000000009'; DisplayName = 'TenantKeep On-Call Read' })
+            { Invoke-Custom } | Should -Throw "*An app named 'TenantKeep On-Call Read' already exists*Nothing was created*"
+            $global:FakeGraph.Calls | Should -BeNullOrEmpty
+        }
+    }
+
+    Context '-Apply -WhatIf' {
         It 'signs in to read only, checks every name, and creates, grants and prints nothing' {
-            $out = Invoke-Custom -WriteApp -AppProtectionApp -MacApp -GrantConsent -WhatIf
+            $out = Invoke-Custom -WriteApp -AppProtectionApp -MacApp -GrantConsent -Apply -WhatIf
+            $global:FakeGraph.Calls | Should -BeNullOrEmpty
             $global:FakeGraph.Changes | Should -BeNullOrEmpty
             $global:FakeGraph.Scopes | Should -Be @('Application.Read.All')
             @($global:FakeGraph.Asked) | Should -Be @('TenantKeep On-Call Read', 'TenantKeep On-Call Write', 'TenantKeep On-Call App Protection')
@@ -218,12 +381,12 @@ Describe 'New-TenantKeepCustomApp.ps1' {
         }
 
         It 'says by value each app it would create and, with -GrantConsent, each consent it would grant' {
-            $shown = Invoke-CustomWhatIf -WriteApp -AppProtectionApp -GrantConsent -WhatIf
+            $shown = Invoke-CustomWhatIf -WriteApp -AppProtectionApp -GrantConsent -Apply -WhatIf
             $global:FakeGraph.Changes | Should -BeNullOrEmpty
             $readList = (Get-Distinct ((Get-List $script:RealList 'read') + $script:Adds)) -join ', '
             $writeList = (Get-Distinct (Get-List $script:RealList 'actions')) -join ', '
             foreach ($name in 'TenantKeep On-Call Read', 'TenantKeep On-Call Write', 'TenantKeep On-Call App Protection') {
-                $shown | Should -BeLike "*Performing the operation ""Create app registration and service principal"" on target ""'$name' in tenant $($script:Tenant) (single tenant, public client, no secret, redirect $($script:Ios), delegated *"
+                $shown | Should -BeLike "*Performing the operation ""Create app registration and service principal"" on target ""'$name' in tenant $($script:Tenant) (single tenant, public client with public client flows allowed, no secret, redirect $($script:Ios), delegated *"
             }
             $shown | Should -BeLike "*Performing the operation ""Grant admin consent for the whole organization to $readList on Microsoft Graph"" on target ""'TenantKeep On-Call Read'""*"
             $shown | Should -BeLike "*Performing the operation ""Grant admin consent for the whole organization to $writeList on Microsoft Graph"" on target ""'TenantKeep On-Call Write'""*"
@@ -232,20 +395,78 @@ Describe 'New-TenantKeepCustomApp.ps1' {
         }
 
         It 'says no consent without -GrantConsent' {
-            $shown = Invoke-CustomWhatIf -WriteApp -WhatIf
+            $shown = Invoke-CustomWhatIf -WriteApp -Apply -WhatIf
             ([regex]::Matches($shown, 'Create app registration and service principal')).Count | Should -Be 2
             $shown | Should -Not -BeLike '*Grant admin consent for the whole organization*'
         }
     }
 
-    Context 'With no switch' {
+    Context '-Apply -Confirm' {
+        It 'the read app declined and the write app accepted: names both, and does not say nothing was created' {
+            $run = Invoke-CustomConfirm @('No', 'Yes') @{ WriteApp = $true; Apply = $true }
+            $run.Error | Should -BeNullOrEmpty
+            $run.Asked | Should -HaveCount 2
+            $run.Asked[0] | Should -BeLike "*'TenantKeep On-Call Read'*"
+            $run.Asked[1] | Should -BeLike "*'TenantKeep On-Call Write'*"
+            @($global:FakeGraph.Changes | Where-Object Kind -EQ 'New' | ForEach-Object Name) | Should -Be @('TenantKeep On-Call Write')
+            $run.Out | Should -Match ([regex]::Escape("Not created, declined at the prompt: 'TenantKeep On-Call Read'."))
+            $run.Out | Should -Match ([regex]::Escape("Created, with its service principal: 'TenantKeep On-Call Write', client ID $($script:ReadId)."))
+            $run.Out | Should -Match 'The read app was declined at the prompt and not created, so there is no link or configuration to print'
+            $run.Out | Should -Match 'Running this again refuses names already taken'
+            $run.Out | Should -Match 'Admin consent was not granted\. Grant it in the Entra admin center'
+            $run.Out | Should -Not -Match 'Nothing was created'
+            Get-Link $run.Out | Should -BeNullOrEmpty
+        }
+
+        It 'the write app declined: the read app''s link is printed, and the write app is named as declined' {
+            $run = Invoke-CustomConfirm @('Yes', 'No') @{ WriteApp = $true; Apply = $true }
+            $run.Error | Should -BeNullOrEmpty
+            @($global:FakeGraph.Changes | Where-Object Kind -EQ 'New' | ForEach-Object Name) | Should -Be @('TenantKeep On-Call Read')
+            $run.Out | Should -Match ([regex]::Escape("Created, with its service principal: 'TenantKeep On-Call Read', client ID $($script:ReadId)."))
+            $run.Out | Should -Match ([regex]::Escape("Not created, declined at the prompt: 'TenantKeep On-Call Write'."))
+            $run.Out | Should -Match 'The write app was declined at the prompt and not created, so it is not in the link'
+            Get-Link $run.Out | Should -Be @($script:ReadOnlyLink)
+            $run.Out | Should -Not -Match 'signIn\.writeClientId'
+        }
+
+        It 'every app declined: says nothing was created and names each as declined' {
+            $run = Invoke-CustomConfirm @('No', 'No') @{ WriteApp = $true; Apply = $true }
+            $run.Error | Should -BeNullOrEmpty
+            $global:FakeGraph.Calls | Should -BeNullOrEmpty
+            $run.Out | Should -Match ([regex]::Escape("Not created, declined at the prompt: 'TenantKeep On-Call Read'."))
+            $run.Out | Should -Match ([regex]::Escape("Not created, declined at the prompt: 'TenantKeep On-Call Write'."))
+            $run.Out | Should -Match 'The read app was declined at the prompt and not created, so there is no link'
+            $run.Out | Should -Not -Match 'Running this again refuses'
+        }
+
+        It 'a consent declined: the app is created, no consent is sent for it, and the output says to grant it by hand' {
+            $run = Invoke-CustomConfirm @('Yes', 'No') @{ GrantConsent = $true; Apply = $true }
+            $run.Error | Should -BeNullOrEmpty
+            $run.Asked[1] | Should -BeLike '*Grant admin consent*'
+            Get-Made 'TenantKeep On-Call Read' | Should -HaveCount 1
+            $global:FakeGraph.Changes | Where-Object Kind -EQ 'Request' | Should -BeNullOrEmpty
+            $run.Out | Should -Match ([regex]::Escape("Admin consent was declined at the prompt for 'TenantKeep On-Call Read', and not granted. Grant it in the Entra admin center"))
+            Get-Link $run.Out | Should -Be @($script:ReadOnlyLink)
+        }
+
+        It 'everything accepted: creates and grants as without -Confirm' {
+            $run = Invoke-CustomConfirm @('Yes', 'Yes', 'Yes', 'Yes') @{ WriteApp = $true; GrantConsent = $true; Apply = $true }
+            $run.Error | Should -BeNullOrEmpty
+            @($global:FakeGraph.Changes | Where-Object Kind -EQ 'Request') | Should -HaveCount 2
+            Get-Link $run.Out | Should -Be @($script:FixtureLink)
+            $run.Out | Should -Not -Match 'declined|Not created'
+        }
+    }
+
+    Context 'With no switch but -Apply' {
         It 'creates the read app alone, single tenant, with exactly the read list and the allow-list''s adds, and its service principal' {
-            $out = Invoke-Custom
+            $out = Invoke-Custom -Apply
             $global:FakeGraph.Scopes | Should -Be @('Application.ReadWrite.All')
             @($global:FakeGraph.Changes | Where-Object Kind -EQ 'New') | Should -HaveCount 1
             $made = Get-Made 'TenantKeep On-Call Read'
             $made | Should -HaveCount 1
             $made[0].Params.SignInAudience | Should -Be 'AzureADMyOrg'
+            $made[0].Params.IsFallbackPublicClient | Should -BeExactly $true
             @($made[0].Params.PublicClient.RedirectUris) | Should -Be @($script:Ios)
             @($made[0].Params.RequiredResourceAccess) | Should -HaveCount 1
             $made[0].Params.RequiredResourceAccess[0].ResourceAppId | Should -Be $script:GraphId
@@ -258,7 +479,7 @@ Describe 'New-TenantKeepCustomApp.ps1' {
         }
 
         It 'holds no write: nothing the read app gets is in the actions list but not the read list' {
-            Invoke-Custom | Out-Null
+            Invoke-Custom -Apply | Out-Null
             $read = Get-ScopeNames (Get-Made 'TenantKeep On-Call Read')[0]
             $writesOnly = @(Get-List $script:RealList 'actions' | Where-Object { (Get-List $script:RealList 'read') -notcontains $_ })
             $writesOnly.Count | Should -BeGreaterThan 5
@@ -266,13 +487,13 @@ Describe 'New-TenantKeepCustomApp.ps1' {
         }
 
         It 'grants no consent and says where to grant it' {
-            $out = Invoke-Custom
+            $out = Invoke-Custom -Apply
             $global:FakeGraph.Changes | Where-Object Kind -EQ 'Request' | Should -BeNullOrEmpty
             $out | Should -Match 'Admin consent was not granted'
         }
 
         It 'prints the link, its QR code and the XML without a write app, by value' {
-            $out = Invoke-Custom
+            $out = Invoke-Custom -Apply
             $link = "tenantkeep-oncall://registration?tenant=$($script:Tenant)&read=$($script:ReadId)"
             $link | Should -Be $script:ReadOnlyLink
             Get-Link $out | Should -Be @($link)
@@ -285,10 +506,11 @@ Describe 'New-TenantKeepCustomApp.ps1' {
 
     Context '-WriteApp' {
         It 'creates the write app with exactly the actions list, with its service principal' {
-            Invoke-Custom -WriteApp | Out-Null
+            Invoke-Custom -WriteApp -Apply | Out-Null
             $made = Get-Made 'TenantKeep On-Call Write'
             $made | Should -HaveCount 1
             $made[0].Params.SignInAudience | Should -Be 'AzureADMyOrg'
+            $made[0].Params.IsFallbackPublicClient | Should -BeExactly $true
             @($made[0].Params.PublicClient.RedirectUris) | Should -Be @($script:Ios)
             $made[0].Params.RequiredResourceAccess[0].ResourceAppId | Should -Be $script:GraphId
             Get-ScopeNames $made[0] | Should -Be (Get-Distinct (Get-List $script:RealList 'actions'))
@@ -296,7 +518,7 @@ Describe 'New-TenantKeepCustomApp.ps1' {
         }
 
         It 'prints the fixture''s link, its QR code and the XML with the write app, by value' {
-            $out = Invoke-Custom -WriteApp
+            $out = Invoke-Custom -WriteApp -Apply
             ($out -split "`n" | ForEach-Object TrimEnd | Where-Object { $_.StartsWith('tenantkeep-oncall://') }) | Should -Be @($script:FixtureLink)
             Get-PrintedQr $out | Should -Be $script:FixtureRows
             $xml = @('<dict>', '  <key>signIn.tenantId</key>', "  <string>$($script:Tenant)</string>",
@@ -309,7 +531,7 @@ Describe 'New-TenantKeepCustomApp.ps1' {
 
     Context '-MacApp' {
         It 'puts the Mac app''s redirect beside the iPhone app''s on the read and write apps, and not on the app protection app' {
-            Invoke-Custom -WriteApp -AppProtectionApp -MacApp | Out-Null
+            Invoke-Custom -WriteApp -AppProtectionApp -MacApp -Apply | Out-Null
             @((Get-Made 'TenantKeep On-Call Read')[0].Params.PublicClient.RedirectUris) | Should -Be @($script:Ios, $script:Mac)
             @((Get-Made 'TenantKeep On-Call Write')[0].Params.PublicClient.RedirectUris) | Should -Be @($script:Ios, $script:Mac)
             @((Get-Made 'TenantKeep On-Call App Protection')[0].Params.PublicClient.RedirectUris) | Should -Be @($script:Ios)
@@ -318,10 +540,11 @@ Describe 'New-TenantKeepCustomApp.ps1' {
 
     Context '-AppProtectionApp' {
         It 'creates the app protection app with Mobile Application Management''s one permission and nothing on Microsoft Graph' {
-            $out = Invoke-Custom -AppProtectionApp
+            $out = Invoke-Custom -AppProtectionApp -Apply
             $made = Get-Made 'TenantKeep On-Call App Protection'
             $made | Should -HaveCount 1
             $made[0].Params.SignInAudience | Should -Be 'AzureADMyOrg'
+            $made[0].Params.IsFallbackPublicClient | Should -BeExactly $true
             @($made[0].Params.RequiredResourceAccess) | Should -HaveCount 1
             $made[0].Params.RequiredResourceAccess[0].ResourceAppId | Should -Be $script:MamId
             Get-ScopeNames $made[0] | Should -Be @('DeviceManagementManagedApps.ReadWrite')
@@ -333,14 +556,14 @@ Describe 'New-TenantKeepCustomApp.ps1' {
 
         It 'stops before creating anything in a tenant without Intune' {
             $global:FakeGraph.NoMam = $true
-            { Invoke-Custom -AppProtectionApp } | Should -Throw "*Microsoft Mobile Application Management (application ID $($script:MamId)) was not found*Nothing was created*"
+            { Invoke-Custom -AppProtectionApp -Apply } | Should -Throw "*Microsoft Mobile Application Management (application ID $($script:MamId)) was not found*Nothing was created*"
             $global:FakeGraph.Changes | Should -BeNullOrEmpty
         }
     }
 
     Context '-GrantConsent' {
         It 'grants tenant-wide consent to each app''s own list, on its own resource, and signs in to grant' {
-            Invoke-Custom -WriteApp -AppProtectionApp -GrantConsent | Out-Null
+            Invoke-Custom -WriteApp -AppProtectionApp -GrantConsent -Apply | Out-Null
             $global:FakeGraph.Scopes | Should -Be @('Application.ReadWrite.All', 'DelegatedPermissionGrant.ReadWrite.All')
             $grants = @($global:FakeGraph.Changes | Where-Object Kind -EQ 'Request')
             $grants | Should -HaveCount 3
@@ -362,7 +585,7 @@ Describe 'New-TenantKeepCustomApp.ps1' {
     Context 'When a create fails part way' {
         It 'the second app''s creation fails: stops there, names what exists, prints the read app''s link and XML, and ends in an error' {
             $global:FakeGraph.FailApp = 'TenantKeep On-Call Write'
-            $run = Invoke-CustomCaught -WriteApp -AppProtectionApp
+            $run = Invoke-CustomCaught -WriteApp -AppProtectionApp -Apply
             "$($run.Error)" | Should -BeLike "*'TenantKeep On-Call Write' could not be created: Stand-in: Request_Throttled. See above for what was created*"
             @($global:FakeGraph.Changes | Where-Object Kind -EQ 'New' | ForEach-Object Name) | Should -Be @('TenantKeep On-Call Read')
             $run.Out | Should -Match ([regex]::Escape("Stopped. 'TenantKeep On-Call Write' was not created."))
@@ -377,13 +600,14 @@ Describe 'New-TenantKeepCustomApp.ps1' {
             ($run.Out -replace "`r", '') | Should -BeLike "*$xml*"
         }
 
-        It 'the read app''s service principal fails: names the app left behind and its client ID, prints no link, creates nothing more' {
+        It 'the read app''s service principal fails: names the app left behind and its client ID, says to delete it and run again for the link, prints no link, creates nothing more' {
             $global:FakeGraph.FailPrincipal = 'TenantKeep On-Call Read'
-            $run = Invoke-CustomCaught -WriteApp
+            $run = Invoke-CustomCaught -WriteApp -Apply
             "$($run.Error)" | Should -BeLike "*The service principal for 'TenantKeep On-Call Read' could not be created: Stand-in: network drop. See above*"
             @($global:FakeGraph.Changes | Where-Object Kind -EQ 'New' | ForEach-Object Name) | Should -Be @('TenantKeep On-Call Read')
             @($global:FakeGraph.Changes | Where-Object Kind -EQ 'Principal') | Should -BeNullOrEmpty
             $run.Out | Should -Match ([regex]::Escape("Stopped. 'TenantKeep On-Call Read' was created, client ID $($script:ReadId), but its service principal was not, so TenantKeep cannot use it."))
+            $run.Out | Should -Match ([regex]::Escape("To get the link with it, delete 'TenantKeep On-Call Read' and any app listed below as created (Entra admin center, App registrations), then run this script again."))
             $run.Out | Should -Match ([regex]::Escape("Not created: 'TenantKeep On-Call Write'."))
             $run.Out | Should -Match 'The read app has no service principal, so there is no link or configuration to print'
             $run.Out | Should -Match 'Running this again refuses names already taken'
@@ -391,11 +615,12 @@ Describe 'New-TenantKeepCustomApp.ps1' {
             $run.Out | Should -Not -Match 'signIn\.'
         }
 
-        It 'the write app''s service principal fails: names it and its client ID, and the link holds the read app only' {
+        It 'the write app''s service principal fails: names it and its client ID, says to delete and run again for a link with it, and the link holds the read app only' {
             $global:FakeGraph.FailPrincipal = 'TenantKeep On-Call Write'
-            $run = Invoke-CustomCaught -WriteApp
+            $run = Invoke-CustomCaught -WriteApp -Apply
             "$($run.Error)" | Should -BeLike "*The service principal for 'TenantKeep On-Call Write' could not be created*"
             $run.Out | Should -Match ([regex]::Escape("Stopped. 'TenantKeep On-Call Write' was created, client ID $($script:WriteId), but its service principal was not"))
+            $run.Out | Should -Match ([regex]::Escape("To get the link with it, delete 'TenantKeep On-Call Write' and any app listed below as created (Entra admin center, App registrations), then run this script again."))
             $run.Out | Should -Match ([regex]::Escape("Created, with its service principal: 'TenantKeep On-Call Read', client ID $($script:ReadId)."))
             Get-Link $run.Out | Should -Be @($script:ReadOnlyLink)
             $run.Out | Should -Not -Match 'signIn\.writeClientId'
@@ -403,7 +628,7 @@ Describe 'New-TenantKeepCustomApp.ps1' {
 
         It 'a consent request fails: it is not sent again, the other apps go on, everything is printed, and the run ends in an error naming the app' {
             $global:FakeGraph.FailConsent = 'TenantKeep On-Call Read'
-            $run = Invoke-CustomCaught -WriteApp -GrantConsent
+            $run = Invoke-CustomCaught -WriteApp -GrantConsent -Apply
             "$($run.Error)" | Should -BeLike "*Admin consent could not be granted to 'TenantKeep On-Call Read'. The apps were created*"
             $grants = @($global:FakeGraph.Changes | Where-Object Kind -EQ 'Request')
             @($grants | ForEach-Object { $_.Params.Body.clientId }) | Should -Be @("sp-$($script:ReadId)", "sp-$($script:WriteId)")
@@ -416,23 +641,23 @@ Describe 'New-TenantKeepCustomApp.ps1' {
         }
 
         It 'a run with nothing failing ends without an error' {
-            $run = Invoke-CustomCaught -WriteApp -GrantConsent
+            $run = Invoke-CustomCaught -WriteApp -GrantConsent -Apply
             $run.Error | Should -BeNullOrEmpty
-            $run.Out | Should -Not -Match 'Stopped\.|was not granted|not complete'
+            $run.Out | Should -Not -Match 'Stopped\.|was not granted|not complete|declined'
         }
     }
 
     Context 'Run again' {
         It 'refuses when an app of that name exists, and creates nothing, the read app included' {
             $global:FakeGraph.Apps.Add([pscustomobject]@{ Id = 'object-old'; AppId = '33333333-0000-0000-0000-000000000009'; DisplayName = 'TenantKeep On-Call Write' })
-            { Invoke-Custom -WriteApp } | Should -Throw "*An app named 'TenantKeep On-Call Write' already exists*33333333-0000-0000-0000-000000000009*Nothing was created*"
+            { Invoke-Custom -WriteApp -Apply } | Should -Throw "*An app named 'TenantKeep On-Call Write' already exists*33333333-0000-0000-0000-000000000009*Nothing was created*"
             $global:FakeGraph.Changes | Should -BeNullOrEmpty
         }
 
         It 'a second run after a first refuses rather than making a second read app' {
-            Invoke-Custom | Out-Null
+            Invoke-Custom -Apply | Out-Null
             $global:FakeGraph.Changes.Clear()
-            { Invoke-Custom } | Should -Throw "*An app named 'TenantKeep On-Call Read' already exists*"
+            { Invoke-Custom -Apply } | Should -Throw "*An app named 'TenantKeep On-Call Read' already exists*"
             $global:FakeGraph.Changes | Should -BeNullOrEmpty
             @($global:FakeGraph.Apps | Where-Object DisplayName -EQ 'TenantKeep On-Call Read') | Should -HaveCount 1
         }
@@ -440,7 +665,7 @@ Describe 'New-TenantKeepCustomApp.ps1' {
 
     Context 'The permission lists come from the file' {
         It 'with the sample list, the read app holds the sample''s read list and the adds, each once, and the write app the sample''s actions' {
-            Invoke-Custom -WriteApp -RegistrationsPath $script:SampleList | Out-Null
+            Invoke-Custom -WriteApp -RegistrationsPath $script:SampleList -Apply | Out-Null
             Get-ScopeNames (Get-Made 'TenantKeep On-Call Read')[0] | Should -Be @(
                 'Device.Read.All', 'AuditLog.Read.All', 'Directory.Read.All', 'Application.Read.All',
                 'User.Read', 'openid', 'profile', 'offline_access', 'email')
@@ -448,7 +673,7 @@ Describe 'New-TenantKeepCustomApp.ps1' {
         }
 
         It 'the read app the script makes is exactly the read list and the fixture''s adds, which the Swift allow-list is held to' {
-            Invoke-Custom | Out-Null
+            Invoke-Custom -Apply | Out-Null
             $made = Get-ScopeNames (Get-Made 'TenantKeep On-Call Read')[0]
             $expected = Get-Distinct ((Get-List $script:RealList 'read') + $script:Adds)
             @($made | Sort-Object) | Should -Be @($expected | Sort-Object)
@@ -456,7 +681,7 @@ Describe 'New-TenantKeepCustomApp.ps1' {
 
         It 'stops before creating anything when Microsoft Graph has no permission of a listed name' {
             $global:FakeGraph.Missing = 'offline_access'
-            { Invoke-Custom -WriteApp } | Should -Throw "*no delegated permission named offline_access*Nothing was created*"
+            { Invoke-Custom -WriteApp -Apply } | Should -Throw "*no delegated permission named offline_access*Nothing was created*"
             $global:FakeGraph.Changes | Should -BeNullOrEmpty
         }
     }
@@ -464,7 +689,7 @@ Describe 'New-TenantKeepCustomApp.ps1' {
     Context 'When Connect-MgGraph leaves nobody signed in' {
         It 'stops with a plain line and creates nothing' {
             $global:FakeGraph.NoContext = $true
-            { Invoke-Custom -WriteApp } | Should -Throw '*Not signed in to Microsoft Graph, so nothing was created*'
+            { Invoke-Custom -WriteApp -Apply } | Should -Throw '*Not signed in to Microsoft Graph, so nothing was created*'
             $global:FakeGraph.Changes | Should -BeNullOrEmpty
         }
     }

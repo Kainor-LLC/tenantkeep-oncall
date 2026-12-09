@@ -1,8 +1,13 @@
 # Setup Scripts
 
-PowerShell scripts that create app registrations and test fixtures in Microsoft Entra. Read a
-script before you run it. `New-OnCallApps.ps1` changes nothing without `-Apply`.
-`New-TenantKeepCustomApp.ps1` previews with `-WhatIf` and creates at once without it.
+PowerShell scripts that create app registrations and test fixtures in Microsoft Entra and
+Intune. Read a script before you run it.
+
+**Every script here creates and changes nothing without `-Apply`.** Without it, a script signs
+in to read only and prints in full what it would create or change. Run it again with `-Apply`
+to make the changes. `New-TenantKeepCustomApp.ps1` also takes `-WhatIf` and `-Confirm` with
+`-Apply`: `-WhatIf` says each step in PowerShell's "What if" form, and `-Confirm` asks before
+each app and each consent.
 
 ## Your Own App Registrations
 
@@ -12,12 +17,14 @@ PowerShell 7.4 or later and the Microsoft Graph PowerShell module
 (`Install-Module Microsoft.Graph.Applications`).
 
 ```
-pwsh ./tools/setup/New-TenantKeepCustomApp.ps1 -WhatIf
 pwsh ./tools/setup/New-TenantKeepCustomApp.ps1 -WriteApp -MacApp
+pwsh ./tools/setup/New-TenantKeepCustomApp.ps1 -WriteApp -MacApp -Apply
 ```
 
-It creates, in the tenant you sign in to, each one single tenant, a public client with no
-secret, holding delegated permissions only, each with its service principal:
+The first prints what it would create and creates nothing; the second creates. It creates, in
+the tenant you sign in to, each one single tenant, a public client with no secret and with
+"Allow public client flows" on, holding delegated permissions only, each with its service
+principal:
 
 - **The read app**, always. The read permissions listed under `read` in
   `docs/app-registrations.json`, `Application.Read.All` and `Directory.Read.All` (TenantKeep
@@ -35,12 +42,15 @@ read and write apps also get it for `com.kainor.tenantkeep.menubar`. `-GrantCons
 admin consent for the organization; without it, grant consent in the Entra admin center.
 
 The permission lists are read from `docs/app-registrations.json` each time it runs. It refuses
-to create an app whose name is already taken, and then creates nothing. `-WhatIf` signs in to
-read only, creates nothing, and says what it would create and what consent it would grant.
+to create an app whose name is already taken, and then creates nothing. Without `-Apply` it
+signs in to read only, creates nothing, and says each app it would create and each consent it
+would grant. With `-Apply -Confirm`, an app declined at the prompt is not created, and the
+closing lines name each app as created or not.
 
 If creating an app or its service principal fails, it stops before the next app, says what was
 created and what was not, and still prints the link and configuration when the read app and its
-service principal exist. A consent request is sent once and never tried again; if it fails, the
+service principal exist. An app left without its service principal is not in the link: to get
+a link with it, delete it and any app created before it, then run the script again. A consent request is sent once and never tried again; if it fails, the
 apps are kept and the output says which app to grant consent to in the Entra admin center. It
 signs out of Microsoft Graph afterwards, which also ends a Graph session already open in that
 PowerShell window.
@@ -57,8 +67,14 @@ earlier sign-in is restored.
 
 ## Kainor's Registrations
 
-`New-OnCallApps.ps1` creates and updates Kainor's own registrations in Kainor's tenant.
-Nobody else needs it.
+`New-OnCallApps.ps1` creates and updates Kainor's own registrations in Kainor's tenant, and
+`Set-OnCallOriginalApp.ps1` prepares the original On-Call registration. Nobody else needs them.
+
+## Test Fixtures
+
+`New-AppProtectionTestPolicy.ps1` makes an Intune app protection policy for a test account,
+and `New-CaeTestAccount.ps1` a test account for measuring continuous access evaluation. Each
+says in its help what it creates.
 
 ## Tests
 

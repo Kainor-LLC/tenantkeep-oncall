@@ -10,8 +10,13 @@
     owns and can audit or delete, in place of Kainor's. This script creates them in the
     tenant you sign in to. Read it before you run it.
 
+    Without -Apply it creates nothing: it signs in to read only, checks every name and
+    permission, and prints in full what it would create and, with -GrantConsent, what
+    consent it would grant. Run it again with -Apply to create.
+
     What it creates, each one single tenant (this organization only), a public client with
-    no secret and no certificate, holding delegated permissions only:
+    no secret and no certificate, with "Allow public client flows" on as Kainor's own
+    registrations have it, holding delegated permissions only:
 
       The read app (always). Every sign-in and every read goes through it. It holds exactly
       what TenantKeep allows a read app to hold, and nothing that can change your tenant:
@@ -56,16 +61,22 @@
     Run it again only with new names: it refuses to create an app whose name is already
     taken in the tenant, and creates nothing in that case.
 
-    -WhatIf signs in to read only, checks every permission name, and prints what it would
-    create and, with -GrantConsent, what consent it would grant. It creates nothing and
-    grants nothing. Without -WhatIf the script creates at once, with no further prompt.
+    -WhatIf and -Confirm work with -Apply. -Apply -WhatIf signs in to read only and says
+    each create and each consent in PowerShell's "What if" form, creating nothing.
+    -Apply -Confirm asks before each app and each consent; an app declined there is not
+    created, and the closing lines say which apps were created and which were not.
 
     If creating an app or its service principal fails, the script stops before the next
     app, says what was created and what was not, still prints the link and configuration
-    when the read app and its service principal exist, and ends with an error.
+    when the read app and its service principal exist, and ends with an error. An app left
+    without its service principal is not in the link; to get a link with it, delete it and
+    any app created before it, then run the script again.
 
     It signs out of Microsoft Graph after the create step, which also ends a Microsoft Graph
     session already open in that PowerShell window.
+
+.PARAMETER Apply
+    Create the apps. Without it, nothing is created and the script prints what it would do.
 
 .PARAMETER TenantId
     Your tenant, to sign in there directly. Optional.
@@ -101,12 +112,12 @@
     Where docs/app-registrations.json is. Default: in this repository, beside this folder.
 
 .EXAMPLE
-    pwsh ./tools/setup/New-TenantKeepCustomApp.ps1 -WhatIf
+    pwsh ./tools/setup/New-TenantKeepCustomApp.ps1 -WriteApp -MacApp
 
     Prints what it would create and creates nothing.
 
 .EXAMPLE
-    pwsh ./tools/setup/New-TenantKeepCustomApp.ps1 -WriteApp -MacApp
+    pwsh ./tools/setup/New-TenantKeepCustomApp.ps1 -WriteApp -MacApp -Apply
 
     Creates the read app and the write app, with the Mac app's redirect URI on both, and
     prints the IDs, the link, the QR code and the configuration XML. Grant admin consent in
@@ -122,7 +133,8 @@ param(
     [string] $ReadAppName = 'TenantKeep On-Call Read',
     [string] $WriteAppName = 'TenantKeep On-Call Write',
     [string] $AppProtectionAppName = 'TenantKeep On-Call App Protection',
-    [string] $RegistrationsPath = (Join-Path $PSScriptRoot '..' '..' 'docs' 'app-registrations.json')
+    [string] $RegistrationsPath = (Join-Path $PSScriptRoot '..' '..' 'docs' 'app-registrations.json'),
+    [switch] $Apply
 )
 
 Set-StrictMode -Version Latest
@@ -438,10 +450,10 @@ $names = @($planned | ForEach-Object { $_.Name })
 if (@(Get-Distinct $names).Count -ne $names.Count) { throw "Two of the apps have the same name ($($names -join ', ')). Nothing was created." }
 
 # ---------------------------------------------------------------------------------------
-# Sign in. -WhatIf only reads.
+# Sign in. Without -Apply, and with -WhatIf, it only reads.
 # ---------------------------------------------------------------------------------------
 
-$connectScopes = if ($WhatIfPreference) { @('Application.Read.All') }
+$connectScopes = if (-not $Apply -or $WhatIfPreference) { @('Application.Read.All') }
 elseif ($GrantConsent) { @('Application.ReadWrite.All', 'DelegatedPermissionGrant.ReadWrite.All') }
 else { @('Application.ReadWrite.All') }
 $connect = @{ Scopes = $connectScopes; NoWelcome = $true }
@@ -483,6 +495,28 @@ foreach ($app in $planned) {
             if (-not $scope) { throw "$($resource.DisplayName) has no delegated permission named $scopeName (wanted by '$($app.Name)'). Nothing was created." }
             $scope.Id
         })
+    $app.What = "single tenant, public client with public client flows allowed, no secret, redirect $($app.Redirects -join ', '), delegated $($app.Scopes -join ', ')"
+    $app.Consent = "Grant admin consent for the whole organization to $($app.Scopes -join ', ') on $($resource.DisplayName)"
+}
+
+# ---------------------------------------------------------------------------------------
+# Without -Apply: the whole plan, and nothing created.
+# ---------------------------------------------------------------------------------------
+
+if (-not $Apply) {
+    try { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null } catch { }
+    $out = [System.Collections.Generic.List[string]]::new()
+    $out.Add('')
+    foreach ($app in $planned) {
+        $out.Add("PLAN Create '$($app.Name)' in tenant $tenant ($($app.What)) on $($app.Resource.DisplayName), with its service principal.")
+        if ($GrantConsent) { $out.Add("PLAN $($app.Consent), for '$($app.Name)'.") }
+    }
+    if (-not $GrantConsent) { $out.Add('PLAN Grant no admin consent. Grant it afterwards in the Entra admin center, or run with -GrantConsent.') }
+    $out.Add('PLAN Print the tenant ID, each client ID, the link that sets TenantKeep up, its QR code and the Intune configuration XML.')
+    $out.Add('')
+    $out.Add('Nothing was created. Run again with -Apply to create these.')
+    foreach ($line in $out) { Write-Information $line -InformationAction Continue }
+    return
 }
 
 # ---------------------------------------------------------------------------------------
@@ -494,12 +528,16 @@ foreach ($app in $planned) {
 # ---------------------------------------------------------------------------------------
 
 $made = [ordered]@{}
+$declined = [System.Collections.Generic.List[string]]::new()
 $consentFailed = [System.Collections.Generic.List[string]]::new()
+$consentDeclined = [System.Collections.Generic.List[string]]::new()
 $failure = $null
 foreach ($app in $planned) {
     $settings = @{
         DisplayName            = $app.Name
         SignInAudience         = 'AzureADMyOrg'
+        # "Allow public client flows", as New-OnCallApps.ps1 sets it on Kainor's registrations.
+        IsFallbackPublicClient = $true
         PublicClient           = @{ RedirectUris = @($app.Redirects) }
         RequiredResourceAccess = @(@{
                 ResourceAppId  = "$($app.Resource.AppId)"
@@ -507,12 +545,15 @@ foreach ($app in $planned) {
             })
         Notes                  = $app.Notes
     }
-    $what = "single tenant, public client, no secret, redirect $($app.Redirects -join ', '), delegated $($app.Scopes -join ', ')"
     $consentTarget = "'$($app.Name)'"
-    $consentAction = "Grant admin consent for the whole organization to $($app.Scopes -join ', ') on $($app.Resource.DisplayName)"
-    if (-not $PSCmdlet.ShouldProcess("'$($app.Name)' in tenant $tenant ($what)", 'Create app registration and service principal')) {
-        # A dry run also says what consent it would grant.
-        if ($WhatIfPreference -and $GrantConsent) { $null = $PSCmdlet.ShouldProcess($consentTarget, $consentAction) }
+    $consentAction = $app.Consent
+    if (-not $PSCmdlet.ShouldProcess("'$($app.Name)' in tenant $tenant ($($app.What))", 'Create app registration and service principal')) {
+        # A dry run also says what consent it would grant. Outside a dry run, the app was
+        # declined at a -Confirm prompt, and the closing lines say so.
+        if ($WhatIfPreference) {
+            if ($GrantConsent) { $null = $PSCmdlet.ShouldProcess($consentTarget, $consentAction) }
+        }
+        else { $declined.Add($app.Kind) }
         continue
     }
     $application = $null
@@ -527,7 +568,10 @@ foreach ($app in $planned) {
     $made[$app.Kind] = $application.AppId
     Write-Information "Created '$($app.Name)': client ID $($application.AppId), with its service principal." -InformationAction Continue
 
-    if ($GrantConsent -and $PSCmdlet.ShouldProcess($consentTarget, $consentAction)) {
+    if ($GrantConsent -and -not $PSCmdlet.ShouldProcess($consentTarget, $consentAction)) {
+        $consentDeclined.Add($app.Name)
+    }
+    elseif ($GrantConsent) {
         $grant = @{
             clientId    = "$($principal.Id)"
             consentType = 'AllPrincipals'
@@ -547,34 +591,63 @@ foreach ($app in $planned) {
 
 try { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null } catch { }
 
-# What a failed run left behind, said plainly before anything else is printed.
+# What admin consent still needs doing, for the apps that were created.
+function Get-ConsentLines {
+    if (-not $GrantConsent) {
+        'Admin consent was not granted. Grant it in the Entra admin center: Enterprise applications, each app, Permissions, Grant admin consent.'
+        return
+    }
+    if ($consentFailed.Count -gt 0) {
+        "Admin consent was not granted to $(($consentFailed | ForEach-Object { "'$_'" }) -join ', '). Grant it in the Entra admin center: Enterprise applications, the app, Permissions, Grant admin consent."
+    }
+    if ($consentDeclined.Count -gt 0) {
+        "Admin consent was declined at the prompt for $(($consentDeclined | ForEach-Object { "'$_'" }) -join ', '), and not granted. Grant it in the Entra admin center: Enterprise applications, the app, Permissions, Grant admin consent."
+    }
+}
+
+# A run that did not do all it was asked ends as an error, after printing what it made. A
+# prompt answered no is the person's choice, not an error.
+function Stop-IfIncomplete {
+    if ($stopped) { throw "$($stopped.TrimEnd('.')). See above for what was created." }
+    if ($consentFailed.Count -gt 0) {
+        throw "Admin consent could not be granted to $(($consentFailed | ForEach-Object { "'$_'" }) -join ', '). The apps were created; grant consent in the Entra admin center."
+    }
+}
+
+# What a failed run, or one with an app declined at a -Confirm prompt, left behind, said
+# plainly before anything else is printed.
 $stopped = $null
-if ($failure) {
+if ($failure -or $declined.Count -gt 0) {
     $out = [System.Collections.Generic.List[string]]::new()
     $out.Add('')
-    if ($failure.Application) {
+    if ($failure -and $failure.Application) {
         $stopped = "The service principal for '$($failure.App.Name)' could not be created: $($failure.Message)"
-        $out.Add("Stopped. '$($failure.App.Name)' was created, client ID $($failure.Application.AppId), but its service principal was not, so TenantKeep cannot use it. Create the principal in the Entra admin center (App registrations, the app, Overview, Create Service Principal), or delete the app.")
+        $out.Add("Stopped. '$($failure.App.Name)' was created, client ID $($failure.Application.AppId), but its service principal was not, so TenantKeep cannot use it. It is not in the link or configuration below. To get the link with it, delete '$($failure.App.Name)' and any app listed below as created (Entra admin center, App registrations), then run this script again. Creating the principal by hand (App registrations, the app, Overview, Create Service Principal) also makes the app usable, but this script then prints no link for it.")
     }
-    else {
+    elseif ($failure) {
         $stopped = "'$($failure.App.Name)' could not be created: $($failure.Message)"
         $out.Add("Stopped. '$($failure.App.Name)' was not created.")
     }
-    $out.Add("Microsoft Graph said: $($failure.Message)")
+    if ($failure) { $out.Add("Microsoft Graph said: $($failure.Message)") }
     foreach ($app in $planned) {
         if ($made.Contains($app.Kind)) { $out.Add("Created, with its service principal: '$($app.Name)', client ID $($made[$app.Kind]).") }
-        elseif ($app -ne $failure.App) { $out.Add("Not created: '$($app.Name)'.") }
+        elseif ($declined.Contains($app.Kind)) { $out.Add("Not created, declined at the prompt: '$($app.Name)'.") }
+        elseif (-not $failure -or $app -ne $failure.App) { $out.Add("Not created: '$($app.Name)'.") }
     }
-    if ($made.Count -gt 0 -or $failure.Application) {
+    if ($made.Count -gt 0 -or ($failure -and $failure.Application)) {
         $out.Add('Running this again refuses names already taken: delete what was created first, or finish in the Entra admin center.')
     }
     foreach ($line in $out) { Write-Information $line -InformationAction Continue }
 }
 
 if (-not $made.Contains('read')) {
-    $none = if ($failure -and $failure.Application) { 'The read app has no service principal' } else { 'Nothing was created' }
+    $none = if ($failure -and $failure.Application -and $failure.App.Kind -eq 'read') { 'The read app has no service principal' }
+    elseif ($declined.Contains('read')) { 'The read app was declined at the prompt and not created' }
+    elseif ($made.Count -gt 0 -or ($failure -and $failure.Application)) { 'The read app was not created' }
+    else { 'Nothing was created' }
     Write-Information "$none, so there is no link or configuration to print." -InformationAction Continue
-    if ($stopped) { throw "$($stopped.TrimEnd('.')). See above for what was created." }
+    if ($made.Count -gt 0) { foreach ($line in @(Get-ConsentLines)) { Write-Information $line -InformationAction Continue } }
+    Stop-IfIncomplete
     return
 }
 
@@ -594,15 +667,13 @@ if ($made.Contains('appProtection')) {
     $out.Add("App protection app ID:  $($made['appProtection'])")
     $out.Add('This version of TenantKeep does not take the app protection app''s ID yet, so it is not in the link or the configuration below. Keep it.')
 }
-if ($WriteApp -and -not $made.Contains('write')) {
+if ($WriteApp -and $declined.Contains('write')) {
+    $out.Add('The write app was declined at the prompt and not created, so it is not in the link or the configuration below.')
+}
+elseif ($WriteApp -and -not $made.Contains('write')) {
     $out.Add('The write app is not complete, so it is not in the link or the configuration below.')
 }
-if (-not $GrantConsent) {
-    $out.Add('Admin consent was not granted. Grant it in the Entra admin center: Enterprise applications, each app, Permissions, Grant admin consent.')
-}
-elseif ($consentFailed.Count -gt 0) {
-    $out.Add("Admin consent was not granted to $(($consentFailed | ForEach-Object { "'$_'" }) -join ', '). Grant it in the Entra admin center: Enterprise applications, the app, Permissions, Grant admin consent.")
-}
+foreach ($line in @(Get-ConsentLines)) { $out.Add($line) }
 $out.Add('')
 $out.Add('Open this link on the phone, or scan the code below with its Camera app:')
 $out.Add($link)
@@ -623,9 +694,4 @@ if ($made.Contains('write')) {
 }
 $out.Add('</dict>')
 foreach ($line in $out) { Write-Information $line -InformationAction Continue }
-
-# A run that did not do all it was asked ends as an error, after printing what it made.
-if ($stopped) { throw "$($stopped.TrimEnd('.')). See above for what was created." }
-if ($consentFailed.Count -gt 0) {
-    throw "Admin consent could not be granted to $(($consentFailed | ForEach-Object { "'$_'" }) -join ', '). The apps were created; grant consent in the Entra admin center."
-}
+Stop-IfIncomplete

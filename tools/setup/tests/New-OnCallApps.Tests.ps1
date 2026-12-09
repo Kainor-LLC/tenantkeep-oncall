@@ -281,6 +281,18 @@ Describe 'New-OnCallApps.ps1' {
     }
 
     Context 'With none of the seven made yet' {
+        It 'without -Apply, calls no create or update cmdlet, signs in to read only, and plans each create' {
+            $out = Invoke-Apps
+            $global:FakeGraph.Changes | Should -BeNullOrEmpty
+            $global:FakeGraph.Scopes | Should -Be @('Application.Read.All')
+            foreach ($name in $script:Owned) {
+                $out | Should -Match ([regex]::Escape("PLAN Create '$name'"))
+            }
+            $out | Should -Not -Match 'DO  '
+            $out | Should -Match 'Nothing changed\. Run again with -Apply\.'
+            $global:FakeGraph.Apps | Should -HaveCount 2 -Because 'only the two registrations the script does not define exist'
+        }
+
         It 'creates each with the new URI and the old one' {
             Invoke-Apps -Apply | Out-Null
             foreach ($name in $script:Owned) {
