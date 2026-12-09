@@ -14,10 +14,12 @@ namespace Kainor.TenantKeep.Feedback;
 /// POST /feedback/recover/start takes the address. When any record carries its HMAC, a
 /// six-digit code is mailed to it; the answer is the same either way, so nobody learns from it
 /// whether an address has requests. The code is kept only as an HMAC, with its expiry and a
-/// try count, keyed by the address's HMAC (RecoveryCode).
+/// try count, keyed by the address's HMAC (RecoveryCode). The same row counts the address's
+/// codes and wrong tries for the UTC day: past 5 codes or 15 wrong tries a start mails nothing
+/// and every code is refused until the day is over (F5b).
 ///
-/// POST /feedback/recover/finish takes the address and the code. A right code gives every
-/// record with that HMAC a new reply token, deletes the code, and answers with each request's
+/// POST /feedback/recover/finish takes the address and the code. A right code is taken off
+/// the row, gives every record with that HMAC a new reply token, and answers with each request's
 /// reference, when it was sent and its new token. A wrong, expired, used up or never sent
 /// code all get the same answer, again so that nothing is learnt about the address.
 ///
@@ -122,15 +124,16 @@ public sealed class RecoveryHandler
     /// <summary>
     /// Stores a new code for the address, replacing any waiting, then mails it. A failure here
     /// is logged by kind and the caller is still answered as if the code went: answering it
-    /// otherwise would say the address has requests. The person asks again.
+    /// otherwise would say the address has requests. The person asks again. So is an address
+    /// over its daily ceiling (MaxStartsPerDay codes, or MaxWrongPerDay wrong tries): no code is
+    /// stored or mailed, and the answer and its time are the same as ever.
     /// </summary>
     async Task SendCodeAsync(byte[] key, string hmac, string email)
     {
         var code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6", CultureInfo.InvariantCulture);
         try
         {
-            await _store.SaveCodeAsync(new RecoveryCode { RowKey = hmac, CodeHash = CodeHash(key, hmac, code), Expires = _time.GetUtcNow() + CodeLifetime, Tries = 0 },
-                CancellationToken.None);
+            if (!await StoreCodeAsync(key, hmac, code)) return;
         }
         catch (Exception e)
         {
@@ -145,6 +148,54 @@ public sealed class RecoveryHandler
         {
             _log.LogWarning("A recovery code could not be mailed: {Failure}.", e.GetType().Name);
         }
+    }
+
+    /// <summary>
+    /// Writes the new code on the address's row, counting it among the day's codes, only over
+    /// the row as read (or adding it when there is none), so starts at the same moment cannot
+    /// share a count. False, logged by kind, when the address is over its ceiling for the day
+    /// or the row kept changing.
+    /// </summary>
+    async Task<bool> StoreCodeAsync(byte[] key, string hmac, string code)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var now = _time.GetUtcNow();
+            var row = await _store.FindCodeAsync(hmac, CancellationToken.None);
+            var adding = row is null;
+            row ??= new RecoveryCode { RowKey = hmac };
+            StartDay(row, now);
+            if (row.Started >= MaxStartsPerDay || row.Wrong >= MaxWrongPerDay)
+            {
+                _log.LogWarning("A recovery code was not sent: the address is over its ceiling for the day.");
+                return false;
+            }
+            row.Started++;
+            row.CodeHash = CodeHash(key, hmac, code);
+            row.Expires = now + CodeLifetime;
+            row.Tries = 0;
+            if (adding ? await _store.AddCodeAsync(row, CancellationToken.None) : await _store.ReplaceCodeAsync(row, CancellationToken.None)) return true;
+        }
+        _log.LogWarning("A recovery code was not stored, so none was sent: its row kept changing.");
+        return false;
+    }
+
+    /// <summary>Codes started for one address in one UTC day, past which a start mails nothing (F5b, R1-2).</summary>
+    public const int MaxStartsPerDay = 5;
+    /// <summary>Wrong tries for one address in one UTC day, over every code, past which every code is refused (F5b, R1-2).</summary>
+    public const int MaxWrongPerDay = 15;
+
+    /// <summary>Midnight UTC at the start of the day <paramref name="now"/> falls in.</summary>
+    internal static DateTimeOffset DayOf(DateTimeOffset now) => new(now.UtcDateTime.Date, TimeSpan.Zero);
+
+    /// <summary>When the row's counts are for an earlier day, starts them again for today.</summary>
+    static void StartDay(RecoveryCode row, DateTimeOffset now)
+    {
+        var today = DayOf(now);
+        if (row.Day == today) return;
+        row.Day = today;
+        row.Started = 0;
+        row.Wrong = 0;
     }
 
     enum CodeCheck { Right, Refused, Busy }
@@ -171,24 +222,35 @@ public sealed class RecoveryHandler
         }
         if (!_limiter.TryAcquireEmail(RateLimiter.Kind.RecoverFinish, hmac)) return FeedbackHandler.RateLimitedBy(_limiter);
 
-        RecoveryCode? code;
+        // From the lookup on, every finish that is not a right code is answered at the same
+        // moment, FinishHold after the lookup began, so the time it takes says nothing about
+        // whether a code is waiting for the address: a wrong try at a waiting code costs a
+        // table write that a try at no code does not (review note R2-1).
+        var began = _time.GetTimestamp();
         CodeCheck check;
+        RecoveryCode? code;
+        string? codeHash;
         try
         {
-            (check, code) = await CheckCodeAsync(key, hmac, entered, cancel);
+            (check, code, codeHash) = await CheckCodeAsync(key, hmac, entered, cancel);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             _log.LogWarning("A recovery code could not be checked: {Failure}.", e.GetType().Name);
+            await HoldAsync(began, FinishHold);
             return FeedbackHandler.Unavailable;
         }
-        if (check == CodeCheck.Busy) return FeedbackHandler.Unavailable;
-        if (check == CodeCheck.Refused || code is null) return CodeRefused;
+        if (check != CodeCheck.Right || code is null || codeHash is null)
+        {
+            await HoldAsync(began, FinishHold);
+            return check == CodeCheck.Busy ? FeedbackHandler.Unavailable : CodeRefused;
+        }
 
-        // From here the code was right, so the steps go on whether or not the caller is still
-        // there: a record half moved helps nobody. The code is deleted only once every record
-        // has its new token, so a failure part way lets the same code be tried again, which
-        // gives every record a token again.
+        // From here the code was right and is already taken off the row, so a second finish
+        // with the same code at the same moment is refused and the tokens move once (review
+        // note R1-3). The steps go on whether or not the caller is still there: a record half
+        // moved helps nobody. When the moves fail part way, the code is put back, so the same
+        // code can be tried again, which gives every record a token again.
         var recovered = new List<object>();
         try
         {
@@ -198,42 +260,84 @@ public sealed class RecoveryHandler
         catch (Exception e)
         {
             _log.LogWarning("Recovery stopped while giving requests new tokens: {Failure}.", e.GetType().Name);
+            await PutBackAsync(code, codeHash);
             return FeedbackHandler.Unavailable;
-        }
-        try
-        {
-            await _store.DeleteCodeAsync(code, CancellationToken.None);
-        }
-        catch (Exception e)
-        {
-            _log.LogWarning("A used recovery code could not be deleted: {Failure}.", e.GetType().Name);
         }
         return FeedbackHandler.Json(200, new { requests = recovered });
     }
 
     /// <summary>
-    /// Counts the try on the code before comparing it, written only over the code as read, so
-    /// tries made at the same moment cannot share one count. An expired or used up code is
-    /// deleted; a wrong code at its last try is deleted. Busy when the code kept changing.
+    /// How long after its lookup began every finish that is not a right code is answered:
+    /// longer than reading and writing the address's row take, so a wrong try answers at the
+    /// same moment whether or not a code was waiting.
     /// </summary>
-    async Task<(CodeCheck, RecoveryCode?)> CheckCodeAsync(byte[] key, string hmac, string entered, CancellationToken cancel)
+    public static readonly TimeSpan DefaultFinishHold = TimeSpan.FromSeconds(1);
+
+    /// <summary>The hold in use: DefaultFinishHold, shorter only in tests.</summary>
+    internal TimeSpan FinishHold { get; init; } = DefaultFinishHold;
+
+    async Task HoldAsync(long began, TimeSpan hold)
     {
+        var left = hold - _time.GetElapsedTime(began);
+        if (left > TimeSpan.Zero) await Task.Delay(left, _time, CancellationToken.None);
+        else if (hold > TimeSpan.Zero) _log.LogWarning("A recovery finish took longer than its hold.");
+    }
+
+    /// <summary>
+    /// Puts a right code back on the row it was taken from, only over the row as this finish
+    /// left it, after the moves failed part way. When the row was written since (a new code was
+    /// started), it is left as it is and the person uses that code.
+    /// </summary>
+    async Task PutBackAsync(RecoveryCode code, string codeHash)
+    {
+        code.CodeHash = codeHash;
+        try
+        {
+            if (!await _store.ReplaceCodeAsync(code, CancellationToken.None))
+                _log.LogWarning("A right recovery code was not put back: its row was written meanwhile.");
+        }
+        catch (Exception e)
+        {
+            _log.LogWarning("A right recovery code was not put back: {Failure}.", e.GetType().Name);
+        }
+    }
+
+    /// <summary>
+    /// Compares the code, then writes the outcome on the address's row only over the row as
+    /// read, and answers only once that write is made, so tries at the same moment cannot
+    /// share one count and two right tries cannot both take the code: a right code is taken
+    /// off the row (its hash emptied); a wrong one counts a try on the code and a wrong try on
+    /// the day, and ends the code at its fifth try or at the day's fifteenth wrong try. A row
+    /// with no code, an expired code, or an address over the day's wrong tries is refused with
+    /// nothing written. Busy when the row kept changing. On Right, the row as written and the
+    /// hash that was taken off it.
+    /// </summary>
+    async Task<(CodeCheck, RecoveryCode?, string?)> CheckCodeAsync(byte[] key, string hmac, string entered, CancellationToken cancel)
+    {
+        var tried = Encoding.ASCII.GetBytes(CodeHash(key, hmac, entered));
         for (var attempt = 0; attempt < 3; attempt++)
         {
-            if (await _store.FindCodeAsync(hmac, cancel) is not { } code) return (CodeCheck.Refused, null);
-            if (_time.GetUtcNow() >= code.Expires || code.Tries >= MaxTries)
+            if (await _store.FindCodeAsync(hmac, cancel) is not { } code) return (CodeCheck.Refused, null, null);
+            var now = _time.GetUtcNow();
+            StartDay(code, now);
+            if (code.CodeHash.Length == 0 || now >= code.Expires || code.Tries >= MaxTries || code.Wrong >= MaxWrongPerDay)
+                return (CodeCheck.Refused, null, null);
+            var held = code.CodeHash;
+            var right = CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(held), tried);
+            if (right)
             {
-                await _store.DeleteCodeAsync(code, CancellationToken.None);
-                return (CodeCheck.Refused, null);
+                code.CodeHash = "";
             }
-            code.Tries++;
-            if (!await _store.ReplaceCodeAsync(code, cancel)) continue;
-            var right = CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(code.CodeHash), Encoding.ASCII.GetBytes(CodeHash(key, hmac, entered)));
-            if (right) return (CodeCheck.Right, code);
-            if (code.Tries >= MaxTries) await _store.DeleteCodeAsync(code, CancellationToken.None);
-            return (CodeCheck.Refused, null);
+            else
+            {
+                code.Tries++;
+                code.Wrong++;
+                if (code.Tries >= MaxTries || code.Wrong >= MaxWrongPerDay) code.CodeHash = "";
+            }
+            if (!await _store.ReplaceCodeAsync(code, CancellationToken.None)) continue;
+            return right ? (CodeCheck.Right, code, held) : (CodeCheck.Refused, null, null);
         }
-        return (CodeCheck.Busy, null);
+        return (CodeCheck.Busy, null, null);
     }
 
     sealed record Moved(string Reference, string Token, DateTimeOffset Sent);

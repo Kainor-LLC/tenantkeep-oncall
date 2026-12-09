@@ -120,10 +120,13 @@ public sealed class RetentionCursor : ITableEntity
 }
 
 /// <summary>
-/// A recovery code waiting to be entered (loop F5), keyed by the email address's HMAC in its
-/// own partition: an HMAC of the code under the service's key, never the code; when it
-/// expires; how many tries it has had. Deleted when it is used, at its last wrong try, when a
-/// new code for the same address replaces it, and by the daily Retention run once expired.
+/// Recovery by email's row for one address (loop F5), keyed by the email address's HMAC in its
+/// own partition: the code waiting, as an HMAC under the service's key, never the code, with
+/// when it expires and how many tries it has had; and the address's counts for one UTC day
+/// (F5b, review note R1-2): codes started and wrong tries. A used or ended code leaves the row
+/// in place with no code, so the day's counts hold until the day is over. A new code for the
+/// same address is written over it. Deleted by the daily Retention run once both its code has
+/// expired and its day is over (KeptUntil).
 /// </summary>
 public sealed class RecoveryCode : ITableEntity
 {
@@ -135,10 +138,26 @@ public sealed class RecoveryCode : ITableEntity
     public DateTimeOffset? Timestamp { get; set; }
     public ETag ETag { get; set; }
 
-    /// <summary>HMAC-SHA256 of the code under the service's key, lowercase hex (RecoveryHandler.CodeHash).</summary>
+    /// <summary>
+    /// HMAC-SHA256 of the code under the service's key, lowercase hex (RecoveryHandler.CodeHash).
+    /// Empty when no code is waiting: it was used, or ended at its last wrong try.
+    /// </summary>
     public string CodeHash { get; set; } = "";
     public DateTimeOffset Expires { get; set; }
     public int Tries { get; set; }
+
+    /// <summary>Midnight UTC starting the day Started and Wrong count for.</summary>
+    public DateTimeOffset Day { get; set; }
+    /// <summary>Codes started for the address on Day.</summary>
+    public int Started { get; set; }
+    /// <summary>Wrong tries for the address on Day, over every code.</summary>
+    public int Wrong { get; set; }
+
+    /// <summary>
+    /// When the row says nothing more: its code has expired and its day is over. A method, not a
+    /// property, so the table does not store it.
+    /// </summary>
+    public DateTimeOffset KeptUntil() => Expires > Day.AddDays(1) ? Expires : Day.AddDays(1);
 }
 
 /// <summary>
@@ -181,14 +200,18 @@ public interface IRecoveryStore
     /// no longer there.
     /// </summary>
     Task<bool> RotateAsync(FeedbackRecord current, FeedbackRecord replacement, CancellationToken cancel);
-    /// <summary>The code waiting for this email HMAC, or null.</summary>
+    /// <summary>The address's recovery row for this email HMAC, or null.</summary>
     Task<RecoveryCode?> FindCodeAsync(string emailHmac, CancellationToken cancel);
-    /// <summary>Stores the code, replacing any waiting for the same address.</summary>
-    Task SaveCodeAsync(RecoveryCode code, CancellationToken cancel);
-    /// <summary>Writes the code only if nobody has written it since it was read. False otherwise.</summary>
+    /// <summary>
+    /// Adds the address's row; the caller's copy then carries its ETag. False, with nothing
+    /// changed, when one is already there.
+    /// </summary>
+    Task<bool> AddCodeAsync(RecoveryCode code, CancellationToken cancel);
+    /// <summary>
+    /// Writes the row only if nobody has written it since it was read; the caller's copy then
+    /// carries the new ETag. False otherwise.
+    /// </summary>
     Task<bool> ReplaceCodeAsync(RecoveryCode code, CancellationToken cancel);
-    /// <summary>Deletes the code as read, only if nobody has written it since. Nothing happens otherwise.</summary>
-    Task DeleteCodeAsync(RecoveryCode code, CancellationToken cancel);
 }
 
 public interface IFeedbackStore
@@ -217,7 +240,7 @@ public interface IRetentionState
     Task<string?> CursorAsync(CancellationToken cancel);
     /// <summary>Stores the token hash the next run starts after.</summary>
     Task SaveCursorAsync(string after, CancellationToken cancel);
-    /// <summary>Deletes every recovery code that expired at or before <paramref name="now"/>; how many.</summary>
+    /// <summary>Deletes every recovery row kept until <paramref name="now"/> or before (RecoveryCode.KeptUntil); how many.</summary>
     Task<int> DeleteExpiredCodesAsync(DateTimeOffset now, CancellationToken cancel);
     /// <summary>Deletes every webhook delivery seen at or before <paramref name="before"/>; how many.</summary>
     Task<int> DeleteDeliveriesAsync(DateTimeOffset before, CancellationToken cancel);
@@ -321,7 +344,7 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecov
         await EnsureAsync(cancel);
         var expired = new List<RecoveryCode>();
         await foreach (var code in _table.QueryAsync<RecoveryCode>(r => r.PartitionKey == RecoveryCode.Partition, cancellationToken: cancel))
-            if (code.Expires <= now) expired.Add(code);
+            if (code.KeptUntil() <= now) expired.Add(code);
         var deleted = 0;
         foreach (var code in expired)
         {
@@ -332,7 +355,7 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecov
             }
             catch (RequestFailedException e) when (e.Status is 412 or 404)
             {
-                // A new code for the address was stored meanwhile, or this one went: left as it is.
+                // Written meanwhile (a new code, or a try), or gone already: left as it is.
             }
         }
         return deleted;
@@ -412,10 +435,19 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecov
         return found.HasValue ? found.Value : null;
     }
 
-    public async Task SaveCodeAsync(RecoveryCode code, CancellationToken cancel)
+    public async Task<bool> AddCodeAsync(RecoveryCode code, CancellationToken cancel)
     {
         await EnsureAsync(cancel);
-        await _table.UpsertEntityAsync(code, TableUpdateMode.Replace, cancel);
+        try
+        {
+            var written = await _table.AddEntityAsync(code, cancel);
+            code.ETag = written.Headers.ETag ?? default;
+            return true;
+        }
+        catch (RequestFailedException e) when (e.Status == 409)
+        {
+            return false;
+        }
     }
 
     public async Task<bool> ReplaceCodeAsync(RecoveryCode code, CancellationToken cancel)
@@ -424,26 +456,13 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecov
         try
         {
             var written = await _table.UpdateEntityAsync(code, code.ETag, TableUpdateMode.Replace, cancel);
-            // The code as now stored, so a delete that follows is made over this write.
+            // The row as now stored, so a write that follows is made over this one.
             code.ETag = written.Headers.ETag ?? default;
             return true;
         }
         catch (RequestFailedException e) when (e.Status is 412 or 404)
         {
             return false;
-        }
-    }
-
-    public async Task DeleteCodeAsync(RecoveryCode code, CancellationToken cancel)
-    {
-        await EnsureAsync(cancel);
-        try
-        {
-            await _table.DeleteEntityAsync(RecoveryCode.Partition, code.RowKey, code.ETag, cancel);
-        }
-        catch (RequestFailedException e) when (e.Status is 412 or 404)
-        {
-            // Replaced by a new code meanwhile, or gone already: left as it is.
         }
     }
 }

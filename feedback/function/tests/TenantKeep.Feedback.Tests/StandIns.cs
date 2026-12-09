@@ -143,7 +143,7 @@ sealed class MemoryStore : IFeedbackStore, IRetentionState, IRecoveryStore, IWeb
 
     // What recovery by email keeps beside the records (IRecoveryStore, loop F5).
 
-    /// <summary>The codes waiting, by email HMAC.</summary>
+    /// <summary>Each address's recovery row, by email HMAC.</summary>
     public Dictionary<string, RecoveryCode> Codes { get; } = [];
     public Exception? ByEmailFails { get; set; }
     public Exception? RotateFails { get; set; }
@@ -183,15 +183,18 @@ sealed class MemoryStore : IFeedbackStore, IRetentionState, IRecoveryStore, IWeb
         return Task.FromResult(Codes.TryGetValue(emailHmac, out var c) ? CopyCode(c) : null);
     }
 
-    public Exception? SaveCodeFails { get; set; }
+    public Exception? AddCodeFails { get; set; }
 
-    public Task SaveCodeAsync(RecoveryCode code, CancellationToken cancel)
+    /// <summary>As the table does: added only when no row for the address is there, and the caller's copy then carries its ETag.</summary>
+    public Task<bool> AddCodeAsync(RecoveryCode code, CancellationToken cancel)
     {
-        if (SaveCodeFails is { } e) throw e;
+        if (AddCodeFails is { } e) throw e;
+        if (Codes.ContainsKey(code.RowKey)) return Task.FromResult(false);
         var stored = CopyCode(code);
         stored.ETag = new Azure.ETag((++_version).ToString());
         Codes[code.RowKey] = stored;
-        return Task.CompletedTask;
+        code.ETag = stored.ETag;
+        return Task.FromResult(true);
     }
 
     /// <summary>Runs before each write of a code with its ETag is decided: a test writes the code here, as another try would meanwhile.</summary>
@@ -209,20 +212,17 @@ sealed class MemoryStore : IFeedbackStore, IRetentionState, IRecoveryStore, IWeb
         return Task.FromResult(true);
     }
 
-    public Task DeleteCodeAsync(RecoveryCode code, CancellationToken cancel)
-    {
-        if (Codes.TryGetValue(code.RowKey, out var held) && held.ETag == code.ETag) Codes.Remove(code.RowKey);
-        return Task.CompletedTask;
-    }
-
     public Task<int> DeleteExpiredCodesAsync(DateTimeOffset now, CancellationToken cancel)
     {
-        var expired = Codes.Values.Where(c => c.Expires <= now).Select(c => c.RowKey).ToList();
+        var expired = Codes.Values.Where(c => c.KeptUntil() <= now).Select(c => c.RowKey).ToList();
         foreach (var key in expired) Codes.Remove(key);
         return Task.FromResult(expired.Count);
     }
 
-    static RecoveryCode CopyCode(RecoveryCode c) => new() { RowKey = c.RowKey, CodeHash = c.CodeHash, Expires = c.Expires, Tries = c.Tries, ETag = c.ETag };
+    static RecoveryCode CopyCode(RecoveryCode c) => new()
+    {
+        RowKey = c.RowKey, CodeHash = c.CodeHash, Expires = c.Expires, Tries = c.Tries, Day = c.Day, Started = c.Started, Wrong = c.Wrong, ETag = c.ETag,
+    };
 }
 
 

@@ -30,8 +30,9 @@ namespace Kainor.TenantKeep.Feedback;
 /// - a used challenge a day after it expired, when it can no longer be taken anyway;
 /// - an App Attest key no assertion has used for 180 days (the table's Timestamp, written by
 ///   every counter update), unless one uses it while the run is deciding;
-/// - a recovery code (loop F5: the email address's HMAC, an HMAC of the code, its expiry and
-///   try count) whose 10 minutes are up and that nobody used, deleted, or replaced since;
+/// - an address's recovery row (loop F5: the email address's HMAC, an HMAC of any code waiting,
+///   its expiry and try count, and from F5b the day's codes started and wrong tries) once its
+///   code's 10 minutes are up and its UTC day is over, unless it was written since it was read;
 /// - a GitHub webhook delivery (loop F7a: GitHub's delivery ID and when it was seen) a week
 ///   after it was seen, by when GitHub no longer offers to deliver it again.
 ///

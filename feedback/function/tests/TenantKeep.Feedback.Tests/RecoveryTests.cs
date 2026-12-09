@@ -34,9 +34,12 @@ public sealed class RecoveryTests
 
     RateLimiter Limiter => _limiter ??= new RateLimiter(_clock);
 
-    /// With no hold unless a test asks for one: the hold itself is proved by the two tests that set it.
-    RecoveryHandler Recovery(IRecoveryMail? mail = null, IAppAttest? attest = null, TimeSpan? hold = null) =>
-        new(attest ?? _attest, Limiter, _store, _store, mail ?? _mail, new EmailKey(), _clock, _log) { StartHold = hold ?? TimeSpan.Zero };
+    /// With no hold unless a test asks for one: the holds themselves are proved by the tests that set them.
+    RecoveryHandler Recovery(IRecoveryMail? mail = null, IAppAttest? attest = null, TimeSpan? hold = null, TimeSpan? finishHold = null) =>
+        new(attest ?? _attest, Limiter, _store, _store, mail ?? _mail, new EmailKey(), _clock, _log)
+        {
+            StartHold = hold ?? TimeSpan.Zero, FinishHold = finishHold ?? TimeSpan.Zero,
+        };
 
     FeedbackHandler Feedback() => new(_attest, Limiter, _store, _github, new EmailKey(), _clock, _log);
 
@@ -88,6 +91,8 @@ public sealed class RecoveryTests
         Assert.DoesNotContain(code, stored.Value.CodeHash);
         Assert.Equal(Now + TimeSpan.FromMinutes(10), stored.Value.Expires);
         Assert.Equal(0, stored.Value.Tries);
+        Assert.Equal(1, stored.Value.Started);
+        Assert.Equal(new DateTimeOffset(2026, 12, 8, 0, 0, 0, TimeSpan.Zero), stored.Value.Day);
         // Signed over the route and the body, as every call is.
         var asked = Assert.Single(_attest.Asked);
         Assert.Equal("POST /feedback/recover/start", asked.Request);
@@ -244,7 +249,8 @@ public sealed class RecoveryTests
         Assert.False(_store.Rows.ContainsKey(FeedbackRequest.TokenHash(OldToken)));
         Assert.False(_store.Rows.ContainsKey(FeedbackRequest.TokenHash(OldToken2)));
         Assert.Same(stranger, _store.Rows[stranger.RowKey]);
-        Assert.Empty(_store.Codes);
+        // The code is taken off the address's row; the row stays for the day's counts.
+        Assert.Equal("", Assert.Single(_store.Codes).Value.CodeHash);
 
         // The old phone's token reads nothing now; the new one reads the thread.
         var old = await Feedback().ThreadsAsync(OldToken, From("key-9"), default);
@@ -279,7 +285,8 @@ public sealed class RecoveryTests
             Assert.Equal(i, _store.Codes[Hmac(Email)].Tries);
         }
         Assert.Equal(403, (await Recovery().FinishAsync(FinishBody(wrong), From(), default)).Status);
-        Assert.Empty(_store.Codes);
+        Assert.Equal("", _store.Codes[Hmac(Email)].CodeHash);
+        Assert.Equal(5, _store.Codes[Hmac(Email)].Wrong);
 
         // The right code no longer works: it is gone.
         Assert.Equal(403, (await Recovery().FinishAsync(FinishBody(code), From(), default)).Status);
@@ -318,7 +325,8 @@ public sealed class RecoveryTests
 
         Assert.Equal(403, answer.Status);
         Assert.Equal(RecoveryHandler.CodeRefused.Body, answer.Body);
-        Assert.Empty(_store.Codes);
+        // Nothing is written for an expired code; Retention deletes the row once its day is over.
+        Assert.Equal(0, _store.Codes[Hmac(Email)].Tries);
         Assert.True(_store.Rows.ContainsKey(FeedbackRequest.TokenHash(OldToken)));
     }
 
@@ -433,7 +441,7 @@ public sealed class RecoveryTests
         var again = await Recovery().FinishAsync(FinishBody(code), From(), default);
         Assert.Equal(200, again.Status);
         Assert.Single(Json(again).GetProperty("requests").EnumerateArray());
-        Assert.Empty(_store.Codes);
+        Assert.Equal("", _store.Codes[Hmac(Email)].CodeHash);
     }
 
     // Requests the service does not take.
@@ -459,6 +467,243 @@ public sealed class RecoveryTests
         var start = await Recovery(attest: new Attest(false)).StartAsync(StartBody(), From(), default);
         Assert.Equal(401, start.Status);
         Assert.Empty(_mail.Sent);
+    }
+
+    // The daily ceiling (F5b, review note R1-2): per address, per UTC day, 5 codes and 15 wrong tries.
+
+    static readonly DateTimeOffset Today = new(2026, 12, 8, 0, 0, 0, TimeSpan.Zero);
+
+    /// The address's row as a test sets it: a code for <paramref name="code"/> waiting until <paramref name="expires"/>.
+    RecoveryCode Row(DateTimeOffset day, int started = 0, int wrong = 0, string? code = null, DateTimeOffset? expires = null)
+    {
+        var row = new RecoveryCode
+        {
+            RowKey = Hmac(Email), Day = day, Started = started, Wrong = wrong,
+            CodeHash = code is null ? "" : RecoveryHandler.CodeHash(EmailKey.Bytes, Hmac(Email), code), Expires = expires ?? Now - TimeSpan.FromMinutes(1),
+            ETag = new ETag("set-by-test"),
+        };
+        _store.Codes[row.RowKey] = row;
+        return row;
+    }
+
+    [Fact]
+    public async Task ADayAllowsFiveCodesAndASixthStartSendsNothingWithTheSameAnswerAtTheSameTime()
+    {
+        Report(142, OldToken);
+        for (var i = 0; i < RecoveryHandler.MaxStartsPerDay; i++)
+        {
+            // Ten minutes apart, so the ten-minute limits are not what stops the sixth.
+            _clock.Now = Now + TimeSpan.FromMinutes(10 * i);
+            await StartAndReadCode(key: "key-" + i);
+        }
+        Assert.Equal(5, _mail.Sent.Count);
+        var fifth = _store.Codes[Hmac(Email)].CodeHash;
+        _clock.Now = Now + TimeSpan.FromMinutes(50);
+        var hold = TimeSpan.FromMilliseconds(300);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        var sixth = await Recovery(hold: hold).StartAsync(StartBody(), From("key-6"), default);
+
+        Assert.True(clock.Elapsed >= hold - TimeSpan.FromMilliseconds(20), "answered before the hold: " + clock.Elapsed);
+        Assert.Equal((202, RecoveryHandler.Accepted.Body), (sixth.Status, sixth.Body));
+        Assert.Equal(5, _mail.Sent.Count);
+        var row = _store.Codes[Hmac(Email)];
+        Assert.Equal((5, fifth), (row.Started, row.CodeHash));
+        Assert.Contains("over its ceiling for the day", _log.All);
+        Assert.Equal(5, RecoveryHandler.MaxStartsPerDay);
+    }
+
+    [Fact]
+    public async Task TheDaysCodesStartAgainAtMidnightUtc()
+    {
+        Report(142, OldToken);
+        Row(Today, started: 5);
+
+        _clock.Now = Today.AddDays(1) - TimeSpan.FromSeconds(1);
+        await Recovery().StartAsync(StartBody(), From("key-1"), default);
+        Assert.Empty(_mail.Sent);
+
+        _clock.Now = Today.AddDays(1);
+        await Recovery().StartAsync(StartBody(), From("key-2"), default);
+        Assert.Single(_mail.Sent);
+        var row = _store.Codes[Hmac(Email)];
+        Assert.Equal((Today.AddDays(1), 1, 0), (row.Day, row.Started, row.Wrong));
+    }
+
+    [Fact]
+    public async Task StartsAtTheSameMomentEachCount()
+    {
+        Report(142, OldToken);
+        Row(Today, started: 4);
+        // Another start is counted between this one's read and its write.
+        var once = true;
+        _store.BeforeReplaceCode = () =>
+        {
+            if (!once) return;
+            once = false;
+            var held = _store.Codes[Hmac(Email)];
+            held.Started++;
+            held.ETag = new ETag("other-start");
+        };
+
+        await Recovery().StartAsync(StartBody(), From(), default);
+
+        Assert.Empty(_mail.Sent);
+        Assert.Equal(5, _store.Codes[Hmac(Email)].Started);
+    }
+
+    [Fact]
+    public async Task FifteenWrongTriesInADayRefuseEvenTheRightCodeAsAWrongOneIsRefused()
+    {
+        Report(142, OldToken);
+        var tries = 0;
+        async Task<FeedbackHandler.Answer> Try(string code) =>
+            await Recovery().FinishAsync(FinishBody(code), From("key-f" + tries++, "198.51.100." + tries), default);
+        static string WrongFor(string code) => code == "000000" ? "000001" : "000000";
+
+        // Three codes, twenty minutes apart: five wrong tries end each of the first two, four the third.
+        foreach (var (round, wrongTries) in new[] { (0, 5), (1, 5), (2, 4) })
+        {
+            _clock.Now = Now + TimeSpan.FromMinutes(20 * round);
+            var code = await StartAndReadCode(key: "key-s" + round);
+            for (var i = 0; i < wrongTries; i++) Assert.Equal(403, (await Try(WrongFor(code))).Status);
+        }
+        Assert.Equal(14, _store.Codes[Hmac(Email)].Wrong);
+
+        // A fourth code is still sent; its first wrong try is the fifteenth of the day and ends it.
+        _clock.Now = Now + TimeSpan.FromMinutes(60);
+        var fourth = await StartAndReadCode(key: "key-s3");
+        Assert.Equal(403, (await Try(WrongFor(fourth))).Status);
+        Assert.Equal((15, ""), (_store.Codes[Hmac(Email)].Wrong, _store.Codes[Hmac(Email)].CodeHash));
+
+        // The right code now gets the wrong code's answer, and a start mails nothing.
+        var right = await Try(fourth);
+        Assert.Equal((403, RecoveryHandler.CodeRefused.Body), (right.Status, right.Body));
+        await Recovery().StartAsync(StartBody(), From("key-s4"), default);
+        Assert.Equal(4, _mail.Sent.Count);
+        Assert.True(_store.Rows.ContainsKey(FeedbackRequest.TokenHash(OldToken)));
+        Assert.Equal(15, RecoveryHandler.MaxWrongPerDay);
+
+        // The next UTC day, the address may start and finish again.
+        _clock.Now = Today.AddDays(1);
+        var next = await StartAndReadCode(key: "key-s5");
+        Assert.Equal(200, (await Try(next)).Status);
+    }
+
+    [Fact]
+    public async Task TheDaysWrongTriesHoldUntilMidnightUtcAndARightTryIsNotCounted()
+    {
+        Report(142, OldToken);
+        Row(Today, started: 1, wrong: 15, code: "123456", expires: Today.AddDays(1) + TimeSpan.FromMinutes(5));
+
+        _clock.Now = Today.AddDays(1) - TimeSpan.FromSeconds(1);
+        Assert.Equal(403, (await Recovery().FinishAsync(FinishBody("123456"), From("key-1"), default)).Status);
+        Assert.Equal(15, _store.Codes[Hmac(Email)].Wrong);
+
+        _clock.Now = Today.AddDays(1);
+        Assert.Equal(200, (await Recovery().FinishAsync(FinishBody("123456"), From("key-2"), default)).Status);
+        var row = _store.Codes[Hmac(Email)];
+        Assert.Equal((Today.AddDays(1), 0, 0, ""), (row.Day, row.Wrong, row.Tries, row.CodeHash));
+    }
+
+    [Fact]
+    public async Task ARightCodeAfterFourteenWrongTriesStillWorks()
+    {
+        Report(142, OldToken);
+        Row(Today, started: 3, wrong: 14, code: "123456", expires: Now + TimeSpan.FromMinutes(5));
+
+        Assert.Equal(200, (await Recovery().FinishAsync(FinishBody("123456"), From(), default)).Status);
+        Assert.Equal(14, _store.Codes[Hmac(Email)].Wrong);
+    }
+
+    [Fact]
+    public async Task TheDailyRunKeepsAnAddressRowUntilItsCodeHasExpiredAndItsDayIsOver()
+    {
+        _store.Codes["used-today"] = new RecoveryCode { RowKey = "used-today", Day = Today, Started = 2, Expires = Today + TimeSpan.FromHours(12) };
+        _store.Codes["yesterday"] = new RecoveryCode { RowKey = "yesterday", Day = Today.AddDays(-1), Started = 5, Expires = Today - TimeSpan.FromMinutes(1) };
+        _store.Codes["late"] = new RecoveryCode { RowKey = "late", Day = Today.AddDays(-1), CodeHash = "x", Expires = Today + TimeSpan.FromMinutes(5) };
+        Retention Run() => new(_store, _store, new MemoryAttestStore(), _github, _clock, _log);
+
+        _clock.Now = Today + TimeSpan.FromMinutes(1);
+        Assert.Equal(1, (await Run().RunAsync(default)).Codes);
+        Assert.Equal(["late", "used-today"], _store.Codes.Keys.Order(StringComparer.Ordinal));
+
+        _clock.Now = Today.AddDays(1) - TimeSpan.FromSeconds(1);
+        Assert.Equal(1, (await Run().RunAsync(default)).Codes);
+        Assert.Equal(["used-today"], _store.Codes.Keys);
+
+        _clock.Now = Today.AddDays(1);
+        Assert.Equal(1, (await Run().RunAsync(default)).Codes);
+        Assert.Empty(_store.Codes);
+    }
+
+    // Two right finishes at the same moment (review note R1-3).
+
+    [Fact]
+    public async Task TwoRightFinishesAtTheSameMomentMoveTheTokensOnce()
+    {
+        Report(142, OldToken);
+        var code = await StartAndReadCode();
+        // The second finish runs whole after the first has checked the code and before it moves the record.
+        FeedbackHandler.Answer? second = null;
+        var once = true;
+        _store.BeforeRotate = _ =>
+        {
+            if (!once) return;
+            once = false;
+            second = Recovery().FinishAsync(FinishBody(code), From("key-2"), default).GetAwaiter().GetResult();
+        };
+
+        var first = await Recovery().FinishAsync(FinishBody(code), From(), default);
+
+        Assert.Equal(200, first.Status);
+        var token = Assert.Single(Json(first).GetProperty("requests").EnumerateArray()).GetProperty("token").GetString()!;
+        Assert.NotNull(second);
+        Assert.Equal((403, RecoveryHandler.CodeRefused.Body), (second.Status, second.Body));
+        Assert.Equal(FeedbackRequest.TokenHash(token), Assert.Single(_store.Rows).Key);
+        Assert.Equal(0, _store.RotateRefused);
+    }
+
+    // The time a refused finish takes (review note R2-1).
+
+    [Fact]
+    public async Task AWrongCodeIsAnsweredAtTheHoldWhetherOrNotACodeIsWaiting()
+    {
+        Report(142, OldToken);
+        var code = await StartAndReadCode();
+        var wrong = code == "000000" ? "000001" : "000000";
+        var hold = TimeSpan.FromMilliseconds(300);
+        // Counting the try is a table write, which a try at no code does not make.
+        _store.BeforeReplaceCode = () => Thread.Sleep(100);
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var waiting = await Recovery(finishHold: hold).FinishAsync(FinishBody(wrong), From("key-1"), default);
+        var waitingTook = clock.Elapsed;
+        _store.BeforeReplaceCode = null;
+        clock.Restart();
+        var none = await Recovery(finishHold: hold).FinishAsync(FinishBody("123456", OtherEmail), From("key-2"), default);
+        var noneTook = clock.Elapsed;
+
+        Assert.Equal((waiting.Status, waiting.Body), (none.Status, none.Body));
+        Assert.Equal(1, _store.Codes[Hmac(Email)].Tries);
+        Assert.True(waitingTook >= hold - TimeSpan.FromMilliseconds(20), "a wrong try at a waiting code answered before the hold: " + waitingTook);
+        Assert.True(noneTook >= hold - TimeSpan.FromMilliseconds(20), "a try at no code answered before the hold: " + noneTook);
+        Assert.Equal(TimeSpan.FromSeconds(1), RecoveryHandler.DefaultFinishHold);
+        Assert.Equal(RecoveryHandler.DefaultFinishHold,
+            new RecoveryHandler(_attest, Limiter, _store, _store, _mail, new EmailKey(), _clock, _log).FinishHold);
+    }
+
+    [Fact]
+    public async Task ARightCodeIsNotHeld()
+    {
+        Report(142, OldToken);
+        var code = await StartAndReadCode();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        var answer = await Recovery(finishHold: TimeSpan.FromSeconds(30)).FinishAsync(FinishBody(code), From(), default);
+
+        Assert.Equal(200, answer.Status);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), "a right code waited for the hold: " + clock.Elapsed);
     }
 
     // Rate limits.
@@ -606,13 +851,16 @@ public sealed class RecoveryTests
     {
         var table = new RecoveryTable();
         var store = new TableFeedbackStore(table);
-        await store.SaveCodeAsync(new RecoveryCode { RowKey = "h", CodeHash = "x", Expires = Now }, default);
-        await store.SaveCodeAsync(new RecoveryCode { RowKey = "h", CodeHash = "y", Expires = Now }, default);
+        var added = new RecoveryCode { RowKey = "h", CodeHash = "x", Expires = Now, Day = RecoveryHandler.DayOf(Now), Started = 1 };
+        Assert.True(await store.AddCodeAsync(added, default));
+        Assert.False(await store.AddCodeAsync(new RecoveryCode { RowKey = "h", CodeHash = "y", Expires = Now }, default), "a row for the address is there");
         Assert.Equal(["recovery:h"], table.Rows.Keys);
         Assert.Empty(await store.AllAsync(default));
 
+        added.Started = 2;
+        Assert.True(await store.ReplaceCodeAsync(added, default), "the add gave it its ETag");
         var read = (await store.FindCodeAsync("h", default))!;
-        Assert.Equal("y", read.CodeHash);
+        Assert.Equal(("x", 2), (read.CodeHash, read.Started));
         read.Tries = 1;
         Assert.True(await store.ReplaceCodeAsync(read, default));
         var stale = (await store.FindCodeAsync("h", default))!;
@@ -620,25 +868,22 @@ public sealed class RecoveryTests
         Assert.True(await store.ReplaceCodeAsync(read, default), "the write before gave it the new ETag");
         stale.Tries = 9;
         Assert.False(await store.ReplaceCodeAsync(stale, default));
-
-        await store.DeleteCodeAsync(stale, default);
-        Assert.Single(table.Rows);
-        await store.DeleteCodeAsync(read, default);
-        Assert.Empty(table.Rows);
-        Assert.Null(await store.FindCodeAsync("h", default));
+        Assert.Equal(2, (await store.FindCodeAsync("h", default))!.Tries);
     }
 
     [Fact]
-    public async Task TheTableStoreDeletesOnlyExpiredCodes()
+    public async Task TheTableStoreDeletesOnlyRowsWhoseCodeHasExpiredAndWhoseDayIsOver()
     {
         var table = new RecoveryTable();
         var store = new TableFeedbackStore(table);
+        var today = RecoveryHandler.DayOf(Now);
         await store.AddAsync(new FeedbackRecord { RowKey = "r", IssueNumber = 1 }, default);
-        await store.SaveCodeAsync(new RecoveryCode { RowKey = "old", Expires = Now - TimeSpan.FromMinutes(1) }, default);
-        await store.SaveCodeAsync(new RecoveryCode { RowKey = "new", Expires = Now + TimeSpan.FromMinutes(1) }, default);
+        await store.AddCodeAsync(new RecoveryCode { RowKey = "old", Expires = Now - TimeSpan.FromDays(1), Day = today.AddDays(-1) }, default);
+        await store.AddCodeAsync(new RecoveryCode { RowKey = "used-today", Expires = Now - TimeSpan.FromMinutes(1), Day = today }, default);
+        await store.AddCodeAsync(new RecoveryCode { RowKey = "new", Expires = Now + TimeSpan.FromMinutes(1), Day = today }, default);
 
         Assert.Equal(1, await store.DeleteExpiredCodesAsync(Now, default));
-        Assert.Equal(["recovery:new", "report:r"], table.Rows.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(["recovery:new", "recovery:used-today", "report:r"], table.Rows.Keys.Order(StringComparer.Ordinal));
     }
 
     sealed class Answer(int status, ETag? etag = null) : Response
@@ -690,8 +935,9 @@ public sealed class RecoveryTests
         public override Task<Response> AddEntityAsync<T>(T entity, CancellationToken cancellationToken = default)
         {
             if (Rows.ContainsKey(Id(entity.PartitionKey, entity.RowKey))) throw new RequestFailedException(409, "There already.");
-            Rows[Id(entity.PartitionKey, entity.RowKey)] = (entity, Next());
-            return Task.FromResult<Response>(new Answer(204));
+            var etag = Next();
+            Rows[Id(entity.PartitionKey, entity.RowKey)] = (Clone(entity), etag);
+            return Task.FromResult<Response>(new Answer(204, etag));
         }
 
         public override Task<Response> UpsertEntityAsync<T>(T entity, TableUpdateMode mode = TableUpdateMode.Merge, CancellationToken cancellationToken = default)
@@ -780,7 +1026,7 @@ public sealed class RecoveryTests
         static ITableEntity Clone(ITableEntity entity) => entity switch
         {
             FeedbackRecord r => r.WithTokenHash(r.RowKey),
-            RecoveryCode c => new RecoveryCode { RowKey = c.RowKey, CodeHash = c.CodeHash, Expires = c.Expires, Tries = c.Tries },
+            RecoveryCode c => new RecoveryCode { RowKey = c.RowKey, CodeHash = c.CodeHash, Expires = c.Expires, Tries = c.Tries, Day = c.Day, Started = c.Started, Wrong = c.Wrong },
             _ => entity,
         };
     }

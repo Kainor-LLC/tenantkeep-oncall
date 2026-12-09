@@ -59,6 +59,93 @@ BeforeAll {
     function script:Changes {
         @($global:FakeAz.Calls | Where-Object { $_ -match ' create|functionapp update|appsettings set' })
     }
+
+    # A host that answers -Confirm's question itself: No to the one step whose question names
+    # the text it was given, Yes to every other, and keeps each question it was asked. The
+    # console's own host would wait for a person (F5b, review note R2-3).
+    if (-not ('FeedbackSetupTests.AnsweringHost' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Management.Automation;
+using System.Management.Automation.Host;
+using System.Security;
+
+namespace FeedbackSetupTests
+{
+    public sealed class AnsweringHost : PSHost
+    {
+        readonly AnsweringUI _ui;
+        public AnsweringHost(string refuse) { _ui = new AnsweringUI(refuse); }
+        public List<string> Asked { get { return _ui.Asked; } }
+        public override CultureInfo CurrentCulture { get { return CultureInfo.InvariantCulture; } }
+        public override CultureInfo CurrentUICulture { get { return CultureInfo.InvariantCulture; } }
+        readonly Guid _id = Guid.NewGuid();
+        public override Guid InstanceId { get { return _id; } }
+        public override string Name { get { return "AnsweringHost"; } }
+        public override PSHostUserInterface UI { get { return _ui; } }
+        public override Version Version { get { return new Version(1, 0); } }
+        public override void EnterNestedPrompt() { throw new NotSupportedException(); }
+        public override void ExitNestedPrompt() { throw new NotSupportedException(); }
+        public override void NotifyBeginApplication() { }
+        public override void NotifyEndApplication() { }
+        public override void SetShouldExit(int exitCode) { }
+    }
+
+    public sealed class AnsweringUI : PSHostUserInterface
+    {
+        readonly string _refuse;
+        public AnsweringUI(string refuse) { _refuse = refuse; }
+        public List<string> Asked = new List<string>();
+        public override PSHostRawUserInterface RawUI { get { return null; } }
+        public override int PromptForChoice(string caption, string message, Collection<ChoiceDescription> choices, int defaultChoice)
+        {
+            Asked.Add(message);
+            string want = message.Contains(_refuse) ? "&No" : "&Yes";
+            for (int i = 0; i < choices.Count; i++) if (choices[i].Label == want) return i;
+            throw new InvalidOperationException("The question offered no " + want + ".");
+        }
+        public override Dictionary<string, PSObject> Prompt(string caption, string message, Collection<FieldDescription> descriptions) { throw new NotSupportedException(); }
+        public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName) { throw new NotSupportedException(); }
+        public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName, PSCredentialTypes allowedCredentialTypes, PSCredentialUIOptions options) { throw new NotSupportedException(); }
+        public override string ReadLine() { throw new NotSupportedException(); }
+        public override SecureString ReadLineAsSecureString() { throw new NotSupportedException(); }
+        public override void Write(string value) { }
+        public override void Write(ConsoleColor foregroundColor, ConsoleColor backgroundColor, string value) { }
+        public override void WriteLine(string value) { }
+        public override void WriteDebugLine(string message) { }
+        public override void WriteErrorLine(string value) { }
+        public override void WriteProgress(long sourceId, ProgressRecord record) { }
+        public override void WriteVerboseLine(string message) { }
+        public override void WriteWarningLine(string message) { }
+    }
+}
+'@
+    }
+
+    # Runs the script with -Confirm under the answering host, against the same fake Azure CLI
+    # and Key Vault. Returns the questions asked and the warnings written.
+    function script:Invoke-SetupAnswering([string] $No, [hashtable] $Parameters) {
+        $answering = [FeedbackSetupTests.AnsweringHost]::new($No)
+        $runspace = [runspacefactory]::CreateRunspace($answering)
+        $runspace.Open()
+        try {
+            $runspace.SessionStateProxy.SetVariable('FakeAz', $global:FakeAz)
+            $ps = [powershell]::Create()
+            $ps.Runspace = $runspace
+            [void]$ps.AddScript("function global:az { ${function:global:az} }`nfunction global:Invoke-RestMethod { ${function:global:Invoke-RestMethod} }")
+            $ps.Invoke() | Out-Null
+            $ps.Commands.Clear()
+            [void]$ps.AddCommand($script:Setup).AddParameters(@{ GitHubAppId = '123456'; GitHubInstallationId = '777'; Confirm = $true } + $Parameters)
+            $ps.Invoke() | Out-Null
+            if ($ps.Streams.Error.Count -gt 0) { throw "The setup failed: $($ps.Streams.Error[0])" }
+            [pscustomobject]@{ Asked = @($answering.Asked); Warnings = @($ps.Streams.Warning | ForEach-Object { $_.Message }) -join "`n" }
+        } finally {
+            $runspace.Dispose()
+        }
+    }
 }
 
 AfterAll {
@@ -273,6 +360,30 @@ Describe 'New-FeedbackService.ps1' {
         Invoke-Setup -WhatIf -ApnsKeyPath $p8 -ApnsKeyId 'ABC123DEFG' -WebhookSecretPath $hook | Out-Null
         $global:FakeAz.Vault.Count | Should -Be 0
         Changes | Should -BeNullOrEmpty
+    }
+
+    It 'writes no mail settings when the person answers No to storing the mail secret, and Yes stores it' {
+        $file = Join-Path $TestDrive 'mail.txt'
+        Set-Content -Path $file -Value 'endpoint=https://fake.invalid/;accesskey=not-a-real-key'
+        $mail = @{ MailSender = 'DoNotReply@mail.kainor.com'; MailConnectionPath = $file }
+
+        $answered = Invoke-SetupAnswering -No 'mail-connection' -Parameters $mail
+
+        @($answered.Asked | Where-Object { $_ -like '*kainor-feedback-prod-kv/mail-connection*' }).Count | Should -Be 1
+        $answered.Warnings | Should -Match 'mail-connection was not stored, so the mail settings were not written'
+        $global:FakeAz.Vault | Where-Object { $_.Uri -like '*mail-connection*' } | Should -BeNullOrEmpty
+        # Every other step was answered Yes, so the settings were still written, without the mail ones.
+        $set = $global:FakeAz.Calls | Where-Object { $_ -like 'functionapp config appsettings set*' }
+        $set | Should -Match 'EMAIL_KEY_SECRET_URI='
+        $set | Should -Not -Match 'MAIL_SENDER|MAIL_CONNECTION'
+
+        # The same run answered Yes throughout stores the secret and writes both, so the No above is what kept them out.
+        $global:FakeAz.Calls.Clear()
+        $global:FakeAz.Vault.Clear()
+        $yes = Invoke-SetupAnswering -No 'nothing-is-refused' -Parameters $mail
+        $yes.Warnings | Should -Not -Match 'mail-connection was not stored'
+        ($global:FakeAz.Vault | Where-Object { $_.Uri -like '*/secrets/mail-connection*' }).Body | Should -Match 'not-a-real-key'
+        ($global:FakeAz.Calls | Where-Object { $_ -like 'functionapp config appsettings set*' }) | Should -Match 'MAIL_SENDER=DoNotReply@mail.kainor.com'
     }
 
     It 'stores no mail secret with -WhatIf' {
