@@ -1102,3 +1102,97 @@ final class SignInAgainOnEveryScreenTests: XCTestCase {
         XCTAssertEqual(model.devices.map(\.id), ["md-1"])
     }
 }
+
+// Loop task L13 (L9b's review, R1-2): a silent request after Microsoft's end of the session
+// heard elsewhere can be refused as needing a prompt (`interactionRequired`). Every screen's
+// `SignInAgain` now reads that as following the end, as it reads nobody signed in and
+// consent required: the ended sentence with Sign in when the window heard an end, and what
+// it always said when it heard none.
+
+@MainActor
+final class InteractionRequiredAfterEndTests: XCTestCase {
+
+    /// The shared model every screen reads its line from (`endedLine`) and its Sign in from
+    /// (`endHeard`), by value: the end the window heard, for each place it can be heard.
+    func testAPromptNeededAfterAnEndSaysTheEndOnEveryScreensModel() {
+        for heard in [SessionEndHeard.home, .customer(nil), .customer("Contoso")] {
+            let signIn = SignInAgain()
+            signIn.windowEnd = { heard }
+            XCTAssertNil(signIn.readFailed(AuthError.interactionRequired), "\(heard): not a claims challenge")
+            XCTAssertEqual(signIn.endHeard, heard, "\(heard): Sign in beside it")
+            XCTAssertEqual(signIn.endedLine, SessionStanding.endedSentence(heard: heard), "\(heard)")
+            XCTAssertEqual(signIn.endHeard(after: AuthError.interactionRequired), heard, "\(heard)")
+            XCTAssertTrue(SignInAgain.followsAnEnd(AuthError.interactionRequired))
+        }
+    }
+
+    /// The other side: with no end heard, a prompt needed is what it always was, with no
+    /// ended line and no Sign in.
+    func testAPromptNeededWithNoEndHeardSaysNoEnd() {
+        let signIn = SignInAgain()
+        signIn.windowEnd = { nil }
+        XCTAssertNil(signIn.readFailed(AuthError.interactionRequired))
+        XCTAssertNil(signIn.endHeard)
+        XCTAssertNil(signIn.endedLine)
+        XCTAssertNil(signIn.endHeard(after: AuthError.interactionRequired))
+    }
+
+    /// The watch's glance, which asks the same question of each failed read
+    /// (`WatchHandlers.followsAnEnd`): a read refused as needing a prompt after the window
+    /// heard an end says the ended line in place of the approvals line, and with no end heard
+    /// says the approvals line as before.
+    func testTheWatchGlanceSaysTheEndForAPromptNeededAfterIt() {
+        for heard in [SessionEndHeard.home, .customer("Contoso")] {
+            XCTAssertEqual(WatchHandlers.glanceProblem(failures: [AuthError.interactionRequired], approvalsRead: false,
+                                                       windowEnd: { heard }),
+                           WatchHandlers.endedLine(heard, so: nil), "\(heard)")
+        }
+        XCTAssertEqual(WatchHandlers.glanceProblem(failures: [AuthError.interactionRequired], approvalsRead: false,
+                                                   windowEnd: { nil }),
+                       "Couldn't read PIM approvals.")
+    }
+}
+
+/// Nobody can be given a token without a prompt, as a silent request after Microsoft's end
+/// can be refused.
+private final class PromptNeededAuth: AuthManaging, @unchecked Sendable {
+    var currentAccount: AdminAccount? {
+        get async { AdminAccount(id: "acct", tenantId: "tenant-1", username: "tech@example.com") }
+    }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { throw AuthError.interactionRequired }
+    func signIn() async throws -> AdminAccount { throw AuthError.interactionRequired }
+    func signOut(account: AdminAccount) async throws {}
+}
+
+@MainActor
+final class DeviceListInteractionRequiredAfterEndTests: XCTestCase {
+
+    override func tearDown() {
+        GraphStandIn.reset([])
+        super.tearDown()
+    }
+
+    /// The device list, through its real model and inventory service: a read refused as
+    /// needing a prompt after the window heard an end says the ended sentence with Sign in,
+    /// and the list's own line and the shared model's Sign in agree. With no end heard it
+    /// says the needs-sign-in line, with no Sign in, as before. Nothing is sent.
+    func testTheDeviceListSaysTheEndForAPromptNeededAfterIt() async {
+        GraphStandIn.reset([])
+        for heard in [SessionEndHeard.home, .customer("Contoso"), nil] {
+            let model = DeviceListModel(inventory: DeviceInventoryService(auth: PromptNeededAuth(), session: GraphStandIn.session()),
+                                        signInAfterEnd: {})
+            model.signInAgain.windowEnd = { heard }
+            await model.load()
+            if let heard {
+                XCTAssertEqual(model.errorMessage, SessionStanding.endedSentence(heard: heard), "\(heard)")
+                XCTAssertTrue(model.offersSignInAfterEnd, "\(heard): Sign in")
+                XCTAssertEqual(model.signInAgain.endHeard, heard)
+            } else {
+                XCTAssertEqual(model.errorMessage, DeviceListModel.needsSignInLine)
+                XCTAssertFalse(model.offersSignInAfterEnd)
+                XCTAssertNil(model.signInAgain.endHeard)
+            }
+        }
+        XCTAssertEqual(GraphStandIn.sent, 0, "nothing reached Graph")
+    }
+}

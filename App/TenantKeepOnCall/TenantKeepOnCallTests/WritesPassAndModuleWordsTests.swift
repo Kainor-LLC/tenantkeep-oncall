@@ -178,6 +178,10 @@ final class WritesPassAndModuleWordsTests: XCTestCase {
             let service = UserActionsService(graph: graph, runner: runner, log: log, tenantId: { [tenant] in tenant })
             let model = UserActionsModel(target: person, provider: service, tapIssuer: TemporaryAccessPassService(auth: auth),
                                          authenticate: { _ in .authenticated })
+            // No end heard, by this test's own say: the process's session record is shared
+            // with every test, and one that ended a session there would turn the refusals
+            // that follow an end into the ended line (L13, L9b's R1-1).
+            model.signInAgain.windowEnd = { nil }
 
             model.confirmed(.issueTemporaryAccessPass)
             await settle { model.lastEntry != nil }

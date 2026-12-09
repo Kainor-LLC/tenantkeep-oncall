@@ -490,8 +490,9 @@ final class UserActionsModel {
             // sent: the read's sentence with this screen's tail, the window's sign-in beside
             // it, and the shift log says not sent. It fell to the line below, which says a
             // pass may exist (loop task 42c). After an end heard elsewhere in the process the
-            // request finds nobody signed in (`noAccount`) or is read as consent required,
-            // and says the same end, not a missing permission (L9b, C6's R1-3).
+            // request finds nobody signed in (`noAccount`), is read as consent required, or
+            // is refused as needing a prompt (`interactionRequired`, L13), and says the same
+            // end, not a missing permission (L9b, C6's R1-3).
             let failure = ActionFailure.sessionEnded(signInAgain.endHeard(after: error) ?? .home)
             await provider.logOffGate(.issueTemporaryAccessPass, on: target, outcome: .failed(failure))
             errorMessage = failure.description + " Nothing was issued."
@@ -527,8 +528,8 @@ final class UserActionsModel {
     /// screen's line. Read as the Graph client reads the same refusals: a closed prompt is
     /// cancelled; no consent, no account and a silent request that needed a prompt are
     /// consent required; the rest are refused before sending. None of them sent anything.
-    /// `noAccount` and `consentRequired` reach this only when no end has been heard: after
-    /// one, the catch for the end takes them first (L9b).
+    /// `noAccount`, `consentRequired` and `interactionRequired` reach this only when no end
+    /// has been heard: after one, the catch for the end takes them first (L9b, L13).
     static func passRefusedAtSignIn(_ error: AuthError) -> (failure: ActionFailure, line: String) {
         switch error {
         case .userCancelled:

@@ -890,7 +890,7 @@ final class DeviceListModel {
 
     /// What a failed read shows: `line`, Sign in again's for a claims challenge, or the
     /// list's own words. The session's end, and a read straight after it that finds nobody
-    /// signed in or asks for a permission, say the ended sentence with Sign in: after the
+    /// signed in or asks for a permission or a prompt, say the ended sentence with Sign in: after the
     /// list's own read heard the end, or the window heard it elsewhere (W1).
     private func showFailure(_ error: Error, line: String?) {
         let heard = Self.endHeard(error)
@@ -901,10 +901,11 @@ final class DeviceListModel {
     }
 
     /// What a read meets once the session has ended: nobody signed in, or a token the
-    /// sign-in says needs a permission.
+    /// sign-in says needs a permission or a prompt (`interactionRequired`, L13), as
+    /// `SignInAgain.followsAnEnd` reads them, so the line and the Sign in beside it agree.
     static func followsAnEnd(_ error: Error) -> Bool {
         switch error {
-        case let auth as AuthError: return auth == .noAccount || auth == .consentRequired
+        case let auth as AuthError: return auth == .noAccount || auth == .consentRequired || auth == .interactionRequired
         case let inventory as InventoryError: return inventory == .consentRequired
         default: return false
         }

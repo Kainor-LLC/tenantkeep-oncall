@@ -103,11 +103,14 @@ final class SignInAgain {
     }
 
     /// What a read meets once the session has ended: nobody signed in, or a token the
-    /// sign-in says needs a permission, which `GraphClient` and each module hand on as
-    /// consent required. The module's own refusal carries the end itself.
+    /// sign-in says needs a permission or a prompt, which `GraphClient` and each module hand
+    /// on as consent required. The module's own refusal carries the end itself. A silent
+    /// request after the end can be refused as needing a prompt (`interactionRequired`), and
+    /// says the end too when the window heard one (L13, L9b's R1-2); with no end heard it is
+    /// what it always was.
     static func followsAnEnd(_ error: Error) -> Bool {
         switch error {
-        case let e as AuthError:              return e == .noAccount || e == .consentRequired
+        case let e as AuthError:              return e == .noAccount || e == .consentRequired || e == .interactionRequired
         case let e as GraphError:             return e == .consentRequired
         case let e as InventoryError:         return e == .consentRequired
         case let e as TenantPulseError:       return e == .consentRequired

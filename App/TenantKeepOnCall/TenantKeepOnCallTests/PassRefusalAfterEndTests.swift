@@ -127,13 +127,14 @@ final class PassRefusalAfterEndTests: XCTestCase {
         return (model, auth, log)
     }
 
-    /// R1-3: nobody signed in, or consent required, after an end heard elsewhere: the
-    /// ended sentence for where it was heard with the screen's tail, Sign in beside it,
-    /// one shift log line saying not sent, the token asked for once, and nothing sent.
+    /// R1-3: nobody signed in, consent required, or a prompt needed (L13, L9b's R1-2),
+    /// after an end heard elsewhere: the ended sentence for where it was heard with the
+    /// screen's tail, Sign in beside it, one shift log line saying not sent, the token asked
+    /// for once, and nothing sent.
     func testAPassRefusedAfterAnEndElsewhereSaysTheSignInEnded() async {
         let ends: [(SessionStanding, SessionEndHeard)] = [(.ended, .home), (.endedInCustomer, .customer(nil))]
         for (standing, heard) in ends {
-            for error in [AuthError.noAccount, .consentRequired] {
+            for error in [AuthError.noAccount, .consentRequired, .interactionRequired] {
                 let process = TestProcess()
                 process.microsoftEnded(standing)
                 let (model, auth, log) = await issue(refusedWith: error, in: process)
@@ -155,7 +156,7 @@ final class PassRefusalAfterEndTests: XCTestCase {
     /// The other side: with no end heard, the same refusals still say the permission line,
     /// with no Sign in beside it.
     func testAPassRefusedWithNoEndHeardStillSaysThePermissionLine() async {
-        for error in [AuthError.noAccount, .consentRequired] {
+        for error in [AuthError.noAccount, .consentRequired, .interactionRequired] {
             let process = TestProcess()
             let (model, auth, _) = await issue(refusedWith: error, in: process)
 
