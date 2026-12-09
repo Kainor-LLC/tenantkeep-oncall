@@ -23,24 +23,46 @@ private final class StubProtocol: URLProtocol {
         var body: String
         var headers: [String: String] = [:]
     }
-    nonisolated(unsafe) static var replies: [String: [Reply]] = [:]
-    nonisolated(unsafe) static var requests: [URLRequest] = []
+    /// One test's replies and requests. Each session is made for one world and names it in a
+    /// header on every request it sends, so a request answers from the world of the test that
+    /// sent it.
+    private final class World {
+        var replies: [String: [Reply]] = [:]
+        var requests: [URLRequest] = []
+    }
+    /// T2: a read cut off when its sibling failed (health's overviews behind a 403 on the
+    /// issues, the extras behind the registrations) is awaited without waiting for URLSession,
+    /// so its startLoading can run after the test has ended. With one shared queue it then took
+    /// the next test's reply for that path, and the next test's own request got 599. Such a
+    /// request now finds its world gone and answers nobody's test.
+    private static let worldHeader = "X-Stub-World"
+    nonisolated(unsafe) private static var worlds: [String: World] = [:]
+    nonisolated(unsafe) private static var current = ""
     /// URLSession calls startLoading on its own threads, and the services under test send
     /// requests concurrently; unguarded, the shared state above corrupts the heap now and then.
     static let lock = NSLock()
+
+    /// The current test's replies, by a fragment of the URL, each path's answered in order.
+    static var replies: [String: [Reply]] {
+        get { lock.withLock { worlds[current]?.replies ?? [:] } }
+        set { lock.withLock { worlds[current]?.replies = newValue } }
+    }
+    /// The requests the current test's sessions sent, in the order they arrived.
+    static var requests: [URLRequest] { lock.withLock { worlds[current]?.requests ?? [] } }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         Self.lock.lock()
-        Self.requests.append(request)
+        let world = request.value(forHTTPHeaderField: Self.worldHeader).flatMap { Self.worlds[$0] }
+        world?.requests.append(request)
         let url = request.url?.absoluteString ?? ""
-        let key = Self.replies.keys.first { url.lowercased().contains($0.lowercased()) }
+        let key = world?.replies.keys.first { url.lowercased().contains($0.lowercased()) }
         let reply = key.flatMap { k -> Reply? in
-            guard var queue = Self.replies[k], !queue.isEmpty else { return nil }
+            guard let world, var queue = world.replies[k], !queue.isEmpty else { return nil }
             let next = queue.removeFirst()
-            Self.replies[k] = queue
+            world.replies[k] = queue
             return next
         } ?? Reply(status: 599, body: "{}")
         Self.lock.unlock()
@@ -50,10 +72,19 @@ private final class StubProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
-    static func reset() { replies = [:]; requests = [] }
+    /// A new, empty world for the next test. Every earlier world is dropped, so a request a
+    /// finished test left behind is answered 599 and recorded nowhere.
+    static func reset() {
+        lock.withLock {
+            current = UUID().uuidString
+            worlds = [current: World()]
+        }
+    }
+    /// A session whose every request answers from the current world.
     static func session() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [StubProtocol.self]
+        cfg.httpAdditionalHeaders = [worldHeader: lock.withLock { current }]
         return URLSession(configuration: cfg)
     }
     static func urls(containing fragment: String) -> [String] {
@@ -410,5 +441,35 @@ extension TenantPulseServiceTests {
         XCTAssertEqual(lists.count, 3)
         XCTAssertFalse(lists[2].contains("$select="))
         XCTAssertTrue(StubProtocol.urls(containing: "secureScores/").isEmpty)
+    }
+}
+
+// MARK: - the stand-in keeps each test's replies to itself (T2)
+
+extension TenantPulseServiceTests {
+
+    /// A read cut off in one test can reach the stand-in after the next has begun. It must not
+    /// take the next test's reply: that left the next test's own read with 599 now and then
+    /// under load. Here the earlier test's service sends late, after the stand-in moved on.
+    func test_aReadLeftByAnEarlierTestTakesNothingFromTheNext() async throws {
+        let earlier = service!
+        StubProtocol.reset()
+        let next = TenantPulseService(graph: GraphClient(auth: auth, session: StubProtocol.session(), retryPolicy: .none,
+                                                         tracer: GraphResponseTracer(), sleep: { _ in }))
+        StubProtocol.replies = [
+            "healthOverviews": [.init(status: 200, body: #"{"value":[{"id":"Intune","service":"Microsoft Intune","status":"serviceOperational"}]}"#)],
+            "serviceAnnouncement/issues": [.init(status: 200, body: issuesBody)],
+        ]
+        do {
+            _ = try await earlier.health()
+            XCTFail("the earlier test's replies are gone")
+        } catch {
+            XCTAssertEqual(error as? TenantPulseError, .serviceUnavailable(status: 599))
+        }
+        XCTAssertTrue(StubProtocol.requests.isEmpty, "the late reads are not this test's")
+        let report = try await next.health()
+        XCTAssertEqual(report.operationalCount, 1)
+        XCTAssertEqual(report.activeIssues.map(\.id), ["EX1"])
+        XCTAssertEqual(StubProtocol.requests.count, 2)
     }
 }
