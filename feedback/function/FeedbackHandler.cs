@@ -25,6 +25,7 @@ public sealed class FeedbackHandler
     readonly IEmailKey _emailKey;
     readonly TimeProvider _time;
     readonly ILogger _log;
+    readonly Admission _admission;
 
     public FeedbackHandler(IAppAttest attest, RateLimiter limiter, IFeedbackStore store, IGitHub github, IEmailKey emailKey, TimeProvider time, ILogger<FeedbackHandler> log)
     {
@@ -35,6 +36,7 @@ public sealed class FeedbackHandler
         _emailKey = emailKey;
         _time = time;
         _log = log;
+        _admission = new Admission(attest, limiter, log);
     }
 
     /// <summary>The caller as the function saw it: its address, and App Attest's two headers.</summary>
@@ -42,12 +44,12 @@ public sealed class FeedbackHandler
 
     public sealed record Answer(int Status, string Body, int? RetryAfter = null);
 
-    static Answer Error(int status, string code, string message, int? retryAfter = null) =>
+    internal static Answer Error(int status, string code, string message, int? retryAfter = null) =>
         new(status, JsonSerializer.Serialize(new { error = code, message }), retryAfter);
 
-    static Answer Json(int status, object value) => new(status, JsonSerializer.Serialize(value));
+    internal static Answer Json(int status, object value) => new(status, JsonSerializer.Serialize(value));
 
-    static readonly Answer Unavailable = Error(503, "unavailable", "The feedback service could not finish just now. Try again shortly.");
+    internal static readonly Answer Unavailable = Error(503, "unavailable", "The feedback service could not finish just now. Try again shortly.");
 
     /// <summary>POST /feedback.</summary>
     public async Task<Answer> SendAsync(byte[] body, Caller caller, CancellationToken cancel)
@@ -415,31 +417,14 @@ public sealed class FeedbackHandler
         };
     }
 
-    static readonly Answer NotGenuine = Error(401, "not_genuine", "This service takes requests from the TenantKeep apps only.");
+    internal static readonly Answer NotGenuine = Error(401, "not_genuine", "This service takes requests from the TenantKeep apps only.");
 
-    async Task<Answer?> Admit(RateLimiter.Kind kind, string request, byte[] body, byte[] signed, Caller caller, CancellationToken cancel)
-    {
-        if (body.Length > FeedbackRequest.BodyLimit) return Error(413, "too_large", "The request is over 1 MB.");
-        if (!_limiter.TryAcquireAddress(kind, caller.Address)) return RateLimited();
-        AttestVerdict verdict;
-        try
-        {
-            verdict = await _attest.VerifyAsync(new AttestInput(caller.AttestKeyId, caller.Assertion, request, signed), cancel);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            _log.LogWarning("App Attest could not be checked: {Failure}.", e.GetType().Name);
-            return Unavailable;
-        }
-        if (!verdict.Genuine || verdict.CallerKey is null) return NotGenuine;
-        if (!_limiter.TryAcquireKey(kind, verdict.CallerKey)) return RateLimited();
-        // The service's ceiling protects the repository from issues, so it counts only sends
-        // that would open one: within their key's and address's budgets and genuine.
-        if (kind == RateLimiter.Kind.Send && !_limiter.TryAcquireServiceSend()) return RateLimited();
-        return null;
-    }
+    Task<Answer?> Admit(RateLimiter.Kind kind, string request, byte[] body, byte[] signed, Caller caller, CancellationToken cancel) =>
+        _admission.AdmitAsync(kind, request, body, signed, caller, cancel);
 
-    Answer RateLimited() => Error(429, "rate_limited", "Too many requests. Try again later.", _limiter.SecondsUntilNextWindow);
+    Answer RateLimited() => RateLimitedBy(_limiter);
+
+    internal static Answer RateLimitedBy(RateLimiter limiter) => Error(429, "rate_limited", "Too many requests. Try again later.", limiter.SecondsUntilNextWindow);
 
     static Answer Problem(string? problem) => problem switch
     {
@@ -484,5 +469,36 @@ public sealed class FeedbackHandler
                 replies.Add(new { from = "kainor", text = c.Body, at = c.Created });
         }
         return [.. replies];
+    }
+}
+
+/// <summary>
+/// What every call made with an attested key passes before its own checks, in order: the
+/// body's size, the address's rate limit, App Attest's assertion over the route and what is
+/// signed, the attested key's rate limit, and for a send the service's ceiling. Shared by
+/// FeedbackHandler and RecoveryHandler, so both admit a call the same way.
+/// </summary>
+internal sealed class Admission(IAppAttest attest, RateLimiter limiter, ILogger log)
+{
+    public async Task<FeedbackHandler.Answer?> AdmitAsync(RateLimiter.Kind kind, string request, byte[] body, byte[] signed, FeedbackHandler.Caller caller, CancellationToken cancel)
+    {
+        if (body.Length > FeedbackRequest.BodyLimit) return FeedbackHandler.Error(413, "too_large", "The request is over 1 MB.");
+        if (!limiter.TryAcquireAddress(kind, caller.Address)) return FeedbackHandler.RateLimitedBy(limiter);
+        AttestVerdict verdict;
+        try
+        {
+            verdict = await attest.VerifyAsync(new AttestInput(caller.AttestKeyId, caller.Assertion, request, signed), cancel);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.LogWarning("App Attest could not be checked: {Failure}.", e.GetType().Name);
+            return FeedbackHandler.Unavailable;
+        }
+        if (!verdict.Genuine || verdict.CallerKey is null) return FeedbackHandler.NotGenuine;
+        if (!limiter.TryAcquireKey(kind, verdict.CallerKey)) return FeedbackHandler.RateLimitedBy(limiter);
+        // The service's ceiling protects the repository from issues, so it counts only sends
+        // that would open one: within their key's and address's budgets and genuine.
+        if (kind == RateLimiter.Kind.Send && !limiter.TryAcquireServiceSend()) return FeedbackHandler.RateLimitedBy(limiter);
+        return null;
     }
 }

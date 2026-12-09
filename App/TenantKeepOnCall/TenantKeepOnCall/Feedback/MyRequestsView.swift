@@ -5,12 +5,14 @@ import SwiftUI
 // lay them out.
 
 /// The section in Send Feedback: each kept request, newest first, with its reference, kind,
-/// when it was sent, its status in words, and a count of Kainor's replies not yet opened.
+/// when it was sent, its status in words, and a count of Kainor's replies not yet opened; and,
+/// where Send Feedback sends from the app, Find my requests (loop F5), so a new phone with no
+/// requests kept still has the section.
 struct MyRequestsSection: View {
     let inbox: FeedbackInbox
 
     var body: some View {
-        if !inbox.requests.isEmpty || inbox.keychainUnreadable {
+        if !inbox.requests.isEmpty || inbox.keychainUnreadable || inbox.offersRecovery {
             Section {
                 ForEach(inbox.requests, id: \.reference) { request in
                     NavigationLink {
@@ -22,6 +24,14 @@ struct MyRequestsSection: View {
                     }
                     .badge(inbox.unseen(request.reference))
                     .accessibilityHint("Shows the replies and lets you answer.")
+                }
+                if inbox.offersRecovery {
+                    NavigationLink {
+                        FeedbackRecoveryView(inbox: inbox)
+                    } label: {
+                        Label("Find my requests", systemImage: "envelope.badge")
+                    }
+                    .accessibilityHint("Brings back requests you sent with your email, from this phone or another.")
                 }
             } header: {
                 Text("My Requests")

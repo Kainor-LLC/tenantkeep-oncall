@@ -60,6 +60,22 @@ public sealed class FeedbackRecord : ITableEntity
 
     public void WriteClaims(IReadOnlyCollection<ReplyClaimEntry> claims) =>
         ReplyClaims = claims.Count == 0 ? "" : JsonSerializer.Serialize(claims);
+
+    /// <summary>
+    /// The same record under another reply token's hash, for recovery by email (loop F5): every
+    /// field it holds is kept, the claims on answers included. A field added to the record
+    /// must be copied here too (a test checks every property).
+    /// </summary>
+    public FeedbackRecord WithTokenHash(string tokenHash) => new()
+    {
+        RowKey = tokenHash,
+        IssueNumber = IssueNumber,
+        Reference = Reference,
+        EmailHmac = EmailHmac,
+        Created = Created,
+        MissingSince = MissingSince,
+        ReplyClaims = ReplyClaims,
+    };
 }
 
 /// <summary>
@@ -90,6 +106,50 @@ public sealed class RetentionCursor : ITableEntity
     public string After { get; set; } = "";
 }
 
+/// <summary>
+/// A recovery code waiting to be entered (loop F5), keyed by the email address's HMAC in its
+/// own partition: an HMAC of the code under the service's key, never the code; when it
+/// expires; how many tries it has had. Deleted when it is used, at its last wrong try, when a
+/// new code for the same address replaces it, and by the daily Retention run once expired.
+/// </summary>
+public sealed class RecoveryCode : ITableEntity
+{
+    public const string Partition = "recovery";
+
+    public string PartitionKey { get; set; } = Partition;
+    /// <summary>The email address's HMAC, as on the reports' records.</summary>
+    public string RowKey { get; set; } = "";
+    public DateTimeOffset? Timestamp { get; set; }
+    public ETag ETag { get; set; }
+
+    /// <summary>HMAC-SHA256 of the code under the service's key, lowercase hex (RecoveryHandler.CodeHash).</summary>
+    public string CodeHash { get; set; } = "";
+    public DateTimeOffset Expires { get; set; }
+    public int Tries { get; set; }
+}
+
+/// <summary>What recovery by email reads and writes in the same table (loop F5).</summary>
+public interface IRecoveryStore
+{
+    /// <summary>Every report's record that carries this email HMAC.</summary>
+    Task<IReadOnlyList<FeedbackRecord>> ByEmailAsync(string emailHmac, CancellationToken cancel);
+    /// <summary>
+    /// Moves a record to a new token hash in one step: the record as read is deleted only if
+    /// nobody has written it since (its ETag), and <paramref name="replacement"/> is added in
+    /// the same transaction. False, with nothing changed, when it was written meanwhile or is
+    /// no longer there.
+    /// </summary>
+    Task<bool> RotateAsync(FeedbackRecord current, FeedbackRecord replacement, CancellationToken cancel);
+    /// <summary>The code waiting for this email HMAC, or null.</summary>
+    Task<RecoveryCode?> FindCodeAsync(string emailHmac, CancellationToken cancel);
+    /// <summary>Stores the code, replacing any waiting for the same address.</summary>
+    Task SaveCodeAsync(RecoveryCode code, CancellationToken cancel);
+    /// <summary>Writes the code only if nobody has written it since it was read. False otherwise.</summary>
+    Task<bool> ReplaceCodeAsync(RecoveryCode code, CancellationToken cancel);
+    /// <summary>Deletes the code as read, only if nobody has written it since. Nothing happens otherwise.</summary>
+    Task DeleteCodeAsync(RecoveryCode code, CancellationToken cancel);
+}
+
 public interface IFeedbackStore
 {
     /// <summary>The record whose reply token has this hash, or null.</summary>
@@ -114,10 +174,12 @@ public interface IRetentionState
     Task<string?> CursorAsync(CancellationToken cancel);
     /// <summary>Stores the token hash the next run starts after.</summary>
     Task SaveCursorAsync(string after, CancellationToken cancel);
+    /// <summary>Deletes every recovery code that expired at or before <paramref name="now"/>; how many.</summary>
+    Task<int> DeleteExpiredCodesAsync(DateTimeOffset now, CancellationToken cancel);
 }
 
 /// <summary>The feedback table in Azure Table Storage, reached by the function's identity.</summary>
-public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState
+public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecoveryStore
 {
     public const string TableName = "feedback";
 
@@ -198,5 +260,98 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState
     {
         await EnsureAsync(cancel);
         await _table.UpsertEntityAsync(new RetentionCursor { After = after }, TableUpdateMode.Replace, cancel);
+    }
+
+    public async Task<int> DeleteExpiredCodesAsync(DateTimeOffset now, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        var expired = new List<RecoveryCode>();
+        await foreach (var code in _table.QueryAsync<RecoveryCode>(r => r.PartitionKey == RecoveryCode.Partition, cancellationToken: cancel))
+            if (code.Expires <= now) expired.Add(code);
+        var deleted = 0;
+        foreach (var code in expired)
+        {
+            try
+            {
+                await _table.DeleteEntityAsync(RecoveryCode.Partition, code.RowKey, code.ETag, cancel);
+                deleted++;
+            }
+            catch (RequestFailedException e) when (e.Status is 412 or 404)
+            {
+                // A new code for the address was stored meanwhile, or this one went: left as it is.
+            }
+        }
+        return deleted;
+    }
+
+    // Recovery by email (IRecoveryStore).
+
+    public async Task<IReadOnlyList<FeedbackRecord>> ByEmailAsync(string emailHmac, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        var found = new List<FeedbackRecord>();
+        await foreach (var record in _table.QueryAsync<FeedbackRecord>(r => r.PartitionKey == FeedbackRecord.Partition && r.EmailHmac == emailHmac, cancellationToken: cancel))
+            found.Add(record);
+        return found;
+    }
+
+    public async Task<bool> RotateAsync(FeedbackRecord current, FeedbackRecord replacement, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        try
+        {
+            await _table.SubmitTransactionAsync(
+            [
+                new TableTransactionAction(TableTransactionActionType.Delete, current, current.ETag),
+                new TableTransactionAction(TableTransactionActionType.Add, replacement),
+            ], cancel);
+            return true;
+        }
+        catch (RequestFailedException e) when (e.Status is 412 or 404 or 409)
+        {
+            return false;
+        }
+    }
+
+    public async Task<RecoveryCode?> FindCodeAsync(string emailHmac, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        var found = await _table.GetEntityIfExistsAsync<RecoveryCode>(RecoveryCode.Partition, emailHmac, cancellationToken: cancel);
+        return found.HasValue ? found.Value : null;
+    }
+
+    public async Task SaveCodeAsync(RecoveryCode code, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        await _table.UpsertEntityAsync(code, TableUpdateMode.Replace, cancel);
+    }
+
+    public async Task<bool> ReplaceCodeAsync(RecoveryCode code, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        try
+        {
+            var written = await _table.UpdateEntityAsync(code, code.ETag, TableUpdateMode.Replace, cancel);
+            // The code as now stored, so a delete that follows is made over this write.
+            code.ETag = written.Headers.ETag ?? default;
+            return true;
+        }
+        catch (RequestFailedException e) when (e.Status is 412 or 404)
+        {
+            return false;
+        }
+    }
+
+    public async Task DeleteCodeAsync(RecoveryCode code, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        try
+        {
+            await _table.DeleteEntityAsync(RecoveryCode.Partition, code.RowKey, code.ETag, cancel);
+        }
+        catch (RequestFailedException e) when (e.Status is 412 or 404)
+        {
+            // Replaced by a new code meanwhile, or gone already: left as it is.
+        }
     }
 }

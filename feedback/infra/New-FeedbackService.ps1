@@ -16,19 +16,29 @@
     3. A Log Analytics workspace capped at 0.1 GB a day and Application Insights on it. Run
        watch/infra/Set-LogLocationBlanking.ps1 against the workspace afterwards, so its log
        keeps no city or country.
-    4. A Key Vault with role-based access and purge protection, holding two secrets:
+    4. A Key Vault with role-based access and purge protection, holding two secrets, and a
+       third once recovery by email is set up:
        feedback-email-key, 32 random bytes made in memory here when it does not exist (the key
        of the reply email's HMAC; it must never change, so an existing one is never
        replaced), and github-app-key, the GitHub App's private key, from -GitHubAppKeyPath
-       when given. Both go straight to Key Vault's REST API from this process, never as an
-       argument to az, so neither shows in the process list.
+       when given; and mail-connection, the connection string of the Azure Communication
+       Services Email resource that sends recovery codes (loop F5), from -MailConnectionPath
+       when given. Each goes straight to Key Vault's REST API from this process, never as an
+       argument to az, so none shows in the process list.
     5. A Flex Consumption function app, .NET 10 isolated, with a system-assigned identity.
        httpsOnly is false when such an app is created, so it is set and then read back; the
        script stops if it is not true.
     6. The identity's roles, and nothing more: Storage Blob Data Owner and Storage Queue Data
        Contributor (the Functions host's own storage), Storage Table Data Contributor (the
-       feedback table), Key Vault Secrets User (the two secrets).
-    7. The app settings the function reads (feedback/function/FeedbackOptions.cs).
+       feedback table), Key Vault Secrets User (the vault's secrets: the email key, the App's
+       private key and, once stored, the mail connection string).
+    7. The app settings the function reads (feedback/function/FeedbackOptions.cs). MAIL_SENDER
+       and MAIL_CONNECTION_SECRET_URI only with -MailSender, and only once mail-connection is
+       in the vault; until then recovery by email answers 503 recovery_unavailable.
+
+    The mail resource, its Kainor domain and the domain's DNS records are not made here: they
+    are Connor's, by hand (feedback/README.md). The identity needs no further role for mail:
+    it reads the connection string with Key Vault Secrets User.
 
     Nothing is published: the code goes up separately, on Connor's word, with
     func azure functionapp publish. The GitHub App and the repositories are made by hand
@@ -43,6 +53,15 @@
 .PARAMETER GitHubAppKeyPath
     A private key downloaded from the App's settings page, PEM. Stored as github-app-key,
     replacing what is there. Delete the downloaded file afterwards.
+
+.PARAMETER MailSender
+    The verified sender recovery codes come from, an address on the mail resource's Kainor
+    domain, for example DoNotReply@mail.kainor.com. Leave it out and recovery by email stays
+    unavailable.
+
+.PARAMETER MailConnectionPath
+    A file holding the mail resource's connection string (its Keys page), one line. Stored as
+    mail-connection, replacing what is there. Only with -MailSender. Delete the file afterwards.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -51,6 +70,8 @@ param(
     [string] $GitHubOwner = 'Kainor-LLC',
     [string] $GitHubRepository = 'tenantkeep-feedback-private',
     [string] $GitHubAppKeyPath,
+    [string] $MailSender,
+    [string] $MailConnectionPath,
     [string] $Prefix = 'kainor-feedback-prod',
     [string] $Location = 'centralus'
 )
@@ -61,6 +82,9 @@ $ErrorActionPreference = 'Stop'
 if ($GitHubAppId -notmatch '^[0-9]+$') { throw "-GitHubAppId is the App's numeric ID." }
 if ($GitHubInstallationId -notmatch '^[0-9]+$') { throw "-GitHubInstallationId is the installation's number." }
 if ($GitHubAppKeyPath -and -not (Test-Path -LiteralPath $GitHubAppKeyPath -PathType Leaf)) { throw "No file at $GitHubAppKeyPath." }
+if ($MailSender -and $MailSender -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { throw '-MailSender is the address codes are sent from.' }
+if ($MailConnectionPath -and -not $MailSender) { throw '-MailConnectionPath goes with -MailSender.' }
+if ($MailConnectionPath -and -not (Test-Path -LiteralPath $MailConnectionPath -PathType Leaf)) { throw "No file at $MailConnectionPath." }
 
 $group = "$Prefix-rg"
 $storage = ($Prefix -replace '-', '') + 'st'
@@ -71,6 +95,7 @@ $function = "$Prefix-func"
 $table = 'feedback'
 $emailSecret = 'feedback-email-key'
 $githubSecret = 'github-app-key'
+$mailSecret = 'mail-connection'
 
 function Invoke-Az {
     $out = & az @args --only-show-errors
@@ -166,6 +191,22 @@ if ($GitHubAppKeyPath) {
 } elseif ($secrets -notcontains $githubSecret) {
     Write-Warning "$vault has no $githubSecret yet. Run this again with -GitHubAppKeyPath; until then every send fails."
 }
+# Recovery by email: the mail settings are written only once their secret is there, so the
+# service never points at a connection string the vault does not hold.
+$mailReady = $false
+if ($MailConnectionPath) {
+    if ($PSCmdlet.ShouldProcess("$vault/$mailSecret", "Store the mail resource's connection string from $MailConnectionPath")) {
+        Set-VaultSecret $mailSecret (Get-Content -LiteralPath $MailConnectionPath -Raw).Trim() 'text/plain'
+        $mailReady = $true
+    } elseif ($WhatIfPreference -or $secrets -contains $mailSecret) {
+        $mailReady = $true
+    } else {
+        Write-Warning "$mailSecret was not stored, so the mail settings were not written."
+    }
+} elseif ($MailSender) {
+    if ($secrets -contains $mailSecret) { $mailReady = $true }
+    else { Write-Warning "$vault has no $mailSecret yet, so the mail settings were not written. Run this again with -MailSender and -MailConnectionPath; until then recovery by email is unavailable." }
+}
 
 # 5. The function app, and httpsOnly read back
 $site = Find-Az functionapp show --name $function --resource-group $group
@@ -225,6 +266,10 @@ $settings = [ordered]@{
     GITHUB_REPOSITORY                = $GitHubRepository
     GITHUB_KEY_SECRET_URI            = "https://$vault.vault.azure.net/secrets/$githubSecret"
     EMAIL_KEY_SECRET_URI             = "https://$vault.vault.azure.net/secrets/$emailSecret"
+}
+if ($mailReady) {
+    $settings['MAIL_SENDER'] = $MailSender
+    $settings['MAIL_CONNECTION_SECRET_URI'] = "https://$vault.vault.azure.net/secrets/$mailSecret"
 }
 if ($site -or $WhatIfPreference) {
     if ($PSCmdlet.ShouldProcess($function, "Set the app settings: $($settings.Keys -join ', ')")) {

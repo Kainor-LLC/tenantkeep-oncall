@@ -172,6 +172,21 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         }
     }
 
+    /// Requests found by email (loop F5), each with the new reply token the service issued.
+    /// One already held takes the new token, since the service no longer knows the old one,
+    /// and keeps its kind, when it was sent and which replies were opened. One not held is
+    /// added with when the service says it was sent and no kind, which the service does not
+    /// keep. No new item: these go in the seventh, as every request does.
+    mutating func merge(recovered: [FeedbackRecoveredRequest]) {
+        for found in recovered {
+            if let index = requests.firstIndex(where: { FeedbackReference.same($0.reference, found.reference) }) {
+                requests[index].token = found.token
+            } else {
+                requests.append(Request(reference: found.reference, token: found.token, sent: found.sent))
+            }
+        }
+    }
+
     /// Forgets a request, as the person asks once the service no longer has it on record.
     mutating func remove(_ reference: String) {
         requests.removeAll { FeedbackReference.same($0.reference, reference) }

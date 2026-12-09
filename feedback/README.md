@@ -1,12 +1,12 @@
 # TenantKeep Feedback Service
 
-Feedback from inside the app: a bug, a feature request, a question or a security problem, sent from Send Feedback, kept as an issue in Kainor's private GitHub repository, with Kainor's replies coming back to the app. The plan is `FEEDBACK-PLAN.md` in the private repository; this is loop F2, the service's core, with App Attest from loop F2b and what is deleted when from loop F2c.
+Feedback from inside the app: a bug, a feature request, a question or a security problem, sent from Send Feedback, kept as an issue in Kainor's private GitHub repository, with Kainor's replies coming back to the app. The plan is `FEEDBACK-PLAN.md` in the private repository; this is loop F2, the service's core, with App Attest from loop F2b, what is deleted when from loop F2c, and recovery by email from loop F5.
 
-It is not published, and nothing here has been run against Azure, GitHub or a real App Attest key. Recovery by email (F5) and push for replies (F7) are later loops, and so is the app's side of App Attest (F3, F6).
+It is not published, and nothing here has been run against Azure, GitHub or a real App Attest key. Push for replies (F7) is a later loop, and so is the Mac's side (F6). Recovery by email needs a mail resource on a Kainor domain that has not been made, so until it is, both recovery endpoints answer `503 recovery_unavailable`.
 
 ## What It Does
 
-An Azure Functions app (.NET 10 isolated, Flex Consumption), in the same shape as `relay/function` and `watch/function`. Five endpoints, and once a day a timer function, Retention, that deletes what the service keeps when its time is up (see How Long It Is Kept):
+An Azure Functions app (.NET 10 isolated, Flex Consumption), in the same shape as `relay/function` and `watch/function`. Seven endpoints, and once a day a timer function, Retention, that deletes what the service keeps when its time is up (see How Long It Is Kept):
 
 | Endpoint | What it does |
 |---|---|
@@ -15,6 +15,8 @@ An Azure Functions app (.NET 10 isolated, Flex Consumption), in the same shape a
 | `POST /feedback` | Takes a kind, the text, an optional diagnostic report, an optional reply email and the phone's reply token. Opens an issue in the private repository through the GitHub App, labelled with the kind (`bug`, `feature`, `question`, `security`). Answers `201` with a reference, `{"reference":"TK-142","reportAttached":true}`. |
 | `GET /feedback/threads` | For the reply tokens in the `X-Feedback-Tokens` header (1 to 50, separated by commas): each request's status, whether its issue is locked, and its replies, `{"threads":[{"reference":"TK-142","status":"received","locked":false,"replies":[...]}]}`. A token the service does not know is left out of the answer. `locked` is GitHub's `locked` for the issue, and `false` for an issue that is `unavailable`; the app keeps its answer box closed while it is `true`. |
 | `POST /feedback/threads/{ref}/reply` | The person's answer, `{"token":"...","replyId":"...","text":"..."}`, posted on the issue as a comment by the GitHub App. A reference and a token that do not belong together are answered `404`, the same as an unknown token. `replyId` is the phone's own random value for this one answer, in the same form as a reply token, and the same on every try of it; an answer already posted with it is answered `409 reply_used` and not posted again, and a try that arrives while another try of the same answer is still under way is answered `503 unavailable` (Threads and Status). |
+| `POST /feedback/recover/start` | `{"email":"..."}`. When any record carries the address's HMAC, a six-digit code is mailed to it. Answers `202` `{"accepted":true}` whether or not any did (Recovery by Email). |
+| `POST /feedback/recover/finish` | `{"email":"...","code":"..."}`. On the right code, every record with the address's HMAC gets a new reply token, and the answer is `200` `{"requests":[{"reference":"TK-142","sent":"...","token":"..."}]}`. The old tokens stop working. |
 
 The body of a send:
 
@@ -24,7 +26,7 @@ The body of a send:
 
 `kind` is `bug`, `feature`, `question` or `security`. `report` and `email` may be left out. `token` is the phone's own random value, base64url, 43 to 128 characters (at least 256 bits); the phone keeps it and the reference in its Keychain (loop F3).
 
-The three calls after the attestation each carry an App Attest assertion (see App Attest below). Errors are JSON, `{"error":"code","message":"..."}`: `400 bad_request`, `400 bad_email`, `401 not_genuine`, `401 challenge_refused`, `404 not_found`, `409 token_used`, `409 thread_closed`, `409 reply_used`, `410 thread_gone`, `413 too_large`, `413 text_too_long`, `413 report_too_large`, `429 rate_limited` (with `Retry-After`), `503 unavailable`.
+The calls after the attestation each carry an App Attest assertion (see App Attest below). Errors are JSON, `{"error":"code","message":"..."}`: `400 bad_request`, `400 bad_email`, `401 not_genuine`, `401 challenge_refused`, `403 code_refused`, `404 not_found`, `409 token_used`, `409 thread_closed`, `409 reply_used`, `410 thread_gone`, `413 too_large`, `413 text_too_long`, `413 report_too_large`, `429 rate_limited` (with `Retry-After`), `503 unavailable`, `503 recovery_unavailable`.
 
 ### The Issue
 
@@ -55,6 +57,18 @@ Nothing else: not the report's comments, not the automation's comments, not a co
 
 Status comes from the issue: closed as not planned, or closed with `status:wont-do`, is `wontDo`; closed otherwise is `done`. An open issue is `done`, `wontDo`, `inProgress` or `planned` by the labels `status:done`, `status:wont-do`, `status:in-progress` and `status:planned`, in that order, and `received` with none of them. A deleted issue is `unavailable` until a Retention run deletes its record, normally the next (How Long It Is Kept); after that the token finds nothing. F8's status sync from the public issue sets those labels.
 
+### Recovery by Email
+
+The service keeps only an HMAC of a reply email and only the SHA-256 of a reply token, so it cannot hand a token back. A person on a new phone, or who deleted the app, gets new ones instead.
+
+1. **Start.** The app sends the address. The service makes its HMAC as a send does (trimmed, lowercased, the same key), and when any record carries it, makes a six-digit code, stores an HMAC of it (under the same key, with the address's HMAC and a label of its own; never the code) with its expiry, ten minutes on, and a try count of 0, keyed by the address's HMAC, replacing any code waiting for that address, and mails the code. The answer is `202` `{"accepted":true}` either way, and also when the code could not be stored or mailed (logged by kind), so the answer never says whether an address has requests. Nor does the time it takes: every start that reaches the lookup is answered three seconds after the lookup began, match or not, and storing and mailing a code run beside that wait rather than before the answer (a code still being sent at three seconds goes on after the answer, and a warning says so).
+2. **The mail** is plain text: the code, that it expires in 10 minutes, that Kainor never asks for it by phone or by email reply, and that nothing changes unless it is entered. Nothing about the requests: no reference, no title, no text. It goes through Azure Communication Services Email from a verified sender on a Kainor domain, with engagement tracking turned off, so it carries no tracking pixel or rewritten link.
+3. **Finish.** The app sends the address and the code. The try is counted on the stored code first, written only over the code as read, so tries made at the same moment cannot share a count. A wrong code is answered `403 code_refused`; the fifth wrong try deletes the code. An expired code, a used one, and an address that was never sent one get the same `403 code_refused`, so this answer says nothing about the address either. On the right code, each record with the address's HMAC is moved to the SHA-256 of a new token, made by the service (32 random bytes, base64url, the same form as the phone's), in one table transaction that deletes the record as read and adds it under the new hash, keeping everything else on it: the issue, the reference, when it was sent, the email HMAC, when its issue went missing, and the claims on answers being posted (Threads and Status), so a claim held by a try still under way keeps out a second try of the same answer. A record written meanwhile is read again and moved as it now stands; one deleted meanwhile is left out. Then the code is deleted, and the answer lists each request's reference, when it was sent and its new token. The service does not keep a request's kind, so none is answered; the phone keeps the kind of any request it already held.
+
+The old phone's tokens find nothing after that: its threads read leaves those requests out, and an answer from it is `404 not_found`. If the finish's answer is lost, the new tokens are lost with it and the code is gone: ask for a new code. If the moves fail part way (`503 unavailable`), the code is kept and the same code can be tried again, which gives every record a token again.
+
+With no mail sender configured (the settings `MAIL_SENDER` and `MAIL_CONNECTION_SECRET_URI`, Setup), both endpoints answer `503 recovery_unavailable` before anything else, and the app says finding requests by email is not available yet.
+
 ## What It Stores, and What It Does Not
 
 One row per report in the `feedback` table, keyed by the SHA-256 of the reply token:
@@ -65,6 +79,14 @@ One row per report in the `feedback` table, keyed by the SHA-256 of the reply to
 - when it was sent;
 - when GitHub first answered `404` or `301` for its issue, while it still does (How Long It Is Kept), and nothing otherwise;
 - for each answer from the app being posted, or among the 20 newest posted (Threads and Status): the SHA-256 of its `replyId` (never the ID), a random value naming the try that claimed it, when that try claimed it, and whether it was posted. Never the answer's text.
+
+When a request is recovered by email (Recovery by Email), its row is moved to the SHA-256 of the new token, and the old hash is gone.
+
+For each address a recovery code was sent to and not yet used, a row (partition `recovery`), keyed by the address's HMAC:
+
+- an HMAC-SHA256 of the code under the key in Key Vault (never the code);
+- when it expires, ten minutes after it was made;
+- how many tries it has had, five at most.
 
 And one row (partition `retention`) holding the token hash of the last record the Retention run went through, so the next run starts after it.
 
@@ -89,6 +111,7 @@ Once a day, at 03:30 UTC, the Retention function (`Retention.cs`) deletes:
 - **A report's record whose issue was deleted, at the next run that reaches it.** When GitHub answers `410 Gone` for the issue, the record maps to nothing and is deleted, however recently the issue was closed and even if it never was. A repository with issues turned off also answers 410 for every issue, so the service first asks GitHub, once in that run, whether the repository answers at its configured name with issues turned on, and deletes nothing on a 410 unless it does. If that question fails, it is not asked again in the same run, and every 410 record is kept until the next.
 - **A report's record whose issue has answered `404` or `301` for 180 days.** The first such answer is stored with the record, and the 180 days are counted from it. Any other answer from GitHub for the issue (the issue itself, or a 410) clears the date, so a later 404 starts the 180 days again; a read that fails leaves it as it was. The run writes the date only over the record as it last read it: when the record was written since, by an answer's claim for one, it reads the record again and writes the date on that, so a claim taken while the run goes on is never wiped. So a repository moved or renamed for good, or an issue moved to another repository, does not keep its records forever, and a wrong setting has 180 days of warnings, one per record per run, before it deletes anything.
 - **A used challenge, a day after it expired.** By then it can no longer be taken anyway, since a challenge is only good for five minutes.
+- **A recovery code whose ten minutes are up.** A code is also deleted when it is used, at its fifth wrong try, at a finish that finds it expired, and when a new start for the same address replaces it; this catches the rest.
 - **An App Attest key that no call has used for 180 days.** Every call that passes App Attest writes the key's counter, and the table stamps the row with the time of that write; a key whose last write is 180 days old is deleted, unless a call writes it while the run is deciding, which keeps it. After that, the install's calls are answered `401 not_genuine` until the app makes a new key and attests it (F3).
 
 A failure deletes nothing. If GitHub cannot be opened, every record is kept. If one issue cannot be read, its record is kept and the run goes on to the next. If GitHub cannot be reached or says it is limiting, that record and every one not yet asked about are kept until the next day's run. A record whose issue GitHub answers `404` or `301` for is kept and logged with its reference every run until its 180 days are up: a wrong `GITHUB_REPOSITORY` or a lost access also answers 404, and a renamed repository also answers 301, so neither deletes before then. Fix such a setting within 180 days of the first warning, or the records it hides are deleted.
@@ -99,7 +122,7 @@ The private issue itself, with the text, the report and the email, is not delete
 
 ## What It Logs
 
-Warnings and errors only, and only a failure's kind, GitHub's status and a reference such as TK-142. The one exception is Retention's line once a day, at Information, with counts only: `Retention reports= gone= lost= unread= challenges= keys=` (records deleted 90 days after close, records whose issue was deleted, records whose issue answered 404 or 301 for 180 days, records kept because GitHub could not be asked or did not show the issue, used challenges and unused keys deleted). Never a request body, the text, the report, the email, a token or its hash, and never an exception's message, because client libraries can quote what was sent in theirs. The rate limiter keeps its counters in memory, keyed by an HMAC of the address or the key ID under a key made when the process starts, as the relay does. Run `watch/infra/Set-LogLocationBlanking.ps1` on the service's workspace so Application Insights keeps no city or country.
+Warnings and errors only, and only a failure's kind, GitHub's status and a reference such as TK-142. The one exception is Retention's line once a day, at Information, with counts only: `Retention reports= gone= lost= unread= challenges= keys= codes=` (records deleted 90 days after close, records whose issue was deleted, records whose issue answered 404 or 301 for 180 days, records kept because GitHub could not be asked or did not show the issue, used challenges, unused keys and expired recovery codes deleted). Never a request body, the text, the report, the email or its HMAC, a recovery code, a token or its hash, and never an exception's message, because client libraries can quote what was sent in theirs. The rate limiter keeps its counters in memory, keyed by an HMAC of the address or the key ID under a key made when the process starts, as the relay does. Run `watch/infra/Set-LogLocationBlanking.ps1` on the service's workspace so Application Insights keeps no city or country.
 
 ## Limits
 
@@ -107,8 +130,9 @@ Warnings and errors only, and only a failure's kind, GitHub's status and a refer
 - Diagnostic report: 200 KB (204,800 bytes of UTF-8).
 - Reply email: 254 characters.
 - The whole body: 1 MB.
-- Per attested App Attest key over ten minutes: 5 sends, 60 thread reads, 20 replies. A key is counted only once its assertion has been verified, so naming another install's key ID spends nothing of its budget.
-- Per address over ten minutes, as a backstop counted before App Attest has looked: 20 sends, 240 thread reads, 80 replies, 20 challenges, 10 attestations. The challenge and attestation endpoints, which come before a key exists, have only this limit.
+- Per attested App Attest key over ten minutes: 5 sends, 60 thread reads, 20 replies, 5 recovery starts, 10 recovery finishes. A key is counted only once its assertion has been verified, so naming another install's key ID spends nothing of its budget.
+- Per email address, by its HMAC, over ten minutes, whatever the install: 3 recovery starts (so 3 codes mailed at most) and 10 recovery finishes. Each code also allows 5 tries of its own.
+- Per address over ten minutes, as a backstop counted before App Attest has looked: 20 sends, 240 thread reads, 80 replies, 20 recovery starts, 40 recovery finishes, 20 challenges, 10 attestations. The challenge and attestation endpoints, which come before a key exists, have only this limit.
 - For the whole service, per instance: 200 sends, counting only sends within their key's and address's budgets that pass App Attest, so one caller's refused requests cannot use it up; and 1,000 attestations. The attestation ceiling counts every request within its address's budget, before the body is read, so malformed or refused attestations spend it too: about 100 addresses sending junk can use it up, and new installs on that instance then cannot attest until the window turns. Counting later would not cure that, since anyone can have a challenge, so it is a known limit, not a defect.
 - The address is the one the worker sees for the connection; whether that is the phone's address or the Functions host's own on Flex Consumption is not yet checked (verify). If it is the host's, every caller shares the address budgets per instance, and the per-key limits are what tell installs apart.
 
@@ -134,6 +158,8 @@ Any other failure is `401 not_genuine`. The key is then stored (see What It Stor
 | `POST /feedback` | `POST /feedback`, a line feed, the body |
 | `GET /feedback/threads` | `GET /feedback/threads`, a line feed, the `X-Feedback-Tokens` header's value exactly as sent |
 | `POST /feedback/threads/{ref}/reply` | `POST /feedback/threads/TK-142/reply` (the reference as in the path), a line feed, the body |
+| `POST /feedback/recover/start` | `POST /feedback/recover/start`, a line feed, the body |
+| `POST /feedback/recover/finish` | `POST /feedback/recover/finish`, a line feed, the body |
 
 The service checks that the key is stored (and is not a development key while those are refused), that the stored public key verifies the assertion's signature (ECDSA P-256 with SHA-256 over SHA-256(authenticator data, then SHA-256(client data))), that the authenticator data's app ID hash is the key's app's, and that the counter is above the stored one. It stores the new counter, written only if no other call wrote the key meanwhile, before the call goes on, so one assertion is taken once. Calls with one key must therefore reach the service in the order their assertions were made: the app should make one call at a time.
 
@@ -149,17 +175,18 @@ The GitHub App "TenantKeep Feedback", owned by Kainor-LLC, installed on the two 
 
 ## Setup
 
-`infra/New-FeedbackService.ps1` makes the Azure side: the resource group, a storage account reached by identity only and the table, a capped Log Analytics workspace and Application Insights, a Key Vault with the email key (made in memory) and the App's private key (from a file), the Flex Consumption function app with `httpsOnly` set and read back, the identity's four roles, and the app settings. `-WhatIf` reads what exists and changes nothing. It has not been run.
+`infra/New-FeedbackService.ps1` makes the Azure side: the resource group, a storage account reached by identity only and the table, a capped Log Analytics workspace and Application Insights, a Key Vault with the email key (made in memory), the App's private key (from a file) and, for recovery by email, the mail resource's connection string (from a file), the Flex Consumption function app with `httpsOnly` set and read back, the identity's four roles, and the app settings. `-WhatIf` reads what exists and changes nothing. It has not been run.
 
 ```
 pwsh ./feedback/infra/New-FeedbackService.ps1 -GitHubAppId <id> -GitHubInstallationId <number> -WhatIf
 pwsh ./feedback/infra/New-FeedbackService.ps1 -GitHubAppId <id> -GitHubInstallationId <number> -GitHubAppKeyPath <downloaded .pem>
+pwsh ./feedback/infra/New-FeedbackService.ps1 -GitHubAppId <id> -GitHubInstallationId <number> -MailSender <sender address> -MailConnectionPath <file with the connection string>
 pwsh ./watch/infra/Set-LogLocationBlanking.ps1 -ResourceGroup kainor-feedback-prod-rg -Workspace kainor-feedback-prod-law
 ```
 
-Before it, by hand and on Connor's word: create the GitHub App and the two repositories (plan, "GitHub"), and the labels `bug`, `feature`, `question`, `security` and the four `status:` labels in the private repository. After it, publishing the code is a separate step, on Connor's word.
+Before it, by hand and on Connor's word: create the GitHub App and the two repositories (plan, "GitHub"), and the labels `bug`, `feature`, `question`, `security` and the four `status:` labels in the private repository. After it, publishing the code is a separate step, on Connor's word. For recovery by email, also by hand and on Connor's word: an Azure Communication Services resource with an Email service, a custom domain on kainor.com verified with the DNS records it asks for (a change to kainor.com's DNS), a sender address on it, and the domain connected to the resource; then the script again with `-MailSender` and `-MailConnectionPath` (the resource's connection string, from its Keys page, in a file deleted afterwards). The script makes none of these and writes the mail settings only once the connection string is in the vault.
 
-The app settings, all read by `FeedbackOptions.cs`: `FEEDBACK_STORAGE_ACCOUNT`, `GITHUB_APP_ID`, `GITHUB_INSTALLATION_ID`, `GITHUB_OWNER`, `GITHUB_REPOSITORY`, `GITHUB_KEY_SECRET_URI`, `EMAIL_KEY_SECRET_URI`. One more is optional and the script does not write it: `APP_ATTEST_ALLOW_DEVELOPMENT` (`true` or `false`, see App Attest), left out so the service in Azure refuses development keys. Set it to `true` only for a test against the service from an Xcode build. The Retention timer keeps its schedule's state in the storage account through `AzureWebJobsStorage`, which the script already sets.
+The app settings, all read by `FeedbackOptions.cs`: `FEEDBACK_STORAGE_ACCOUNT`, `GITHUB_APP_ID`, `GITHUB_INSTALLATION_ID`, `GITHUB_OWNER`, `GITHUB_REPOSITORY`, `GITHUB_KEY_SECRET_URI`, `EMAIL_KEY_SECRET_URI`. Two more, `MAIL_SENDER` and `MAIL_CONNECTION_SECRET_URI`, are set together or not at all (one without the other stops the service starting), and only by the script's `-MailSender`; without them recovery by email answers `503 recovery_unavailable`. One more is optional and the script does not write it: `APP_ATTEST_ALLOW_DEVELOPMENT` (`true` or `false`, see App Attest), left out so the service in Azure refuses development keys. Set it to `true` only for a test against the service from an Xcode build. The Retention timer keeps its schedule's state in the storage account through `AzureWebJobsStorage`, which the script already sets.
 
 ## Tests
 
@@ -168,4 +195,4 @@ dotnet test feedback/function/tests/TenantKeep.Feedback.Tests
 pwsh -NoProfile -Command 'Invoke-Pester ./feedback/infra/tests'
 ```
 
-The function's tests run every endpoint and the Retention run against stand-ins for GitHub, the table and the email key, with App Attest both as a stand-in and as it runs, over attestations and assertions made by the tests with generated keys and a stand-in for Apple's certificate authority (no real device's data), and the GitHub App client against a stand-in for api.github.com; nothing leaves the machine. The script's tests run it against a fake Azure CLI and a fake Key Vault.
+The function's tests run every endpoint and the Retention run against stand-ins for GitHub, the table, the email key and the mail sender, with App Attest both as a stand-in and as it runs, over attestations and assertions made by the tests with generated keys and a stand-in for Apple's certificate authority (no real device's data), and the GitHub App client against a stand-in for api.github.com; nothing leaves the machine. The script's tests run it against a fake Azure CLI and a fake Key Vault. Azure's mail client itself (`AcsRecoveryMail` in `RecoveryMail.cs`) is not run by a test: no mail has been sent.

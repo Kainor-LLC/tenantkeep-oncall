@@ -51,6 +51,20 @@ builder.Services.AddSingleton<IAppAttest>(provider => new AppAttestService(
     provider.GetRequiredService<TimeProvider>(),
     options.AllowDevelopmentAppAttest));
 builder.Services.AddSingleton<FeedbackHandler>();
+// Recovery by email (loop F5): codes go out through Azure Communication Services Email once
+// MAIL_SENDER and MAIL_CONNECTION_SECRET_URI are set; until then recovery answers 503
+// recovery_unavailable and no mail client is made.
+builder.Services.AddSingleton<IRecoveryStore>(feedbackTable);
+if (options.MailConfigured)
+{
+    var mailSecret = new KeyVaultSecretIdentifier(new Uri(options.MailConnectionSecretUri!));
+    builder.Services.AddSingleton<IRecoveryMail>(new AcsRecoveryMail(Vault(options.MailConnectionSecretUri!), mailSecret.Name, options.MailSender!));
+}
+else
+{
+    builder.Services.AddSingleton<IRecoveryMail>(new NoRecoveryMail());
+}
+builder.Services.AddSingleton<RecoveryHandler>();
 // Retention (loop F2c): once a day, what the service keeps is deleted when its time is up.
 builder.Services.AddSingleton<Retention>();
 

@@ -28,7 +28,9 @@ namespace Kainor.TenantKeep.Feedback;
 ///   clears the stored date;
 /// - a used challenge a day after it expired, when it can no longer be taken anyway;
 /// - an App Attest key no assertion has used for 180 days (the table's Timestamp, written by
-///   every counter update), unless one uses it while the run is deciding.
+///   every counter update), unless one uses it while the run is deciding;
+/// - a recovery code (loop F5: the email address's HMAC, an HMAC of the code, its expiry and
+///   try count) whose 10 minutes are up and that nobody used, deleted, or replaced since.
 ///
 /// The reports are gone through in token hash order, starting after the last record the
 /// previous run went through (IRetentionState's cursor) and going round once, so a table larger
@@ -53,7 +55,7 @@ public sealed class Retention(IFeedbackStore reports, IRetentionState state, IAt
     /// <paramref name="Lost"/>: reports whose issue answered 404 or 301 for 180 days), and how
     /// many reports were kept because GitHub could not be asked or did not show the issue.
     /// </summary>
-    public sealed record Outcome(int Reports, int Unread, int Challenges, int Keys, int Gone = 0, int Lost = 0);
+    public sealed record Outcome(int Reports, int Unread, int Challenges, int Keys, int Gone = 0, int Lost = 0, int Codes = 0);
 
     /// <summary>
     /// Whether a report's record goes, given its issue as GitHub answered: closed, with a
@@ -69,10 +71,11 @@ public sealed class Retention(IFeedbackStore reports, IRetentionState state, IAt
         var (deleted, gone, lost, unread) = await ReportsAsync(now, cancel);
         var challenges = await ChallengesAsync(now, cancel);
         var keys = await KeysAsync(now, cancel);
+        var codes = await CodesAsync(now, cancel);
         // Counts only: one line a day that says the run happened and what it did.
-        log.LogInformation("Retention reports={Reports} gone={Gone} lost={Lost} unread={Unread} challenges={Challenges} keys={Keys}",
-            deleted, gone, lost, unread, challenges, keys);
-        return new Outcome(deleted, unread, challenges, keys, gone, lost);
+        log.LogInformation("Retention reports={Reports} gone={Gone} lost={Lost} unread={Unread} challenges={Challenges} keys={Keys} codes={Codes}",
+            deleted, gone, lost, unread, challenges, keys, codes);
+        return new Outcome(deleted, unread, challenges, keys, gone, lost, codes);
     }
 
     async Task<(int Deleted, int Gone, int Lost, int Unread)> ReportsAsync(DateTimeOffset now, CancellationToken cancel)
@@ -289,5 +292,18 @@ public sealed class Retention(IFeedbackStore reports, IRetentionState state, IAt
             log.LogWarning("Retention stopped deleting unused keys: {Failure}.", e.GetType().Name);
         }
         return deleted;
+    }
+
+    async Task<int> CodesAsync(DateTimeOffset now, CancellationToken cancel)
+    {
+        try
+        {
+            return await state.DeleteExpiredCodesAsync(now, cancel);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.LogWarning("Retention stopped deleting expired recovery codes: {Failure}.", e.GetType().Name);
+            return 0;
+        }
     }
 }

@@ -12,16 +12,24 @@ namespace Kainor.TenantKeep.Feedback;
 /// is counted before App Attest has looked at the request. The challenge and attestation
 /// endpoints come before a key is attested, so they count by address only. Sending and
 /// attesting each have a ceiling for the whole service, so a flood cannot fill the private
-/// repository or the table.
+/// repository or the table. Recovery by email (loop F5) is counted by attested key and by the
+/// address's HMAC as well, so one address cannot be sent a stream of codes or have its code
+/// guessed at from many installs.
 /// </summary>
 public sealed class RateLimiter
 {
-    public enum Kind { Send, Threads, Reply, Challenge, Attest }
+    public enum Kind { Send, Threads, Reply, Challenge, Attest, RecoverStart, RecoverFinish }
 
     /// <summary>Per attested key.</summary>
-    public const int SendPerKey = 5, ThreadsPerKey = 60, ReplyPerKey = 20;
+    public const int SendPerKey = 5, ThreadsPerKey = 60, ReplyPerKey = 20, RecoverStartPerKey = 5, RecoverFinishPerKey = 10;
     /// <summary>Per address: the backstop for the three above, and the only limit for a challenge and an attestation.</summary>
-    public const int SendPerAddress = 20, ThreadsPerAddress = 240, ReplyPerAddress = 80, ChallengePerAddress = 20, AttestPerAddress = 10;
+    public const int SendPerAddress = 20, ThreadsPerAddress = 240, ReplyPerAddress = 80, ChallengePerAddress = 20, AttestPerAddress = 10,
+        RecoverStartPerAddress = 20, RecoverFinishPerAddress = 40;
+    /// <summary>
+    /// Per email address, by its HMAC: codes asked for, and codes tried. A code also allows
+    /// only <see cref="RecoveryHandler.MaxTries"/> tries of its own.
+    /// </summary>
+    public const int RecoverStartPerEmail = 3, RecoverFinishPerEmail = 10;
     /// <summary>For the whole service, per instance.</summary>
     public const int SendPerService = 200, AttestPerService = 1_000;
     public const int WindowSeconds = 600;
@@ -46,6 +54,8 @@ public sealed class RateLimiter
             Kind.Threads => ThreadsPerAddress,
             Kind.Reply => ReplyPerAddress,
             Kind.Challenge => ChallengePerAddress,
+            Kind.RecoverStart => RecoverStartPerAddress,
+            Kind.RecoverFinish => RecoverFinishPerAddress,
             _ => AttestPerAddress,
         };
         return Count("a:" + kind + ":" + Hash(address ?? "unknown"), limit);
@@ -62,9 +72,26 @@ public sealed class RateLimiter
             Kind.Send => SendPerKey,
             Kind.Threads => ThreadsPerKey,
             Kind.Reply => ReplyPerKey,
+            Kind.RecoverStart => RecoverStartPerKey,
+            Kind.RecoverFinish => RecoverFinishPerKey,
             _ => throw new ArgumentOutOfRangeException(nameof(kind), "Only calls made with an attested key are counted by key."),
         };
         return Count("k:" + kind + ":" + Hash(key), limit);
+    }
+
+    /// <summary>
+    /// True when the email address, by its HMAC, is within its recovery budget. Asked once the
+    /// call has passed App Attest and its key's budget.
+    /// </summary>
+    public bool TryAcquireEmail(Kind kind, string emailHmac)
+    {
+        var limit = kind switch
+        {
+            Kind.RecoverStart => RecoverStartPerEmail,
+            Kind.RecoverFinish => RecoverFinishPerEmail,
+            _ => throw new ArgumentOutOfRangeException(nameof(kind), "Only recovery is counted by email address."),
+        };
+        return Count("e:" + kind + ":" + Hash(emailHmac), limit);
     }
 
     /// <summary>

@@ -22,7 +22,7 @@ sealed class Attest(bool genuine) : IAppAttest
 }
 
 /// <summary>The table in memory.</summary>
-sealed class MemoryStore : IFeedbackStore, IRetentionState
+sealed class MemoryStore : IFeedbackStore, IRetentionState, IRecoveryStore
 {
     public Dictionary<string, FeedbackRecord> Rows { get; } = [];
     public Exception? AddFails { get; set; }
@@ -114,7 +114,91 @@ sealed class MemoryStore : IFeedbackStore, IRetentionState
         Cursor = after;
         return Task.CompletedTask;
     }
+
+    // What recovery by email keeps beside the records (IRecoveryStore, loop F5).
+
+    /// <summary>The codes waiting, by email HMAC.</summary>
+    public Dictionary<string, RecoveryCode> Codes { get; } = [];
+    public Exception? ByEmailFails { get; set; }
+    public Exception? RotateFails { get; set; }
+    /// <summary>Runs before each move to a new token is decided: a test writes or deletes the record here, as another writer would meanwhile.</summary>
+    public Action<FeedbackRecord>? BeforeRotate { get; set; }
+    /// <summary>How many moves to a new token were refused because the record had changed or gone.</summary>
+    public int RotateRefused { get; private set; }
+
+    public Task<IReadOnlyList<FeedbackRecord>> ByEmailAsync(string emailHmac, CancellationToken cancel)
+    {
+        if (ByEmailFails is { } e) throw e;
+        return Task.FromResult<IReadOnlyList<FeedbackRecord>>([.. Rows.Values.Where(r => r.EmailHmac == emailHmac).Select(Copy)]);
+    }
+
+    /// <summary>As the table's transaction does: both steps or neither, the delete only over the record as read.</summary>
+    public Task<bool> RotateAsync(FeedbackRecord current, FeedbackRecord replacement, CancellationToken cancel)
+    {
+        if (RotateFails is { } e) throw e;
+        BeforeRotate?.Invoke(current);
+        if (!Rows.TryGetValue(current.RowKey, out var held) || held.ETag != current.ETag || Rows.ContainsKey(replacement.RowKey))
+        {
+            RotateRefused++;
+            return Task.FromResult(false);
+        }
+        Rows.Remove(current.RowKey);
+        var stored = Copy(replacement);
+        stored.ETag = new Azure.ETag((++_version).ToString());
+        Rows[replacement.RowKey] = stored;
+        return Task.FromResult(true);
+    }
+
+    public Exception? FindCodeFails { get; set; }
+
+    public Task<RecoveryCode?> FindCodeAsync(string emailHmac, CancellationToken cancel)
+    {
+        if (FindCodeFails is { } e) throw e;
+        return Task.FromResult(Codes.TryGetValue(emailHmac, out var c) ? CopyCode(c) : null);
+    }
+
+    public Exception? SaveCodeFails { get; set; }
+
+    public Task SaveCodeAsync(RecoveryCode code, CancellationToken cancel)
+    {
+        if (SaveCodeFails is { } e) throw e;
+        var stored = CopyCode(code);
+        stored.ETag = new Azure.ETag((++_version).ToString());
+        Codes[code.RowKey] = stored;
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Runs before each write of a code with its ETag is decided: a test writes the code here, as another try would meanwhile.</summary>
+    public Action? BeforeReplaceCode { get; set; }
+
+    /// <summary>As the table does: written only over the code as read, and the caller's copy then carries the new ETag.</summary>
+    public Task<bool> ReplaceCodeAsync(RecoveryCode code, CancellationToken cancel)
+    {
+        BeforeReplaceCode?.Invoke();
+        if (!Codes.TryGetValue(code.RowKey, out var held) || held.ETag != code.ETag) return Task.FromResult(false);
+        var stored = CopyCode(code);
+        stored.ETag = new Azure.ETag((++_version).ToString());
+        Codes[code.RowKey] = stored;
+        code.ETag = stored.ETag;
+        return Task.FromResult(true);
+    }
+
+    public Task DeleteCodeAsync(RecoveryCode code, CancellationToken cancel)
+    {
+        if (Codes.TryGetValue(code.RowKey, out var held) && held.ETag == code.ETag) Codes.Remove(code.RowKey);
+        return Task.CompletedTask;
+    }
+
+    public Task<int> DeleteExpiredCodesAsync(DateTimeOffset now, CancellationToken cancel)
+    {
+        var expired = Codes.Values.Where(c => c.Expires <= now).Select(c => c.RowKey).ToList();
+        foreach (var key in expired) Codes.Remove(key);
+        return Task.FromResult(expired.Count);
+    }
+
+    static RecoveryCode CopyCode(RecoveryCode c) => new() { RowKey = c.RowKey, CodeHash = c.CodeHash, Expires = c.Expires, Tries = c.Tries, ETag = c.ETag };
 }
+
 
 sealed class EmailKey : IEmailKey
 {
@@ -227,7 +311,7 @@ sealed class FakeGitHub : IGitHub, IGitHubRepository
 }
 
 /// <summary>Every line the handler logs, written out with its values as a log sink would.</summary>
-sealed class CapturedLog : ILogger<FeedbackHandler>, ILogger<Retention>
+sealed class CapturedLog : ILogger<FeedbackHandler>, ILogger<Retention>, ILogger<RecoveryHandler>
 {
     public List<string> Lines { get; } = [];
     public string All => string.Join("\n", Lines);
@@ -240,6 +324,20 @@ sealed class CapturedLog : ILogger<FeedbackHandler>, ILogger<Retention>
             foreach (var (key, value) in values) line.Append(" | ").Append(key).Append('=').Append(value);
         if (exception is not null) line.Append(" | ").Append(exception);
         Lines.Add(line.ToString());
+    }
+}
+
+/// <summary>The mail sender's stand-in: each code it was asked to send, and to whom.</summary>
+sealed class Mail(bool configured = true) : IRecoveryMail
+{
+    public List<(string To, string Code)> Sent { get; } = [];
+    public Exception? Fails { get; set; }
+    public bool Configured => configured;
+    public Task SendCodeAsync(string to, string code, CancellationToken cancel)
+    {
+        if (Fails is { } e) throw e;
+        Sent.Add((to, code));
+        return Task.CompletedTask;
     }
 }
 

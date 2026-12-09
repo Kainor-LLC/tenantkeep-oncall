@@ -110,6 +110,46 @@ public static partial class FeedbackRequest
     }
 
     /// <summary>
+    /// POST /feedback/recover/start, <c>{"email"}</c>: the address trimmed, or the problem
+    /// (bad_email, bad_request).
+    /// </summary>
+    public static (string? Email, string? Problem) ParseRecoverStart(byte[] body)
+    {
+        try
+        {
+            if (!TryObject(body, out var root)) return (null, "bad_request");
+            var email = Str(root, "email")?.Trim();
+            if (string.IsNullOrEmpty(email) || !ValidEmail(email)) return (null, "bad_email");
+            return (email, null);
+        }
+        catch (InvalidOperationException)
+        {
+            return (null, "bad_request");
+        }
+    }
+
+    /// <summary>
+    /// POST /feedback/recover/finish, <c>{"email","code"}</c>: the address trimmed and the code,
+    /// six ASCII digits, or the problem (bad_email, bad_request).
+    /// </summary>
+    public static (string? Email, string? Code, string? Problem) ParseRecoverFinish(byte[] body)
+    {
+        try
+        {
+            if (!TryObject(body, out var root)) return (null, null, "bad_request");
+            var email = Str(root, "email")?.Trim();
+            if (string.IsNullOrEmpty(email) || !ValidEmail(email)) return (null, null, "bad_email");
+            var code = Str(root, "code");
+            if (code is null || code.Length != RecoveryHandler.CodeDigits || !code.All(char.IsAsciiDigit)) return (null, null, "bad_request");
+            return (email, code, null);
+        }
+        catch (InvalidOperationException)
+        {
+            return (null, null, "bad_request");
+        }
+    }
+
+    /// <summary>
     /// POST /feedback/attest: the key ID, the challenge and the attestation object, each a
     /// string; null when one is missing or the body is not a JSON object. Their content is
     /// App Attest's to check.

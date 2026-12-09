@@ -5,9 +5,9 @@ using Microsoft.Azure.Functions.Worker;
 namespace Kainor.TenantKeep.Feedback;
 
 /// <summary>
-/// POST /feedback/attest/challenge, POST /feedback/attest, POST /feedback, GET /feedback/threads
-/// and POST /feedback/threads/{ref}/reply. Each reads
-/// the body, hands it to FeedbackHandler, writes the answer. No logger here: nothing about a
+/// POST /feedback/attest/challenge, POST /feedback/attest, POST /feedback, GET /feedback/threads,
+/// POST /feedback/threads/{ref}/reply, and POST /feedback/recover/start and /finish. Each reads
+/// the body, hands it to FeedbackHandler or RecoveryHandler, writes the answer. No logger here: nothing about a
 /// request is written down, and the body is never logged.
 /// </summary>
 public sealed class FeedbackFunction
@@ -17,8 +17,13 @@ public sealed class FeedbackFunction
     public const string AssertionHeader = "X-Attest-Assertion";
 
     readonly FeedbackHandler _handler;
+    readonly RecoveryHandler _recovery;
 
-    public FeedbackFunction(FeedbackHandler handler) { _handler = handler; }
+    public FeedbackFunction(FeedbackHandler handler, RecoveryHandler recovery)
+    {
+        _handler = handler;
+        _recovery = recovery;
+    }
 
     [Function("Send")]
     public async Task<IActionResult> Send([HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "feedback")] HttpRequest request, CancellationToken cancel) =>
@@ -39,6 +44,14 @@ public sealed class FeedbackFunction
     [Function("Reply")]
     public async Task<IActionResult> Reply([HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "feedback/threads/{reference}/reply")] HttpRequest request, string reference, CancellationToken cancel) =>
         Write(request, await _handler.ReplyAsync(reference, await ReadAsync(request, cancel), CallerOf(request), cancel));
+
+    [Function("RecoverStart")]
+    public async Task<IActionResult> RecoverStart([HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "feedback/recover/start")] HttpRequest request, CancellationToken cancel) =>
+        Write(request, await _recovery.StartAsync(await ReadAsync(request, cancel), CallerOf(request), cancel));
+
+    [Function("RecoverFinish")]
+    public async Task<IActionResult> RecoverFinish([HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "feedback/recover/finish")] HttpRequest request, CancellationToken cancel) =>
+        Write(request, await _recovery.FinishAsync(await ReadAsync(request, cancel), CallerOf(request), cancel));
 
     static FeedbackHandler.Caller CallerOf(HttpRequest request) => new(
         request.HttpContext.Connection.RemoteIpAddress?.ToString(),

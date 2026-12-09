@@ -352,6 +352,39 @@ final class FeedbackInbox {
         notOnRecord.remove(key)
     }
 
+    // MARK: - Find my requests (loop F5)
+
+    /// Whether My Requests offers finding requests by email: only where Send Feedback sends
+    /// from the app, and never in the demo.
+    var offersRecovery: Bool {
+        guard !isDemo, case .inApp = route() else { return false }
+        return true
+    }
+
+    /// Asks the service to mail a code to `email`.
+    func startRecovery(email: String) async -> FeedbackRecoveryStart {
+        guard !isDemo, case .inApp(let base) = route() else { return .failed(.notAvailable) }
+        return await sender(for: base).recoverStart(email: email)
+    }
+
+    /// Sends the code. On the right one, the requests found are in the Keychain item with
+    /// their new tokens; the list is read again and their threads asked for.
+    func finishRecovery(email: String, code: String) async -> FeedbackRecoveryFinish {
+        guard !isDemo, case .inApp(let base) = route() else { return .failed(.notAvailable) }
+        let outcome = await sender(for: base).recoverFinish(email: email, code: code)
+        if case .recovered(let found) = outcome {
+            reload()
+            if found > 0 {
+                // A read already out took the old tokens before the finish: let it end, then
+                // read with the new ones, as `refresh` alone would make no call of its own
+                // while one is out (review finding R1-5).
+                if let inFlight { await inFlight.value }
+                await refresh(.opened)
+            }
+        }
+        return outcome
+    }
+
     // MARK: - VoiceOver
 
     /// What VoiceOver reads for a row of My Requests: the reference, the kind, when it was

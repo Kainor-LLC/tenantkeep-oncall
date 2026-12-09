@@ -2,8 +2,9 @@ namespace Kainor.TenantKeep.Feedback;
 
 /// <summary>
 /// The function's settings, from the app settings New-FeedbackService.ps1 writes. Nothing here
-/// is a secret: the GitHub App's private key and the key for the email HMAC are Key Vault
-/// secrets, read through the function's managed identity.
+/// is a secret: the GitHub App's private key, the key for the email HMAC and the mail
+/// resource's connection string are Key Vault secrets, read through the function's managed
+/// identity.
 /// </summary>
 public sealed class FeedbackOptions
 {
@@ -28,6 +29,20 @@ public sealed class FeedbackOptions
     /// refuses it.
     /// </summary>
     public bool AllowDevelopmentAppAttest { get; init; }
+    /// <summary>
+    /// The address recovery codes are sent from (loop F5), a verified sender of the Azure
+    /// Communication Services Email resource, MAIL_SENDER. Null when not set: recovery then
+    /// answers 503 recovery_unavailable.
+    /// </summary>
+    public string? MailSender { get; init; }
+    /// <summary>
+    /// The Key Vault secret that holds that resource's connection string, by its full URI,
+    /// MAIL_CONNECTION_SECRET_URI. Set together with <see cref="MailSender"/> or not at all.
+    /// </summary>
+    public string? MailConnectionSecretUri { get; init; }
+
+    /// <summary>Whether recovery codes can be sent.</summary>
+    public bool MailConfigured => MailSender is not null && MailConnectionSecretUri is not null;
 
     public static FeedbackOptions FromEnvironment() => new()
     {
@@ -43,7 +58,22 @@ public sealed class FeedbackOptions
         AllowDevelopmentAppAttest = AllowDevelopment(
             Environment.GetEnvironmentVariable("APP_ATTEST_ALLOW_DEVELOPMENT"),
             Environment.GetEnvironmentVariable("AZURE_FUNCTIONS_ENVIRONMENT")),
+        MailSender = Mail(Environment.GetEnvironmentVariable("MAIL_SENDER"), Environment.GetEnvironmentVariable("MAIL_CONNECTION_SECRET_URI")).Sender,
+        MailConnectionSecretUri = Mail(Environment.GetEnvironmentVariable("MAIL_SENDER"), Environment.GetEnvironmentVariable("MAIL_CONNECTION_SECRET_URI")).SecretUri,
     };
+
+    /// <summary>
+    /// The two mail settings, both or neither. One without the other stops the service
+    /// starting, so a half-made setup is found at once rather than at someone's first try.
+    /// </summary>
+    internal static (string? Sender, string? SecretUri) Mail(string? sender, string? secretUri)
+    {
+        sender = string.IsNullOrWhiteSpace(sender) ? null : sender.Trim();
+        secretUri = string.IsNullOrWhiteSpace(secretUri) ? null : secretUri.Trim();
+        if ((sender is null) != (secretUri is null))
+            throw new InvalidOperationException("The app settings MAIL_SENDER and MAIL_CONNECTION_SECRET_URI are set together or not at all.");
+        return (sender, secretUri);
+    }
 
     /// <summary>
     /// The setting's value when it is true or false; when it is empty, whether the Functions

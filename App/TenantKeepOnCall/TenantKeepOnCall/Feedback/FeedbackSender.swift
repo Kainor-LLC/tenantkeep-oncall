@@ -19,6 +19,11 @@ import Foundation
 //    response was lost keeps its reply ID, so trying the same text again sends the same ID; the
 //    service then answers `409 reply_used` instead of posting it twice, which is taken as sent.
 //
+// 5. Find my requests (loop F5): `POST /feedback/recover/start` with the email, then
+//    `POST /feedback/recover/finish` with the email and the code, each with an assertion over
+//    the route, a line feed and the body. The requests found come back with new reply tokens
+//    and are merged into the seventh Keychain item. Neither is repeated after an answer.
+//
 // One call at a time, across every sender in the process (`FeedbackCallGate`): the service
 // needs a key's assertions in the order they were made.
 // Nothing here logs. A failure is recorded by kind in `FeedbackFailureLog`, never the text.
@@ -65,6 +70,8 @@ nonisolated enum FeedbackPath {
     static let threads = "feedback/threads"
     static let challenge = "feedback/attest/challenge"
     static let attest = "feedback/attest"
+    static let recoverStart = "feedback/recover/start"
+    static let recoverFinish = "feedback/recover/finish"
 
     /// `feedback/threads/{ref}/reply`, for a reference as the service hands them out (TK and
     /// digits) only, so nothing kept can put anything else in the path. Nil otherwise.
@@ -369,6 +376,117 @@ final class FeedbackSender {
         }
     }
 
+    // MARK: - recovery by email (loop F5)
+
+    /// `POST /feedback/recover/start`: asks the service to mail a code to `email`, with an
+    /// assertion over the route, a line feed and the body. The service answers the same whether
+    /// or not any request has the address. A failure is recorded by kind and status, never the
+    /// address.
+    func recoverStart(email: String) async -> FeedbackRecoveryStart {
+        await gate.enter()
+        defer { gate.leave() }
+        do {
+            let body = try Self.recoveryBody(["email": email])
+            var record: FeedbackKeychainRecord
+            do { record = try store.load() } catch { throw RecoveryStop(failure: .keychain) }
+            let answer = try await recoveryCall(path: FeedbackPath.recoverStart, body: body, record: &record)
+            switch answer.status {
+            case 202: return .asked
+            default: throw Self.recoveryStop(for: answer)
+            }
+        } catch {
+            let stop = Self.recoveryStop(for: error)
+            await failures.record(recovery: stop.failure, httpStatus: stop.http, operation: .recoverStart)
+            return .failed(stop.failure)
+        }
+    }
+
+    /// `POST /feedback/recover/finish`: sends the address and the code. On the right code the
+    /// service answers with each request it found and a new reply token for it, and they are
+    /// merged into the Keychain item (`FeedbackKeychainRecord.merge(recovered:)`). A failure is
+    /// recorded by kind and status, never the address or the code.
+    func recoverFinish(email: String, code: String) async -> FeedbackRecoveryFinish {
+        await gate.enter()
+        defer { gate.leave() }
+        do {
+            let body = try Self.recoveryBody(["email": email, "code": code])
+            var record: FeedbackKeychainRecord
+            do { record = try store.load() } catch { throw RecoveryStop(failure: .keychain) }
+            let answer = try await recoveryCall(path: FeedbackPath.recoverFinish, body: body, record: &record)
+            switch answer.status {
+            case 200:
+                guard let found = FeedbackRecoveredRequest.parse(answer.body, now: now()) else { throw RecoveryStop(failure: .service, http: 200) }
+                // Read again just before the write, so nothing kept while this call was out is lost.
+                var latest = (try? store.load()) ?? record
+                latest.merge(recovered: found)
+                do { try store.save(latest) } catch { throw RecoveryStop(failure: .notKept, http: 200) }
+                return .recovered(found.count)
+            default:
+                throw Self.recoveryStop(for: answer)
+            }
+        } catch {
+            let stop = Self.recoveryStop(for: error)
+            await failures.record(recovery: stop.failure, httpStatus: stop.http, operation: .recoverFinish)
+            return .failed(stop.failure)
+        }
+    }
+
+    private struct RecoveryStop: Error {
+        let failure: FeedbackRecoveryFailure
+        var http: Int? = nil
+    }
+
+    private static func recoveryBody(_ fields: [String: String]) throws -> Data {
+        do {
+            return try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
+        } catch {
+            throw RecoveryStop(failure: .service)
+        }
+    }
+
+    /// One recovery call with the install's attested key, making and attesting a new one once
+    /// when App Attest no longer knows it. Never repeated after an answer but `401 not_genuine`,
+    /// which `asserted` tries once more and the service refuses before anything is stored.
+    private func recoveryCall(path: String, body: Data, record: inout FeedbackKeychainRecord) async throws -> Answer {
+        var keyRenewed = false
+        while true {
+            let keyId = try await attestedKey(&record)
+            do {
+                return try await asserted(method: "POST", path: path, body: body, signed: body, headers: [:], keyId: keyId, record: &record)
+            } catch is KeyGone {
+                guard !keyRenewed else { throw Stop(failure: .attestRefused) }
+                keyRenewed = true
+                record.forgetAttestKey()
+                try save(record)
+            }
+        }
+    }
+
+    private static func recoveryStop(for answer: Answer) -> RecoveryStop {
+        switch (answer.status, answer.code) {
+        case (503, "recovery_unavailable"): RecoveryStop(failure: .notAvailable, http: 503)
+        case (400, "bad_email"): RecoveryStop(failure: .badEmail, http: 400)
+        case (403, "code_refused"): RecoveryStop(failure: .codeRefused, http: 403)
+        case (429, _): RecoveryStop(failure: .rateLimited, http: 429)
+        case (401, _): RecoveryStop(failure: .attestRefused, http: 401)
+        default: RecoveryStop(failure: .service, http: answer.status)
+        }
+    }
+
+    /// A send's kinds of failure, from attesting the key or the Keychain, as recovery's.
+    private static func recoveryStop(for error: Error) -> RecoveryStop {
+        if let stop = error as? RecoveryStop { return stop }
+        guard let stop = error as? Stop else { return RecoveryStop(failure: .service) }
+        let failure: FeedbackRecoveryFailure = switch stop.failure {
+        case .attestRefused: .attestRefused
+        case .rateLimited: .rateLimited
+        case .network: .network
+        case .service: .service
+        case .keychain: .keychain
+        }
+        return RecoveryStop(failure: failure, http: stop.http)
+    }
+
     // MARK: - App Attest
 
     /// The install's attested key, made and attested first when there is none.
@@ -486,16 +604,19 @@ final class FeedbackSender {
 
 // MARK: - diagnostics
 
-/// Which call to the feedback service failed: a send, a read of the threads, or an answer.
+/// Which call to the feedback service failed: a send, a read of the threads, an answer, or
+/// either step of finding requests by email.
 nonisolated enum FeedbackOperation: String, Sendable {
     case send
     case read
     case answer
+    case recoverStart
+    case recoverFinish
 }
 
 /// Failed sends, reads and answers, by kind and HTTP status, for the diagnostic report. In
-/// memory only, like `DiagnosticsRecorder`, and never the text, a reply, the report, the email
-/// or a token.
+/// memory only, like `DiagnosticsRecorder`, and never the text, a reply, the report, the email,
+/// a recovery code or a token.
 actor FeedbackFailureLog {
     static let shared = FeedbackFailureLog()
 
@@ -504,6 +625,9 @@ actor FeedbackFailureLog {
         let failure: FeedbackFailure
         let httpStatus: Int?
         var operation: FeedbackOperation = .send
+        /// For a failure to find requests by email, its own kind, which the report names;
+        /// `failure` then holds the nearest kind of a send's.
+        var recovery: FeedbackRecoveryFailure? = nil
     }
 
     private(set) var entries: [Entry] = []
@@ -516,12 +640,25 @@ actor FeedbackFailureLog {
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
     }
 
+    /// A failure to find requests by email, by kind and status. Never the address or the code.
+    func record(recovery: FeedbackRecoveryFailure, httpStatus: Int?, operation: FeedbackOperation) {
+        let nearest: FeedbackFailure = switch recovery {
+        case .attestRefused: .attestRefused
+        case .rateLimited: .rateLimited
+        case .network: .network
+        case .keychain, .notKept: .keychain
+        case .notAvailable, .badEmail, .codeRefused, .service: .service
+        }
+        entries.append(Entry(time: Date(), failure: nearest, httpStatus: httpStatus, operation: operation, recovery: recovery))
+        if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
+    }
+
     /// The report's section, or nothing when no call failed.
     func reportLines() -> [String] {
         guard !entries.isEmpty else { return [] }
         let formatter = ISO8601DateFormatter()
         return ["Send Feedback failures"] + entries.map { entry in
-            var line = "  " + formatter.string(from: entry.time) + "  " + entry.operation.rawValue + "  " + entry.failure.rawValue
+            var line = "  " + formatter.string(from: entry.time) + "  " + entry.operation.rawValue + "  " + (entry.recovery?.rawValue ?? entry.failure.rawValue)
             if let status = entry.httpStatus { line += "  http=" + String(status) }
             return line
         }

@@ -158,4 +158,51 @@ Describe 'New-FeedbackService.ps1' {
         Invoke-Setup | Out-Null
         @(Changes | Where-Object { $_ -notlike 'role assignment create*' -and $_ -notlike 'functionapp config appsettings set*' }) | Should -BeNullOrEmpty
     }
+
+    It 'writes no mail settings and stores no mail secret without -MailSender' {
+        Invoke-Setup | Out-Null
+        $set = $global:FakeAz.Calls | Where-Object { $_ -like 'functionapp config appsettings set*' }
+        $set | Should -Not -Match 'MAIL_SENDER|MAIL_CONNECTION'
+        $global:FakeAz.Vault | Where-Object { $_.Uri -like '*mail-connection*' } | Should -BeNullOrEmpty
+    }
+
+    It 'stores the mail connection string from a file and writes both mail settings' {
+        $file = Join-Path $TestDrive 'mail.txt'
+        Set-Content -Path $file -Value 'endpoint=https://fake.invalid/;accesskey=not-a-real-key'
+        Invoke-Setup -MailSender 'DoNotReply@mail.kainor.com' -MailConnectionPath $file | Out-Null
+        ($global:FakeAz.Vault | Where-Object { $_.Uri -like '*/secrets/mail-connection*' }).Body | Should -Match 'not-a-real-key'
+        ($global:FakeAz.Calls -join "`n") | Should -Not -Match 'not-a-real-key'
+        $set = $global:FakeAz.Calls | Where-Object { $_ -like 'functionapp config appsettings set*' }
+        $set | Should -Match ([regex]::Escape('MAIL_SENDER=DoNotReply@mail.kainor.com'))
+        $set | Should -Match ([regex]::Escape('MAIL_CONNECTION_SECRET_URI=https://kainor-feedback-prod-kv.vault.azure.net/secrets/mail-connection'))
+    }
+
+    It 'writes the mail settings with -MailSender alone once the secret is in the vault' {
+        $global:FakeAz.Secrets = @('feedback-email-key', 'github-app-key', 'mail-connection')
+        Invoke-Setup -MailSender 'DoNotReply@mail.kainor.com' | Out-Null
+        $global:FakeAz.Vault | Where-Object { $_.Uri -like '*mail-connection*' } | Should -BeNullOrEmpty
+        ($global:FakeAz.Calls | Where-Object { $_ -like 'functionapp config appsettings set*' }) | Should -Match 'MAIL_SENDER='
+    }
+
+    It 'warns and writes no mail settings when -MailSender has no secret to point at' {
+        $out = Invoke-Setup -MailSender 'DoNotReply@mail.kainor.com'
+        $out | Should -Match 'mail settings were not written'
+        ($global:FakeAz.Calls | Where-Object { $_ -like 'functionapp config appsettings set*' }) | Should -Not -Match 'MAIL_SENDER|MAIL_CONNECTION'
+    }
+
+    It 'refuses a mail connection file without a sender, and a sender that is not an address' {
+        $file = Join-Path $TestDrive 'mail.txt'
+        Set-Content -Path $file -Value 'x'
+        { & $script:Setup -GitHubAppId 123456 -GitHubInstallationId 777 -MailConnectionPath $file *>&1 | Out-Null } | Should -Throw '*goes with -MailSender*'
+        { & $script:Setup -GitHubAppId 123456 -GitHubInstallationId 777 -MailSender 'nobody' *>&1 | Out-Null } | Should -Throw '*address codes are sent from*'
+        $global:FakeAz.Calls.Count | Should -Be 0
+    }
+
+    It 'stores no mail secret with -WhatIf' {
+        $file = Join-Path $TestDrive 'mail.txt'
+        Set-Content -Path $file -Value 'x'
+        Invoke-Setup -WhatIf -MailSender 'DoNotReply@mail.kainor.com' -MailConnectionPath $file | Out-Null
+        $global:FakeAz.Vault.Count | Should -Be 0
+        Changes | Should -BeNullOrEmpty
+    }
 }

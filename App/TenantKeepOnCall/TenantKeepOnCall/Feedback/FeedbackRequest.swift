@@ -69,6 +69,12 @@ nonisolated struct FeedbackDraft: Equatable, Sendable {
     /// caught here and not as a refused send. An empty field is fine: the email is optional.
     var emailIsAcceptable: Bool {
         guard let email = sentEmail else { return true }
+        return Self.acceptable(email: email)
+    }
+
+    /// The service's `ValidEmail` for an address already trimmed: Send Feedback's reply email
+    /// and Find my requests (loop F5) both check it before anything is sent.
+    static func acceptable(email: String) -> Bool {
         if email.count > FeedbackLimits.emailCharacters { return false }
         if email.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) || $0 == "`" }) { return false }
         let parts = email.split(separator: "@", omittingEmptySubsequences: false)
