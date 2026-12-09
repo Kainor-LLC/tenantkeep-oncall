@@ -1,0 +1,62 @@
+name: Status sync
+
+# Copy of tenantkeep-oncall's feedback/github/workflows/status-sync.yml, for
+# Kainor-LLC/tenantkeep-feedback-private. SETUP.md gives every setting it reads.
+#
+# Every hour, and on demand: for each private issue labelled published, the public
+# issue's state, its Status in the Project and its status labels set the matching status
+# label here (status:planned, status:in-progress, status:done, status:wont-do, or none for
+# Received), which the feedback service reads for the app. A schedule, not an event: a
+# change in the public repository or its Project cannot start a workflow in this one
+# without a second workflow there and a token there that can write here.
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: status-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      issues: write
+    steps:
+      - name: Check the pinned commit
+        env:
+          ONCALL_COMMIT: ${{ vars.ONCALL_COMMIT }}
+        run: |
+          if ! [[ "$ONCALL_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Set the repository variable ONCALL_COMMIT to a full commit SHA of tenantkeep-oncall."
+            exit 1
+          fi
+
+      - name: Check out the workflow tool
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Kainor-LLC/tenantkeep-oncall
+          ref: ${{ vars.ONCALL_COMMIT }}
+          path: oncall
+          persist-credentials: false
+          sparse-checkout: |
+            feedback/publish-check/PublishCheck
+            feedback/github/FeedbackActions
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Sync status
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLIC_TOKEN: ${{ secrets.FEEDBACK_PUBLIC_TOKEN }}
+          PUBLIC_REPOSITORY: ${{ vars.FEEDBACK_PUBLIC_REPOSITORY }}
+          FEEDBACK_PROJECT_NUMBER: ${{ vars.FEEDBACK_PROJECT_NUMBER }}
+        run: dotnet run --project oncall/feedback/github/FeedbackActions --configuration Release -- sync

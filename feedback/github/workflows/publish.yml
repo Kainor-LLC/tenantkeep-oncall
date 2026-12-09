@@ -1,0 +1,91 @@
+name: Publish
+
+# Copy of tenantkeep-oncall's feedback/github/workflows/publish.yml, for
+# Kainor-LLC/tenantkeep-feedback-private. SETUP.md gives every setting it reads.
+#
+# publish: builds the public title and text, runs the publish check with the private
+# patterns, and comments with each finding masked (label publish-blocked) or with the exact
+# text that would go public. publish-confirm: checks again, requires the same text, opens the
+# public issue and records its number here. A security issue is refused at both.
+#
+# The code it runs is tenantkeep-oncall at the full commit in the variable ONCALL_COMMIT.
+# Nothing from the event is written into a shell line: the label comes in through env.
+
+on:
+  issues:
+    types: [labeled]
+
+permissions: {}
+
+# One publish or confirm at a time per issue. A run for any other label gets a group of its
+# own, so it never joins the queue and cannot replace a publish or confirm waiting there.
+concurrency:
+  group: ${{ (github.event.label.name == 'publish' || github.event.label.name == 'publish-confirm') && format('publish-{0}', github.event.issue.number) || format('publish-other-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event.label.name == 'publish' || github.event.label.name == 'publish-confirm'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      issues: write
+    steps:
+      - name: Check the pinned commit
+        env:
+          ONCALL_COMMIT: ${{ vars.ONCALL_COMMIT }}
+        run: |
+          if ! [[ "$ONCALL_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Set the repository variable ONCALL_COMMIT to a full commit SHA of tenantkeep-oncall."
+            exit 1
+          fi
+
+      - name: Check out the publish check and the workflow tool
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Kainor-LLC/tenantkeep-oncall
+          ref: ${{ vars.ONCALL_COMMIT }}
+          path: oncall
+          persist-credentials: false
+          sparse-checkout: |
+            feedback/publish-check/PublishCheck
+            feedback/github/FeedbackActions
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Check out the private scanner with the read-only deploy key
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Kainor-LLC/LAPSlock-internal
+          ssh-key: ${{ secrets.SCANNER_DEPLOY_KEY }}
+          path: scanner
+          persist-credentials: false
+          sparse-checkout: scripts/pre-push-scan.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Export the private patterns
+        run: |
+          umask 077
+          bash scanner/scripts/pre-push-scan.sh --export-patterns > "$RUNNER_TEMP/patterns.tsv"
+          rm -rf scanner
+          if ! [ -s "$RUNNER_TEMP/patterns.tsv" ]; then
+            echo "The scanner exported no patterns."
+            exit 1
+          fi
+
+      - name: Publish or confirm
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLIC_TOKEN: ${{ github.event.label.name == 'publish-confirm' && secrets.FEEDBACK_PUBLIC_TOKEN || '' }}
+          PUBLIC_REPOSITORY: ${{ vars.FEEDBACK_PUBLIC_REPOSITORY }}
+          LABEL: ${{ github.event.label.name }}
+        run: |
+          if [ "$LABEL" = "publish-confirm" ]; then step=confirm; else step=publish; fi
+          dotnet run --project oncall/feedback/github/FeedbackActions --configuration Release -- "$step" --event "$GITHUB_EVENT_PATH" --patterns "$RUNNER_TEMP/patterns.tsv"
+
+      - name: Remove the patterns
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/patterns.tsv" scanner

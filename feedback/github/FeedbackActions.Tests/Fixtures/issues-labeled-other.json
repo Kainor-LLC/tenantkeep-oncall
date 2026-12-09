@@ -1,0 +1,6 @@
+{
+  "action": "labeled",
+  "label": { "id": 3, "name": "bug", "color": "d73a4a" },
+  "issue": { "number": 42, "title": "Bug: something", "state": "open", "labels": [ { "name": "bug" } ] },
+  "repository": { "full_name": "Kainor-LLC/tenantkeep-feedback-private", "private": true }
+}

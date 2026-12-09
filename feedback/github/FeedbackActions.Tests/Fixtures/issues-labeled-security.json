@@ -1,0 +1,13 @@
+{
+  "action": "labeled",
+  "label": { "id": 1, "name": "publish", "color": "0e8a16" },
+  "issue": {
+    "number": 7,
+    "title": "Security problem: The reveal screen shows the key in the app switcher",
+    "state": "open",
+    "labels": [ { "name": "security" }, { "name": "publish" } ],
+    "user": { "login": "tenantkeep-feedback[bot]", "type": "Bot" }
+  },
+  "repository": { "full_name": "Kainor-LLC/tenantkeep-feedback-private", "private": true },
+  "sender": { "login": "kainor-owner", "type": "User" }
+}

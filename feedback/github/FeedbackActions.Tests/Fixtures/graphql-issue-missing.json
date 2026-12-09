@@ -1,0 +1,4 @@
+{
+  "data": { "repository": { "issue": null } },
+  "errors": [ { "type": "NOT_FOUND", "path": [ "repository", "issue" ], "message": "Could not resolve to an Issue with the number of 999." } ]
+}

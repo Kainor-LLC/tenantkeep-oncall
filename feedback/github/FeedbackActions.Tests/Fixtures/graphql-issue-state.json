@@ -1,0 +1,17 @@
+{
+  "data": {
+    "repository": {
+      "issue": {
+        "state": "OPEN",
+        "stateReason": null,
+        "labels": { "nodes": [ { "name": "bug" }, { "name": "status:planned" } ] },
+        "projectItems": {
+          "nodes": [
+            { "project": { "number": 9 }, "fieldValueByName": { "name": "Done" } },
+            { "project": { "number": 3 }, "fieldValueByName": { "name": "In progress" } }
+          ]
+        }
+      }
+    }
+  }
+}

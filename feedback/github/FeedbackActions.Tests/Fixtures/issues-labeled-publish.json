@@ -1,0 +1,14 @@
+{
+  "action": "labeled",
+  "label": { "id": 1, "name": "publish", "color": "0e8a16" },
+  "issue": {
+    "number": 42,
+    "title": "Bug: The device list stops loading after the second page",
+    "state": "open",
+    "labels": [ { "name": "bug" }, { "name": "publish" } ],
+    "user": { "login": "tenantkeep-feedback[bot]", "type": "Bot" },
+    "body": "(the service's body; the workflow reads the issue again from GitHub)"
+  },
+  "repository": { "full_name": "Kainor-LLC/tenantkeep-feedback-private", "private": true },
+  "sender": { "login": "kainor-owner", "type": "User" }
+}
