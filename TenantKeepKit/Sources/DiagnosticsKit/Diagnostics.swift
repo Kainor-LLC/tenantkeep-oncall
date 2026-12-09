@@ -78,6 +78,11 @@ public enum DiagnosticOutcome: String, Sendable, Codable, CaseIterable {
     /// none of the others says it: a report reader would otherwise look for a sign-in or a
     /// connection problem that never happened.
     case notUnlockedSinceRestart
+    /// A switch to a customer organization refused because the organization's own app
+    /// registrations are in use, which reach no customer (A3b, recorded since A4). Its own
+    /// outcome because nothing was sent to Microsoft: a reader would otherwise look for a
+    /// refusal from Microsoft that never happened. The customer is not recorded.
+    case customersUnavailable
 }
 
 /// One recorded event. Note what ISN'T here: no device name, no UPN, no serial, no URL,

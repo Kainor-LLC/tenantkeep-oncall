@@ -258,6 +258,9 @@ struct SettingsView: View {
     /// role activation, the macOS toggle, the license, sign-out, are simply absent rather
     /// than present and broken.
     var hasSession: Bool = true
+    /// Whose app registrations are in use, the organization's lock, and the way back to
+    /// TenantKeep's (A4). Shown on the General page, signed in or out. Nil in demo.
+    var appRegistrations: AppRegistrationsSetting? = nil
 
     @Environment(\.dismiss) private var dismiss
     /// The first-launch tour, shown again from Help. Nil in previews.
@@ -405,7 +408,8 @@ struct SettingsView: View {
         case .general:
             SettingsGeneralPage(settings: settings, isDemo: isDemo, hasSession: hasSession,
                                 requestUserNamesConsent: requestUserNamesConsent,
-                                turnOnAppProtection: turnOnAppProtection)
+                                turnOnAppProtection: turnOnAppProtection,
+                                appRegistrations: isDemo ? nil : appRegistrations)
         case .notifications:
             SettingsNotificationsPage(notificationTenants: notificationTenants, notificationsStore: notificationsStore,
                                       isPro: isPro, isDemo: isDemo)

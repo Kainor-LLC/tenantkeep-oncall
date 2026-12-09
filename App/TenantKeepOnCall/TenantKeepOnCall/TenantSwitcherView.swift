@@ -56,14 +56,16 @@ struct TenantSwitcherView: View {
     var body: some View {
         NavigationStack {
             Form {
-                currentSection
-                if customersUnavailable {
-                    unavailableSection
-                } else {
-                    addSection
-                    if let failure { failureSection(failure) }
-                    savedSection
-                    explanationSection
+                ForEach(Self.sections(customersUnavailable: customersUnavailable, hasFailure: failure != nil),
+                        id: \.self) { section in
+                    switch section {
+                    case .current: currentSection
+                    case .customersUnavailable: unavailableSection
+                    case .add: addSection
+                    case .failure: if let failure { failureSection(failure) }
+                    case .saved: savedSection
+                    case .explanation: explanationSection
+                    }
                 }
             }
             .navigationTitle("Organization")
@@ -76,6 +78,21 @@ struct TenantSwitcherView: View {
             .disabled(isWorking)
             .overlay { if isWorking { ProgressView().controlSize(.large) } }
         }
+    }
+
+    /// The picker's sections, in order.
+    enum Part: Hashable {
+        case current, customersUnavailable, add, failure, saved, explanation
+    }
+
+    /// Which sections the picker shows: the person's own organization always, then either
+    /// the one section saying customer organizations are not available, under the
+    /// organization's own app registrations (A3b), or adding, a failure, the saved customers
+    /// and the explanation. Its own function so a test reads what the body draws (A4, from
+    /// A3b R1-5).
+    static func sections(customersUnavailable: Bool, hasFailure: Bool) -> [Part] {
+        if customersUnavailable { return [.current, .customersUnavailable] }
+        return [.current, .add] + (hasFailure ? [.failure] : []) + [.saved, .explanation]
     }
 
     // MARK: - current
@@ -420,5 +437,29 @@ struct SwitchFailure: Equatable {
                 approved TenantKeep there. A diagnostics report from Settings will say which.
                 """
         }
+    }
+}
+
+extension AppRootModel {
+    /// The picker for a live session, built from this root. Its own function so a test reads
+    /// the wiring, `customersUnavailable` above all (A4, from A3b R1-5).
+    func liveTenantSwitcher() -> TenantSwitcherView {
+        TenantSwitcherView(
+            homeTenantId: signedInTenantId ?? "",
+            homeLabel: signedInDomain ?? "Your organization",
+            operatingTenantId: operatingTenantId ?? signedInTenantId,
+            saved: savedTenants,
+            resolve: { [weak self] in await self?.resolveTenant($0) ?? .failure(.network) },
+            switchTo: { [weak self] in await self?.switchTenant(to: $0) ?? .failed(.noAccount) },
+            remember: { [weak self] in self?.rememberTenant($0) },
+            forget: { [weak self] in self?.forgetTenant($0) },
+            consentURL: { [weak self] tenant in
+                guard let self else { return nil }
+                return AdminConsentLink.url(registration: .read, tenant: tenant, source: self.registrations)
+            },
+            ownUpdateWaiting: updateWaiting == .ownOrganization,
+            waitingToMove: customersWaitingToMove,
+            customersUnavailable: !registrations.reachesCustomers
+        )
     }
 }

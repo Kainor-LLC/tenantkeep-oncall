@@ -1024,6 +1024,13 @@ public actor MSALAuthManager: AuthManaging {
             end: { clearSession() })
     }
 
+    /// Whether any registration's cache still holds someone, as `forgetEveryone` would find
+    /// them. Read by the app before and after a change of app registrations at the launch
+    /// restore, so the sign-in screen can say that a kept sign-in was ended by it (A4, R1-1).
+    public var keepsAnyone: Bool {
+        AppRegistration.allCases.contains { !cachedPeople(on: $0).isEmpty }
+    }
+
     /// Deletes everything left in the Keychain group the sign-in cache has to itself, and
     /// says whether that took: true when the group holds nothing now, as far as the
     /// Keychain says.

@@ -29,6 +29,15 @@ public struct SignInView: View {
     /// Opens Settings without a session. Diagnostics live there, and a failed sign-in is
     /// exactly when somebody needs them, so the gear cannot be behind the sign-in.
     let onOpenSettings: (() -> Void)?
+    /// The organization's own app registrations in use, shown so the person knows where the
+    /// sign-in goes (A4). Nil with TenantKeep's.
+    let organizationRegistration: OrganizationRegistration?
+    /// Opens typed entry of the organization's own app registrations. Nil hides the button:
+    /// in previews, and while the organization's Intune configuration manages the setting.
+    let onUseOrganizationRegistration: (() -> Void)?
+    /// What the button says while busy, when it is not a sign-in: a change of app
+    /// registrations, which can wait up to 20 seconds for Microsoft (A4, from A3 R2-3).
+    let busyTitle: String?
     @Environment(\.confirmMethod) private var confirm
 
     @State private var showingApprovalSheet = false
@@ -38,8 +47,14 @@ public struct SignInView: View {
         consentURL: URL? = nil,
         isBusy: Bool = false,
         onOpenSettings: (() -> Void)? = nil,
+        organizationRegistration: OrganizationRegistration? = nil,
+        onUseOrganizationRegistration: (() -> Void)? = nil,
+        busyTitle: String? = nil,
         onSignIn: @escaping () -> Void
     ) {
+        self.organizationRegistration = organizationRegistration
+        self.onUseOrganizationRegistration = onUseOrganizationRegistration
+        self.busyTitle = busyTitle
         self.consentState = consentState
         self.consentURL = consentURL
         self.isBusy = isBusy
@@ -59,6 +74,7 @@ public struct SignInView: View {
                 // Above what TenantKeep asks for, not below it, so an administrator sees the
                 // approval for the organization without scrolling.
                 approvalNote
+                organizationRegistrationNote
                 capabilities
                 assurances
 
@@ -206,6 +222,40 @@ public struct SignInView: View {
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
     }
 
+    /// Whose app registrations the sign-in goes through, when they are the organization's,
+    /// and the way to enter the organization's own (A4).
+    @ViewBuilder
+    private var organizationRegistrationNote: some View {
+        if let organizationRegistration {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Your Organization's App Registrations")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Text(Self.organizationLine(organizationRegistration))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        } else if let onUseOrganizationRegistration {
+            Button(Self.useOrganizationTitle, action: onUseOrganizationRegistration)
+                .font(.subheadline.weight(.semibold))
+                .accessibilityHint("Enter the IDs of app registrations your organization created for TenantKeep")
+        }
+    }
+
+    static let useOrganizationTitle = "Use your organization's own app registration"
+    /// What the button says while a change of app registrations waits.
+    static let changingRegistrationsTitle = "Changing app registrations…"
+
+    /// The line under the header, naming the tenant and where it was set.
+    static func organizationLine(_ registration: OrganizationRegistration) -> String {
+        let source = registration.origin == .managedConfiguration
+            ? "Your organization set this through Intune."
+            : "To go back to TenantKeep's, open Settings."
+        return "Sign-in goes to " + registration.tenant + " through your organization's own app registrations. " + source
+    }
+
     private var signInButton: some View {
         Button(action: onSignIn) {
             HStack {
@@ -214,7 +264,7 @@ public struct SignInView: View {
                 } else {
                     Image(systemName: "person.crop.circle.badge.checkmark")
                 }
-                Text(isBusy ? "Signing in…" : "Sign in with Microsoft")
+                Text(isBusy ? (busyTitle ?? "Signing in…") : "Sign in with Microsoft")
                     .fontWeight(.semibold)
             }
             .frame(maxWidth: .infinity)

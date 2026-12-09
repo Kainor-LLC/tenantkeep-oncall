@@ -46,12 +46,11 @@ struct TenantKeepOnCallApp: App {
 
     var body: some Scene {
         WindowGroup {
+            // `AppRootView` holds the handler that actually runs for an opened URL, so a
+            // registration link reaches the window it was opened in. See the note on
+            // AppDelegate.
             AppRootView()
                 .tint(Brand.accent)
-                // THIS is the handler that actually runs. See the note on AppDelegate.
-                .onOpenURL { url in
-                    MSALRedirect.handle(url, sourceApplication: nil)
-                }
         }
         // The notification check. iOS decides when; see AlertsRunner.
         .backgroundTask(.appRefresh(AlertsRunner.taskIdentifier)) {
@@ -68,7 +67,9 @@ struct TenantKeepOnCallApp: App {
 /// installs its own scene delegate. When a scene delegate exists, iOS routes incoming URLs
 /// to `scene(_:openURLContexts:)` and never calls `application(_:open:options:)`. So on
 /// this app as currently configured, the delegate method below does not fire, and the
-/// `.onOpenURL` above is what handles the redirect.
+/// `.onOpenURL` in `AppRootView` is what handles the redirect. Both go through
+/// `RegistrationLinkRouter`, which hands MSAL every URL that is not the app's own
+/// registration link scheme, exactly as before that scheme existed (A4).
 ///
 /// The symptom when nothing handles it: MSAL invokes the broker, the user authenticates in
 /// Authenticator, control returns, and MSAL reports
@@ -130,9 +131,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         open url: URL,
         options: [UIApplication.OpenURLOptionsKey: Any] = [:]
     ) -> Bool {
-        MSALRedirect.handle(
+        RegistrationLinkRouter.open(
             url,
-            sourceApplication: options[.sourceApplication] as? String
+            signInLibrary: { MSALRedirect.handle($0, sourceApplication: options[.sourceApplication] as? String) },
+            // Not reached while the app is scene-based: a link, at a cold launch or later,
+            // arrives at the window's `.onOpenURL`, which shows it. Here no window is known,
+            // so a link is answered by doing nothing, and never handed to MSAL.
+            registrationLink: { _ in }
         )
     }
 }
@@ -943,6 +948,9 @@ final class AppRootModel {
         // before the sign-in manager is asked, which refuses it as well. The picker, a tapped
         // alert and a saved search all come through here, and say so in the same words.
         if let tenantId, !registrations.reaches(tenantId, home: session.home.tenantId) {
+            // Recorded by kind, with no tenant, as the sign-in manager's own refusal is
+            // through `recordTenantSwitchFailure` (A4, from A3b R1-4).
+            await DiagnosticsRecorder.shared.record(.tenantSwitch, .customersUnavailable)
             return .failed(RegistrationSource.customersUnavailable)
         }
         do {
@@ -1396,6 +1404,9 @@ final class AppRootModel {
     /// `outcome(for:urlErrorCode:)` names it; where one is kept, the MSAL code rides on the
     /// event beside it (`lastAuthFailure`, on the sign-in and tenant switch events).
     static func outcome(for error: AuthError) -> DiagnosticOutcome {
+        // The sign-in manager's own refusal of a customer under the organization's own app
+        // registrations, before anything is sent (A3b): its own kind, as the root's is (A4).
+        if error == RegistrationSource.customersUnavailable { return .customersUnavailable }
         switch error {
         case .noAccount:           return .missingIdentifier
         case .interactionRequired: return .notAuthorized
@@ -1569,19 +1580,55 @@ final class AppRootModel {
     /// Returns whether the configuration kept is now `registration`.
     @discardableResult
     func useOrganizationRegistration(_ registration: OrganizationRegistration?) async -> Bool {
-        guard registration?.origin != .managedConfiguration, !registrationLocked else { return false }
-        if registrationStore.load() == registration, registrations == wantedRegistrations { return true }
-        return await changeRegistrations(duringOwnRestore: false) {
+        await changeOrganizationRegistration(registration) == .changed
+    }
+
+    /// `useOrganizationRegistration`, answering why when it is refused and whether this
+    /// window was signed out before it was, for the confirmation screen and Settings' way
+    /// back (A4, from A2 R2-3 and R3-1).
+    func changeOrganizationRegistration(_ registration: OrganizationRegistration?) async -> RegistrationChangeAnswer {
+        // Demo data never reaches the store (A4): nothing to sign out, and nothing kept.
+        if case .demo = mode { return .refused(.demo, signedOut: false) }
+        guard registration?.origin != .managedConfiguration, !registrationLocked else {
+            return .refused(.managed, signedOut: false)
+        }
+        if registrationStore.load() == registration, registrations == wantedRegistrations {
+            clearRegistrationRefusal()
+            return .changed
+        }
+        let answer = await changeRegistrations(duringOwnRestore: false) {
             // Managed keys that arrived during the change lock the setting: nothing is kept.
-            guard !self.registrationLocked else { return false }
+            guard !self.registrationLocked else { return .managed }
             if let registration {
-                guard self.registrationStore.save(registration) else { return false }
+                guard self.registrationStore.save(registration) else { return .notSaved }
             } else {
                 self.registrationStore.clear()
             }
             self.registrationsInUse.adopt(self.wantedRegistrations)
-            return true
-        }
+            return nil
+        }.answer
+        // Refused after this window's person was signed out for it: the screen that asked
+        // (Settings in the live shell) went with the sign-out, so the sign-in screen says
+        // why, until the next sign-in or a later change that is made clears it (A4 R2-1, R3-1).
+        if case .refused(_, signedOut: true) = answer, let sentence = answer.sentence { showRegistrationRefusal(sentence) }
+        if answer == .changed { clearRegistrationRefusal() }
+        return answer
+    }
+
+    /// The refusal of a change of app registrations the sign-in screen is saying, if any:
+    /// a later change that is made takes it away, and nothing else (A4 R3-1).
+    @ObservationIgnored private var registrationRefusalShown: String?
+
+    private func showRegistrationRefusal(_ sentence: String) {
+        signInError = sentence
+        registrationRefusalShown = sentence
+    }
+
+    /// A change of app registrations was made, or none is needed any more: the sign-in
+    /// screen stops saying an earlier one was not, and keeps any other reason it gives.
+    private func clearRegistrationRefusal() {
+        if let shown = registrationRefusalShown, signInError == shown { signInError = nil }
+        registrationRefusalShown = nil
     }
 
     /// Brings the source in use to the one wanted, when they differ: when the organization's
@@ -1604,10 +1651,35 @@ final class AppRootModel {
         guard !settlingRegistrations else { return false }
         settlingRegistrations = true
         defer { settlingRegistrations = false }
-        return await changeRegistrations(duringOwnRestore: duringOwnRestore) {
+        // At the launch restore nobody is shown as signed in yet, but the sign-in kept from
+        // the last launch is a person signed in all the same: whether one is kept is read
+        // before the change empties the caches, and again after (A4 R1-1).
+        let keptBefore = duringOwnRestore ? await auth?.keepsAnyone ?? false : false
+        let (answer, signedOut) = await changeRegistrations(duringOwnRestore: duringOwnRestore) {
             self.registrationsInUse.adopt(self.wantedRegistrations)
-            return true
+            return nil
         }
+        let keptSignInEnded = keptBefore ? !(await auth?.keepsAnyone ?? true) : false
+        // Made after an earlier change was refused once the person was signed out for it:
+        // the sign-in screen no longer says that one was not made, and still says why they
+        // were signed out (A4 R3-1).
+        if answer == .changed, let shown = registrationRefusalShown, signInError == shown {
+            signInError = RegistrationChangeAnswer.managedChangeSignedOut(refused: nil)
+        }
+        if answer == .changed { registrationRefusalShown = nil }
+        // A change the organization's configuration asked for that signed this window's
+        // person out, or ended the sign-in the launch restore would have restored, says so on
+        // the sign-in screen, once: the next sign-in clears it (A4, from A3 R1-3). Refused
+        // after that, it says that too, and why.
+        if signedOut || keptSignInEnded {
+            switch answer {
+            case .changed:
+                signInError = RegistrationChangeAnswer.managedChangeSignedOut(refused: nil)
+            case .refused(let refusal, _):
+                showRegistrationRefusal(RegistrationChangeAnswer.managedChangeSignedOut(refused: refusal))
+            }
+        }
+        return answer == .changed
     }
 
     @ObservationIgnored private var settlingRegistrations = false
@@ -1648,22 +1720,76 @@ final class AppRootModel {
     /// unchanged, when anyone is still signed in in the process (another window's session,
     /// the background check's restore), when a sign-in or a sign-out began meanwhile, when a
     /// token request is still out, or when the caches could not all be emptied.
-    private func changeRegistrations(duringOwnRestore: Bool, commit: () -> Bool) async -> Bool {
-        await signOuts.waitForAll()
+    ///
+    /// `commit` answers nil when it kept and adopted the configuration, or why it did not.
+    /// The answer says why a change was refused, and `signedOut` whether this window's person
+    /// was signed out for it, made or refused (A4, from A2 R2-3 and R3-1): the screens say
+    /// both. Each change keeps its own, so two that overlap in one window cannot answer with
+    /// each other's (A4 R1-4).
+    private func changeRegistrations(duringOwnRestore: Bool, commit: () -> RegistrationChangeRefusal?)
+        async -> (answer: RegistrationChangeAnswer, signedOut: Bool) {
+        changesUnderWay += 1
+        defer { changesUnderWay -= 1 }
         // Before signing anyone out: a sign-in open or a restore under way in any window
         // refuses the change, so nobody is signed out for a change that is then refused.
-        guard !signIns.isUnderWay, let auth else { return false }
+        await signOuts.waitForAll()
+        guard let auth else { return (.refused(.unavailable, signedOut: false), false) }
+        guard !signIns.isUnderWay else { return (.refused(.underWay, signedOut: false), false) }
+        var signedOut = false
         if case .live = mode {
+            signedOut = true
             await signOut()
         }
+        return (await emptyAndCommit(auth: auth, duringOwnRestore: duringOwnRestore,
+                                     signedOut: signedOut, commit: commit), signedOut)
+    }
+
+    /// The rest of `changeRegistrations`, once this window's person, if any, is signed out.
+    private func emptyAndCommit(auth: any AppSignIn, duringOwnRestore: Bool, signedOut: Bool,
+                                commit: () -> RegistrationChangeRefusal?) async -> RegistrationChangeAnswer {
         // Checked after each wait, with no suspension between the last check and the commit,
         // so nothing that reads the configuration begins in between (R1-2).
-        guard nobodyAndNothingUnderWay(duringOwnRestore: duringOwnRestore) else { return false }
-        guard await tokenRequests.waitUntilNone(within: tokenRequestsLimit),
-              nobodyAndNothingUnderWay(duringOwnRestore: duringOwnRestore) else { return false }
-        guard await auth.forgetEveryone(), tokenRequests.isEmpty,
-              nobodyAndNothingUnderWay(duringOwnRestore: duringOwnRestore) else { return false }
-        return commit()
+        if let why = whyNotNobodyAndNothingUnderWay(duringOwnRestore: duringOwnRestore) {
+            return .refused(why, signedOut: signedOut)
+        }
+        guard await tokenRequests.waitUntilNone(within: tokenRequestsLimit) else {
+            return .refused(.requestsStillOut, signedOut: signedOut)
+        }
+        if let why = whyNotNobodyAndNothingUnderWay(duringOwnRestore: duringOwnRestore) {
+            return .refused(why, signedOut: signedOut)
+        }
+        guard await auth.forgetEveryone() else { return .refused(.cachesNotEmptied, signedOut: signedOut) }
+        guard tokenRequests.isEmpty else { return .refused(.requestsStillOut, signedOut: signedOut) }
+        if let why = whyNotNobodyAndNothingUnderWay(duringOwnRestore: duringOwnRestore) {
+            return .refused(why, signedOut: signedOut)
+        }
+        if let why = commit() { return .refused(why, signedOut: signedOut) }
+        registrationChanges += 1
+        return .changed
+    }
+
+    /// True from the start of a change of app registrations to its end, in this window: the
+    /// sign-in screen shows progress meanwhile, since a change can wait up to
+    /// `tokenRequestsLimit` for Microsoft (A4, from A3 R2-3). True until the last of two
+    /// overlapping changes ends, not the first (A4 R1-4).
+    var isChangingRegistrations: Bool { changesUnderWay > 0 }
+    private var changesUnderWay = 0
+    /// Counts the changes this window committed, so a screen that shows whose registrations
+    /// are in use is drawn again after one (`registrationsShown`).
+    private(set) var registrationChanges = 0
+    /// `registrations`, read so that a screen showing it is drawn again after a change here.
+    var registrationsShown: RegistrationSource {
+        _ = registrationChanges
+        return registrations
+    }
+
+    /// Why `nobodyAndNothingUnderWay` does not hold, or nil when it does: someone acting as
+    /// a person in the process (this window, another one, or the background check's
+    /// restore), or a sign-in, restore or sign-out under way.
+    private func whyNotNobodyAndNothingUnderWay(duringOwnRestore: Bool) -> RegistrationChangeRefusal? {
+        if nobodyAndNothingUnderWay(duringOwnRestore: duringOwnRestore) { return nil }
+        if case .live = mode { return .someoneSignedIn }
+        return ledger.anyoneActs ? .someoneSignedIn : .underWay
     }
 
     /// Nobody is signed in anywhere in the process, by the ledger every sign-in manager
@@ -2913,6 +3039,19 @@ struct AppRootView: View {
     @State private var lockPresenter = AppLockPresenter()
     /// The first-launch tour, before the sign-in screen and again from Settings (Q25).
     @State private var tour = FirstLaunchTour()
+    /// The organization's own app registrations: typed entry or the confirmation screen, in
+    /// this window (A4).
+    @State private var registrationScreen: RegistrationScreen?
+    /// Says why a registration link opened in this window was not used, over whatever the
+    /// window shows (A4 R1-3).
+    @State private var linkNotices = LinkNoticePresenter()
+    /// A registration link that arrived while the launch restore had not answered, or while a
+    /// change of app registrations was under way: answered once it has.
+    @State private var pendingLink: Result<OrganizationRegistration, RegistrationLink.Problem>?
+    /// The link waiting was opened while a change made from the confirmation screen, or from
+    /// Settings over the sign-in screen, was working: it waits for that screen to close too,
+    /// so the change's outcome is read first (A4 R1-2).
+    @State private var linkWaitsForScreen = false
 
     /// The shell's identity: a new value is a new shell, for a switch of organization or
     /// sample customer, a sign-in, or a new session in the same organization (loop task 41).
@@ -2930,7 +3069,10 @@ struct AppRootView: View {
             .animation(.easeInOut(duration: 0.25), value: shellKey)
             .modifier(AppLockLayer(appLock: appLock, presenter: lockPresenter))
             .background(WindowSceneReader(
-                window: { $0.overrideUserInterfaceStyle = settings.appearance.interfaceStyle },
+                window: {
+                    $0.overrideUserInterfaceStyle = settings.appearance.interfaceStyle
+                    linkNotices.window = $0
+                },
                 found: { scene in lockPresenter.attach(to: scene, model: appLock) }))
             .task {
                 #if DEBUG
@@ -2994,6 +3136,60 @@ struct AppRootView: View {
             .modifier(SceneChanges(appLock: appLock, root: root, settings: settings))
             .modifier(ConfirmMethodProvider())
             .modifier(MutedAlertsClearing())
+            // THIS is the handler that actually runs for an opened URL, in the window iOS
+            // opened it in, at a cold launch or later (see the note on AppDelegate). MSAL's
+            // redirect goes to MSAL as before; a registration link is this window's to show.
+            .onOpenURL { url in
+                RegistrationLinkRouter.open(
+                    url,
+                    signInLibrary: { MSALRedirect.handle($0, sourceApplication: nil) },
+                    registrationLink: { parsed in
+                        pendingLink = parsed
+                        answerPendingLink()
+                    })
+            }
+            .onChange(of: root.isRestoringSession) { _, _ in answerPendingLink() }
+            .onChange(of: root.isChangingRegistrations) { _, _ in answerPendingLink() }
+            .onChange(of: registrationScreen) { _, _ in answerPendingLink() }
+            .onChange(of: showingSignedOutSettings) { _, _ in answerPendingLink() }
+            .sheet(item: $registrationScreen) { screen in
+                RegistrationSheet(screen: screen,
+                                  change: { await root.changeOrganizationRegistration($0) },
+                                  close: { registrationScreen = nil })
+            }
+    }
+
+    /// Answers the registration link that arrived, once the launch restore has and no change
+    /// of app registrations is under way: the confirmation screen, or why it was not used.
+    /// A link opened while a change worked from the confirmation screen or Settings waits
+    /// for that screen to close as well (A4 R1-2). For the confirmation screen, Settings opened over the sign-in
+    /// screen is closed first, so the screen for the link is what shows; a notice is shown
+    /// over whatever is open, and closes nothing (A4 R1-3).
+    private func answerPendingLink() {
+        guard pendingLink != nil else { return }
+        let screenOpen = registrationScreen != nil || showingSignedOutSettings
+        if root.isChangingRegistrations {
+            if screenOpen { linkWaitsForScreen = true }
+            return
+        }
+        if linkWaitsForScreen {
+            guard !screenOpen else { return }
+            linkWaitsForScreen = false
+        }
+        guard let parsed = pendingLink, let answer = root.answer(toLink: parsed) else { return }
+        pendingLink = nil
+        switch answer {
+        case .notice(let notice):
+            linkNotices.show(notice)
+        case .confirm(let registration):
+            let settingsWasOpen = showingSignedOutSettings
+            showingSignedOutSettings = false
+            Task { @MainActor in
+                // A sheet being dismissed does not let another be presented in the same moment.
+                if settingsWasOpen { try? await Task.sleep(for: .milliseconds(600)) }
+                registrationScreen = .confirm(registration)
+            }
+        }
     }
 
     /// The Apple Watch follows the phone's mode: demo, the signed-in tenant, or nothing.
@@ -3186,24 +3382,7 @@ struct AppRootView: View {
                                     signInAfterEnd: { await root.signInAfterSessionEnded() }
                                 )
                             },
-                            tenantSwitcher: root.canSwitchTenants ? {
-                                TenantSwitcherView(
-                                    homeTenantId: root.signedInTenantId ?? "",
-                                    homeLabel: root.signedInDomain ?? "Your organization",
-                                    operatingTenantId: root.operatingTenantId ?? root.signedInTenantId,
-                                    saved: root.savedTenants,
-                                    resolve: { await root.resolveTenant($0) },
-                                    switchTo: { await root.switchTenant(to: $0) },
-                                    remember: { root.rememberTenant($0) },
-                                    forget: { root.forgetTenant($0) },
-                                    consentURL: { tenant in
-                                        AdminConsentLink.url(registration: .read, tenant: tenant, source: root.registrations)
-                                    },
-                                    ownUpdateWaiting: root.updateWaiting == .ownOrganization,
-                                    waitingToMove: root.customersWaitingToMove,
-                                    customersUnavailable: !root.registrations.reachesCustomers
-                                )
-                            } : nil,
+                            tenantSwitcher: root.canSwitchTenants ? { root.liveTenantSwitcher() } : nil,
                             onAppearRefresh: { await root.refreshTenants() },
                             tenantBanner: root.operatingTenantLabel.map {
                                 (label: $0, isAwayFromHome: root.isOperatingAwayFromHome)
@@ -3333,7 +3512,8 @@ struct AppRootView: View {
                                 privilegedSheet: AppModule.privilegedAccess.isEnabled ? {
                                     privilegedAccessView(deviceName: nil, embedded: false)
                                 } : nil,
-                                subscriptions: root.subscriptions
+                                subscriptions: root.subscriptions,
+                                appRegistrations: root.appRegistrationsSetting()
                             )
                         },
                         privilegedColumn: {
@@ -3440,8 +3620,11 @@ struct AppRootView: View {
             SignInView(
                 consentState: root.consentState,
                 consentURL: root.consentURL,
-                isBusy: root.isSigningIn,
-                onOpenSettings: { showingSignedOutSettings = true }
+                isBusy: root.isSigningIn || root.isChangingRegistrations,
+                onOpenSettings: { showingSignedOutSettings = true },
+                organizationRegistration: root.registrationsShown.organization,
+                onUseOrganizationRegistration: root.registrationLocked ? nil : { registrationScreen = .entry },
+                busyTitle: root.isChangingRegistrations ? SignInView.changingRegistrationsTitle : nil
             ) {
                 Task { await root.signIn() }
             }
@@ -3457,7 +3640,8 @@ struct AppRootView: View {
                     meter: RevealMeters.live,
                     isPro: root.isPro,
                     lastAuthFailure: { await root.auth?.lastAuthFailure },
-                    hasSession: false
+                    hasSession: false,
+                    appRegistrations: root.appRegistrationsSetting()
                 )
             }
 
@@ -3820,8 +4004,16 @@ nonisolated protocol AppSignIn: AnyObject, WriteRouteSetting, InstantAlertsSignI
     func checkSession() async -> SessionStanding
     func dropSession() async
     func forgetEveryone() async -> Bool
+    /// Whether any registration's cache still holds someone (A4, R1-1).
+    var keepsAnyone: Bool { get async }
     func forgetReadRoute(for tenantId: String) async
     func moveReadsToReadRegistration(customers: [String]) async throws
+}
+
+extension AppSignIn {
+    /// For the app tests' stand-ins written before A4, which keep nobody between a sign-out
+    /// and a restore. The sign-in library's manager answers for itself.
+    var keepsAnyone: Bool { get async { false } }
 }
 
 extension MSALAuthManager: AppSignIn {}

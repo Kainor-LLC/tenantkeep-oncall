@@ -3,7 +3,7 @@ import ManagedConfigKit
 import RelayKit
 import PlatformSecurity
 
-/// Appearance, the app lock and, with a session, Intune app protection and names in the
+/// Appearance, the app lock, whose app registrations are in use and, with a session, Intune app protection and names in the
 /// device list.
 struct SettingsGeneralPage: View {
     @Bindable var settings: AppSettings
@@ -13,6 +13,8 @@ struct SettingsGeneralPage: View {
     var requestUserNamesConsent: (() async -> String?)? = nil
     /// Signs in to the App Protection registration and asks Intune for a policy. Nil in demo.
     var turnOnAppProtection: (() async -> String?)? = nil
+    /// Whose app registrations are in use, and the way back (A4). Nil in demo.
+    var appRegistrations: AppRegistrationsSetting? = nil
 
     @Environment(\.confirmMethod) private var confirm
     @State private var isRequestingNamesConsent = false
@@ -26,6 +28,9 @@ struct SettingsGeneralPage: View {
         Form {
             appearanceSection
             appLockSection
+            if let appRegistrations, !isDemo {
+                AppRegistrationsSection(setting: appRegistrations)
+            }
             if hasSession, !isDemo {
                 appProtectionSection
             }

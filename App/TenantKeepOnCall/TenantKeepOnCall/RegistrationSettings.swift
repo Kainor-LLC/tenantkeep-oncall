@@ -1,5 +1,6 @@
 import SwiftUI
 import AuthKit
+import DiagnosticsKit
 
 /// What Settings needs to know about the app registrations, injected so Settings does not
 /// know about the sign-in manager. Nil in demo mode and while signed out.
@@ -252,6 +253,220 @@ struct ReadApprovalSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+    }
+}
+
+// MARK: - the organization's own app registrations (CUSTOM-APP-PLAN.md, A4)
+
+/// Why a change of app registrations was refused (`AppRootModel.changeOrganizationRegistration`
+/// and the change the organization's managed configuration asks for). Each case is one
+/// reason the screens say in plain words, from A2 R2-3 and R3-1 and A3 R1-3.
+enum RegistrationChangeRefusal: Equatable {
+    /// The organization's Intune configuration sets the `signIn.` keys, which locks the
+    /// setting.
+    case managed
+    /// Demo data is shown: it never uses, saves or clears an organization's registrations.
+    case demo
+    /// A sign-in or a session restore is under way, in this window or another.
+    case underWay
+    /// Someone is still signed in somewhere in the process: another window, or the
+    /// background check's restore.
+    case someoneSignedIn
+    /// A token request was still with Microsoft after the wait, or began during it.
+    case requestsStillOut
+    /// The sign-in caches could not all be emptied.
+    case cachesNotEmptied
+    /// The configuration could not be kept on this device.
+    case notSaved
+    /// The sign-in system did not start.
+    case unavailable
+
+    var sentence: String {
+        switch self {
+        case .managed:
+            "Your organization manages which app registrations TenantKeep uses, through Intune, so they can't be changed here."
+        case .demo:
+            "Demo data never uses an organization's app registrations. Leave demo data first."
+        case .underWay:
+            "A sign-in or a session restore is under way in TenantKeep. Try again when it has finished."
+        case .someoneSignedIn:
+            "Someone is still signed in to TenantKeep, in another window or in the background notification check. Sign out there, or try again in a moment."
+        case .requestsStillOut:
+            "TenantKeep was still waiting for Microsoft to answer an earlier request. Try again in a moment."
+        case .cachesNotEmptied:
+            "TenantKeep couldn't empty its sign-in records on this device. Try again. If it keeps happening, restart TenantKeep."
+        case .notSaved:
+            "TenantKeep couldn't save the app registrations on this device. Try again."
+        case .unavailable:
+            "TenantKeep's sign-in system didn't start. Reinstalling the app usually fixes this."
+        }
+    }
+}
+
+/// What a change of app registrations came to.
+enum RegistrationChangeAnswer: Equatable {
+    case changed
+    /// Refused, and whether this window's person had already been signed out for it: the
+    /// change signs out first, and some of its checks can refuse only after that.
+    case refused(RegistrationChangeRefusal, signedOut: Bool)
+
+    /// What the screen that asked for the change says, or nil when it was made.
+    var sentence: String? {
+        guard case .refused(let refusal, let signedOut) = self else { return nil }
+        return (signedOut ? "You were signed out, but the app registrations were not changed. "
+                          : "Nothing was changed. ") + refusal.sentence
+    }
+
+    /// What the sign-in screen says once after a change the organization's managed
+    /// configuration asked for signed the person out: made (`refused` nil), or refused after
+    /// the sign-out (A3 R1-3).
+    static func managedChangeSignedOut(refused: RegistrationChangeRefusal?) -> String {
+        let first = "Your organization changed which app registrations TenantKeep signs in through, so you were signed out."
+        guard let refused else { return first + " Sign in again to continue." }
+        return first + " The change couldn't be finished yet. " + refused.sentence
+            + " TenantKeep tries again when you sign in."
+    }
+}
+
+/// Whose app registrations are in use, for Settings (A4): the same three kinds the
+/// diagnostics report names (`DiagnosticRegistrations.InUse`), whether the organization's
+/// managed configuration locks the setting and why, and the way back to TenantKeep's for a
+/// configuration saved in the app. Nil in demo mode.
+struct AppRegistrationsSetting {
+    let kind: DiagnosticRegistrations.InUse
+    /// The organization's configuration in use, or nil for TenantKeep's.
+    let organization: OrganizationRegistration?
+    let managed: ManagedSignIn
+    /// The configuration wanted is not yet the one in use: it is put in use after a
+    /// sign-out.
+    let changeWaiting: Bool
+    /// Goes back to TenantKeep's registrations. Offered only for one saved in the app.
+    var goBack: (() async -> RegistrationChangeAnswer)?
+
+    /// From the source in use, what the management channel says, and the source wanted, as
+    /// the diagnostics report reads them, so the two cannot name different kinds.
+    init(inUse: RegistrationSource, managed: ManagedSignIn, wanted: RegistrationSource,
+         goBack: (() async -> RegistrationChangeAnswer)?) {
+        let report = DiagnosticRegistrations(inUse: inUse, managed: managed, wanted: wanted)
+        kind = report.inUse
+        organization = inUse.organization
+        self.managed = managed
+        changeWaiting = report.changeWaiting
+        self.goBack = goBack
+    }
+
+    /// The line's value.
+    var line: String {
+        switch kind {
+        case .kainors: "TenantKeep's"
+        case .organizationsSaved: "Your organization's, saved on this device"
+        case .organizationsManaged: "Your organization's, from Intune"
+        }
+    }
+
+    var isLocked: Bool { managed.locks }
+
+    /// Why the setting is locked, or nil when it is not.
+    var lockReason: String? {
+        switch managed {
+        case .absent:
+            return nil
+        case .configured:
+            return "Your organization sets these through Intune, so they can't be changed here."
+        case .refused(let refusal):
+            let why: String
+            switch refusal {
+            case .invalid: why = "a value in it is missing or not valid"
+            case .clashesWithTenantPin: why = "its tenant is not the one TenantKeep is pinned to"
+            case .settingsDisagree: why = "two of its policies set different values"
+            }
+            return "Your organization's Intune configuration names app registrations TenantKeep can't use, because "
+                + why + ", so TenantKeep's are used. They can't be changed here."
+        }
+    }
+
+    /// The way back is offered for a configuration saved in the app, and never while the
+    /// organization manages the setting.
+    var offersWayBack: Bool { !isLocked && kind == .organizationsSaved && goBack != nil }
+
+    static let wayBackTitle = "Use TenantKeep's app registrations"
+    static let wayBackQuestion = "Go back to TenantKeep's app registrations?"
+    static let wayBackExplanation = "Anyone signed in to TenantKeep on this device is signed out and its sign-in records are emptied. The next sign-in goes through TenantKeep's apps, which your organization approves separately."
+    static let wentBack = "The next sign-in uses TenantKeep's app registrations."
+    static let changeWaitingLine = "Your organization changed this. The change is used once nobody is signed in."
+}
+
+/// The Settings line for whose app registrations are in use, the lock, and the way back.
+struct AppRegistrationsSection: View {
+    let setting: AppRegistrationsSetting
+
+    @State private var askingToGoBack = false
+    @State private var working = false
+    @State private var message: String?
+    @State private var wentBack = false
+
+    var body: some View {
+        Section {
+            LabeledContent("In use", value: wentBack ? "TenantKeep's" : setting.line)
+                .accessibilityElement(children: .combine)
+            if let organization = setting.organization, !wentBack {
+                LabeledContent("Tenant", value: organization.tenant)
+                    .font(.footnote)
+                    .textSelection(.enabled)
+            }
+            if let reason = setting.lockReason {
+                Label(reason, systemImage: "lock.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Locked. " + reason)
+            }
+            if setting.changeWaiting, !wentBack {
+                Text(AppRegistrationsSetting.changeWaitingLine)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if setting.offersWayBack, !wentBack {
+                Button {
+                    askingToGoBack = true
+                } label: {
+                    HStack {
+                        Text(AppRegistrationsSetting.wayBackTitle)
+                        if working { Spacer(); ProgressView() }
+                    }
+                }
+                .disabled(working)
+                .accessibilityHint("Asks before signing out and going back to TenantKeep's app registrations")
+            }
+            if let message {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("App Registrations")
+        } footer: {
+            Text("Which Entra app registrations TenantKeep signs in through: TenantKeep's, or your organization's own.")
+        }
+        .confirmationDialog(AppRegistrationsSetting.wayBackQuestion, isPresented: $askingToGoBack,
+                            titleVisibility: .visible) {
+            Button(AppRegistrationsSetting.wayBackTitle, role: .destructive) {
+                Task {
+                    guard let goBack = setting.goBack else { return }
+                    working = true
+                    let answer = await goBack()
+                    working = false
+                    if answer == .changed {
+                        wentBack = true
+                        message = AppRegistrationsSetting.wentBack
+                    } else {
+                        message = answer.sentence
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(AppRegistrationsSetting.wayBackExplanation)
         }
     }
 }

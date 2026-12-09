@@ -39,14 +39,16 @@ sign in through two of its own: a read app, required, and a write app, optional.
 
 - **Managed wins, and locks the setting.** While any of the three keys is set, the
   configuration someone entered in the app is not used and cannot be changed or cleared there.
-  Remove the keys and the app goes back to whatever was entered in it, or to Kainor's
+  Settings, General, shows the setting as locked, with the reason, and a registration link
+  opened on the phone says the configuration is managed and changes nothing. Remove the keys and the app goes back to whatever was entered in it, or to Kainor's
   registrations if nothing was.
 - **Signing out first.** MSAL keeps its sign-ins per app registration, so when the keys are
   set, changed or removed, the app signs out whoever is signed in, waits for any request still
   with Microsoft, and empties every sign-in it keeps before it uses the new registrations.
   Until it has, everything goes on through the registrations already in use, so no session is
   moved to another app under it. The change happens as soon as the policy arrives while the
-  app is open, and otherwise when it is next opened or someone next signs in.
+  app is open, and otherwise when it is next opened or someone next signs in. A person signed
+  out by it is told so on the sign-in screen.
 - **Refused keys use Kainor's.** A key that is missing or malformed (the tenant is neither a
   GUID nor a domain name, a client ID is not a GUID, the read client ID is missing, or the write
   app is the read app) means nothing custom applies: the app signs in through Kainor's

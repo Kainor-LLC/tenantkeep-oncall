@@ -16,6 +16,16 @@
 				<string>msauth.com.kainor.tenantkeep.oncall</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>com.kainor.tenantkeep.oncall.registration</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>tenantkeep-oncall</string>
+			</array>
+		</dict>
 	</array>
 	<key>IntuneMAMSettings</key>
 	<dict>
