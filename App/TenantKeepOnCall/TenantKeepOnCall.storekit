@@ -49,8 +49,8 @@
           "billingPlans" : [
             {
               "billingPlanType" : "BILLED_UPFRONT",
-              "commitmentDisplayPrice" : "79.99",
-              "displayPrice" : "79.99",
+              "commitmentDisplayPrice" : "49.99",
+              "displayPrice" : "49.99",
               "internalID" : "5C826D46",
               "isEnabled" : true
             }
@@ -58,7 +58,7 @@
           "codeOffers" : [
 
           ],
-          "displayPrice" : "79.99",
+          "displayPrice" : "49.99",
           "familyShareable" : false,
           "groupNumber" : 1,
           "internalID" : "6808339530",
@@ -101,8 +101,8 @@
           "billingPlans" : [
             {
               "billingPlanType" : "BILLED_UPFRONT",
-              "commitmentDisplayPrice" : "39.99",
-              "displayPrice" : "39.99",
+              "commitmentDisplayPrice" : "24.99",
+              "displayPrice" : "24.99",
               "internalID" : "57507521",
               "isEnabled" : true
             }
@@ -110,7 +110,7 @@
           "codeOffers" : [
 
           ],
-          "displayPrice" : "39.99",
+          "displayPrice" : "24.99",
           "familyShareable" : false,
           "groupNumber" : 2,
           "internalID" : "6808339528",
@@ -153,8 +153,8 @@
           "billingPlans" : [
             {
               "billingPlanType" : "BILLED_UPFRONT",
-              "commitmentDisplayPrice" : "4.99",
-              "displayPrice" : "4.99",
+              "commitmentDisplayPrice" : "2.99",
+              "displayPrice" : "2.99",
               "internalID" : "39281329",
               "isEnabled" : true
             }
@@ -162,7 +162,7 @@
           "codeOffers" : [
 
           ],
-          "displayPrice" : "4.99",
+          "displayPrice" : "2.99",
           "familyShareable" : false,
           "groupNumber" : 3,
           "internalID" : "6808339529",
