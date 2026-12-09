@@ -847,13 +847,16 @@ final class AppRootModel {
     }
 
     /// The organizations Notifications offers a switch for: the admin's own, then every
-    /// customer organization an MSP has saved.
+    /// customer organization an MSP has saved. The admin's own alone under the organization's
+    /// own app registrations, which reach no customer, so no switch is offered for a check
+    /// that cannot run (A3b R1-1). A customer's saved choices stay in the item, unchanged.
     var notificationTenants: [NotificationTenant] {
         if ManagedConfigStore.read().isDisabled("notifications") { return [] }
         var list: [NotificationTenant] = []
         if let home = signedInTenantId {
             list.append(NotificationTenant(id: home.lowercased(), label: signedInDomain ?? "Your organization"))
         }
+        guard registrations.reachesCustomers else { return list }
         for tenant in savedTenants where !list.contains(where: { $0.id == tenant.tenantId }) {
             list.append(NotificationTenant(id: tenant.tenantId, label: tenant.label))
         }
@@ -936,6 +939,12 @@ final class AppRootModel {
     /// answers `.replaced`, and the later request's own outcome is what shows (Q1b).
     func switchTenant(to tenantId: String?) async -> SwitchAnswer {
         guard let session = liveSession else { return .failed(.noAccount) }
+        // No customers under the organization's own app registrations (A3b): refused here,
+        // before the sign-in manager is asked, which refuses it as well. The picker, a tapped
+        // alert and a saved search all come through here, and say so in the same words.
+        if let tenantId, !registrations.reaches(tenantId, home: session.home.tenantId) {
+            return .failed(RegistrationSource.customersUnavailable)
+        }
         do {
             try await session.auth.setActiveTenant(tenantId)
         } catch {
@@ -2232,11 +2241,14 @@ final class AppRootModel {
     var searchFailure: String?
 
     /// Every organization a saved search runs in: the admin's own, then each saved customer.
+    /// The admin's own alone under the organization's own app registrations, which reach no
+    /// customer (A3b).
     var crossTenantTargets: [CrossTenantTarget] {
         var list: [CrossTenantTarget] = []
         if let home = signedInTenantId {
             list.append(CrossTenantTarget(tenantId: home.lowercased(), label: signedInDomain ?? "Your organization"))
         }
+        guard registrations.reachesCustomers else { return list }
         for tenant in savedTenants where !list.contains(where: { $0.tenantId == tenant.tenantId.lowercased() }) {
             list.append(CrossTenantTarget(tenantId: tenant.tenantId.lowercased(), label: tenant.label))
         }
@@ -3188,7 +3200,8 @@ struct AppRootView: View {
                                         AdminConsentLink.url(registration: .read, tenant: tenant, source: root.registrations)
                                     },
                                     ownUpdateWaiting: root.updateWaiting == .ownOrganization,
-                                    waitingToMove: root.customersWaitingToMove
+                                    waitingToMove: root.customersWaitingToMove,
+                                    customersUnavailable: !root.registrations.reachesCustomers
                                 )
                             } : nil,
                             onAppearRefresh: { await root.refreshTenants() },

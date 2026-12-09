@@ -287,6 +287,15 @@ public actor MSALAuthManager: AuthManaging {
 
     /// The registration and client a request for `scopes` in `tenant` goes through.
     private func client(for scopes: [String], tenant: String) throws -> MSALPublicClientApplication {
+        // Under an organization's own app registrations there are no customers: a request for
+        // any organization but the person's own is refused before a client is chosen, so it
+        // never goes through the organization's client ID (A3b). Every request for a token in
+        // a tenant a caller names chooses its client here; `probe` and `setActiveTenant` ask
+        // the same rule. The few that call `application(for:)` directly (sign-in, the session
+        // check, the hand-over, the move to the read registration, the read route's prompt)
+        // pin the person's own organization under an organization's registrations.
+        let source = registrations()
+        guard source.reaches(tenant, home: pinnedAccount?.tenantId) else { throw RegistrationSource.customersUnavailable }
         let home: AppRegistration
         do {
             home = try ScopeRouter.registration(for: scopes)
@@ -644,6 +653,9 @@ public actor MSALAuthManager: AuthManaging {
     /// One silent request for the sign-in scopes through `registration`, in `pin`'s
     /// organization, reduced to what it means for the route. Never a prompt.
     private func probe(_ registration: AppRegistration, pin: TenantPin, account: AdminAccount) async -> ProbeAnswer {
+        guard registrations().reaches(pin.expected, home: account.tenantId) else {
+            return ProbeAnswer(probe: .failed, error: RegistrationSource.customersUnavailable)
+        }
         guard let app = try? application(for: registration) else {
             return ProbeAnswer(probe: .failed, error: .underlying("no client for the registration"))
         }
@@ -1164,6 +1176,12 @@ public actor MSALAuthManager: AuthManaging {
 
         guard let pin = TenantPin(expected: tenantId) else {
             throw AuthError.underlying("not a tenant id")
+        }
+
+        // No customers under an organization's own app registrations (A3b): refused before
+        // anything is asked, and the tenant operated in stays where it was.
+        guard registrations().reaches(pin.expected, home: account.tenantId) else {
+            throw RegistrationSource.customersUnavailable
         }
 
         // Validated first and committed after, for every tenant, so the tenant operated in

@@ -130,8 +130,11 @@ final class AppProtection {
     ///
     /// `inUse`, the record of the app registrations in use kept in `defaults`, is told to
     /// read again once its record has gone, so this process and the next launch agree on
-    /// Kainor's (A3 R1-2). The sign-ins and caches went before the settings, so no account
-    /// is left under the registrations it forgets.
+    /// Kainor's (A3 R1-2). The erase empties the sign-ins before it reaches the settings, but
+    /// a step that fails does not stop the ones after it (`OrganizationErase.run`), so this
+    /// runs whether or not every sign-in and cache went. When they did not, an account can be
+    /// left in the cache of an organization registration this record no longer names, which
+    /// no sign-out under Kainor's reaches; the wipe then answers incomplete (A3 R2-2).
     nonisolated static func eraseSettings(in defaults: UserDefaults, domain: String, inUse: RegistrationsInUse? = nil) {
         for key in (defaults.persistentDomain(forName: domain) ?? [:]).keys
         where !Self.isMicrosofts(key) && !SessionEndRecord.outlastsAnErase(key) {

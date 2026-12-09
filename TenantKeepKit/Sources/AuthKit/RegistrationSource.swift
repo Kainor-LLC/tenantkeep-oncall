@@ -89,6 +89,30 @@ public struct RegistrationSource: Sendable, Equatable {
         }
     }
 
+    /// Whether customer organizations can be worked in: only through Kainor's registrations.
+    /// An organization's own apps sign in at its own tenant, and are single-tenant as far
+    /// as this app can tell, so a customer cannot be reached through them; and sending a
+    /// customer through Kainor's registrations instead would need a second sign-in, kept
+    /// apart from the organization's, which nothing here keeps apart today (A3b). So while an
+    /// organization's own apps are in use there are no customers: the switcher says so, and
+    /// no request for a customer is made.
+    public var reachesCustomers: Bool { organization == nil }
+
+    /// What a request for a customer is refused with while it cannot be reached, as
+    /// `AuthError.underlying`, so a screen can tell it from Microsoft's refusals.
+    public static let customersUnavailable = AuthError.underlying("customer organizations are not available under the organization's own app registrations")
+
+    /// Whether a request for `tenant` may go through this source, for a person whose own
+    /// organization is `home`. Always with Kainor's registrations; under an organization's
+    /// own, only in the person's own organization, and never with nobody signed in to
+    /// compare against. Asked before any client is chosen, so a customer's request never
+    /// reaches the organization's client ID.
+    public func reaches(_ tenant: String, home: String?) -> Bool {
+        if reachesCustomers { return true }
+        guard let home else { return false }
+        return tenant.lowercased() == home.lowercased()
+    }
+
     /// The client ID alone, for `registration`. Nil where `resolve` is.
     public func clientId(for registration: AppRegistration) -> String? {
         resolve(registration)?.clientId

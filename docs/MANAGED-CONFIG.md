@@ -61,6 +61,11 @@ sign in through two of its own: a read app, required, and a write app, optional.
   Enrolled, below). Intune's app channel reaches the app only while someone is signed in to app
   protection, and the sign-out that applies a change ends that, so the keys would be gone before
   they applied. Set in a managed apps policy, each is listed as not used, and nothing changes.
+- **No customer organizations.** Your own app registrations work in your own tenant only. While
+  they are in use, the organization switcher says customer organizations are not available, a
+  saved search runs in your own organization alone, and the background check and Notifications
+  leave customers out. Customers saved on the phone stay there, with their notification
+  choices, and come back when the app is on Kainor's registrations again.
 
 Each refusal is listed under Settings, Managed by Your Organization, naming the key. The
 diagnostic report says whose app registrations are in use, "Kainor's", "the organization's

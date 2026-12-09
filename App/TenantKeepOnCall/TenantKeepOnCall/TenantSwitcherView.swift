@@ -42,6 +42,10 @@ struct TenantSwitcherView: View {
     var waitingToMove: Set<String> = []
     /// Demo mode: two fixed sample customers, nothing to add and nothing to forget.
     var isDemo = false
+    /// The organization's own app registrations are in use, and they reach no customer
+    /// (`RegistrationSource.reachesCustomers`, A3b): the picker says so in place of adding,
+    /// switching to and forgetting customers. The saved ones stay on the device.
+    var customersUnavailable = false
 
     @Environment(\.dismiss) private var dismiss
     @State private var entry = ""
@@ -53,10 +57,14 @@ struct TenantSwitcherView: View {
         NavigationStack {
             Form {
                 currentSection
-                addSection
-                if let failure { failureSection(failure) }
-                savedSection
-                explanationSection
+                if customersUnavailable {
+                    unavailableSection
+                } else {
+                    addSection
+                    if let failure { failureSection(failure) }
+                    savedSection
+                    explanationSection
+                }
             }
             .navigationTitle("Organization")
             .toolbarBackground(.visible, for: .navigationBar)
@@ -110,6 +118,18 @@ struct TenantSwitcherView: View {
         }
         .buttonStyle(.plain)
         .disabled(isCurrent)
+    }
+
+    // MARK: - customers not available
+
+    private var unavailableSection: some View {
+        Section {
+            Text(SwitchFailure.customersUnavailable.explanation)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } header: {
+            Text("Customer Organizations")
+        }
     }
 
     // MARK: - add
@@ -327,7 +347,27 @@ struct SwitchFailure: Equatable {
         }
     }
 
+    /// Under the organization's own app registrations (A3b).
+    static let customersUnavailable = SwitchFailure(
+        title: "Customer organizations are not available",
+        explanation: """
+            Your organization has TenantKeep sign in through its own app registrations, which \
+            work in your organization only. While they are in use you cannot work in a customer \
+            organization. Customers you saved stay on this device.
+            """,
+        isConsent: false)
+
+    private init(title: String, explanation: String, isConsent: Bool) {
+        self.title = title
+        self.explanation = explanation
+        self.isConsent = isConsent
+    }
+
     init(auth error: AuthError, typed: String) {
+        if error == RegistrationSource.customersUnavailable {
+            self = .customersUnavailable
+            return
+        }
         switch error {
         case .consentRequired:
             isConsent = true

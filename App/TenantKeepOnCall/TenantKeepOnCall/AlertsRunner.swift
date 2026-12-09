@@ -44,6 +44,8 @@ enum AlertsRunner {
     /// 2026-12-04 a lapse leaves the switches as the person set them, so the run asks the plan
     /// itself rather than finding them off. A test says.
     static var currentPlan: @MainActor () async -> Plan = { await AlertsRunner.livePlan() }
+    /// The app registrations in use, the record every sign-in request reads. A test sets its own.
+    static var registrationsInUse: RegistrationsInUse = .standard
 
     /// The plan as the root works it out (`AppRootModel.apply(subscription:)`): Apple's
     /// entitlements merged with the organization licence, the licence checked against the
@@ -183,8 +185,10 @@ enum AlertsRunner {
                 own: own.breakGlassUPNs, managed: managed.breakGlassUPNs, managedTenant: managedTenant, tenantId: own.tenantId)
             prefs.upsert(own)
         }
+        let source = registrationsInUse.source
         let tenants = prefs.tenants.filter { tenant in
             !tenant.activeKinds.isEmpty && (managed.tenantPin == nil || tenant.tenantId == managed.tenantPin)
+                && checked(tenant.tenantId, under: source, home: homeTenant)
         }
 
         // One connection pool for the run, shared by every tenant's Graph client: each
@@ -321,10 +325,12 @@ enum AlertsRunner {
     /// signed in and no end kept, nothing is said.
     private static func nobodyToCheckAs(_ why: Probe?, in prefs: NotificationPreferences, managed: ManagedConfiguration) async -> Int {
         let reason = sessionEnds.pending != nil ? .needsSignIn : why
+        let source = registrationsInUse.source
         var posted = 0
         var unreachedNow: [TenantAlertPreferences] = []
         for tenant in prefs.tenants where !tenant.activeKinds.isEmpty
-            && (managed.tenantPin == nil || tenant.tenantId == managed.tenantPin) {
+            && (managed.tenantPin == nil || tenant.tenantId == managed.tenantPin)
+            && checked(tenant.tenantId, under: source, home: nil) {
             switch reason {
             case .needsSignIn?: posted += await pause(tenant)
             case .unreachable?: if unreached(tenant) { unreachedNow.append(tenant) }
@@ -332,6 +338,20 @@ enum AlertsRunner {
             }
         }
         return posted + (await postUnreached(unreachedNow))
+    }
+
+    /// Whether the run checks `tenantId` at all under `source`, for a person whose own
+    /// organization is `home`. Under the organization's own app registrations a customer
+    /// cannot be reached (A3b), so it is left out of the run: no probe, no count of runs that
+    /// could not reach Microsoft, no notice. The sign-in manager would refuse it, and that
+    /// refusal is not Microsoft being unreachable. With nobody signed in, the organization's
+    /// tenant stands for `home` when it is a tenant ID; when it is a domain nothing can be
+    /// told apart, so every organization is kept, as before.
+    static func checked(_ tenantId: String, under source: RegistrationSource, home: String?) -> Bool {
+        guard !source.reachesCustomers else { return true }
+        let own = home ?? source.organization.flatMap { $0.tenantIsId ? $0.tenant : nil }
+        guard let own else { return true }
+        return source.reaches(tenantId, home: own)
     }
 
     /// A scope consented at sign-in, asked for silently. If even this fails, asking for
