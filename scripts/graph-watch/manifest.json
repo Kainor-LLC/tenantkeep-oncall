@@ -1228,6 +1228,29 @@
    "smoke": null
   },
   {
+   "id": "auth.registrationOwner",
+   "kit": "AuthKit",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/servicePrincipals",
+   "select": [
+    "appOwnerOrganizationId"
+   ],
+   "smoke": "/servicePrincipals?$top=1&$select=appId,appOwnerOrganizationId"
+  },
+  {
+   "id": "auth.registrationTenantDomains",
+   "kit": "AuthKit",
+   "method": "GET",
+   "version": "v1.0",
+   "path": "/organization",
+   "select": [
+    "id",
+    "verifiedDomains"
+   ],
+   "smoke": "/organization?$select=id,verifiedDomains"
+  },
+  {
    "id": "watcher.organizationName",
    "kit": "Watcher",
    "method": "GET",
