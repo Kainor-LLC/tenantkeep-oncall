@@ -104,26 +104,36 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        // Alerts while the app is open, and a tap routed to its module.
-        UNUserNotificationCenter.current().delegate = AlertsNotificationDelegate.shared
+        // Alerts while the app is open, and a tap routed to its module; a notification of
+        // Kainor's reply to a request opens its thread (loop F7b) and goes no further.
+        UNUserNotificationCenter.current().delegate = AppNotificationDelegate.shared
         // Here rather than from a screen: a request from the watch can launch the app in the
         // background, and no screen is built then.
         WatchConnector.shared.start()
         // Apple asks for push registration at every launch; a token can change.
         RelayCoordinator.shared.registerIfOn()
+        // And for Notify me of replies, while any request has it on (loop F7b).
+        FeedbackPush.shared.registerIfOn()
         // And the organization's switch for them, whenever a new policy arrives (Q10).
         RelayCoordinator.shared.watchOrganizationSettings()
         return true
     }
 
-    /// Relayed alerts: APNs answered with this phone's token, which pairing needs.
+    /// Relayed alerts: APNs answered with this phone's token, which pairing needs. Notify me
+    /// of replies sends the same address for each request that has it on (loop F7b).
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
-        Task { @MainActor in RelayCoordinator.shared.registered(token: deviceToken) }
+        Task { @MainActor in
+            RelayCoordinator.shared.registered(token: deviceToken)
+            FeedbackPush.shared.registered(token: deviceToken)
+        }
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         let reason = error.localizedDescription
-        Task { @MainActor in RelayCoordinator.shared.registrationFailed(reason) }
+        Task { @MainActor in
+            RelayCoordinator.shared.registrationFailed(reason)
+            FeedbackPush.shared.registrationFailed(reason)
+        }
     }
 
     func application(
@@ -3041,6 +3051,9 @@ struct AppRootView: View {
     /// Settings over the sign-in screen, was working: it waits for that screen to close too,
     /// so the change's outcome is read first (A4 R1-2).
     @State private var linkWaitsForScreen = false
+    /// Opens a request's thread from a notification of Kainor's reply, over whatever this
+    /// window shows (loop F7b, R1-3).
+    @State private var feedbackThreads = FeedbackThreadPresenter()
 
     /// The shell's identity: a new value is a new shell, for a switch of organization or
     /// sample customer, a sign-in, or a new session in the same organization (loop task 41).
@@ -3061,6 +3074,7 @@ struct AppRootView: View {
                 window: {
                     $0.overrideUserInterfaceStyle = settings.appearance.interfaceStyle
                     linkNotices.window = $0
+                    feedbackThreads.window = $0
                 },
                 found: { scene in lockPresenter.attach(to: scene, model: appLock) }))
             .task {
@@ -3092,6 +3106,7 @@ struct AppRootView: View {
                 await root.restoreSession()
                 await root.refreshEntitlementIfDue()
                 await root.handlePendingAlert()
+                openPendingFeedbackThread()
             }
             .onChange(of: root.mode) { _, mode in
                 switch mode {
@@ -3101,6 +3116,7 @@ struct AppRootView: View {
                 }
                 configureWatch()
                 Task { await root.handlePendingAlert() }
+                openPendingFeedbackThread()
             }
             // A reason for the sign-in screen, heard while signed out, as at the launch
             // restore: the sign-in screen shows it, not the tour.
@@ -3114,6 +3130,9 @@ struct AppRootView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: .openModuleFromAlert)) { _ in
                 Task { await root.handlePendingAlert() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: FeedbackReplyNotification.open)) { _ in
+                openPendingFeedbackThread()
             }
             .overlay(alignment: .bottom) { AlertNoticeOverlay(root: root) }
             .background { RootAlertsHost(root: root) }
@@ -3146,6 +3165,17 @@ struct AppRootView: View {
                                   change: { await root.changeOrganizationRegistration($0) },
                                   close: { registrationScreen = nil })
             }
+    }
+
+    /// Opens the thread of a tapped notification of Kainor's reply, at a cold launch or while
+    /// running. Not in the demo, which never shows the requests kept on the phone: the tap
+    /// waits until the demo ends. Only a request this phone holds is opened.
+    private func openPendingFeedbackThread() {
+        guard let reference = FeedbackReplyRoute.takeToOpen(inDemo: root.mode == .demo, held: { reference in
+            FeedbackInbox.shared.reload()
+            return FeedbackInbox.shared.request(reference)?.reference
+        }) else { return }
+        feedbackThreads.show(reference)
     }
 
     /// Answers the registration link that arrived, once the launch restore has and no change

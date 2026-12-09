@@ -115,6 +115,13 @@ final class DeinitPathTests: XCTestCase {
             Made("HingeMonitor.Coordinator") { HingeMonitor.Coordinator(binding: .constant(.closed)) },
             Made("TourWindows") { TourWindows() },
             Made("AlertsNotificationDelegate") { AlertsNotificationDelegate() },
+            Made("AppNotificationDelegate") { AppNotificationDelegate() },
+            Made("FeedbackThreadPresenter") { FeedbackThreadPresenter() },
+            Made("FeedbackPush") {
+                FeedbackPush(store: InMemoryFeedbackStore(), route: { .emailOnly(.notInThisBuild) },
+                             makeSender: { FeedbackSender(base: $0, store: InMemoryFeedbackStore()) }, environment: "sandbox",
+                             notificationStatus: { .denied }, askToNotify: { false }, register: {})
+            },
             Made("AppDelegate") { AppDelegate() },
             Made("WatchHandlers.Memory") { WatchHandlers.Memory() },
             Made("WatchHandlers.GlanceFailures") { WatchHandlers.GlanceFailures() },

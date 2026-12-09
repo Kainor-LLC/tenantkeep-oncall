@@ -5,7 +5,8 @@ import Security
 // 2026-12-07, FEEDBACK-PLAN.md): the references of the requests this phone has sent with their
 // reply tokens, kinds and which of Kainor's replies have been opened (loop F4: the time of the
 // newest one opened, F4b, and which of those without a time the app could read, each by the
-// SHA-256 of its text, F4d), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
+// SHA-256 of its text, F4d), which requests have Notify me of replies on (loop F7b: a flag, never
+// the push address, which is asked of Apple at each launch), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
 // and held in memory only. After first unlock, this device only, never
 // synchronized. Nothing a person wrote is in it: not the text, the report or the email.
 //
@@ -87,19 +88,24 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         /// `seen` at the next read of the thread (`FeedbackThread.mark(seenCount:)`), then
         /// dropped. Nil for a request kept since.
         var legacySeenCount: Int?
+        /// Whether Notify me of replies is on for this request (loop F7b). Only the switch: the
+        /// push address is never kept, and goes to the service only while this is true. False
+        /// for a request kept before, and written only when true.
+        var push: Bool
 
         init(reference: String, token: String, sent: Date, kind: String? = nil, seen: FeedbackSeenMark? = nil,
-             legacySeenCount: Int? = nil) {
+             legacySeenCount: Int? = nil, push: Bool = false) {
             self.reference = reference
             self.token = token
             self.sent = sent
             self.kind = kind
             self.seen = seen
             self.legacySeenCount = legacySeenCount
+            self.push = push
         }
 
         enum CodingKeys: String, CodingKey {
-            case reference, token, sent, kind, seen
+            case reference, token, sent, kind, seen, push
             case legacySeenCount = "seenReplies"
         }
 
@@ -112,6 +118,7 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             kind = try container.decodeIfPresent(String.self, forKey: .kind)
             seen = try container.decodeIfPresent(FeedbackSeenMark.self, forKey: .seen)
             legacySeenCount = try container.decodeIfPresent(Int.self, forKey: .legacySeenCount)
+            push = try container.decodeIfPresent(Bool.self, forKey: .push) ?? false
         }
 
         /// Writes only what is there, so the count an earlier build kept goes once it is turned
@@ -124,6 +131,7 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             try container.encodeIfPresent(kind, forKey: .kind)
             try container.encodeIfPresent(seen, forKey: .seen)
             try container.encodeIfPresent(legacySeenCount, forKey: .legacySeenCount)
+            if push { try container.encode(push, forKey: .push) }
         }
     }
 
@@ -151,13 +159,15 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
 
     /// Adds a request once; the same reference again replaces the earlier entry, keeping which
     /// of Kainor's replies were opened on it, so the `409 token_used` lookup does not bring
-    /// back a badge already cleared (review note R1-6 of F4).
+    /// back a badge already cleared (review note R1-6 of F4), and its Notify me of replies.
     mutating func add(_ request: Request) {
         var request = request
-        if let earlier = requests.first(where: { $0.reference == request.reference }),
-           request.seen == nil, request.legacySeenCount == nil {
-            request.seen = earlier.seen
-            request.legacySeenCount = earlier.legacySeenCount
+        if let earlier = requests.first(where: { $0.reference == request.reference }) {
+            if request.seen == nil, request.legacySeenCount == nil {
+                request.seen = earlier.seen
+                request.legacySeenCount = earlier.legacySeenCount
+            }
+            request.push = request.push || earlier.push
         }
         requests.removeAll { $0.reference == request.reference }
         requests.append(request)
@@ -177,13 +187,26 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
     /// and keeps its kind, when it was sent and which replies were opened. One not held is
     /// added with when the service says it was sent and no kind, which the service does not
     /// keep. No new item: these go in the seventh, as every request does.
+    ///
+    /// Notify me of replies is off on every request found: the service deleted the push
+    /// address when it moved the request to its new token (F7a, review note R2-3), so the
+    /// switch shows what the service holds, and the person turns it on again with this
+    /// launch's address (loop F7b).
     mutating func merge(recovered: [FeedbackRecoveredRequest]) {
         for found in recovered {
             if let index = requests.firstIndex(where: { FeedbackReference.same($0.reference, found.reference) }) {
                 requests[index].token = found.token
+                requests[index].push = false
             } else {
                 requests.append(Request(reference: found.reference, token: found.token, sent: found.sent))
             }
+        }
+    }
+
+    /// Turns Notify me of replies on or off for `reference`, as the service last took it.
+    mutating func setPush(_ reference: String, on: Bool) {
+        for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) {
+            requests[index].push = on
         }
     }
 

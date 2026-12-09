@@ -54,6 +54,9 @@ final class FeedbackInbox {
     private(set) var removalFailures: Set<String> = []
 
     let isDemo: Bool
+    /// Notify me of replies (loop F7b), on the same Keychain item. Nil in the demo, which
+    /// never sends.
+    @ObservationIgnored let push: FeedbackPush?
 
     @ObservationIgnored private let store: any FeedbackRecordStoring
     @ObservationIgnored private let route: @MainActor () -> FeedbackRoute
@@ -69,7 +72,8 @@ final class FeedbackInbox {
 
     init(store: any FeedbackRecordStoring, route: @escaping @MainActor () -> FeedbackRoute,
          makeSender: @escaping @MainActor (URL) -> FeedbackSender, gate: FeedbackCallGate? = nil,
-         now: @escaping () -> Date = Date.init, isDemo: Bool = false) {
+         now: @escaping () -> Date = Date.init, isDemo: Bool = false, push: FeedbackPush? = nil) {
+        self.push = push
         self.store = store
         self.route = route
         self.makeSender = makeSender
@@ -86,7 +90,7 @@ final class FeedbackInbox {
         return FeedbackInbox(store: KeychainFeedbackStore(), route: {
             FeedbackRoute.decide(feedbackDisabled: ManagedConfigStore.shared.config.feedbackDisabled,
                                  serviceAddress: FeedbackRoute.bundledAddress, attestSupported: supported)
-        }, makeSender: { FeedbackSender(base: $0, attest: attest) })
+        }, makeSender: { FeedbackSender(base: $0, attest: attest) }, push: .shared)
     }
 
     // MARK: - the list
@@ -96,6 +100,8 @@ final class FeedbackInbox {
         do {
             requests = try store.load().requests.sorted { $0.sent > $1.sent }
             keychainUnreadable = false
+            // A recovery turns the switch off on the requests it found, so it is read again too.
+            push?.reload()
         } catch {
             keychainUnreadable = true
         }

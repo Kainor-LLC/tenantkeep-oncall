@@ -81,6 +81,9 @@ struct FeedbackThreadView: View {
     var body: some View {
         Form {
             requestSection
+            if let push = inbox.push, push.isOffered, inbox.request(reference) != nil {
+                notificationsSection(push)
+            }
             repliesSection
             answerSection
         }
@@ -115,6 +118,26 @@ struct FeedbackThreadView: View {
             LabeledContent("Status", value: inbox.statusWords(reference))
         } header: {
             Text("Request")
+        }
+    }
+
+    /// Notify me of replies (loop F7b), off until turned on.
+    private func notificationsSection(_ push: FeedbackPush) -> some View {
+        Section {
+            Toggle("Notify me of replies", isOn: Binding(
+                get: { push.isOn(reference) },
+                set: { value in Task { await push.set(reference, on: value) } }))
+                .disabled(push.isChanging(reference))
+                .accessibilityHint("Sends a notification when Kainor replies to this request.")
+            if let line = push.line(reference) {
+                Text(line)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Notifications")
+        } footer: {
+            Text("The notification says only that Kainor replied. While this is on, the feedback service holds this phone's push address for this request.")
         }
     }
 
@@ -197,5 +220,25 @@ struct FeedbackThreadView: View {
                  ? "Over the limit of \(FeedbackLimits.textCharacters.formatted()) characters."
                  : "\(text.count.formatted()) of \(FeedbackLimits.textCharacters.formatted()) characters")
         }
+    }
+}
+
+/// A request's thread opened from a notification of Kainor's reply (loop F7b), over whatever
+/// the window shows, with its replies read again.
+struct FeedbackThreadFromNotification: View {
+    let reference: String
+    let close: () -> Void
+    private let inbox = FeedbackInbox.shared
+
+    var body: some View {
+        NavigationStack {
+            FeedbackThreadView(inbox: inbox, reference: reference)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done", action: close)
+                    }
+                }
+        }
+        .task { await inbox.refresh(.opened) }
     }
 }

@@ -238,7 +238,7 @@ final class FeedbackRecoveryTests: XCTestCase {
 
     func testEachRefusalOfTheCodeSaysItsLineAndIsRecordedWithoutTheCode() async {
         let cases: [(status: Int, body: [String: Any], failure: FeedbackRecoveryFailure, line: String)] = [
-            (403, ["error": "code_refused"], .codeRefused, "That code isn't right, or it has expired. Check it, or send a new code."),
+            (403, ["error": "code_refused"], .codeRefused, "That code wasn't accepted. Check it, or send a new code. If you've tried several times today, try again tomorrow."),
             (503, ["error": "recovery_unavailable"], .notAvailable, "Finding requests by email isn't available yet."),
             (429, ["error": "rate_limited"], .rateLimited, "Too many tries for now. Wait a few minutes and try again."),
             (200, ["unexpected": true], .service, "The feedback service couldn't finish just now. Try again shortly."),

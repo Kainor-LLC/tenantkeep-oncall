@@ -24,6 +24,10 @@ import Foundation
 //    the route, a line feed and the body. The requests found come back with new reply tokens
 //    and are merged into the seventh Keychain item. Neither is repeated after an answer.
 //
+// 6. Notify me of replies (loop F7b): `POST /feedback/push` with the request's reply token and,
+//    to turn it on, this launch's push address and the build's environment, with an assertion
+//    over the route, a line feed and the body. Not repeated after an answer.
+//
 // One call at a time, across every sender in the process (`FeedbackCallGate`): the service
 // needs a key's assertions in the order they were made.
 // Nothing here logs. A failure is recorded by kind in `FeedbackFailureLog`, never the text.
@@ -72,6 +76,7 @@ nonisolated enum FeedbackPath {
     static let attest = "feedback/attest"
     static let recoverStart = "feedback/recover/start"
     static let recoverFinish = "feedback/recover/finish"
+    static let push = "feedback/push"
 
     /// `feedback/threads/{ref}/reply`, for a reference as the service hands them out (TK and
     /// digits) only, so nothing kept can put anything else in the path. Nil otherwise.
@@ -487,6 +492,57 @@ final class FeedbackSender {
         return RecoveryStop(failure: failure, http: stop.http)
     }
 
+    // MARK: - Notify me of replies (loop F7b)
+
+    /// `POST /feedback/push`: turns notifications of Kainor's replies on for the request with
+    /// `token`, with `address` (this launch's push address, lowercase hex) and `environment`,
+    /// or off when `address` is nil. A failure is recorded by kind and status, never the token
+    /// or the address.
+    func push(token: String, address: String?, environment: String) async -> FeedbackPushOutcome {
+        await push(tokenAtSend: { token }, address: address, environment: environment) ?? .failed(.notOnRecord)
+    }
+
+    /// As `push(token:address:environment:)`, with the token read once this call holds the
+    /// gate, so what was decided before waiting there cannot go out stale (F7b R1-1). Nil,
+    /// with nothing sent or recorded, when `tokenAtSend` gives none.
+    func push(tokenAtSend: @MainActor () -> String?, address: String?, environment: String) async -> FeedbackPushOutcome? {
+        await gate.enter()
+        defer { gate.leave() }
+        guard let token = tokenAtSend() else { return nil }
+        let on = address != nil
+        var http: Int?
+        let outcome: FeedbackPushOutcome
+        do {
+            let body: Data
+            do {
+                body = try FeedbackPushBody(token: token, on: on, deviceToken: address, environment: on ? environment : nil).encoded()
+            } catch { throw Stop(failure: .service) }
+            var record: FeedbackKeychainRecord
+            do { record = try store.load() } catch { throw Stop(failure: .keychain) }
+            let answer = try await recoveryCall(path: FeedbackPath.push, body: body, record: &record)
+            http = answer.status
+            switch (answer.status, answer.code) {
+            case (200, _):
+                guard let object = try? JSONSerialization.jsonObject(with: answer.body) as? [String: Any],
+                      let push = object["push"] as? Bool else { throw Stop(failure: .service, http: 200) }
+                outcome = .done(on: push)
+            case (404, "not_found"): outcome = .failed(.notOnRecord)
+            case (503, "unavailable") where on: outcome = .failed(.notAvailable)
+            case (429, _): outcome = .failed(.rateLimited)
+            case (401, _): outcome = .failed(.attestRefused)
+            default: outcome = .failed(.service)
+            }
+        } catch {
+            let stop = error as? Stop ?? Stop(failure: .service)
+            http = stop.http
+            outcome = .failed(FeedbackPushFailure(stop.failure))
+        }
+        if case .failed(let failure) = outcome {
+            await failures.record(push: failure, httpStatus: http)
+        }
+        return outcome
+    }
+
     // MARK: - App Attest
 
     /// The install's attested key, made and attested first when there is none.
@@ -612,6 +668,7 @@ nonisolated enum FeedbackOperation: String, Sendable {
     case answer
     case recoverStart
     case recoverFinish
+    case push
 }
 
 /// Failed sends, reads and answers, by kind and HTTP status, for the diagnostic report. In
@@ -628,6 +685,8 @@ actor FeedbackFailureLog {
         /// For a failure to find requests by email, its own kind, which the report names;
         /// `failure` then holds the nearest kind of a send's.
         var recovery: FeedbackRecoveryFailure? = nil
+        /// For a failure to turn Notify me of replies on or off, its own kind, as `recovery`.
+        var push: FeedbackPushFailure? = nil
     }
 
     private(set) var entries: [Entry] = []
@@ -653,12 +712,26 @@ actor FeedbackFailureLog {
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
     }
 
+    /// A failure to turn Notify me of replies on or off, by kind and status. Never the token or
+    /// the push address.
+    func record(push: FeedbackPushFailure, httpStatus: Int?) {
+        let nearest: FeedbackFailure = switch push {
+        case .attestRefused: .attestRefused
+        case .rateLimited: .rateLimited
+        case .network, .noAddress: .network
+        case .keychain: .keychain
+        case .notificationsOff, .notAvailable, .notOnRecord, .service: .service
+        }
+        entries.append(Entry(time: Date(), failure: nearest, httpStatus: httpStatus, operation: .push, push: push))
+        if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
+    }
+
     /// The report's section, or nothing when no call failed.
     func reportLines() -> [String] {
         guard !entries.isEmpty else { return [] }
         let formatter = ISO8601DateFormatter()
         return ["Send Feedback failures"] + entries.map { entry in
-            var line = "  " + formatter.string(from: entry.time) + "  " + entry.operation.rawValue + "  " + (entry.recovery?.rawValue ?? entry.failure.rawValue)
+            var line = "  " + formatter.string(from: entry.time) + "  " + entry.operation.rawValue + "  " + (entry.recovery?.rawValue ?? entry.push?.rawValue ?? entry.failure.rawValue)
             if let status = entry.httpStatus { line += "  http=" + String(status) }
             return line
         }

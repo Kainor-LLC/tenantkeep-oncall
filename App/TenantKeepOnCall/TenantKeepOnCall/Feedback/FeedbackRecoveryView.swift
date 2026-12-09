@@ -63,7 +63,9 @@ nonisolated enum FeedbackRecoveryFailure: String, CaseIterable, Sendable {
         switch self {
         case .notAvailable: "Finding requests by email isn't available yet."
         case .badEmail: "That isn't an email address. Check it and try again."
-        case .codeRefused: "That code isn't right, or it has expired. Check it, or send a new code."
+        // The service answers a wrong, expired or used code and an address over the day's
+        // limit alike, so the line is true for each (F5b review note R1-5).
+        case .codeRefused: "That code wasn't accepted. Check it, or send a new code. If you've tried several times today, try again tomorrow."
         case .attestRefused: "The feedback service couldn't confirm this is the genuine app."
         case .rateLimited: "Too many tries for now. Wait a few minutes and try again."
         case .network: "The feedback service couldn't be reached. Check the connection and try again."
