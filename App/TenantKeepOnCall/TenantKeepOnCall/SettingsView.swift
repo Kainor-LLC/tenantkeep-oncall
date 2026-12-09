@@ -519,33 +519,17 @@ struct SettingsView: View {
                     LabeledContent("Plan", value: activePlanName(subscriptions))
                     Button("Manage subscription") { showingManageSubscriptions = true }
                 } else {
+                    // The early price line, read at each drawing in the person's time zone, so
+                    // it is gone from February 1 with no update. Live and demo alike: the
+                    // demo hands over the same store and nothing here asks which mode it is.
+                    let earlyPriceLine = EarlyPrice.line(for: subscriptions.entitlement, at: Date())
                     ForEach(subscriptions.offers) { offer in
-                        Button {
+                        SubscriptionOfferRow(displayName: offer.displayName,
+                                             introductoryOffer: offer.introductoryOffer,
+                                             displayPrice: offer.displayPrice,
+                                             periodLabel: offer.periodLabel,
+                                             earlyPriceLine: earlyPriceLine) {
                             Task { await buy(offer.plan, from: subscriptions) }
-                        } label: {
-                            HStack(alignment: .firstTextBaseline) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(offer.displayName)
-                                    if let intro = offer.introductoryOffer {
-                                        Text(intro).font(.footnote).foregroundStyle(Brand.accent)
-                                    }
-                                }
-                                Spacer(minLength: 8)
-                                // The price is the most important fact in the row, so it is
-                                // NOT secondary, faded grey on a dark background made the
-                                // numbers hard to read on device. The billing period stays
-                                // quiet underneath, which is the part that can be small.
-                                VStack(alignment: .trailing, spacing: 0) {
-                                    Text(offer.displayPrice)
-                                        .font(.subheadline.weight(.semibold))
-                                        .monospacedDigit()
-                                    if !offer.periodLabel.isEmpty {
-                                        Text("per " + offer.periodLabel)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
                         }
                         .disabled(subscriptions.isWorking)
                     }
@@ -760,6 +744,59 @@ struct SettingsView: View {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
         let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
         return "\(v) (\(b))"
+    }
+}
+
+/// One plan in the Subscription section, as a button: its name, introductory offer and early
+/// price line on the left, StoreKit's price and period on the right. Plain values in, so the
+/// row can be drawn without a StoreKit product. VoiceOver reads it as one label, the price
+/// before the early price line.
+struct SubscriptionOfferRow: View {
+    let displayName: String
+    let introductoryOffer: String?
+    let displayPrice: String
+    let periodLabel: String
+    let earlyPriceLine: String?
+    let buy: () -> Void
+
+    var body: some View {
+        Button(action: buy) { label }
+            .accessibilityLabel(EarlyPrice.rowAccessibilityLabel(
+                displayName: displayName, introductoryOffer: introductoryOffer,
+                displayPrice: displayPrice, periodLabel: periodLabel,
+                earlyPriceLine: earlyPriceLine))
+    }
+
+    private var label: some View {
+        HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(displayName)
+                if let introductoryOffer {
+                    Text(introductoryOffer).font(.footnote).foregroundStyle(Brand.accent)
+                }
+                if let earlyPriceLine {
+                    Text(earlyPriceLine)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 8)
+            // The price is the most important fact in the row, so it is
+            // NOT secondary, faded grey on a dark background made the
+            // numbers hard to read on device. The billing period stays
+            // quiet underneath, which is the part that can be small.
+            VStack(alignment: .trailing, spacing: 0) {
+                Text(displayPrice)
+                    .font(.subheadline.weight(.semibold))
+                    .monospacedDigit()
+                if !periodLabel.isEmpty {
+                    Text("per " + periodLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 }
 
