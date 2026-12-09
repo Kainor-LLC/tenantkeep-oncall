@@ -1,5 +1,6 @@
 import SwiftUI
 import AuthKit
+import DiagnosticsKit
 import InventoryKit
 import PrivilegedAccessKit
 
@@ -8,6 +9,8 @@ struct MacMenuView: View {
     @State private var tab: Tab
     /// Entering the organization's own app registrations, or going back to TenantKeep's (A7).
     @State private var registrationFlow: MacRegistrationFlow
+    /// What the menu says after Copy Diagnostic Report or Email to Support, until the next.
+    @State private var diagnosticsNote: String?
 
     init(model: MacModel, initialTab: Tab = .devices) {
         self.model = model
@@ -75,6 +78,24 @@ struct MacMenuView: View {
             }
             Divider()
                 .onAppear { model.menuOpened() }
+            // The diagnostic report, built by DiagnosticsKit as on the iPhone, from events
+            // kept in memory only (C10b, `MacDiagnostics`). Offered signed out too, where a
+            // failed sign-in is what needs reporting.
+            HStack {
+                Button("Copy Diagnostic Report") {
+                    Task { diagnosticsNote = await model.copyDiagnosticReport() }
+                }
+                .accessibilityHint("Copies a report of recent sign-in and read outcomes for support. It holds no passwords, keys or tokens.")
+                Button("Email to Support") {
+                    Task { diagnosticsNote = await model.emailDiagnosticReport() }
+                }
+                .accessibilityHint("Opens your mail app with the report, addressed to " + DiagnosticReportText.supportAddress + ".")
+            }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            if let diagnosticsNote {
+                Text(diagnosticsNote).font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 if model.mode != .signedOut, !model.turnedOffByOrganization {
                     // Not while the devices', the roles' or Tenant Pulse's Sign in again is

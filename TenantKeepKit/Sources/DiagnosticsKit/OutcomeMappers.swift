@@ -398,3 +398,86 @@ public enum ActivationDiagnostics {
         )
     }
 }
+
+// MARK: - the interactive sign-in's failure, and the Mac menu bar app's reads (C10b)
+
+extension SignInDiagnostics {
+
+    /// What an interactive sign-in that threw `error` records, with `detail` the failure the
+    /// sign-in manager kept for it (`lastAuthFailure`): the decision the phone's sign-in
+    /// makes in its own catch, in one place, so the Mac menu bar app records a failed
+    /// sign-in as the phone does (C10a review, R1-1). In the phone's order: an approval the
+    /// error names, or a decline the kept detail names (`SignInFailureLine.wasDeclined`), is
+    /// consent required with no URL code; a cancel, an organization that did not match and a
+    /// sign-in overtaken by its session's end by what they are; any other failure of the
+    /// sign-in by `outcome(for:urlErrorCode:)`, with the URL system's code the manager kept
+    /// for the sign-in step; anything that is not the sign-in's own error by
+    /// `outcome(ofSignInOrConnection:)`, unknown when that cannot name it, with the error's
+    /// own URL code.
+    public static func signInFailure(_ error: Error, kept detail: AuthFailureDetail?) -> (outcome: DiagnosticOutcome, urlErrorCode: Int?) {
+        guard let auth = error as? AuthError else {
+            return (outcome(ofSignInOrConnection: error) ?? .unknown, DiagnosticEvent.urlErrorCode(of: error))
+        }
+        if ConsentDiagnostics.state(from: auth) != nil { return (.consentRequired, nil) }
+        if SignInFailureLine.wasDeclined(auth, kept: detail) { return (.consentRequired, nil) }
+        switch auth {
+        case .userCancelled:  return (.userCancelled, nil)
+        case .tenantMismatch: return (.tenantMismatch, nil)
+        case .noAccount:      return (.missingIdentifier, nil)
+        default:
+            let code = urlErrorCode(for: auth, kept: detail, from: [.signIn])
+            return (outcome(for: auth, urlErrorCode: code), code)
+        }
+    }
+
+    /// The line for an interactive sign-in that threw `error`: `signInFailure(_:kept:)`'s
+    /// outcome and code, with the kept detail's allowlisted fields.
+    public static func signInFailureEvent(_ error: Error, kept detail: AuthFailureDetail?) -> DiagnosticEvent {
+        let failure = signInFailure(error, kept: detail)
+        return event(.signIn, failure.outcome, detail: detail, urlErrorCode: failure.urlErrorCode)
+    }
+
+    /// What the session check heard, for the Mac menu bar app's report (C10b): Microsoft's
+    /// end of the session, a disabled account and a removed one as not authorized, as a
+    /// refused refresh is recorded (`outcome(for:)`), and an answer that meant nothing as
+    /// unknown. Nil for a session that still stands, which is not recorded.
+    public static func outcome(forSessionStanding standing: SessionStanding) -> DiagnosticOutcome? {
+        switch standing {
+        case .current:                                     return nil
+        case .ended, .endedInCustomer, .disabled, .removed: return .notAuthorized
+        case .unknown:                                     return .unknown
+        }
+    }
+}
+
+extension ActivationDiagnostics {
+
+    /// The read of what can be activated, for the Mac menu bar app's report (C10b): nothing
+    /// eligible is an answer, so a success; the module's own error as an activation's is
+    /// recorded (`outcome(for:signInCode:)`); the sign-in's refusals and the connection's
+    /// errors as the app records them everywhere; anything else unknown.
+    public static func eligibleReadOutcome(for error: Error) -> DiagnosticOutcome {
+        if let privileged = error as? PrivilegedAccessError {
+            return privileged == .noEligibleAccess ? .success : outcome(for: privileged, signInCode: nil)
+        }
+        return SignInDiagnostics.outcome(ofSignInOrConnection: error) ?? .unknown
+    }
+
+    /// The line for an activation that threw `error`, as the phone's activation records it:
+    /// the module's own error as it is; a cancelled task as cut off; anything else as a
+    /// transport error. `capturedCode` is the URL system's code the activation's own
+    /// requests met (`URLErrorCodeCapture`); for an error that is not the module's, the
+    /// error's own code when none was captured.
+    public static func event(forThrown error: Error, activationPath: String, detail: AuthFailureDetail?,
+                             capturedCode: Int?) -> DiagnosticEvent {
+        switch error {
+        case let privileged as PrivilegedAccessError:
+            return event(for: privileged, activationPath: activationPath, detail: detail, urlErrorCode: capturedCode)
+        case is CancellationError:
+            return event(for: .cancelled, activationPath: activationPath, detail: detail, urlErrorCode: capturedCode)
+        default:
+            return event(for: .transport, activationPath: activationPath, detail: detail,
+                         urlErrorCode: capturedCode ?? DiagnosticEvent.urlErrorCode(of: error))
+        }
+    }
+}

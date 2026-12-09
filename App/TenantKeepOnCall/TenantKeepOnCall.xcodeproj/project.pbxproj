@@ -41,6 +41,7 @@
 		87CA00013052000100000026 /* InventoryKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000021 /* InventoryKit */; };
 		87CA00013052000100000027 /* PrivilegedAccessKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000022 /* PrivilegedAccessKit */; };
 		87CA00013052000100000028 /* TenantPulseKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000023 /* TenantPulseKit */; };
+		87CA00013052000100000034 /* DiagnosticsKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000033 /* DiagnosticsKit */; };
 		87CA0001305200010000002B /* RelayKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000002A /* RelayKit */; };
 		87CA0001305200010000002D /* RelayKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000002C /* RelayKit */; };
 		87CA0001305200010000002F /* SavedSearchKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000002E /* SavedSearchKit */; };
@@ -265,6 +266,7 @@
 				87CA00013052000100000026 /* InventoryKit in Frameworks */,
 				87CA00013052000100000027 /* PrivilegedAccessKit in Frameworks */,
 				87CA00013052000100000028 /* TenantPulseKit in Frameworks */,
+				87CA00013052000100000034 /* DiagnosticsKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -456,6 +458,7 @@
 				87CA00013052000100000021 /* InventoryKit */,
 				87CA00013052000100000022 /* PrivilegedAccessKit */,
 				87CA00013052000100000023 /* TenantPulseKit */,
+				87CA00013052000100000033 /* DiagnosticsKit */,
 			);
 			productName = TenantKeepMac;
 			productReference = 87518996309052DA006C9B7C /* TenantKeepMac.app */;
@@ -1536,6 +1539,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
 			productName = TenantPulseKit;
+		};
+		87CA00013052000100000033 /* DiagnosticsKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = DiagnosticsKit;
 		};
 		87CA0001305200010000002A /* RelayKit */ = {
 			isa = XCSwiftPackageProductDependency;

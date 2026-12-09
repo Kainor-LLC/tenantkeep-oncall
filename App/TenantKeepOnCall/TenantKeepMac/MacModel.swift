@@ -1,6 +1,7 @@
-import Foundation
+import AppKit
 import AuthKit
 import AuthKitMSAL
+import DiagnosticsKit
 import InventoryKit
 import PrivilegedAccessKit
 import TenantPulseKit
@@ -305,6 +306,7 @@ final class MacModel {
         deviceList = MenuBarDeviceList(inventory: inventory)
         demoPrivileged = privileged
         keepRegistrationsInMemory()
+        diagnostics = DiagnosticsRecorder()
     }
 
     /// Nothing of a test's app registrations reaches this Mac's defaults, and nothing kept
@@ -323,6 +325,7 @@ final class MacModel {
         account = signed
         useSession(connection, auth: readers)
         keepRegistrationsInMemory()
+        diagnostics = DiagnosticsRecorder()
     }
 
     /// TenantKeepMacTests only: the read of which app serves role activation, as an
@@ -355,6 +358,11 @@ final class MacModel {
     /// restores a session or asks for a token through the write app (A5b R1-1). A test gives
     /// its own.
     @ObservationIgnored var checksPassed = RegistrationChecksPassed.standard
+
+    /// Where this Mac's diagnostic events are kept: DiagnosticsKit's rings in this process's
+    /// memory, never on disk, gone when the app quits (C10b, `MacDiagnostics`). A test gives
+    /// its own.
+    @ObservationIgnored var diagnostics = DiagnosticsRecorder.shared
 
     /// What the menu says when the launch's restore is held back because the organization's
     /// app registrations had not passed the checks at the last sign-in.
@@ -435,7 +443,8 @@ final class MacModel {
         session = MenuBarSession(
             record: .standard, ledger: .process,
             steps: MenuBarSession.Steps(
-                check: { await made.checkSession() },
+                // What it hears is recorded for the diagnostic report (C10b).
+                check: MacDiagnostics.recordingSessionCheck({ await made.checkSession() }, into: diagnostics),
                 endSession: { [weak self] in await self?.endForMicrosoft() },
                 erase: { [weak self] in await self?.erase() },
                 say: { [weak self] in self?.message = $0 }))
@@ -522,6 +531,8 @@ final class MacModel {
                     try? await auth.refuseSignIn(account: signed)
                     _ = await auth.forgetEveryone()
                     message = refusal.line
+                    // By kind only, as on the iPhone: no ID, domain or permission (C10b).
+                    await diagnostics.record(SignInDiagnostics.registrationRefusedEvent(refusal))
                     return
                 case .passed(let notSetUp):
                     checksPassed.record(organization, writeAppSetUp: organization.writeClientId != nil && !notSetUp)
@@ -538,9 +549,13 @@ final class MacModel {
             // the organization's apps do not list (A4 R1-5), so their administrator grants
             // consent in the Entra admin center.
             let source = registrations
-            let failure = MenuBarSignInFailure.after(error, kept: await auth.lastAuthFailure, source: source)
+            let kept = await auth.lastAuthFailure
+            let failure = MenuBarSignInFailure.after(error, kept: kept, source: source)
             message = failure?.line
             approvalLink = source.organization == nil ? failure?.approvalLink : nil
+            // Recorded as the iPhone records its sign-in's failure, a cancel included
+            // (`SignInDiagnostics.signInFailureEvent`, C10b).
+            await diagnostics.record(SignInDiagnostics.signInFailureEvent(error, kept: kept))
         }
     }
 
@@ -859,27 +874,46 @@ final class MacModel {
     /// menu acts on it as on the check's (`sessionEndedInProcess`).
     func checkSession() async {
         guard mode == .live, let auth else { return }
-        let problem: String?
+        var failed: Error?
         do {
             _ = try await auth.token(scopes: DeviceInventoryService.requiredScopes, allowInteractive: false)
-            problem = nil
-        } catch AuthError.sessionEnded(let heard) {
-            problem = SessionStanding.endedSentence(heard: heard)
-        } catch AuthError.noAccount {
-            // The sign-in manager ended the session when Microsoft refused a refresh, at this
-            // request or an earlier one (fix 5a), and acts as nobody now. The same words.
-            problem = SessionStanding.endedSentence
-        } catch AuthError.interactionRequired {
-            problem = "Microsoft needs you to sign in again before this Mac can read anything."
         } catch {
-            // Not the session: no network, or Microsoft not answering. It said the session
-            // needed a sign-in again for these too.
-            problem = "TenantKeep couldn't check your sign-in with Microsoft. Check your connection."
+            failed = error
         }
         // Gone meanwhile, by a sign-out or the session's end: nothing is put back.
         guard mode == .live else { return }
+        let problem = failed.map(Self.sessionLine(for:))
         if problem == nil { sessionCheckedAt = Date() }
         sessionProblem = problem
+        // A failure is recorded for the diagnostic report, as the sign-in's refusals and the
+        // connection's errors are recorded everywhere (C10b), with what the sign-in manager
+        // kept for it (`MacDiagnostics.sessionTokenEvent`). A success is not: this runs at
+        // every status read, and its lines would push the other successes out of the report.
+        // A Mac left awake and offline records a failure here at every status read, which
+        // can push an older failure out of the report's failures in about a day.
+        if let failed {
+            let kept = await auth.lastAuthFailure
+            await diagnostics.record(MacDiagnostics.sessionTokenEvent(for: failed, kept: kept))
+        }
+    }
+
+    /// The session line for the silent token request `checkSession()` makes, when it failed
+    /// with `error`.
+    static func sessionLine(for error: Error) -> String {
+        switch error as? AuthError {
+        case .sessionEnded(let heard)?:
+            return SessionStanding.endedSentence(heard: heard)
+        case .noAccount?:
+            // The sign-in manager ended the session when Microsoft refused a refresh, at this
+            // request or an earlier one (fix 5a), and acts as nobody now. The same words.
+            return SessionStanding.endedSentence
+        case .interactionRequired?:
+            return "Microsoft needs you to sign in again before this Mac can read anything."
+        default:
+            // Not the session: no network, or Microsoft not answering. It said the session
+            // needed a sign-in again for these too.
+            return "TenantKeep couldn't check your sign-in with Microsoft. Check your connection."
+        }
     }
 
     /// Reads the devices. From the first page by default, as Refresh and the first opening
@@ -900,6 +934,10 @@ final class MacModel {
         devicesLoading = true
         // A read of a session let go of leaves the indicator to the session reading now.
         defer { if generation == started { devicesLoading = false } }
+        // One line for the read, from the top or carrying on, as the iPhone's list records
+        // its first page and the next (C10b). A read of a session let go of records nothing.
+        let operation: DiagnosticOperation = fromTheStart ? .deviceListFirstPage : .deviceListNextPage
+        let began = Date()
         do {
             // Each page is merged into the sorted list, not the whole list sorted again. A
             // session let go of meanwhile stops the read, and nothing of it is shown.
@@ -918,10 +956,16 @@ final class MacModel {
             devicesUnfinished = deviceList.unfinished
             devicesError = nil
             readAnswered(.devices)
+            await diagnostics.record(operation, .success, endpointTemplate: DiagnosticEndpoint.managedDevicesList,
+                                     durationMs: Self.milliseconds(since: began))
         } catch {
             guard generation == started else { return }
             devicesUnfinished = deviceList.unfinished
             devicesError = readFailed(.devices, error) ?? MenuBarDeviceLine.describe(error)
+            await diagnostics.record(operation, DeviceListDiagnostics.outcome(for: error),
+                                     endpointTemplate: DiagnosticEndpoint.managedDevicesList,
+                                     durationMs: Self.milliseconds(since: began),
+                                     urlErrorCode: DiagnosticEvent.urlErrorCode(of: error))
         }
     }
 
@@ -955,16 +999,20 @@ final class MacModel {
         let started = generation
         rolesLoading = true
         defer { rolesLoading = false }
+        let began = Date()
         do {
             let read = try await reader.eligibleAccess()
             guard generation == started else { return }
             roles.answered(read)
             readAnswered(.roles)
+            await recordEligibleRead(.success, began: began)
         } catch {
             guard generation == started else { return }
             // A read cut off leaves what the view said, and its Sign in again offer, as the
             // iPhone does; a first one says it was interrupted (C3b, `MenuBarRoles`).
             roles.failed(error) { readFailed(.roles, error) }
+            await recordEligibleRead(ActivationDiagnostics.eligibleReadOutcome(for: error), began: began,
+                                     urlErrorCode: DiagnosticEvent.urlErrorCode(of: error))
         }
     }
 
@@ -1006,7 +1054,8 @@ final class MacModel {
             busy = true
             defer { busy = false }
             let line = await MenuBarActivation.activate(
-                access, justification: justification, duration: duration, through: demoPrivileged,
+                access, justification: justification, duration: duration,
+                through: MacActivationRecording(inner: demoPrivileged, recorder: diagnostics, detail: { nil }),
                 signIn: {}, check: { .go })
             return line + " " + DemoPrivilegedAccessProvider.nothingSentLine
         }
@@ -1029,21 +1078,38 @@ final class MacModel {
         // with: the organization's choice of the two. Its first use on this Mac is one
         // sign-in; after that this is silent.
         await settleActivationRoute()
+        // A failed activation, or the sign-in it needed, is recorded as the iPhone records
+        // one: never the role, the justification or the duration (C10b).
+        let kept = auth
+        let detail: @Sendable () async -> AuthFailureDetail? = { await kept?.lastAuthFailure }
         return await MenuBarActivation.activate(
-            access, justification: justification, duration: duration, through: privileged,
-            signIn: { _ = try await self.auth?.token(scopes: [access.activateScope], allowInteractive: true) },
+            access, justification: justification, duration: duration,
+            through: MacActivationRecording(inner: privileged, recorder: diagnostics, detail: detail),
+            signIn: {
+                do {
+                    _ = try await self.auth?.token(scopes: [access.activateScope], allowInteractive: true)
+                } catch {
+                    var thrown = error
+                    if let signIn = error as? AuthError { thrown = PrivilegedAccessError.signInDidNotFinish(signIn) }
+                    await self.diagnostics.record(ActivationDiagnostics.event(
+                        forThrown: thrown, activationPath: access.activationPath, detail: await detail(), capturedCode: nil))
+                    throw error
+                }
+            },
             check: { await session.beforeWrite() })
     }
 
     func loadPulse() async {
         guard let pulse else { return }
         let started = generation
+        let began = Date()
         do {
             let report = try await pulse.health()
             guard generation == started else { return }
             degraded = report.degraded.map(\.service)
             pulseError = nil
             readAnswered(.pulse)
+            await recordPulseRead(.success, began: began)
         } catch {
             guard generation == started else { return }
             // Microsoft ended the session: said as the device list here says it, not as a
@@ -1051,6 +1117,8 @@ final class MacModel {
             // another read here heard the end (W1).
             pulseError = readFailed(.pulse, error)
                 ?? MenuBarPulseLine.describe(error, endHeard: session.flatMap { $0.record.endHeard(since: $0.ledger) })
+            await recordPulseRead(TenantPulseDiagnostics.outcome(for: error), began: began,
+                                  urlErrorCode: DiagnosticEvent.urlErrorCode(of: error))
         }
         let horizon = Date().addingTimeInterval(30 * 86_400)
         let expiring = (try? await pulse.expiringItems())?.filter { $0.expiresAt <= horizon }.count
@@ -1121,6 +1189,70 @@ extension MacModel {
             case .pulse:   await loadPulse()
             }
         }
+    }
+}
+
+// MARK: - diagnostics (C10b)
+
+extension MacModel {
+    static func milliseconds(since began: Date) -> Int {
+        Int(Date().timeIntervalSince(began) * 1000)
+    }
+
+    /// The read of what can be activated, by the endpoint template only.
+    fileprivate func recordEligibleRead(_ outcome: DiagnosticOutcome, began: Date, urlErrorCode: Int? = nil) async {
+        await diagnostics.record(.graphRead, outcome, endpointTemplate: PrivilegedAccessGraph.roleEligibilityPath,
+                                 durationMs: Self.milliseconds(since: began), urlErrorCode: urlErrorCode)
+    }
+
+    /// Service health's read, under the iPhone's Tenant Pulse template.
+    fileprivate func recordPulseRead(_ outcome: DiagnosticOutcome, began: Date, urlErrorCode: Int? = nil) async {
+        await diagnostics.record(GraphDiagnostics.screenEvent(
+            outcome, endpointTemplate: "/v1.0/admin/serviceAnnouncement",
+            durationMs: Self.milliseconds(since: began), urlErrorCode: urlErrorCode))
+    }
+
+    /// Whose app registrations are in use, by kind only, for the report.
+    var diagnosticRegistrations: DiagnosticRegistrations {
+        DiagnosticRegistrations(inUse: registrations, managed: policyNow().signIn, wanted: wantedRegistrations)
+    }
+
+    /// What the sign-in manager kept for its last failure: the manager made already, or in
+    /// TenantKeepMacTests the test's stand-in. Never makes a manager to ask.
+    private func lastAuthFailureForReport() async -> AuthFailureDetail? {
+        #if DEBUG
+        if let signInStandIn { return await signInStandIn.lastAuthFailure }
+        #endif
+        return await auth?.lastAuthFailure
+    }
+
+    /// The report Copy Diagnostic Report copies and Email to Support sends.
+    func diagnosticReport() async -> String {
+        await MacDiagnostics.report(
+            from: diagnostics, environment: MacDiagnostics.environment(registrations: diagnosticRegistrations),
+            lastAuthFailure: await lastAuthFailureForReport())
+    }
+
+    /// Copy Diagnostic Report: the full report on `pasteboard`. What the menu says after it.
+    func copyDiagnosticReport(to pasteboard: NSPasteboard = .general) async -> String {
+        let report = await diagnosticReport()
+        pasteboard.clearContents()
+        pasteboard.setString(report, forType: .string)
+        return MacDiagnostics.copiedLine
+    }
+
+    /// Email to Support: the mail app with the report trimmed for a link, addressed to
+    /// support. When no mail app takes it, the full report is copied and the menu says so.
+    /// Nil when the mail app opened.
+    func emailDiagnosticReport(open: (URL) -> Bool = { NSWorkspace.shared.open($0) },
+                               pasteboard: NSPasteboard = .general) async -> String? {
+        let report = await diagnosticReport()
+        if let url = MacDiagnostics.emailURL(report: report, appVersion: MacDiagnostics.appVersion), open(url) {
+            return nil
+        }
+        pasteboard.clearContents()
+        pasteboard.setString(report, forType: .string)
+        return MacDiagnostics.noMailLine
     }
 }
 
