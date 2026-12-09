@@ -254,6 +254,15 @@ final class MacModel {
     /// app.
     static let noWriteAppLine = "Your organization's app registrations for TenantKeep have no write app, so roles can't be activated here. Your organization can add one."
 
+    /// What the menu says beside a sign-in line about the organization's approval, under the
+    /// organization's own app registrations, where no approval link is offered: the iPhone's
+    /// `SignInView.organizationApprovalLine` (A5b, A7b R1-2).
+    static let organizationApprovalLine = "Your organization's Entra administrator grants consent to its own app registrations in the Microsoft Entra admin center, under App registrations, then each app's API permissions and Grant admin consent."
+
+    /// How many sign-ins have begun here, so a line about a change of app registrations is
+    /// shown only until the next sign-in (`MacRegistrationFlow.finished`, A7b R1-6).
+    private(set) var signInsBegun = 0
+
     /// What the menu says when the launch's restore did not finish within its time limit.
     static let restoreCutShortLine = "Microsoft didn't answer in time to restore your sign-in, so this Mac starts signed out. Sign in to carry on."
 
@@ -348,6 +357,12 @@ final class MacModel {
     /// `restoring` is set by `init` alone (AppWiringTests reads that), so not here.
     func startForTests() async {
         await start()
+    }
+
+    /// TenantKeepMacTests only: the sign-in manager `prepare()` makes, so a test can see the
+    /// record it was handed (A7c, A7b R1-1).
+    func preparedForTests() -> MSALAuthManager? {
+        prepare()
     }
     #endif
 
@@ -504,6 +519,9 @@ final class MacModel {
         message = nil
         busy = true
         defer { busy = false }
+        // A sign-in has begun: what the registrations section said after the last change is
+        // no longer news (A7b R1-6).
+        signInsBegun += 1
         // Nobody is signed in here: a configuration the organization's managed preferences
         // changed since launch is put in use first, as a confirmed change is: once no token
         // request is still with Microsoft and every cache is emptied. Until then nobody is
@@ -512,13 +530,18 @@ final class MacModel {
             message = refusal.sentence
             return
         }
-        // No sign-in counts as checked until its checks pass, so one kept by the sign-in
-        // library while they run is not restored at the next launch.
-        checksPassed.clear()
+        // Read now, before Microsoft's page opens: the source this sign-in goes through, which
+        // the sign-in manager reads as the request begins. An erase while the page is open
+        // puts TenantKeep's back in use, and must not let this sign-in skip the checks
+        // (A7b R1-3).
+        let source = registrations
         do {
             let signed = try await auth.signIn()
-            // Read now, after the sign-in: the source it signed in through.
-            let source = registrations
+            // No sign-in counts as checked until its checks pass, so one kept by the sign-in
+            // library while they run is not restored at the next launch. Cleared only once
+            // Microsoft has returned an account: a cancelled or failed sign-in leaves the
+            // record of a kept sign-in from before as it was (A7 R2-1).
+            checksPassed.clear()
             // Under the organization's own app registrations, the checks, before anything is
             // read (A5): refused, the person is signed out, every cache is emptied and the
             // menu says why.
@@ -547,11 +570,15 @@ final class MacModel {
             // the iPhone's banner offers it (C12). Not under the organization's own app
             // registrations: Microsoft's approval page returns to Kainor's web address, which
             // the organization's apps do not list (A4 R1-5), so their administrator grants
-            // consent in the Entra admin center.
-            let source = registrations
+            // consent in the Entra admin center, and the menu says so (A7b R1-2), as the
+            // iPhone's sign-in screen does.
             let kept = await auth.lastAuthFailure
             let failure = MenuBarSignInFailure.after(error, kept: kept, source: source)
-            message = failure?.line
+            if let failure, failure.approvalLink != nil, source.organization != nil {
+                message = failure.line + " " + Self.organizationApprovalLine
+            } else {
+                message = failure?.line
+            }
             approvalLink = source.organization == nil ? failure?.approvalLink : nil
             // Recorded as the iPhone records its sign-in's failure, a cancel included
             // (`SignInDiagnostics.signInFailureEvent`, C10b).
@@ -751,6 +778,9 @@ final class MacModel {
     }
 
     func enterDemo() {
+        // Not while a sign-in is under way: its checks can take a while, and a pass would then
+        // go live over the demo (A7 R2-4).
+        guard !busy else { return }
         // A failed sign-in's line and its approval link are not left showing in demo (C12
         // review, R1-1).
         message = nil

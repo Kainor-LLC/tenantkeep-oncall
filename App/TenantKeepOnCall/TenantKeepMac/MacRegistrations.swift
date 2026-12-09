@@ -161,24 +161,34 @@ final class MacRegistrationFlow {
     /// Why the last confirm was refused.
     private(set) var refusal: String?
     private(set) var isWorking = false
-    /// Said once a change is made.
-    private(set) var finished: String?
+    /// Said once a change is made, until the next sign-in begins (A7b R1-6).
+    var finished: String? {
+        guard let finishedLine, signIns() == finishedAtSignIn else { return nil }
+        return finishedLine
+    }
+    private var finishedLine: String?
+    @ObservationIgnored private var finishedAtSignIn = 0
 
     @ObservationIgnored private let change: (OrganizationRegistration?) async -> MacRegistrationChangeAnswer
     @ObservationIgnored private let managed: () -> ManagedSignIn
     @ObservationIgnored private let tenantPin: () -> String?
+    /// How many sign-ins have begun (`MacModel.signInsBegun`).
+    @ObservationIgnored private let signIns: () -> Int
 
     init(change: @escaping (OrganizationRegistration?) async -> MacRegistrationChangeAnswer,
-         managed: @escaping () -> ManagedSignIn, tenantPin: @escaping () -> String?) {
+         managed: @escaping () -> ManagedSignIn, tenantPin: @escaping () -> String?,
+         signIns: @escaping () -> Int = { 0 }) {
         self.change = change
         self.managed = managed
         self.tenantPin = tenantPin
+        self.signIns = signIns
     }
 
     convenience init(model: MacModel) {
         self.init(change: { await model.changeOrganizationRegistration($0) },
                   managed: { model.policyNow().signIn },
-                  tenantPin: { model.policyNow().tenantPin })
+                  tenantPin: { model.policyNow().tenantPin },
+                  signIns: { model.signInsBegun })
     }
 
     /// Typed entry, or the lock's reason when the organization manages the setting.
@@ -197,7 +207,7 @@ final class MacRegistrationFlow {
     private func opened() -> Bool {
         problem = nil
         refusal = nil
-        finished = nil
+        finishedLine = nil
         guard !managed().locks else {
             refusal = MacRegistrationChangeRefusal.managed.sentence
             return false
@@ -271,7 +281,8 @@ final class MacRegistrationFlow {
             return false
         }
         screen = nil
-        finished = wanted == nil ? Self.wentBackLine : Self.savedLine
+        finishedLine = wanted == nil ? Self.wentBackLine : Self.savedLine
+        finishedAtSignIn = signIns()
         return true
     }
 

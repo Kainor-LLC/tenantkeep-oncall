@@ -184,8 +184,12 @@ organization also controls by which app it approves.
   waits for any request still with Microsoft, and empties every sign-in the app keeps before the
   new registrations are used. A change of the managed keys is used when the app next starts or
   someone next signs in, whichever comes first, by the same rule; a session already signed in
-  keeps the registrations it signed in through until it ends. If a request is still out or the
-  sign-ins cannot all be emptied, nobody is signed in and the menu says why.
+  keeps the registrations it signed in through until it ends. At a confirm or a sign-in, if a
+  request is still out or the sign-ins cannot all be emptied, nobody is signed in and the menu
+  says why. At launch the app does not wait for requests: if the sign-ins cannot all be emptied,
+  the earlier registrations stay in use and a sign-in kept under them can be restored. While that
+  session is signed in, the menu says nothing about the change; once nobody is signed in, it says
+  the change is used at the next sign-in, which then tries again by the rule above.
 - **Checked at every sign-in.** Under your own app registrations the menu bar app checks, after
   each sign-in and before it reads anything, the same things the iPhone app checks: that the
   account is in the configured tenant, that the read app holds no permission beyond TenantKeep's
@@ -195,7 +199,16 @@ organization also controls by which app it approves.
   kept sign-in is restored only if those checks passed for the configuration in use at the last
   sign-in; otherwise nobody is restored, the kept sign-in is emptied and the menu asks for a new
   sign-in. The app keeps which configuration passed in its own preferences: the tenant, the two
-  client IDs and whether the write app was found, nothing about the person.
+  client IDs and whether the write app was found, nothing about the person. That record is
+  replaced only once Microsoft returns an account at a sign-in; a cancelled or failed sign-in
+  leaves it as it was.
+- **A disabled or deleted account.** When Microsoft says the signed-in account is disabled or
+  deleted, the menu bar app erases what it holds for the person, as the iPhone app does: every
+  sign-in, and every preference the app keeps but the record that Microsoft ended a session,
+  which names nobody. That includes a configuration saved on this Mac and the record of which
+  configuration passed the checks. The next sign-in then goes through
+  TenantKeep's app registrations, or the `signIn.` keys if your organization sets them, until a
+  configuration is entered on this Mac again.
 - **The redirect.** Each of your apps needs the iOS / macOS platform with the bundle ID
   `com.kainor.tenantkeep.menubar`, which gives the redirect
   `msauth.com.kainor.tenantkeep.menubar://auth`.

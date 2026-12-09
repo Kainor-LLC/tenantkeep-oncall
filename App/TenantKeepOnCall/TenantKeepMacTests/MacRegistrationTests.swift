@@ -21,9 +21,11 @@ import PrivilegedAccessKit
 //
 // What no test here reaches: `MSALAuthManager` itself (the sign-in at the organization's tenant
 // authority, its `forgetEveryone`, `keepsAnyone`, its refusal of a restore or of a write-app
-// token under the record it is handed, and that `prepare()` hands it the model's record), going
-// live after a restore (that needs the real sign-in manager), and the menu's SwiftUI. The
-// sign-in manager is stood in for by `StandInSignIn`, as the C9 tests do.
+// token under the record it is handed), going live after a restore (that needs the real
+// sign-in manager), and the menu's SwiftUI, "Try the demo" disabled while signing in included.
+// The sign-in manager is stood in for by `StandInSignIn`, as the C9 tests do. That `prepare()`
+// hands the real manager the model's record is seen on the manager it makes, by reflection,
+// not by what the manager then does with it (A7c).
 
 /// An access token as Microsoft's is shaped: `scp` (left out when `scp` is nil) and `tid`.
 private func shapedToken(scp: [String]?, tid: String) -> String {
@@ -51,6 +53,7 @@ private actor StandInSignIn: MacRestoreSource {
     private(set) var refusedRestores: [AdminAccount] = []
     private(set) var kept = false
     private var gate: (checked: RegistrationChecksPassed, inUse: RegistrationsInUse)?
+    private var during: (@Sendable () async -> Void)?
 
     init(account: AdminAccount, granted: [String]?, emptied: Bool = true) {
         self.account = account
@@ -64,7 +67,17 @@ private actor StandInSignIn: MacRestoreSource {
         gate = (checked, inUse)
     }
 
-    func signIn() async throws -> AdminAccount { signIns += 1; kept = true; return account }
+    /// Runs `step` while Microsoft's page would be open, before the sign-in returns.
+    func whileSigningIn(_ step: @escaping @Sendable () async -> Void) {
+        during = step
+    }
+
+    func signIn() async throws -> AdminAccount {
+        signIns += 1
+        if let during { await during() }
+        kept = true
+        return account
+    }
     var lastAuthFailure: AuthFailureDetail? { nil }
     var currentAccount: AdminAccount? { account }
     func token(scopes: [String], allowInteractive: Bool) async throws -> String {
@@ -886,5 +899,126 @@ final class MacRegistrationTests: XCTestCase {
         let after = await model.activate(access, justification: "ticket 1", duration: ActivationRequest.defaultDuration)
         XCTAssertNotEqual(after, RegistrationCheckResult.writeAppNotSetUpLine)
         await model.signOut()
+    }
+
+    // MARK: - A7c, the leftovers of A7 and A7b
+
+    /// A7b R1-1: the sign-in manager `prepare()` makes is held to the model's own record of
+    /// which configuration passed the checks, the one `signIn()` writes. Without it the manager
+    /// would restore a session whose checks never passed.
+    func testPrepareHandsTheSignInManagerTheModelsRecord() throws {
+        let model = MacModel(demoInventory: DemoInventoryProvider(latency: .zero), privileged: NoEligibleAccess())
+        let made = try XCTUnwrap(model.preparedForTests(), "the sign-in library could not start in the test host")
+
+        let handed = Mirror(reflecting: made).children.first { $0.label == "checksPassed" }?.value
+        let record = try XCTUnwrap(handed as? RegistrationChecksPassed, "the manager was made with no record")
+        XCTAssertTrue(record === model.checksPassed)
+        XCTAssertTrue(model.preparedForTests() === made, "made once")
+    }
+
+    /// A7b R1-2: a sign-in refused for the organization's approval, under its own app
+    /// registrations, says where its administrator approves them, as the iPhone's sign-in
+    /// screen does, with no link. Under TenantKeep's the link is offered and the line is not
+    /// added; a failure that is not about approval gets no such line.
+    func testAnApprovalFailureUnderTheOrganizationsOwnSaysWhereToApprove() async throws {
+        let (model, _) = await signedOutModel()
+        model.signInStandIn = RefusedSignIn(AuthError.consentRequired)
+        await model.signIn()
+        let kainors = try XCTUnwrap(model.message)
+        XCTAssertNotNil(model.approvalLink)
+        XCTAssertFalse(kainors.contains(MacModel.organizationApprovalLine))
+
+        let changed = await model.changeOrganizationRegistration(try entered())
+        XCTAssertEqual(changed, .changed)
+        model.signInStandIn = RefusedSignIn(AuthError.consentRequired)
+        await model.signIn()
+
+        XCTAssertEqual(model.message, kainors + " " + MacModel.organizationApprovalLine)
+        XCTAssertNil(model.approvalLink)
+
+        model.signInStandIn = RefusedSignIn(AuthError.tenantMismatch)
+        await model.signIn()
+        let other = try XCTUnwrap(model.message)
+        XCTAssertFalse(other.contains(MacModel.organizationApprovalLine))
+    }
+
+    /// A7b R1-3: the source is decided before Microsoft's page opens. TenantKeep's put back in
+    /// use while the page is open, as an erase does, does not let the sign-in skip the checks
+    /// of the organization's registrations it went through.
+    func testTheChecksRunUnderTheSourceInUseWhenTheSignInBegan() async throws {
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: ["Application.Read.All"])
+        let (model, _) = await signedOutModel(signIn: signIn)
+        let changed = await model.changeOrganizationRegistration(try entered())
+        XCTAssertEqual(changed, .changed)
+        let inUse = model.registrationsInUse
+        await signIn.whileSigningIn { inUse.adopt(.kainor) }
+        OwnerStub.reset(owner: otherTenant)
+        model.checksSession = OwnerStub.session()
+
+        await model.signIn()
+
+        XCTAssertEqual(model.registrations, .kainor, "the stand-in's erase took")
+        XCTAssertEqual(OwnerStub.requested, ["/v1.0/servicePrincipals(appId='" + readApp + "')"])
+        XCTAssertEqual(model.message, RegistrationRefusal.notOwned(.read).line)
+        let refused = await signIn.refused
+        XCTAssertEqual(refused, [account])
+    }
+
+    /// A7b R1-6: "Saved" is said after the confirm, and goes once a later sign-in begins, so it
+    /// is not shown again after that sign-in and a sign-out.
+    func testTheSavedLineGoesAfterALaterSignInAndSignOut() async throws {
+        let (model, _) = await signedOutModel()
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+        flow.tenant = tenant
+        flow.readClientId = readApp
+        flow.continueEntry()
+        let made = await flow.confirm()
+        XCTAssertTrue(made)
+        XCTAssertEqual(flow.finished, MacRegistrationFlow.savedLine)
+        OwnerStub.reset(owner: tenant)
+        model.checksSession = OwnerStub.session()
+
+        await model.signIn()
+        await model.signOut()
+
+        XCTAssertNil(flow.finished)
+    }
+
+    /// A7 R2-1: a cancelled sign-in leaves the record of an earlier pass, so a sign-in kept
+    /// from before is still restored at the next launch. One that returns an account clears it
+    /// before its own checks (`testARestoreAfterARefusedSignInIsRefusedEvenIfTheEarlierOnePassed`).
+    func testACancelledSignInKeepsTheEarlierPass() async throws {
+        let (model, signIn, account) = try await heldModel()
+        OwnerStub.reset(owner: tenant)
+        model.checksSession = OwnerStub.session()
+        await model.signIn()
+        let organization = try XCTUnwrap(model.registrations.organization)
+        XCTAssertTrue(model.checksPassed.passed(organization))
+        model.signInStandIn = RefusedSignIn(AuthError.userCancelled)
+
+        await model.signIn()
+
+        XCTAssertNil(model.message, "nothing is said for a cancel")
+        XCTAssertTrue(model.checksPassed.passed(organization))
+        await model.startForTests()
+        let restored = await signIn.restoreSession()
+        XCTAssertEqual(restored, account)
+        XCTAssertNil(model.message)
+    }
+
+    /// A7 R2-4: "Try the demo" during a sign-in does nothing, so a pass cannot go live over
+    /// the demo.
+    func testTheDemoIsNotEnteredWhileASignInIsUnderWay() async throws {
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: [])
+        let (model, _) = await signedOutModel(signIn: signIn)
+        await signIn.whileSigningIn { await model.enterDemo() }
+
+        await model.signIn()
+
+        XCTAssertEqual(model.mode, .signedOut)
+        XCTAssertNotEqual(model.account?.username, "demo@demo.example")
     }
 }

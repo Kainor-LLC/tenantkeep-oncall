@@ -136,7 +136,9 @@ struct MacMenuView: View {
                         Button(model.busy ? "Signing in…" : "Sign in") { Task { await model.signIn() } }
                             .disabled(model.busy)
                             .keyboardShortcut(.defaultAction)
+                        // Not while a sign-in is under way (`MacModel.enterDemo`, A7 R2-4).
                         Button("Try the demo") { model.enterDemo() }
+                            .disabled(model.busy)
                     }
                     .disabled(model.changingRegistrations)
                     Divider()
