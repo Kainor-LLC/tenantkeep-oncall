@@ -5,33 +5,47 @@ import Foundation
 /// The line names no amount. The price on the row is StoreKit's, live, and this module never
 /// holds one: an amount written here would be wrong the day App Store Connect changes it.
 ///
-/// The line goes away by itself at `endsAt`, read in the person's own time zone, so no app
-/// update is needed to take it down.
+/// The line goes away by itself at `endsAt`, so no app update is needed to take it down.
 public enum EarlyPrice {
 
-    /// When the early price ends: 1 February 2027 at 00:00, in the person's time zone. The
-    /// one place the date is written.
-    public static let endsAt = DateComponents(year: 2027, month: 2, day: 1, hour: 0, minute: 0, second: 0)
+    /// When the line stops showing: 31 January 2027 at 12:00 UTC, one instant for everyone.
+    /// The one place the end is written.
+    ///
+    /// **Not midnight in the person's own time zone, on purpose** (PR3b, R1-4). 12:00 UTC is
+    /// February 1 00:00 in UTC+12, and the line must never sit beside a price that is no
+    /// longer the early one. Ending at local midnight would keep it up for most of a day in
+    /// the western zones after February 1 had begun in the eastern ones, where the full price
+    /// may already be in force. Losing the line for some hours of January 31 costs less than
+    /// labelling a higher price "Early price".
+    public static let endsAt = Date(timeIntervalSince1970: 1_801_396_800)
 
     /// The words under each plan while the early price runs.
     public static let line = "Early price. Subscribe by January 31 and keep this price for as long as you stay subscribed."
 
-    /// Whether the early price is still running at `now`, read in `timeZone`.
-    public static func isRunning(at now: Date, timeZone: TimeZone = .current) -> Bool {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        guard let end = calendar.date(from: endsAt) else { return false }
-        return now < end
+    /// Whether the early price line may still show at `now`.
+    public static func isRunning(at now: Date, endsAt: Date = EarlyPrice.endsAt) -> Bool {
+        now < endsAt
     }
 
-    /// The line for a purchase row, or nil when it is not shown: after `endsAt`, or to
-    /// someone Apple already says is subscribed.
+    /// The line for a purchase row, or nil when it is not shown. It is for someone who could
+    /// buy at the early price, so it is not shown:
+    /// - before the App Store has answered in this launch (`appStoreHasAnswered`), because
+    ///   until then "no subscription" means not yet asked, and a subscriber would see it;
+    /// - to someone Apple says is subscribed (`subscription`);
+    /// - to someone who is Pro by any other route, an organization licence included
+    ///   (`isPro`, the app's merged plan);
+    /// - from `endsAt`.
     public static func line(
-        for entitlement: SubscriptionEntitlement,
+        subscription: SubscriptionEntitlement,
+        appStoreHasAnswered: Bool,
+        isPro: Bool,
         at now: Date,
-        timeZone: TimeZone = .current
+        endsAt: Date = EarlyPrice.endsAt
     ) -> String? {
-        guard !entitlement.isActive, isRunning(at: now, timeZone: timeZone) else { return nil }
+        guard appStoreHasAnswered,
+              !subscription.isActive,
+              !isPro,
+              isRunning(at: now, endsAt: endsAt) else { return nil }
         return line
     }
 

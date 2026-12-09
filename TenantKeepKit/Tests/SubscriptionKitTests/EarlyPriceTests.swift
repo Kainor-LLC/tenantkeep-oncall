@@ -3,57 +3,80 @@ import XCTest
 
 final class EarlyPriceTests: XCTestCase {
 
+    private let utc = TimeZone(identifier: "UTC")!
+
     private func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int, _ second: Int = 0, in zone: TimeZone) throws -> Date {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
         return try XCTUnwrap(calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: second)))
     }
 
-    private let zones: [TimeZone] = [
-        TimeZone(identifier: "America/Los_Angeles")!,
-        TimeZone(identifier: "Europe/London")!,
-        TimeZone(identifier: "Asia/Tokyo")!,
-        TimeZone(identifier: "Pacific/Kiritimati")!,
-    ]
-
-    func test_theEndIsFebruaryFirstAtMidnight() {
-        XCTAssertEqual(EarlyPrice.endsAt, DateComponents(year: 2027, month: 2, day: 1, hour: 0, minute: 0, second: 0))
+    /// The line for someone who could buy: the App Store has answered, no subscription, no
+    /// organization licence.
+    private func lineForABuyer(at now: Date, endsAt: Date = EarlyPrice.endsAt) -> String? {
+        EarlyPrice.line(subscription: .none, appStoreHasAnswered: true, isPro: false, at: now, endsAt: endsAt)
     }
 
-    func test_shownOnJanuary31At2359_goneOnFebruary1At0000_inThePersonsZone() throws {
-        let free = SubscriptionEntitlement.none
-        for zone in zones {
-            let lastMinute = try date(2027, 1, 31, 23, 59, in: zone)
-            let lastSecond = try date(2027, 1, 31, 23, 59, 59, in: zone)
-            let midnight = try date(2027, 2, 1, 0, 0, in: zone)
-            XCTAssertEqual(EarlyPrice.line(for: free, at: lastMinute, timeZone: zone), EarlyPrice.line, zone.identifier)
-            XCTAssertEqual(EarlyPrice.line(for: free, at: lastSecond, timeZone: zone), EarlyPrice.line, zone.identifier)
-            XCTAssertNil(EarlyPrice.line(for: free, at: midnight, timeZone: zone), zone.identifier)
-            XCTAssertNil(EarlyPrice.line(for: free, at: midnight.addingTimeInterval(86_400 * 400), timeZone: zone), zone.identifier)
-        }
+    func test_theEndIsJanuary31At1200UTC() throws {
+        XCTAssertEqual(EarlyPrice.endsAt, try XCTUnwrap(ISO8601DateFormatter().date(from: "2027-01-31T12:00:00Z")))
+        // Which is February 1 00:00 in UTC+12.
+        let plusTwelve = try XCTUnwrap(TimeZone(secondsFromGMT: 12 * 3600))
+        XCTAssertEqual(EarlyPrice.endsAt, try date(2027, 2, 1, 0, 0, in: plusTwelve))
     }
 
-    func test_theBoundaryFollowsTheZone() throws {
-        // February 1 00:00 in Tokyo is still January 31 in Los Angeles.
-        let tokyo = TimeZone(identifier: "Asia/Tokyo")!
+    func test_shownAt1159UTC_goneAt1200UTC() throws {
+        XCTAssertEqual(lineForABuyer(at: try date(2027, 1, 31, 11, 59, in: utc)), EarlyPrice.line)
+        XCTAssertEqual(lineForABuyer(at: try date(2027, 1, 31, 11, 59, 59, in: utc)), EarlyPrice.line)
+        XCTAssertNil(lineForABuyer(at: try date(2027, 1, 31, 12, 0, in: utc)))
+        XCTAssertNil(lineForABuyer(at: try date(2027, 1, 31, 12, 0, in: utc).addingTimeInterval(86_400 * 400)))
+    }
+
+    func test_theEndIsOneInstantWhateverTheZone() throws {
+        // In Los Angeles 12:00 UTC is 04:00 on January 31, and the line is gone from then,
+        // never kept to local midnight.
+        let end = try date(2027, 1, 31, 12, 0, in: utc)
         let losAngeles = TimeZone(identifier: "America/Los_Angeles")!
-        let tokyoMidnight = try date(2027, 2, 1, 0, 0, in: tokyo)
-        XCTAssertFalse(EarlyPrice.isRunning(at: tokyoMidnight, timeZone: tokyo))
-        XCTAssertTrue(EarlyPrice.isRunning(at: tokyoMidnight, timeZone: losAngeles))
+        XCTAssertEqual(end, try date(2027, 1, 31, 4, 0, in: losAngeles))
+        XCTAssertEqual(lineForABuyer(at: try date(2027, 1, 31, 3, 59, in: losAngeles)), EarlyPrice.line)
+        XCTAssertNil(lineForABuyer(at: try date(2027, 1, 31, 4, 0, in: losAngeles)))
+        XCTAssertNil(lineForABuyer(at: try date(2027, 1, 31, 23, 59, in: losAngeles)), "never kept to local midnight")
     }
 
     func test_shownToday() throws {
         let zone = TimeZone(identifier: "America/New_York")!
-        XCTAssertEqual(EarlyPrice.line(for: .none, at: try date(2026, 12, 9, 12, 0, in: zone), timeZone: zone), EarlyPrice.line)
+        XCTAssertEqual(lineForABuyer(at: try date(2026, 12, 9, 12, 0, in: zone)), EarlyPrice.line)
     }
 
     func test_notShownToASubscriber() throws {
-        let zone = TimeZone(identifier: "America/New_York")!
-        let before = try date(2027, 1, 31, 23, 59, in: zone)
+        let before = try date(2027, 1, 31, 11, 59, in: utc)
         for product in SubscriptionProduct.allCases {
-            XCTAssertNil(EarlyPrice.line(for: SubscriptionEntitlement(activeProducts: [product]), at: before, timeZone: zone), product.rawValue)
+            XCTAssertNil(EarlyPrice.line(subscription: SubscriptionEntitlement(activeProducts: [product]),
+                                         appStoreHasAnswered: true, isPro: false, at: before), product.rawValue)
+            XCTAssertNil(EarlyPrice.line(subscription: SubscriptionEntitlement(activeProducts: [product]),
+                                         appStoreHasAnswered: true, isPro: true, at: before), product.rawValue)
         }
-        XCTAssertNil(EarlyPrice.line(for: SubscriptionEntitlement(activeProducts: Set(SubscriptionProduct.allCases)), at: before, timeZone: zone))
+        XCTAssertNil(EarlyPrice.line(subscription: SubscriptionEntitlement(activeProducts: Set(SubscriptionProduct.allCases)),
+                                     appStoreHasAnswered: true, isPro: false, at: before))
+    }
+
+    func test_notShownToSomeoneProThroughAnOrganizationLicence() throws {
+        // No Apple subscription, Pro all the same: the line is for people who could buy.
+        let before = try date(2027, 1, 31, 11, 59, in: utc)
+        XCTAssertNil(EarlyPrice.line(subscription: .none, appStoreHasAnswered: true, isPro: true, at: before))
+        XCTAssertNil(EarlyPrice.line(subscription: .none, appStoreHasAnswered: false, isPro: true, at: before))
+    }
+
+    func test_waitsForTheAppStoresAnswer() throws {
+        let before = try date(2027, 1, 31, 11, 59, in: utc)
+        XCTAssertNil(EarlyPrice.line(subscription: .none, appStoreHasAnswered: false, isPro: false, at: before),
+                     "before the App Store answers, none means not yet asked")
+        XCTAssertEqual(EarlyPrice.line(subscription: .none, appStoreHasAnswered: true, isPro: false, at: before), EarlyPrice.line)
+    }
+
+    func test_aGivenEndIsHonoured() {
+        let now = Date()
+        XCTAssertEqual(lineForABuyer(at: now, endsAt: now.addingTimeInterval(1)), EarlyPrice.line)
+        XCTAssertNil(lineForABuyer(at: now, endsAt: now))
     }
 
     func test_theLineNamesNoAmount() {

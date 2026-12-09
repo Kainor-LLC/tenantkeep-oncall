@@ -519,16 +519,24 @@ struct SettingsView: View {
                     LabeledContent("Plan", value: activePlanName(subscriptions))
                     Button("Manage subscription") { showingManageSubscriptions = true }
                 } else {
-                    // The early price line, read at each drawing in the person's time zone, so
-                    // it is gone from February 1 with no update. Live and demo alike: the
-                    // demo hands over the same store and nothing here asks which mode it is.
-                    let earlyPriceLine = EarlyPrice.line(for: subscriptions.entitlement, at: Date())
+                    // The early price line, for someone who could buy: not before the App Store
+                    // has answered, not to a subscriber, not to someone Pro through an
+                    // organization licence (`isPro` is the merged plan). Each row asks again at
+                    // `EarlyPrice.endsAt`, so a screen left open drops it with no update. Live
+                    // and demo alike: the demo hands over the same store and nothing here asks
+                    // which mode it is.
+                    let entitlement = subscriptions.entitlement
+                    let answered = subscriptions.hasAnswered
+                    let isPro = self.isPro
                     ForEach(subscriptions.offers) { offer in
                         SubscriptionOfferRow(displayName: offer.displayName,
                                              introductoryOffer: offer.introductoryOffer,
                                              displayPrice: offer.displayPrice,
                                              periodLabel: offer.periodLabel,
-                                             earlyPriceLine: earlyPriceLine) {
+                                             earlyPriceLine: { now in
+                                                 EarlyPrice.line(subscription: entitlement, appStoreHasAnswered: answered,
+                                                                 isPro: isPro, at: now)
+                                             }) {
                             Task { await buy(offer.plan, from: subscriptions) }
                         }
                         .disabled(subscriptions.isWorking)
@@ -751,23 +759,48 @@ struct SettingsView: View {
 /// price line on the left, StoreKit's price and period on the right. Plain values in, so the
 /// row can be drawn without a StoreKit product. VoiceOver reads it as one label, the price
 /// before the early price line.
+///
+/// The line is asked for at each drawing, and once more just after `earlyPriceEnds`, so a
+/// Settings screen left open across the end drops it without anything else redrawing.
 struct SubscriptionOfferRow: View {
     let displayName: String
     let introductoryOffer: String?
     let displayPrice: String
     let periodLabel: String
-    let earlyPriceLine: String?
+    /// The early price line at a moment, or nil when it is not shown.
+    let earlyPriceLine: (Date) -> String?
+    /// When the row redraws itself to ask again. `EarlyPrice.endsAt`; a test gives its own.
+    var earlyPriceEnds: Date = EarlyPrice.endsAt
     let buy: () -> Void
 
+    /// Changed once, just after the end, so the body is read again.
+    @State private var redrawnAfterEnd = false
+
     var body: some View {
-        Button(action: buy) { label }
+        let _ = redrawnAfterEnd
+        let line = earlyPriceLine(Date())
+        Button(action: buy) { label(line) }
             .accessibilityLabel(EarlyPrice.rowAccessibilityLabel(
                 displayName: displayName, introductoryOffer: introductoryOffer,
                 displayPrice: displayPrice, periodLabel: periodLabel,
-                earlyPriceLine: earlyPriceLine))
+                earlyPriceLine: line))
+            // A sleep rather than a `TimelineView` with an explicit schedule, which did not
+            // redraw a hosted row at its date in EarlyPriceLineTests. The quarter second keeps
+            // the second reading clear of the end. A row off screen at the end (scrolled away,
+            // or under a pushed page) has no task then; its task starts again when it comes
+            // back, finds the end passed and asks for one more reading, since SwiftUI does not
+            // read the body again on its own.
+            .task(id: earlyPriceEnds) {
+                let wait = earlyPriceEnds.timeIntervalSinceNow
+                if wait > 0 {
+                    try? await Task.sleep(for: .seconds(wait) + .milliseconds(250))
+                    guard !Task.isCancelled else { return }
+                }
+                redrawnAfterEnd.toggle()
+            }
     }
 
-    private var label: some View {
+    private func label(_ earlyPriceLine: String?) -> some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(displayName)
