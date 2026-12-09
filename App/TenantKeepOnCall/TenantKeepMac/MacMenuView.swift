@@ -6,10 +6,13 @@ import PrivilegedAccessKit
 struct MacMenuView: View {
     let model: MacModel
     @State private var tab: Tab
+    /// Entering the organization's own app registrations, or going back to TenantKeep's (A7).
+    @State private var registrationFlow: MacRegistrationFlow
 
     init(model: MacModel, initialTab: Tab = .devices) {
         self.model = model
         _tab = State(initialValue: initialTab)
+        _registrationFlow = State(initialValue: MacRegistrationFlow(model: model))
     }
 
     enum Tab: String, CaseIterable, Identifiable {
@@ -26,14 +29,16 @@ struct MacMenuView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if model.turnedOffByOrganization {
+            if registrationFlow.screen != nil, !model.turnedOffByOrganization {
+                MacRegistrationPanel(flow: registrationFlow)
+            } else if model.turnedOffByOrganization {
                 Text("TenantKeep Menu Bar").font(.headline)
                 Label("Your organization has turned this app off on its Macs. Nothing is signed in and nothing is read.", systemImage: "lock")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 header
             }
-            if model.mode != .signedOut, !model.turnedOffByOrganization {
+            if model.mode != .signedOut, !model.turnedOffByOrganization, registrationFlow.screen == nil {
                 // No Roles view when the organization turned Privileged Access off.
                 let shown = Tab.allCases.filter { $0 != .roles || !model.privilegedAccessOff }
                 Picker("View", selection: $tab) {
@@ -112,6 +117,9 @@ struct MacMenuView: View {
                             .keyboardShortcut(.defaultAction)
                         Button("Try the demo") { model.enterDemo() }
                     }
+                    .disabled(model.changingRegistrations)
+                    Divider()
+                    MacRegistrationsSection(model: model, flow: registrationFlow)
                 }
             case .demo, .live:
                 if let account = model.account {

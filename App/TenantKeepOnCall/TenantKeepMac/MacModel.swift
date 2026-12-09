@@ -186,33 +186,72 @@ final class MacModel {
     static let authConfiguration = AuthConfiguration(
         redirectUri: "msauth." + (Bundle.main.bundleIdentifier ?? "com.kainor.tenantkeep.menubar") + "://auth")
 
-    /// Whose app registrations this Mac signs in through, for its sign-in manager, its
-    /// approval link and its approval lookup: the organization's own when its managed
-    /// preferences force the `signIn.` keys and they can be used, otherwise Kainor's (A3).
-    /// Never the configuration the iPhone app keeps in UserDefaults, which on a Mac anyone can
-    /// write with `defaults write` (A2, R1-3): only a value the organization forced counts.
-    ///
-    /// Read once, the first time it is needed, and kept for the whole run, so a session never
-    /// moves to another app's client under it; a change of the managed keys applies at the
-    /// next launch, which empties every cache first (`settleRegistrations`). The rest of A7
-    /// (entering one on the Mac, its checks) is not here.
-    static let registrations: RegistrationSource = source(for: Policy.current())
+    /// What the organization forces on this Mac now (`Policy.current()`). A test stands in
+    /// for it.
+    @ObservationIgnored var policyNow: () -> Policy = { Policy.current() }
+    /// The source every sign-in and token request uses (`RegistrationsInUse`, in this app's
+    /// own defaults). It changes only once nobody is signed in and every sign-in cache is
+    /// empty: at launch, at a sign-in, or when the person confirms a change (A7). A test
+    /// gives its own.
+    @ObservationIgnored var registrationsInUse: RegistrationsInUse = .standard
+    /// Where a configuration entered on this Mac is kept: this app's own UserDefaults, as the
+    /// iPhone keeps one (A1), never a Keychain item. A test gives its own.
+    @ObservationIgnored var registrationStore: any OrganizationRegistrationStoring = OrganizationRegistrationStore.standard
+    /// The token requests the process has with Microsoft, which a change waits for, and how
+    /// long it waits (A3's rule, as on the iPhone). A test gives its own.
+    @ObservationIgnored var tokenRequests: TokenRequestsInFlight = .process
+    @ObservationIgnored var tokenRequestsLimit: Duration = .seconds(20)
 
-    /// The source a policy asks for: its `signIn.` keys, or Kainor's.
+    /// Whose app registrations this Mac signs in through now, for its sign-in manager, its
+    /// approval link and its approval lookup: the source in use.
+    var registrations: RegistrationSource { registrationsInUse.source }
+
+    /// Whose app registrations the configuration asks for: the organization's own when its
+    /// managed preferences force any `signIn.` key (Kainor's when those cannot be used), and
+    /// otherwise the configuration entered on this Mac, otherwise Kainor's (A3, A7). It
+    /// becomes `registrations` once nobody is signed in and every cache is emptied.
+    var wantedRegistrations: RegistrationSource {
+        .choosing(managed: policyNow().signIn, entered: registrationStore.load())
+    }
+
+    /// True from the start of a change of app registrations to its end. No sign-in is
+    /// started meanwhile.
+    private(set) var changingRegistrations = false
+    /// Counts the changes made here, so what the menu shows of `registrations` is drawn again
+    /// after one (`registrationsShown`).
+    private(set) var registrationChanges = 0
+    /// What the menu shows about whose app registrations are in use, the lock and its reason.
+    var registrationsSetting: MacRegistrationsSetting {
+        MacRegistrationsSetting(inUse: registrationsShown, managed: policyNow().signIn, wanted: wantedRegistrations)
+    }
+
+    /// `registrations`, read so that the menu is drawn again after a change here.
+    var registrationsShown: RegistrationSource {
+        _ = registrationChanges
+        return registrations
+    }
+
+    /// The source a policy asks for when nothing is entered on this Mac: its `signIn.` keys,
+    /// or Kainor's.
     static func source(for policy: Policy) -> RegistrationSource {
         .choosing(managed: policy.signIn, entered: nil)
     }
 
-    /// At launch, before the restore: when the source this run uses is not the one the
-    /// caches were last filled under (`inUse`, kept in this app's defaults), every cache is
-    /// emptied first, so an account signed in through the app the organization has left is
-    /// neither restored nor left where no sign-out reaches it. Recorded only once the caches
-    /// are empty; otherwise the next launch tries again.
+    /// At launch, before the restore, and at a sign-in, before it asks Microsoft: when the
+    /// source wanted is not the one the caches were last filled under (`inUse`, kept in this
+    /// app's defaults), every cache is emptied first, so an account signed in through the app
+    /// the organization has left is neither restored nor left where no sign-out reaches it.
+    /// Put in use only once the caches are empty; otherwise the next launch or sign-in tries
+    /// again, and requests keep the source in use.
     static func settleRegistrations(_ wanted: RegistrationSource, inUse: RegistrationsInUse,
                                     forget: () async -> Bool) async {
         guard inUse.source != wanted else { return }
         if await forget() { inUse.adopt(wanted) }
     }
+
+    /// What an activation says under the organization's own app registrations with no write
+    /// app.
+    static let noWriteAppLine = "Your organization's app registrations for TenantKeep have no write app, so roles can't be activated here. Your organization can add one."
 
     /// What the menu says when the launch's restore did not finish within its time limit.
     static let restoreCutShortLine = "Microsoft didn't answer in time to restore your sign-in, so this Mac starts signed out. Sign in to carry on."
@@ -265,6 +304,15 @@ final class MacModel {
         account = AdminAccount(id: "demo", tenantId: "demo", username: "demo@demo.example", objectId: "demo")
         deviceList = MenuBarDeviceList(inventory: inventory)
         demoPrivileged = privileged
+        keepRegistrationsInMemory()
+    }
+
+    /// Nothing of a test's app registrations reaches this Mac's defaults, and nothing kept
+    /// there reaches a test: Kainor's in use and nothing entered, until a test says otherwise.
+    private func keepRegistrationsInMemory() {
+        registrationsInUse = RegistrationsInUse(defaults: nil)
+        registrationStore = OrganizationRegistrationStore.none
+        checksPassed = RegistrationChecksPassed(defaults: nil)
     }
 
     /// TenantKeepMacTests only: a live session whose readers `useSession` makes on
@@ -274,6 +322,7 @@ final class MacModel {
         mode = .live
         account = signed
         useSession(connection, auth: readers)
+        keepRegistrationsInMemory()
     }
 
     /// TenantKeepMacTests only: the read of which app serves role activation, as an
@@ -284,19 +333,45 @@ final class MacModel {
 
     /// TenantKeepMacTests only: what `signIn()` asks in place of the sign-in manager.
     @ObservationIgnored var signInStandIn: (any MacSignInSource)?
+
+    /// TenantKeepMacTests only: where the registration checks' reads are sent, in place of a
+    /// session of their own.
+    @ObservationIgnored var checksSession: URLSession?
+
+    /// TenantKeepMacTests only: what the launch's restore asks in place of the sign-in manager.
+    @ObservationIgnored var restoreStandIn: (any MacRestoreSource)?
+
+    /// TenantKeepMacTests only: the launch's restore, as `init` starts it outside a test run.
+    /// `restoring` is set by `init` alone (AppWiringTests reads that), so not here.
+    func startForTests() async {
+        await start()
+    }
     #endif
+
+    /// Which configuration of the organization's own app registrations passed the A5 checks
+    /// at the last sign-in here, and whether its write app was found set up: AuthKit's
+    /// `RegistrationChecksPassed`, as the iPhone keeps it, in this app's own defaults, never a
+    /// Keychain item. The sign-in manager is handed it (`prepare()`), and reads it before it
+    /// restores a session or asks for a token through the write app (A5b R1-1). A test gives
+    /// its own.
+    @ObservationIgnored var checksPassed = RegistrationChecksPassed.standard
+
+    /// What the menu says when the launch's restore is held back because the organization's
+    /// app registrations had not passed the checks at the last sign-in.
+    static let restoreNotCheckedLine = "Your sign-in wasn't restored, because your organization's app registrations hadn't passed TenantKeep's checks when you last signed in. Sign in again to check them."
 
     private func start() async {
         defer { restoring = false }
         #if DEBUG
         if CommandLine.arguments.contains("-TenantKeepDemo") { enterDemo(); return }
         #endif
-        guard let auth = prepare() else {
+        guard let auth = restoreSource() else {
             sessionProblem = "The sign-in library could not start."
             return
         }
-        let policy = Policy.current()
-        await Self.settleRegistrations(Self.registrations, inUse: .standard, forget: { await auth.forgetEveryone() })
+        let policy = policyNow()
+        await Self.settleRegistrations(wantedRegistrations, inUse: registrationsInUse, forget: { await auth.forgetEveryone() })
+        registrationChanges += 1
         // Within a time limit: the restore asks Microsoft twice, and nothing else bounded
         // it but the sign-in library's 300-second request timeout (R4-2). A restore cut
         // short starts signed out and keeps what is cached, for the next sign-in.
@@ -314,7 +389,8 @@ final class MacModel {
             // is disabled or gone: acted on, with the reason shown, as on the phone. Or a
             // request heard it before and nobody acted on it (fix 6).
             if let session, await session.restored(heard: await auth.lastSessionStanding) { return }
-            if cutShort { message = Self.restoreCutShortLine }
+            if cutShort { message = Self.restoreCutShortLine; return }
+            await emptyHeldBackRestore(auth)
             return
         }
         // An end kept from before, found with the person still cached: the session ends
@@ -323,11 +399,38 @@ final class MacModel {
         await enter(auth, restored, policy: policy, justSignedIn: false)
     }
 
+    /// Under the organization's own app registrations the sign-in manager restores nobody
+    /// until the configuration in use passed the checks at a sign-in (`checksPassed`, A5b):
+    /// one kept by the sign-in library while its checks were still running when the app
+    /// quit, or whose refusal did not take, is held back before anything is read. When that
+    /// is why nobody was restored and someone is still kept, every cache is emptied and the
+    /// menu says why, so the next sign-in is checked.
+    private func emptyHeldBackRestore(_ auth: any MacRestoreSource) async {
+        guard registrations.organization != nil, !checksPassed.allowsRestore(under: registrations),
+              await auth.keepsAnyone else { return }
+        _ = await auth.forgetEveryone()
+        message = Self.restoreNotCheckedLine
+    }
+
+    /// What the launch's restore goes through: the sign-in manager, or in TenantKeepMacTests
+    /// the test's stand-in.
+    private func restoreSource() -> (any MacRestoreSource)? {
+        #if DEBUG
+        if let restoreStandIn { return restoreStandIn }
+        #endif
+        return prepare()
+    }
+
     /// The sign-in manager and the session check, made once.
     private func prepare() -> MSALAuthManager? {
         if let auth { return auth }
-        let source = Self.registrations
-        guard let made = try? MSALAuthManager(config: Self.authConfiguration, registrations: { source }) else { return nil }
+        // Read for every request, so a change confirmed here reaches the next sign-in, and a
+        // session keeps the source it signed in through until it is signed out (A7). Held to
+        // the record of which configuration passed the checks, as the iPhone's managers are
+        // (A5b R1-1).
+        let inUse = registrationsInUse
+        guard let made = try? MSALAuthManager(config: Self.authConfiguration, registrations: { inUse.source },
+                                              checksPassed: checksPassed) else { return nil }
         auth = made
         session = MenuBarSession(
             record: .standard, ledger: .process,
@@ -361,7 +464,7 @@ final class MacModel {
 
     /// The policy again, while running: a menu bar app stays open for days.
     private func applyPolicy() async {
-        let policy = Policy.current()
+        let policy = policyNow()
         if policy.disabled {
             if mode == .live { await signOut() }
             turnedOffByOrganization = true
@@ -375,31 +478,101 @@ final class MacModel {
     }
 
     func signIn() async {
-        // Not while the launch restore is asking Microsoft (`restoring`).
+        // Not while the launch restore is asking Microsoft (`restoring`), nor while a change
+        // of app registrations is emptying the sign-in caches.
         guard !restoring else { return }
-        let policy = Policy.current()
+        guard !changingRegistrations else { return }
+        let policy = policyNow()
         guard !policy.disabled else { turnedOffByOrganization = true; return }
         guard let auth = signInSource() else { return }
         // Microsoft's end of a session, kept by a request and not acted on yet: acted on
         // first, so the menu says why and a disabled or deleted account is erased before
         // anyone signs in, as on the phone. The next click signs in.
         if let session, await session.actOnRecordedEnd() { return }
+        // Checked again with no suspension before `busy`, which a change of app registrations
+        // waits on: one that began during the wait above runs to its end first.
+        guard !changingRegistrations else { return }
         message = nil
         busy = true
         defer { busy = false }
+        // Nobody is signed in here: a configuration the organization's managed preferences
+        // changed since launch is put in use first, as a confirmed change is: once no token
+        // request is still with Microsoft and every cache is emptied. Until then nobody is
+        // signed in, and the menu says why.
+        if let refusal = await settleForSignIn(auth) {
+            message = refusal.sentence
+            return
+        }
+        // No sign-in counts as checked until its checks pass, so one kept by the sign-in
+        // library while they run is not restored at the next launch.
+        checksPassed.clear()
         do {
             let signed = try await auth.signIn()
+            // Read now, after the sign-in: the source it signed in through.
+            let source = registrations
+            // Under the organization's own app registrations, the checks, before anything is
+            // read (A5): refused, the person is signed out, every cache is emptied and the
+            // menu says why.
+            // Passed, the configuration is recorded with whether its write app was found set
+            // up, so a later launch may restore the session and the write app is used only
+            // once found set up (A5b).
+            if let organization = source.organization {
+                switch await registrationCheck(organization, tenantPin: policy.tenantPin, signed: signed, through: auth) {
+                case .refused(let refusal):
+                    try? await auth.refuseSignIn(account: signed)
+                    _ = await auth.forgetEveryone()
+                    message = refusal.line
+                    return
+                case .passed(let notSetUp):
+                    checksPassed.record(organization, writeAppSetUp: organization.writeClientId != nil && !notSetUp)
+                }
+            }
             await enter(auth, signed, policy: policy, justSignedIn: true)
         } catch {
             // The iPhone's words for each failure, worded for the Mac, never the error's own
             // description; nothing for a cancel, as on the iPhone. A decline on Microsoft's
             // approval page is read from the detail the sign-in kept, as on the iPhone (C9).
             // With the approval link when the line is about the organization's approval, as
-            // the iPhone's banner offers it (C12).
-            let failure = MenuBarSignInFailure.after(error, kept: await auth.lastAuthFailure, source: Self.registrations)
+            // the iPhone's banner offers it (C12). Not under the organization's own app
+            // registrations: Microsoft's approval page returns to Kainor's web address, which
+            // the organization's apps do not list (A4 R1-5), so their administrator grants
+            // consent in the Entra admin center.
+            let source = registrations
+            let failure = MenuBarSignInFailure.after(error, kept: await auth.lastAuthFailure, source: source)
             message = failure?.line
-            approvalLink = failure?.approvalLink
+            approvalLink = source.organization == nil ? failure?.approvalLink : nil
         }
+    }
+
+    /// Puts the source wanted in use before a sign-in, when it is not already, by the rule of
+    /// a confirmed change (`changeOrganizationRegistration`): waits for every token request
+    /// still with Microsoft, empties every cache, and adopts only with none out, so an old
+    /// request answering late cannot save tokens where no sign-out under the new source
+    /// reaches them. Nil once the source wanted is in use; otherwise why not, and nothing is
+    /// adopted.
+    private func settleForSignIn(_ auth: any MacSignInSource) async -> MacRegistrationChangeRefusal? {
+        guard registrations != wantedRegistrations else { return nil }
+        guard await tokenRequests.waitUntilNone(within: tokenRequestsLimit) else { return .requestsStillOut }
+        guard await auth.forgetEveryone() else { return .cachesNotEmptied }
+        // Checked again with no suspension between here and the commit.
+        guard tokenRequests.isEmpty else { return .requestsStillOut }
+        registrationsInUse.adopt(wantedRegistrations)
+        registrationChanges += 1
+        return nil
+    }
+
+    /// The A5 checks of the organization's own app registrations after a sign-in through its
+    /// read app: the read app's token's tenant and permissions against the allow-list, and
+    /// who owns each app. The reads go through the read app's token on a connection of their
+    /// own, ended when they are done. Every failure to read refuses (`RegistrationChecks`).
+    private func registrationCheck(_ organization: OrganizationRegistration, tenantPin: String?,
+                                   signed: AdminAccount, through auth: any MacSignInSource) async -> RegistrationCheckResult {
+        var session: URLSession?
+        #if DEBUG
+        session = checksSession
+        #endif
+        return await MacRegistrationChecks.run(organization, tenantPin: tenantPin, account: signed,
+                                               auth: auth, session: session)
     }
 
     /// What `signIn()` signs in through: the sign-in manager, or in TenantKeepMacTests the
@@ -426,6 +599,53 @@ final class MacModel {
         // (fix 4's last review, R4-4).
         if mode == .live, let auth, let account { try? await auth.signOut(account: account) }
         forgetSession()
+    }
+
+    /// Puts `registration`, entered on this Mac, in place of the configuration kept here, or
+    /// clears it with nil to go back to TenantKeep's, so the next sign-in goes through it
+    /// (A7, as the iPhone's `changeOrganizationRegistration`). Only on the person's confirm.
+    ///
+    /// Signs out first when signed in, waits for every token request still with Microsoft,
+    /// empties every registration's cache and the sign-in cache's Keychain group
+    /// (`forgetEveryone`, A2's rule), and only then keeps the configuration and puts it in
+    /// use. Refused, with nothing kept, in demo data, while the organization's managed
+    /// preferences force the `signIn.` keys, for a managed configuration (never kept), while a
+    /// restore, a sign-in or another change is under way, when a token request is still out
+    /// or the caches could not all be emptied.
+    func changeOrganizationRegistration(_ registration: OrganizationRegistration?) async -> MacRegistrationChangeAnswer {
+        if mode == .demo { return .refused(.demo, signedOut: false) }
+        guard registration?.origin != .managedConfiguration, !policyNow().signIn.locks else {
+            return .refused(.managed, signedOut: false)
+        }
+        if registrationStore.load() == registration, registrations == wantedRegistrations { return .changed }
+        guard !restoring, !busy, !changingRegistrations else { return .refused(.underWay, signedOut: false) }
+        guard let auth = signInSource() else { return .refused(.unavailable, signedOut: false) }
+        changingRegistrations = true
+        defer { changingRegistrations = false }
+        var signedOut = false
+        if mode == .live {
+            signedOut = true
+            await signOut()
+        }
+        guard await tokenRequests.waitUntilNone(within: tokenRequestsLimit) else {
+            return .refused(.requestsStillOut, signedOut: signedOut)
+        }
+        guard await auth.forgetEveryone() else { return .refused(.cachesNotEmptied, signedOut: signedOut) }
+        // Checked again with no suspension between here and the commit, so nothing that reads
+        // the configuration begins in between.
+        guard tokenRequests.isEmpty else { return .refused(.requestsStillOut, signedOut: signedOut) }
+        guard mode == .signedOut else { return .refused(.underWay, signedOut: signedOut) }
+        // Managed preferences that arrived during the change lock the setting.
+        guard !policyNow().signIn.locks else { return .refused(.managed, signedOut: signedOut) }
+        if let registration {
+            guard registrationStore.save(registration) else { return .refused(.notSaved, signedOut: signedOut) }
+        } else {
+            registrationStore.clear()
+        }
+        registrationsInUse.adopt(wantedRegistrations)
+        registrationChanges += 1
+        message = nil
+        return .changed
     }
 
     /// Everything shown or held in memory for the session: at a sign-out, when Microsoft
@@ -489,6 +709,9 @@ final class MacModel {
         for key in (defaults.persistentDomain(forName: domain) ?? [:]).keys where !SessionEndRecord.outlastsAnErase(key) {
             defaults.removeObject(forKey: key)
         }
+        // The record of which app registrations are in use went with the settings: this run
+        // reads it again, so it goes on as the next launch will (A3 R1-2, as on the iPhone).
+        registrationsInUse.readAgain()
         URLCache.shared.removeAllCachedResponses()
         forgetSession()
     }
@@ -599,7 +822,7 @@ final class MacModel {
         // turning the app off or back on shows without a relaunch. An end some request heard
         // after the Mac was signed out, as a restore cut short hears one late, is acted on.
         guard mode != .signedOut else {
-            turnedOffByOrganization = Policy.current().disabled
+            turnedOffByOrganization = policyNow().disabled
             if !restoring, let session { Task { await session.actOnRecordedEnd() } }
             return
         }
@@ -757,7 +980,7 @@ final class MacModel {
         // Read through the session's own Graph client, so the session's end stops it (L4).
         guard !activationRouteSettled, mode == .live, let tenant = account?.tenantId,
               let graph = live?.graph else { return }
-        let approved = await ApprovalProbe(graph: graph, source: Self.registrations).approvedScopes(for: [.roleActivation, .actions])
+        let approved = await ApprovalProbe(graph: graph, source: registrations).approvedScopes(for: [.roleActivation, .actions])
         // The answer is for the person and the organization it was read for.
         guard mode == .live, account?.tenantId == tenant else { return }
         guard let auth else { return }
@@ -786,6 +1009,18 @@ final class MacModel {
                 access, justification: justification, duration: duration, through: demoPrivileged,
                 signIn: {}, check: { .go })
             return line + " " + DemoPrivilegedAccessProvider.nothingSentLine
+        }
+        // Under the organization's own app registrations with no write app there is nothing
+        // to sign in to for an activation, and TenantKeep's own write app is not used in its
+        // place (`RegistrationSource.resolve`). Said before anything is sent.
+        if mode == .live, let organization = registrations.organization, organization.writeClientId == nil {
+            return Self.noWriteAppLine
+        }
+        // Its write app had no service principal in the organization when the checks ran at
+        // this sign-in, so the sign-in manager asks no token through it (A5b): said before
+        // anything is sent, in the iPhone's words.
+        if mode == .live, let organization = registrations.organization, !checksPassed.writeAppChecked(organization) {
+            return RegistrationCheckResult.writeAppNotSetUpLine
         }
         guard mode == .live, let privileged, let session else { return "Sign in to activate." }
         busy = true
@@ -889,12 +1124,28 @@ extension MacModel {
     }
 }
 
-/// What `MacModel.signIn()` asks of the sign-in manager: the sign-in, and the detail it kept
-/// when the sign-in failed. `MSALAuthManager` in the app; a stand-in in TenantKeepMacTests.
-/// Not on the main actor, which this target gives everything by default: both are actors.
-nonisolated protocol MacSignInSource: Sendable {
+/// What `MacModel.signIn()` and a change of app registrations ask of the sign-in manager: the
+/// sign-in, the detail it kept when the sign-in failed, the read app's token for the
+/// registration checks, whose claims they read, and their reads (`AuthManaging`), the refusal of a
+/// sign-in those checks refuse, and the emptying of every sign-in cache. `MSALAuthManager` in
+/// the app; a stand-in in TenantKeepMacTests. Not on the main actor, which this target gives
+/// everything by default: both are actors.
+nonisolated protocol MacSignInSource: AuthManaging {
     func signIn() async throws -> AdminAccount
     var lastAuthFailure: AuthFailureDetail? { get async }
+    func refuseSignIn(account: AdminAccount) async throws
+    func forgetEveryone() async -> Bool
 }
 
-extension MSALAuthManager: MacSignInSource {}
+/// What the launch's restore (`MacModel.start()`) asks of the sign-in manager besides: the
+/// restore, its refusal, what Microsoft said of the session, and whether anyone is still kept. `MSALAuthManager` in the app;
+/// a stand-in in TenantKeepMacTests.
+nonisolated protocol MacRestoreSource: MacSignInSource {
+    func restoreSession() async -> AdminAccount?
+    func refuseRestore(account: AdminAccount) async throws
+    var lastSessionStanding: SessionStanding? { get async }
+    /// Whether any registration's cache still holds someone.
+    var keepsAnyone: Bool { get async }
+}
+
+extension MSALAuthManager: MacRestoreSource {}

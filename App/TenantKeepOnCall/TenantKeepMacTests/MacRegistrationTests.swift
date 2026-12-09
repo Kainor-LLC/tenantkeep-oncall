@@ -1,0 +1,890 @@
+import XCTest
+import AuthKit
+import InventoryKit
+import PrivilegedAccessKit
+@testable import TenantKeep_Menu_Bar
+
+// A7, an organization's own app registrations on the Mac menu bar app. These run the Mac's
+// own code: `MacRegistrationFlow` (typed entry, a pasted link, the confirmation step, the way
+// back), `MacModel.changeOrganizationRegistration` (sign out, empty the caches, keep and put in
+// use), the managed lock, `MacModel.signIn()` with the A5 checks after it, through the real
+// `RegistrationChecks` over a stub that answers on this Mac, and the activation with no write
+// app.
+//
+// The checks read the read app's token's `scp` and `tid` claims (A5b), so the stand-in answers
+// every token request with a token shaped as Microsoft's, holding what the test grants.
+//
+// The launch's restore (`start()`, through `startForTests()`) is run too: the stand-in decides
+// as `MSALAuthManager.restoreSession` does, through AuthKit's `SessionRestore.allowed(by:checked:)`
+// over the model's own record (`checksPassed`) and configuration in use, and the model empties a
+// held-back sign-in and says why.
+//
+// What no test here reaches: `MSALAuthManager` itself (the sign-in at the organization's tenant
+// authority, its `forgetEveryone`, `keepsAnyone`, its refusal of a restore or of a write-app
+// token under the record it is handed, and that `prepare()` hands it the model's record), going
+// live after a restore (that needs the real sign-in manager), and the menu's SwiftUI. The
+// sign-in manager is stood in for by `StandInSignIn`, as the C9 tests do.
+
+/// An access token as Microsoft's is shaped: `scp` (left out when `scp` is nil) and `tid`.
+private func shapedToken(scp: [String]?, tid: String) -> String {
+    var claims: [String: Any] = ["tid": tid]
+    if let scp { claims["scp"] = scp.joined(separator: " ") }
+    let data = try! JSONSerialization.data(withJSONObject: claims)
+    let payload = data.base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
+    return "eyJhbGciOiJub25lIn0." + payload + ".c2ln"
+}
+
+/// A sign-in that signs in as `account`, whose read app's token holds `granted` (no `scp` when
+/// nil) for the account's tenant, and counts what is asked of it. It keeps whoever signed in
+/// until a refusal or an emptying takes them, and restores as the sign-in manager does when
+/// held to a record (`holdRestore`).
+private actor StandInSignIn: MacRestoreSource {
+    let account: AdminAccount
+    let granted: [String]?
+    let emptied: Bool
+    private(set) var signIns = 0
+    private(set) var refused: [AdminAccount] = []
+    private(set) var forgets = 0
+    private(set) var restores = 0
+    private(set) var refusedRestores: [AdminAccount] = []
+    private(set) var kept = false
+    private var gate: (checked: RegistrationChecksPassed, inUse: RegistrationsInUse)?
+
+    init(account: AdminAccount, granted: [String]?, emptied: Bool = true) {
+        self.account = account
+        self.granted = granted
+        self.emptied = emptied
+    }
+
+    /// Restores as `MSALAuthManager.restoreSession` decides when handed `checked`, under the
+    /// source `inUse` gives.
+    func holdRestore(to checked: RegistrationChecksPassed, inUse: RegistrationsInUse) {
+        gate = (checked, inUse)
+    }
+
+    func signIn() async throws -> AdminAccount { signIns += 1; kept = true; return account }
+    var lastAuthFailure: AuthFailureDetail? { nil }
+    var currentAccount: AdminAccount? { account }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        shapedToken(scp: granted, tid: account.tenantId)
+    }
+    func signOut(account: AdminAccount) async throws { kept = false }
+    func refuseSignIn(account: AdminAccount) async throws { refused.append(account); kept = false }
+    func forgetEveryone() async -> Bool {
+        forgets += 1
+        if emptied { kept = false }
+        return emptied
+    }
+    /// The launch's restore finds `account` while it is kept, and, when held to a record,
+    /// only once the configuration in use passed the checks.
+    func restoreSession() async -> AdminAccount? {
+        restores += 1
+        guard kept else { return nil }
+        if let gate, SessionRestore.through(.read).allowed(by: gate.inUse.source, checked: gate.checked) != .through(.read) {
+            return nil
+        }
+        return account
+    }
+    func refuseRestore(account: AdminAccount) async throws { refusedRestores.append(account) }
+    var lastSessionStanding: SessionStanding? { nil }
+    var keepsAnyone: Bool { kept }
+}
+
+/// A sign-in that fails with `error`.
+private actor RefusedSignIn: MacSignInSource {
+    let error: Error
+    init(_ error: Error) { self.error = error }
+    func signIn() async throws -> AdminAccount { throw error }
+    var lastAuthFailure: AuthFailureDetail? { nil }
+    var currentAccount: AdminAccount? { nil }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { throw AuthError.noAccount }
+    func signOut(account: AdminAccount) async throws {}
+    func refuseSignIn(account: AdminAccount) async throws {}
+    func forgetEveryone() async -> Bool { true }
+}
+
+/// Answers Graph on this Mac: a service principal's owner is `owner`, except an app in
+/// `missing`, which has none (404); anything else is 500. Every request is recorded by path.
+private final class OwnerStub: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var ownerValue = ""
+    nonisolated(unsafe) private static var missingApps: [String] = []
+    nonisolated(unsafe) private static var paths: [String] = []
+
+    static func reset(owner: String, missing: [String] = []) {
+        lock.withLock { ownerValue = owner; missingApps = missing; paths = [] }
+    }
+
+    static var requested: [String] { lock.withLock { paths } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        let path = url.path.removingPercentEncoding ?? url.path
+        let (owner, missing) = Self.lock.withLock { Self.paths.append(path); return (Self.ownerValue, Self.missingApps) }
+        let isPrincipal = path.contains("/servicePrincipals(")
+        let isMissing = isPrincipal && missing.contains { path.contains("'" + $0 + "'") }
+        let body = isPrincipal && !isMissing ? Data(("{\"appOwnerOrganizationId\":\"" + owner + "\"}").utf8) : Data()
+        let status = isMissing ? 404 : (isPrincipal ? 200 : 500)
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+
+    static func session() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [OwnerStub.self]
+        return URLSession(configuration: cfg)
+    }
+}
+
+private actor NoEligibleAccess: PrivilegedAccessProviding {
+    func eligibleAccess() async throws -> [EligibleAccess] { [] }
+    func policy(for access: EligibleAccess) async -> ActivationPolicy { .unknown }
+    func activate(_ access: EligibleAccess, justification: String, ticketNumber: String?,
+                  duration: String, policy: ActivationPolicy?) async throws -> ActivationOutcome {
+        throw PrivilegedAccessError.cancelled
+    }
+    func status(ofRequest requestId: String, for access: EligibleAccess) async throws -> ActivationOutcome {
+        throw PrivilegedAccessError.cancelled
+    }
+}
+
+private actor NoToken: AuthManaging {
+    var currentAccount: AdminAccount? { nil }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { throw AuthError.noAccount }
+    func signIn() async throws -> AdminAccount { throw AuthError.userCancelled }
+    func signOut(account: AdminAccount) async throws {}
+}
+
+/// A store in memory, as `OrganizationRegistrationStore` keeps one.
+nonisolated private final class MemoryStore: OrganizationRegistrationStoring, @unchecked Sendable {
+    var kept: OrganizationRegistration?
+    func load() -> OrganizationRegistration? { kept }
+    func save(_ registration: OrganizationRegistration) -> Bool {
+        guard registration.origin == .enteredInApp else { return false }
+        kept = registration
+        return true
+    }
+    func clear() { kept = nil }
+}
+
+@MainActor
+final class MacRegistrationTests: XCTestCase {
+
+    private let tenant = "4470dc21-a4b7-4729-a232-56d4c0eedf73"
+    private let otherTenant = "9b1f0e8a-3c2d-4e5f-8a7b-6c5d4e3f2a1b"
+    private let readApp = "11111111-2222-4333-8444-555555555555"
+    private let writeApp = "66666666-7777-4888-9999-aaaaaaaaaaaa"
+
+    private func entered(write: String? = nil) throws -> OrganizationRegistration {
+        try OrganizationRegistration(tenant: tenant, readClientId: readApp, writeClientId: write, origin: .enteredInApp)
+    }
+
+    private func policy(_ forced: [String: Any]) -> MacModel.Policy {
+        MacModel.Policy { forced[$0] }
+    }
+
+    /// Signed out, nothing forced, Kainor's in use, nothing entered, a sign-in that signs in
+    /// to `tenant`, and every token request already answered.
+    private func signedOutModel(signIn: (any MacSignInSource)? = nil,
+                                forced: [String: Any] = [:]) async -> (MacModel, MemoryStore) {
+        let model = MacModel(demoInventory: DemoInventoryProvider(latency: .zero), privileged: NoEligibleAccess())
+        await model.signOut()
+        let store = MemoryStore()
+        model.registrationStore = store
+        model.policyNow = { [forced] in MacModel.Policy { forced[$0] } }
+        model.tokenRequests = TokenRequestsInFlight()
+        model.signInStandIn = signIn ?? StandInSignIn(
+            account: AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com"),
+            granted: ["Application.Read.All"])
+        return (model, store)
+    }
+
+    // MARK: - typed entry
+
+    func testEntrySaysEachFieldsProblemUnderIt() async {
+        let (model, _) = await signedOutModel()
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+        XCTAssertEqual(flow.screen, .entry)
+
+        flow.continueEntry()
+        XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: .tenant, sentence: MacRegistrationFlow.sentence(for: .tenantMissing)))
+
+        flow.tenant = "common"
+        flow.continueEntry()
+        XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: .tenant, sentence: MacRegistrationFlow.sentence(for: .tenantNotRecognized)))
+
+        flow.tenant = tenant
+        flow.readClientId = "not-a-guid"
+        flow.continueEntry()
+        XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: .read, sentence: MacRegistrationFlow.sentence(for: .readClientIdNotGUID)))
+
+        flow.readClientId = readApp
+        flow.writeClientId = readApp.uppercased()
+        flow.continueEntry()
+        XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: .write, sentence: MacRegistrationFlow.sentence(for: .writeClientIdSameAsRead)))
+        XCTAssertEqual(flow.screen, .entry, "nothing that fails goes on to the confirmation step")
+    }
+
+    /// A5's entry check: TenantKeep's own client IDs are not the organization's.
+    func testEntryRefusesTenantKeepsOwnClientID() async {
+        let (model, _) = await signedOutModel()
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+        flow.tenant = tenant
+        flow.readClientId = AppRegistration.read.clientId
+
+        flow.continueEntry()
+
+        XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: nil, sentence: RegistrationRefusal.kainorsOwnRegistration.line))
+        XCTAssertEqual(flow.screen, .entry)
+    }
+
+    func testEntryRefusesATenantThatIsNotTheMacsPin() async {
+        let (model, _) = await signedOutModel(forced: ["tenant.pin": otherTenant])
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+        flow.tenant = tenant
+        flow.readClientId = readApp
+
+        flow.continueEntry()
+
+        XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: nil, sentence: RegistrationRefusal.clashesWithTenantPin.line))
+    }
+
+    func testEntryThatPassesShowsEveryIDInFullAndKeepsNothing() async throws {
+        let (model, store) = await signedOutModel()
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+        flow.tenant = "  " + tenant.uppercased() + " "
+        flow.readClientId = readApp
+        flow.writeClientId = writeApp
+
+        flow.continueEntry()
+
+        let expected = try entered(write: writeApp)
+        XCTAssertEqual(flow.screen, .confirm(expected))
+        XCTAssertNil(flow.problem)
+        XCTAssertEqual(MacRegistrationFlow.rows(expected).map(\.value), [tenant, readApp, writeApp])
+        XCTAssertEqual(MacRegistrationFlow.rows(try entered()).last?.value, MacRegistrationFlow.noWriteApp)
+        XCTAssertNil(store.kept, "nothing is kept before the person confirms")
+        XCTAssertEqual(model.registrations, .kainor)
+    }
+
+    // MARK: - a pasted link
+
+    func testAPastedLinkOpensTheSameConfirmation() async throws {
+        let (model, store) = await signedOutModel()
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+        flow.link = " tenantkeep-oncall://registration?tenant=" + tenant + "&read=" + readApp + " "
+
+        flow.continueWithLink()
+
+        XCTAssertEqual(flow.screen, .confirm(try entered()))
+        XCTAssertNil(store.kept)
+    }
+
+    func testAPastedLinkThatCannotBeUsedSaysWhy() async {
+        let (model, _) = await signedOutModel()
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+
+        flow.link = "https://example.com/registration"
+        flow.continueWithLink()
+        XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: .link, sentence: MacRegistrationFlow.notALinkLine))
+
+        flow.link = "tenantkeep-oncall://registration?tenant=" + tenant + "&read=" + readApp + "&extra=1"
+        flow.continueWithLink()
+        XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: .link, sentence: MacRegistrationFlow.unknownPartLine))
+
+        flow.link = "tenantkeep-oncall://registration?tenant=" + tenant + "&read=nope"
+        flow.continueWithLink()
+        XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: .link, sentence: MacRegistrationFlow.sentence(for: .readClientIdNotGUID)))
+
+        flow.link = "tenantkeep-oncall://registration?tenant=" + tenant + "&read=" + AppRegistration.read.clientId
+        flow.continueWithLink()
+        XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: nil, sentence: RegistrationRefusal.kainorsOwnRegistration.line))
+        XCTAssertEqual(flow.screen, .entry)
+    }
+
+    // MARK: - confirm and cancel
+
+    func testCancelKeepsNothingAndEmptiesNothing() async throws {
+        let signIn = StandInSignIn(account: AdminAccount(id: "a", tenantId: tenant, username: "a@example.com"), granted: [])
+        let (model, store) = await signedOutModel(signIn: signIn)
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+        flow.tenant = tenant
+        flow.readClientId = readApp
+        flow.continueEntry()
+        XCTAssertEqual(flow.screen, .confirm(try entered()))
+
+        flow.cancel()
+
+        XCTAssertNil(flow.screen)
+        XCTAssertNil(store.kept)
+        XCTAssertEqual(model.registrations, .kainor)
+        let forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 0)
+        XCTAssertTrue(flow.tenant.isEmpty)
+    }
+
+    func testConfirmEmptiesTheCachesThenKeepsAndUsesTheConfiguration() async throws {
+        let signIn = StandInSignIn(account: AdminAccount(id: "a", tenantId: tenant, username: "a@example.com"), granted: [])
+        let (model, store) = await signedOutModel(signIn: signIn)
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+        flow.tenant = tenant
+        flow.readClientId = readApp
+        flow.continueEntry()
+
+        let made = await flow.confirm()
+
+        XCTAssertTrue(made)
+        XCTAssertNil(flow.screen)
+        XCTAssertEqual(flow.finished, MacRegistrationFlow.savedLine)
+        XCTAssertEqual(store.kept, try entered())
+        XCTAssertEqual(model.registrations, RegistrationSource(organization: try entered()))
+        XCTAssertEqual(model.registrationsSetting.line, "Your organization's, saved on this Mac")
+        let forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 1)
+    }
+
+    func testConfirmWhileSignedInSignsOutFirst() async throws {
+        let connection = MenuBarLiveConnection(auth: NoToken(), pageSize: 5)
+        let model = MacModel(liveConnection: connection, auth: NoToken(),
+                             account: AdminAccount(id: "a.t", tenantId: "t", username: "admin@example.com"))
+        let store = MemoryStore()
+        model.registrationStore = store
+        model.policyNow = { MacModel.Policy { _ in nil } }
+        model.tokenRequests = TokenRequestsInFlight()
+        model.signInStandIn = StandInSignIn(account: AdminAccount(id: "a", tenantId: tenant, username: "a@example.com"), granted: [])
+
+        let answer = await model.changeOrganizationRegistration(try entered())
+
+        XCTAssertEqual(answer, .changed)
+        XCTAssertEqual(model.mode, .signedOut)
+        XCTAssertTrue(connection.connection.hasEnded)
+        XCTAssertEqual(store.kept, try entered())
+    }
+
+    func testCachesThatCannotBeEmptiedRefuseAndKeepNothing() async throws {
+        let signIn = StandInSignIn(account: AdminAccount(id: "a", tenantId: tenant, username: "a@example.com"),
+                                   granted: [], emptied: false)
+        let (model, store) = await signedOutModel(signIn: signIn)
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+        flow.tenant = tenant
+        flow.readClientId = readApp
+        flow.continueEntry()
+
+        let made = await flow.confirm()
+
+        XCTAssertFalse(made)
+        XCTAssertEqual(flow.refusal, MacRegistrationChangeAnswer.refused(.cachesNotEmptied, signedOut: false).sentence)
+        XCTAssertEqual(flow.screen, .confirm(try entered()), "the step stays, to try again or cancel")
+        XCTAssertNil(store.kept)
+        XCTAssertEqual(model.registrations, .kainor)
+    }
+
+    func testATokenRequestStillOutRefusesTheChange() async throws {
+        let (model, store) = await signedOutModel()
+        let requests = TokenRequestsInFlight()
+        requests.begin()
+        model.tokenRequests = requests
+        model.tokenRequestsLimit = .milliseconds(50)
+
+        let answer = await model.changeOrganizationRegistration(try entered())
+
+        XCTAssertEqual(answer, .refused(.requestsStillOut, signedOut: false))
+        XCTAssertNil(store.kept)
+        XCTAssertEqual(model.registrations, .kainor)
+    }
+
+    func testDemoRefusesAChange() async throws {
+        let model = MacModel(demoInventory: DemoInventoryProvider(latency: .zero), privileged: NoEligibleAccess())
+        let store = MemoryStore()
+        model.registrationStore = store
+
+        let answer = await model.changeOrganizationRegistration(try entered())
+
+        XCTAssertEqual(answer, .refused(.demo, signedOut: false))
+        XCTAssertNil(store.kept)
+        await model.signOut()
+    }
+
+    // MARK: - the way back
+
+    func testTheWayBackClearsTheConfigurationAfterItsOwnConfirmation() async throws {
+        let signIn = StandInSignIn(account: AdminAccount(id: "a", tenantId: tenant, username: "a@example.com"), granted: [])
+        let (model, store) = await signedOutModel(signIn: signIn)
+        let changed = await model.changeOrganizationRegistration(try entered())
+        XCTAssertEqual(changed, .changed)
+        XCTAssertTrue(model.registrationsSetting.offersWayBack)
+        let flow = MacRegistrationFlow(model: model)
+
+        flow.openWayBack()
+        XCTAssertEqual(flow.screen, .wayBack)
+        XCTAssertNotNil(store.kept, "opening the step changes nothing")
+
+        let made = await flow.confirm()
+
+        XCTAssertTrue(made)
+        XCTAssertEqual(flow.finished, MacRegistrationFlow.wentBackLine)
+        XCTAssertNil(store.kept)
+        XCTAssertEqual(model.registrations, .kainor)
+        XCTAssertFalse(model.registrationsSetting.offersWayBack)
+        let forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 2)
+    }
+
+    func testCancellingTheWayBackKeepsTheConfiguration() async throws {
+        let (model, store) = await signedOutModel()
+        let changed = await model.changeOrganizationRegistration(try entered())
+        XCTAssertEqual(changed, .changed)
+        let flow = MacRegistrationFlow(model: model)
+        flow.openWayBack()
+
+        flow.cancel()
+
+        XCTAssertEqual(store.kept, try entered())
+        XCTAssertEqual(model.registrations, RegistrationSource(organization: try entered()))
+    }
+
+    // MARK: - the managed lock
+
+    func testManagedPreferencesWinAndLockTheSetting() async throws {
+        let forced: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": readApp]
+        let signIn = StandInSignIn(account: AdminAccount(id: "a", tenantId: tenant, username: "a@example.com"), granted: [])
+        let (model, store) = await signedOutModel(signIn: signIn, forced: forced)
+        store.kept = try OrganizationRegistration(tenant: otherTenant, readClientId: writeApp, writeClientId: nil,
+                                                  origin: .enteredInApp)
+        let managed = try OrganizationRegistration(tenant: tenant, readClientId: readApp, writeClientId: nil,
+                                                   origin: .managedConfiguration)
+
+        XCTAssertEqual(model.wantedRegistrations, RegistrationSource(organization: managed),
+                       "the managed configuration wins over one entered on this Mac")
+        let setting = model.registrationsSetting
+        XCTAssertTrue(setting.isLocked)
+        XCTAssertFalse(setting.offersEntry)
+        XCTAssertFalse(setting.offersWayBack)
+        XCTAssertEqual(setting.lockReason, "Your organization sets these through a configuration profile on this Mac, so they can't be changed here.")
+
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+        XCTAssertNil(flow.screen)
+        XCTAssertEqual(flow.refusal, MacRegistrationChangeRefusal.managed.sentence)
+        flow.openWayBack()
+        XCTAssertNil(flow.screen)
+
+        let answer = await model.changeOrganizationRegistration(try entered())
+        XCTAssertEqual(answer, .refused(.managed, signedOut: false))
+        let wayBack = await model.changeOrganizationRegistration(nil)
+        XCTAssertEqual(wayBack, .refused(.managed, signedOut: false))
+        XCTAssertEqual(store.kept?.tenant, otherTenant, "nothing entered on this Mac changed")
+        let forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 0)
+    }
+
+    func testManagedKeysThatCannotBeUsedLockWithTheirReason() async {
+        let forced: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": readApp, "tenant.pin": otherTenant]
+        let (model, _) = await signedOutModel(forced: forced)
+
+        XCTAssertEqual(model.wantedRegistrations, .kainor)
+        XCTAssertEqual(model.registrationsSetting.lockReason,
+                       "Your organization's configuration profile names app registrations TenantKeep can't use, because its tenant is not the one TenantKeep is pinned to, so TenantKeep's are used. They can't be changed here.")
+    }
+
+    // MARK: - the checks after sign-in
+
+    /// Under the organization's own registrations, a read app another organization owns is
+    /// refused: the person is signed out, every cache emptied, and the menu says why.
+    func testARefusedCheckSignsOutEmptiesTheCachesAndSaysWhy() async throws {
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: ["Application.Read.All"])
+        let (model, _) = await signedOutModel(signIn: signIn)
+        let changed = await model.changeOrganizationRegistration(try entered())
+        XCTAssertEqual(changed, .changed)
+        OwnerStub.reset(owner: otherTenant)
+        model.checksSession = OwnerStub.session()
+
+        await model.signIn()
+
+        XCTAssertEqual(model.message, RegistrationRefusal.notOwned(.read).line)
+        XCTAssertNil(model.approvalLink)
+        XCTAssertEqual(model.mode, .signedOut)
+        let refused = await signIn.refused
+        XCTAssertEqual(refused, [account])
+        let forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 2, "once for the change, once for the refusal")
+        XCTAssertEqual(OwnerStub.requested, ["/v1.0/servicePrincipals(appId='" + readApp + "')"])
+    }
+
+    /// A5b's allow-list: a permission outside it on the read app (here a write) is refused by
+    /// name, before anything is read.
+    func testAReadAppHoldingAWriteIsRefusedBeforeAnyRead() async throws {
+        let write = try XCTUnwrap(AppRegistration.roleActivation.scopes.first)
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: ["Application.Read.All", write])
+        let (model, _) = await signedOutModel(signIn: signIn)
+        let changed = await model.changeOrganizationRegistration(try entered())
+        XCTAssertEqual(changed, .changed)
+        OwnerStub.reset(owner: tenant)
+        model.checksSession = OwnerStub.session()
+
+        await model.signIn()
+
+        XCTAssertEqual(model.message, RegistrationRefusal.notAllowedOnReadApp([write]).line)
+        let refused = await signIn.refused
+        XCTAssertEqual(refused, [account])
+        XCTAssertTrue(OwnerStub.requested.isEmpty)
+    }
+
+    func testChecksThatPassSayNothingAndRefuseNobody() async throws {
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: ["Application.Read.All"])
+        let (model, _) = await signedOutModel(signIn: signIn)
+        let changed = await model.changeOrganizationRegistration(try entered(write: writeApp))
+        XCTAssertEqual(changed, .changed)
+        OwnerStub.reset(owner: tenant)
+        model.checksSession = OwnerStub.session()
+
+        await model.signIn()
+
+        XCTAssertNil(model.message)
+        let refused = await signIn.refused
+        XCTAssertTrue(refused.isEmpty)
+        XCTAssertEqual(OwnerStub.requested, ["/v1.0/servicePrincipals(appId='" + readApp + "')",
+                                             "/v1.0/servicePrincipals(appId='" + writeApp + "')"])
+        let organization = try XCTUnwrap(model.registrations.organization)
+        XCTAssertTrue(model.checksPassed.passed(organization), "the pass is recorded for the configuration in use")
+        XCTAssertTrue(model.checksPassed.writeAppChecked(organization), "its write app was found set up and owned")
+    }
+
+    /// A token for the read app with no `scp` claim: what it holds can't be checked, so it is
+    /// refused.
+    func testAReadTokenNamingNoPermissionsIsRefused() async throws {
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: nil)
+        let (model, _) = await signedOutModel(signIn: signIn)
+        let changed = await model.changeOrganizationRegistration(try entered())
+        XCTAssertEqual(changed, .changed)
+        OwnerStub.reset(owner: tenant)
+        model.checksSession = OwnerStub.session()
+
+        await model.signIn()
+
+        XCTAssertEqual(model.message, RegistrationRefusal.readTokenUnavailable(.unexpectedAnswer).line)
+        let refused = await signIn.refused
+        XCTAssertEqual(refused, [account])
+        XCTAssertTrue(OwnerStub.requested.isEmpty)
+        XCTAssertFalse(model.checksPassed.passed(try entered()))
+    }
+
+    /// A write app with no service principal in the organization yet passes as not set up: the
+    /// sign-in goes on, and the record says its write app is not to be used (A5 R1-2).
+    func testAWriteAppNotSetUpYetPassesAndIsRecordedAsNotSetUp() async throws {
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: ["Application.Read.All"])
+        let (model, _) = await signedOutModel(signIn: signIn)
+        let changed = await model.changeOrganizationRegistration(try entered(write: writeApp))
+        XCTAssertEqual(changed, .changed)
+        OwnerStub.reset(owner: tenant, missing: [writeApp])
+        model.checksSession = OwnerStub.session()
+
+        await model.signIn()
+
+        XCTAssertNil(model.message)
+        let refused = await signIn.refused
+        XCTAssertTrue(refused.isEmpty)
+        let organization = try XCTUnwrap(model.registrations.organization)
+        XCTAssertTrue(model.checksPassed.passed(organization))
+        XCTAssertFalse(model.checksPassed.writeAppChecked(organization))
+    }
+
+    func testWithTenantKeepsRegistrationsNoCheckIsMade() async {
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: [])
+        let (model, _) = await signedOutModel(signIn: signIn)
+        OwnerStub.reset(owner: otherTenant)
+        model.checksSession = OwnerStub.session()
+
+        await model.signIn()
+
+        XCTAssertNil(model.message)
+        XCTAssertTrue(OwnerStub.requested.isEmpty)
+        let refused = await signIn.refused
+        XCTAssertTrue(refused.isEmpty)
+    }
+
+    /// Managed keys forced since launch are put in use at the next sign-in, after every cache
+    /// is emptied, and that sign-in is checked under them.
+    func testASignInPutsANewManagedConfigurationInUseFirstAndChecksIt() async throws {
+        let forced: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": readApp]
+        let account = AdminAccount(id: "a." + tenant, tenantId: otherTenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: ["Application.Read.All"])
+        let (model, _) = await signedOutModel(signIn: signIn, forced: forced)
+        XCTAssertEqual(model.registrations, .kainor)
+        XCTAssertTrue(model.registrationsSetting.changeWaiting)
+        OwnerStub.reset(owner: tenant)
+        model.checksSession = OwnerStub.session()
+
+        await model.signIn()
+
+        XCTAssertEqual(model.registrations.organization?.readClientId, readApp)
+        XCTAssertEqual(model.message, RegistrationRefusal.tenantMismatch.line, "signed in to another organization")
+        let forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 2, "once to put it in use, once for the refusal")
+    }
+
+    /// Microsoft's approval page returns to Kainor's web address, which the organization's
+    /// apps do not list, so no approval link is offered under them.
+    func testNoApprovalLinkUnderTheOrganizationsOwnRegistrations() async throws {
+        let (model, _) = await signedOutModel()
+        let changed = await model.changeOrganizationRegistration(try entered())
+        XCTAssertEqual(changed, .changed)
+        model.signInStandIn = RefusedSignIn(AuthError.consentRequired)
+
+        await model.signIn()
+
+        XCTAssertNotNil(model.message)
+        XCTAssertNil(model.approvalLink)
+    }
+
+    // MARK: - the launch's restore (R1-1, A5b R1-1)
+
+    /// A model under the organization's own registrations, and a stand-in that restores as the
+    /// sign-in manager does when handed the model's record.
+    private func heldModel(write: String? = nil) async throws -> (MacModel, StandInSignIn, AdminAccount) {
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: ["Application.Read.All"])
+        let (model, _) = await signedOutModel(signIn: signIn)
+        let changed = await model.changeOrganizationRegistration(try entered(write: write))
+        XCTAssertEqual(changed, .changed)
+        await signIn.holdRestore(to: model.checksPassed, inUse: model.registrationsInUse)
+        model.restoreStandIn = signIn
+        return (model, signIn, account)
+    }
+
+    /// A sign-in the library kept under the organization's own registrations, whose checks
+    /// never passed here (the app quit while they ran): the restore holds it back, every cache
+    /// is emptied and the menu says why, before anything is read.
+    func testARestoreWhoseChecksNeverPassedIsRefused() async throws {
+        let (model, signIn, _) = try await heldModel()
+        _ = try await signIn.signIn()
+
+        await model.startForTests()
+
+        let restores = await signIn.restores
+        XCTAssertEqual(restores, 1)
+        let forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 2, "once for the change, once for the held-back restore")
+        let kept = await signIn.kept
+        XCTAssertFalse(kept)
+        XCTAssertEqual(model.message, MacModel.restoreNotCheckedLine)
+        XCTAssertEqual(model.mode, .signedOut)
+    }
+
+    /// Nobody kept, as after a configuration is first saved: nothing is emptied or said.
+    func testAHeldBackRestoreWithNobodyKeptSaysNothing() async throws {
+        let (model, signIn, _) = try await heldModel()
+
+        await model.startForTests()
+
+        let forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 1, "only the change's")
+        XCTAssertNil(model.message)
+    }
+
+    /// Checks that passed at the sign-in let the next launch restore it.
+    func testARestoreAfterTheChecksPassedIsNotRefused() async throws {
+        let (model, signIn, account) = try await heldModel()
+        OwnerStub.reset(owner: tenant)
+        model.checksSession = OwnerStub.session()
+        await model.signIn()
+        XCTAssertNil(model.message)
+
+        await model.startForTests()
+
+        let restored = await signIn.restoreSession()
+        XCTAssertEqual(restored, account, "the record lets the sign-in manager restore")
+        let forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 1, "only the change's")
+        XCTAssertNil(model.message)
+    }
+
+    /// A later sign-in whose checks refused, and whose refusal did not take (the library kept
+    /// the account again, as a failed sign-out would): the record of the earlier pass went when
+    /// that sign-in began, so the restore holds it back.
+    func testARestoreAfterARefusedSignInIsRefusedEvenIfTheEarlierOnePassed() async throws {
+        let (model, signIn, _) = try await heldModel()
+        OwnerStub.reset(owner: tenant)
+        model.checksSession = OwnerStub.session()
+        await model.signIn()
+        XCTAssertNil(model.message)
+        OwnerStub.reset(owner: otherTenant)
+        // Each sign-in's checks end the connection they read on.
+        model.checksSession = OwnerStub.session()
+        await model.signIn()
+        XCTAssertEqual(model.message, RegistrationRefusal.notOwned(.read).line)
+        _ = try await signIn.signIn()
+
+        await model.startForTests()
+
+        let kept = await signIn.kept
+        XCTAssertFalse(kept)
+        XCTAssertEqual(model.message, MacModel.restoreNotCheckedLine)
+    }
+
+    /// The record names the configuration that passed: another one in use is not restored.
+    func testAPassForOneConfigurationDoesNotRestoreUnderAnother() throws {
+        let record = RegistrationChecksPassed(defaults: nil)
+        record.record(try entered(write: writeApp), writeAppSetUp: true)
+        XCTAssertTrue(record.passed(try OrganizationRegistration(tenant: tenant.uppercased(), readClientId: readApp.uppercased(),
+                                                                 writeClientId: writeApp, origin: .managedConfiguration)))
+        XCTAssertFalse(record.passed(try entered()), "the same read app without its write app is another configuration")
+        record.clear()
+        XCTAssertFalse(record.passed(try entered(write: writeApp)))
+    }
+
+    func testWithTenantKeepsRegistrationsARestoreNeedsNoCheck() async {
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: [])
+        let (model, _) = await signedOutModel(signIn: signIn)
+        await signIn.holdRestore(to: model.checksPassed, inUse: model.registrationsInUse)
+        _ = try? await signIn.signIn()
+        model.restoreStandIn = signIn
+
+        await model.startForTests()
+
+        let restored = await signIn.restoreSession()
+        XCTAssertEqual(restored, account)
+        let forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 0)
+        XCTAssertNil(model.message)
+    }
+
+    // MARK: - a managed change put in use at a sign-in (R1-2, R1-4)
+
+    /// A token request under the old source still with Microsoft: the sign-in neither empties
+    /// the caches nor adopts the new source, and signs nobody in. Once it has answered, the
+    /// next sign-in does both, and the menu is drawn again.
+    func testASignInWaitsForTokenRequestsBeforePuttingAManagedChangeInUse() async throws {
+        let forced: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": readApp]
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: ["Application.Read.All"])
+        let (model, _) = await signedOutModel(signIn: signIn, forced: forced)
+        let requests = TokenRequestsInFlight()
+        requests.begin()
+        model.tokenRequests = requests
+        model.tokenRequestsLimit = .milliseconds(50)
+        let drawn = model.registrationChanges
+
+        await model.signIn()
+
+        XCTAssertEqual(model.registrations, .kainor)
+        XCTAssertEqual(model.message, MacRegistrationChangeRefusal.requestsStillOut.sentence)
+        var signIns = await signIn.signIns
+        XCTAssertEqual(signIns, 0)
+        var forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 0)
+        XCTAssertEqual(model.registrationChanges, drawn)
+
+        requests.end()
+        OwnerStub.reset(owner: tenant)
+        model.checksSession = OwnerStub.session()
+        await model.signIn()
+
+        XCTAssertEqual(model.registrations.organization?.readClientId, readApp)
+        XCTAssertNil(model.message)
+        signIns = await signIn.signIns
+        XCTAssertEqual(signIns, 1)
+        forgets = await signIn.forgets
+        XCTAssertEqual(forgets, 1)
+        XCTAssertEqual(model.registrationChanges, drawn + 1, "the menu's registrations line is drawn again")
+    }
+
+    func testASignInThatCannotEmptyTheCachesDoesNotPutAManagedChangeInUse() async {
+        let forced: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": readApp]
+        let account = AdminAccount(id: "a." + tenant, tenantId: tenant, username: "admin@example.com")
+        let signIn = StandInSignIn(account: account, granted: [], emptied: false)
+        let (model, _) = await signedOutModel(signIn: signIn, forced: forced)
+
+        await model.signIn()
+
+        XCTAssertEqual(model.registrations, .kainor)
+        XCTAssertEqual(model.message, MacRegistrationChangeRefusal.cachesNotEmptied.sentence)
+        let signIns = await signIn.signIns
+        XCTAssertEqual(signIns, 0)
+    }
+
+    // MARK: - the line while a change waits (R1-5)
+
+    func testTheWaitingLineNamesTheOrganizationOnlyWhenItIsTheCause() throws {
+        let saved = RegistrationSource(organization: try entered())
+        let managed = try OrganizationRegistration(tenant: tenant, readClientId: readApp, writeClientId: nil,
+                                                   origin: .managedConfiguration)
+        let forced = MacModel.Policy { ["signIn.tenantId": tenant, "signIn.readClientId": readApp][$0] }.signIn
+
+        XCTAssertNil(MacRegistrationsSetting(inUse: saved, managed: .absent, wanted: saved).changeWaitingLine)
+        XCTAssertEqual(MacRegistrationsSetting(inUse: .kainor, managed: .absent, wanted: saved).changeWaitingLine,
+                       MacRegistrationsSetting.savedNextLine, "a saved configuration whose caches could not be emptied yet")
+        XCTAssertEqual(MacRegistrationsSetting(inUse: saved, managed: .absent, wanted: .kainor).changeWaitingLine,
+                       MacRegistrationsSetting.tenantKeepsNextLine)
+        XCTAssertEqual(MacRegistrationsSetting(inUse: .kainor, managed: forced, wanted: RegistrationSource(organization: managed)).changeWaitingLine,
+                       MacRegistrationsSetting.organizationChangedLine)
+        XCTAssertEqual(MacRegistrationsSetting(inUse: RegistrationSource(organization: managed), managed: .absent, wanted: .kainor).changeWaitingLine,
+                       MacRegistrationsSetting.organizationChangedLine, "the organization removed its keys")
+    }
+
+    // MARK: - writes
+
+    func testActivationWithNoWriteAppSaysSoAndSendsNothing() async throws {
+        let connection = MenuBarLiveConnection(auth: NoToken(), pageSize: 5)
+        let model = MacModel(liveConnection: connection, auth: NoToken(),
+                             account: AdminAccount(id: "a.t", tenantId: tenant, username: "admin@example.com"))
+        model.policyNow = { MacModel.Policy { _ in nil } }
+        model.registrationsInUse.adopt(RegistrationSource(organization: try entered()))
+        let access = EligibleAccess(id: "s", kind: .directoryRole(roleDefinitionId: "r", directoryScopeId: "/"),
+                                    displayName: "Helpdesk Administrator", eligibilityEndsAt: nil)
+
+        let line = await model.activate(access, justification: "ticket 1", duration: ActivationRequest.defaultDuration)
+
+        XCTAssertEqual(line, MacModel.noWriteAppLine)
+        XCTAssertFalse(model.busy)
+        await model.signOut()
+    }
+
+    /// A write app the checks found not set up at this sign-in: the activation says so in the
+    /// iPhone's words and sends nothing. Found set up, that line is not said.
+    func testActivationThroughAWriteAppNotSetUpSaysSoAndSendsNothing() async throws {
+        let connection = MenuBarLiveConnection(auth: NoToken(), pageSize: 5)
+        let model = MacModel(liveConnection: connection, auth: NoToken(),
+                             account: AdminAccount(id: "a.t", tenantId: tenant, username: "admin@example.com"))
+        model.policyNow = { MacModel.Policy { _ in nil } }
+        let organization = try entered(write: writeApp)
+        model.registrationsInUse.adopt(RegistrationSource(organization: organization))
+        model.checksPassed.record(organization, writeAppSetUp: false)
+        let access = EligibleAccess(id: "s", kind: .directoryRole(roleDefinitionId: "r", directoryScopeId: "/"),
+                                    displayName: "Helpdesk Administrator", eligibilityEndsAt: nil)
+
+        let line = await model.activate(access, justification: "ticket 1", duration: ActivationRequest.defaultDuration)
+
+        XCTAssertEqual(line, RegistrationCheckResult.writeAppNotSetUpLine)
+        XCTAssertFalse(model.busy)
+
+        model.checksPassed.record(organization, writeAppSetUp: true)
+        let after = await model.activate(access, justification: "ticket 1", duration: ActivationRequest.defaultDuration)
+        XCTAssertNotEqual(after, RegistrationCheckResult.writeAppNotSetUpLine)
+        await model.signOut()
+    }
+}

@@ -144,15 +144,15 @@ effect the next time the app is opened, not in the session that fetched it.
 TenantKeep's menu bar app for the Mac is a separate app, and it reads six settings, from a
 managed preference for `com.kainor.tenantkeep.menubar`. In Intune: Devices,
 macOS, Configuration, a Preference file profile with that preference domain and a property
-list holding the keys. Only a value the organization manages counts; one written by hand
-with `defaults` is ignored.
+list holding the keys. Only a value the organization manages counts; one of these keys
+written by hand with `defaults` is ignored.
 
 | Key | Type | What it does |
 |---|---|---|
 | `menuBar.disabled` | boolean | The app is turned off on the organization's Macs. It says so, signs out whoever was signed in, and reads nothing |
 | `tenant.pin` | string, your tenant ID | The app may be signed in to this organization only. An account from any other is signed straight back out |
 | `modules.disabled` | array of strings, or one string with commas | The iPhone app's key. With `privilegedAccess` in it, the Roles view is gone and no role is activated from the Mac. The menu bar app has no other module it names |
-| `signIn.tenantId`, `signIn.readClientId`, `signIn.writeClientId` | strings | The iPhone app's keys, read the same way and with the same clash against this Mac's `tenant.pin`. Without them the menu bar app signs in through Kainor's registrations. They are read once when the app starts: a change applies the next time it starts, which empties every sign-in it keeps first |
+| `signIn.tenantId`, `signIn.readClientId`, `signIn.writeClientId` | strings | The iPhone app's keys, read the same way and with the same clash against this Mac's `tenant.pin`. Set, they win over a configuration saved on the Mac and lock it. See Your Own App Registrations on the Mac, below |
 
 ```xml
 <dict>
@@ -164,6 +164,46 @@ with `defaults` is ignored.
 The other keys on this page apply to the iPhone and iPad app. The menu bar app has no
 writes to switch off beyond role activation, which `modules.disabled` turns off and which your
 organization also controls by which app it approves.
+
+### Your Own App Registrations on the Mac
+
+- **Saved on the Mac.** Without the `signIn.` keys, someone on the Mac can choose "Use your
+  organization's own app registration…" in the menu, type the tenant, the read app's client ID
+  and the write app's if there is one, or paste a registration link, and confirm them on a step
+  that shows the tenant and both IDs in full. Nothing is kept before that confirm. The menu bar
+  app does not open registration links itself: the iPhone and iPad app owns the
+  `tenantkeep-oncall` scheme, and it runs on Apple silicon Macs too. The configuration is kept
+  in the app's own preferences (`com.kainor.tenantkeep.menubar`), never in the Keychain, and
+  "Use TenantKeep's app registrations…" goes back, after its own confirm. Because it is kept
+  there, someone who can write that Mac account's preferences can also put one there by hand;
+  the menu then shows it as saved on this Mac, with its tenant, and the checks below still run
+  at sign-in.
+- **Managed wins, and locks the setting.** While any `signIn.` key is forced, what was saved on
+  the Mac is not used, and the menu shows the setting as locked, with the reason.
+- **When a change is used.** Confirming a change on the Mac signs out whoever is signed in,
+  waits for any request still with Microsoft, and empties every sign-in the app keeps before the
+  new registrations are used. A change of the managed keys is used when the app next starts or
+  someone next signs in, whichever comes first, by the same rule; a session already signed in
+  keeps the registrations it signed in through until it ends. If a request is still out or the
+  sign-ins cannot all be emptied, nobody is signed in and the menu says why.
+- **Checked at every sign-in.** Under your own app registrations the menu bar app checks, after
+  each sign-in and before it reads anything, the same things the iPhone app checks: that the
+  account is in the configured tenant, that the read app holds no permission beyond TenantKeep's
+  read permissions and the sign-in ones, and that your organization owns the read app and the
+  write app, if there is one.
+  A refusal signs the person out, empties every sign-in and says why in the menu. At launch a
+  kept sign-in is restored only if those checks passed for the configuration in use at the last
+  sign-in; otherwise nobody is restored, the kept sign-in is emptied and the menu asks for a new
+  sign-in. The app keeps which configuration passed in its own preferences: the tenant, the two
+  client IDs and whether the write app was found, nothing about the person.
+- **The redirect.** Each of your apps needs the iOS / macOS platform with the bundle ID
+  `com.kainor.tenantkeep.menubar`, which gives the redirect
+  `msauth.com.kainor.tenantkeep.menubar://auth`.
+- **Role activation.** With no write app, the Roles view says so and sends nothing. With one,
+  activation signs in through it, as the same person, once the checks at sign-in found it set
+  up in your tenant. If it was not set up yet, activation says so and sends nothing until
+  someone signs out and in again after an Entra administrator has added it.
+- **No customer organizations.** The menu bar app has none to switch to.
 
 ## What the app does with it
 
