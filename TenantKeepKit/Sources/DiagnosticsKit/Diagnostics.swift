@@ -19,9 +19,11 @@ import AuthKit
 // If a future change needs free text, it needs a new type, and that change should be
 // obvious in review, which is the point.
 //
-// ISOLATION: this module depends on Foundation only, and CredentialKit does NOT import
-// it. Diagnostics are recorded by the APP layer from typed errors, never from inside the
-// credential path. `scripts/isolation-check.sh` fails the build if that ever changes.
+// ISOLATION: CredentialKit does NOT import this module. Diagnostics are recorded by the
+// APP layer from typed errors, never from inside the credential path.
+// `scripts/isolation-check.sh` fails the build if that ever changes. Beyond Foundation it
+// depends on AuthKit, and on InventoryKit, TenantPulseKit and PrivilegedAccessKit for the
+// error types its outcome mappers read (OutcomeMappers.swift, C10a); each is AuthKit only.
 
 /// What kind of operation failed. Fixed set, no free text.
 public enum DiagnosticOperation: String, Sendable, Codable, CaseIterable {

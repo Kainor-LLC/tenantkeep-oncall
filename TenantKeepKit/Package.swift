@@ -161,13 +161,16 @@ let package = Package(
         // Saved searches, phase 5 step C. Foundation only.
         .target(name: "SavedSearchKit"),
 
-        // Support diagnostics. Foundation only, and CredentialKit must never import it:
-        // diagnostics are recorded by the app layer from typed errors, never from inside
-        // the credential path. The isolation guard enforces this.
-        // Depends on AuthKit ONLY for GraphResponseTracer, which lives there because
-        // CredentialKit is capped at Foundation + AuthKit and so cannot report
-        // anything to DiagnosticsKit directly.
-        .target(name: "DiagnosticsKit", dependencies: ["AuthKit"]),
+        // Support diagnostics. CredentialKit must never import it: diagnostics are
+        // recorded by the app layer from typed errors, never from inside the credential
+        // path. The isolation guard enforces this.
+        // Depends on AuthKit for GraphResponseTracer, which lives there because
+        // CredentialKit is capped at Foundation + AuthKit and so cannot report anything to
+        // DiagnosticsKit directly. Depends on InventoryKit, TenantPulseKit and
+        // PrivilegedAccessKit for the error types its outcome mappers read, so the phone
+        // and the Mac menu bar app share them (C10a, decided by Connor 2026-12-09). Each of
+        // the three is AuthKit only.
+        .target(name: "DiagnosticsKit", dependencies: ["AuthKit", "InventoryKit", "TenantPulseKit", "PrivilegedAccessKit"]),
 
         // Free-tier reveal metering. Foundation + CryptoKit only.
         //
@@ -182,7 +185,7 @@ let package = Package(
         .testTarget(name: "InventoryKitTests", dependencies: ["InventoryKit", "AuthKit"]),
         .testTarget(name: "PlatformSecurityTests", dependencies: ["PlatformSecurity"]),
         .testTarget(name: "AuthKitTests", dependencies: ["AuthKit"]),
-        .testTarget(name: "DiagnosticsKitTests", dependencies: ["DiagnosticsKit"]),
+        .testTarget(name: "DiagnosticsKitTests", dependencies: ["DiagnosticsKit", "AuthKit", "InventoryKit", "TenantPulseKit", "PrivilegedAccessKit"]),
         .testTarget(name: "LicensingKitTests", dependencies: ["LicensingKit"]),
         .testTarget(name: "PrivilegedAccessKitTests", dependencies: ["PrivilegedAccessKit", "AuthKit"]),
         .testTarget(name: "SubscriptionKitTests", dependencies: ["SubscriptionKit", "LicensingKit"]),

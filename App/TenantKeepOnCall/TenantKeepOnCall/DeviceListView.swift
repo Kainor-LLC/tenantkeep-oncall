@@ -911,32 +911,15 @@ final class DeviceListModel {
         }
     }
 
-    /// For the diagnostics report. The sign-in's own refusals, which a page meets before
-    /// any request is sent, by what they were, as the activation's failures are
-    /// (`AppRootModel.outcome(for:)`): they were all recorded as unknown. A failure the
-    /// inventory lets out as it came, the URL system's own error or a cancelled task, by
-    /// what the background fill takes it to mean (`InventoryFill.failure(from:)`): it was
-    /// recorded as unknown (loop task 32).
+    /// For the diagnostics report: `DeviceListDiagnostics.outcome(for:)` in DiagnosticsKit,
+    /// where the Mac menu bar app can use it too (C10a).
     static func outcome(for error: Error) -> DiagnosticOutcome {
-        if let auth = error as? AuthError { return AppRootModel.outcome(for: auth) }
-        guard let e = inventoryFailure(error) else { return .unknown }
-        switch e {
-        case .notAuthorized:      return .notAuthorized
-        case .consentRequired:    return .consentRequired
-        case .signInRenewal:      return .claimsChallenge
-        case .throttled:          return .throttled
-        case .serviceUnavailable: return .serviceUnavailable
-        case .transport:          return .transportError
-        case .decodeFailure:      return .decodeFailure
-        case .cancelled:          return .userCancelled
-        }
+        DeviceListDiagnostics.outcome(for: error)
     }
 
-    /// A read's failure as the inventory means it: its own error, or what the fill takes a
-    /// failure the service let out as it came to mean. Nil for the sign-in's refusals.
+    /// A read's failure as the inventory means it: `DeviceListDiagnostics.inventoryFailure`.
     static func inventoryFailure(_ error: Error) -> InventoryError? {
-        if error is AuthError { return nil }
-        return (error as? InventoryError) ?? InventoryFill.failure(from: error)
+        DeviceListDiagnostics.inventoryFailure(error)
     }
 
     /// A read cancelled under the list, which says nothing for it.

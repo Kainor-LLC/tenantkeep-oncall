@@ -32,8 +32,9 @@ import DiagnosticsKit
 
 enum DiagnosticsExport {
 
-    /// Where reports go. Change this alongside any support address change on the site.
-    static let supportAddress = "support@kainor.com"
+    /// Where reports go: `DiagnosticReportText.supportAddress` in DiagnosticsKit, the one the
+    /// Mac menu bar app uses too (C10a).
+    static let supportAddress = DiagnosticReportText.supportAddress
 
     /// Events included in the emailed body. Enough to see a failure and what led to it,
     /// small enough to survive a mailto URL.

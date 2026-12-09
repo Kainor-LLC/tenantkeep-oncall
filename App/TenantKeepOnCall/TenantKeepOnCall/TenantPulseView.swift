@@ -225,27 +225,10 @@ final class TenantPulseModel {
         return (first.kind, outcome(for: first.error), DiagnosticEvent.urlErrorCode(of: first.error))
     }
 
-    /// A card's failure for the diagnostics report, as the other modules record theirs: the
-    /// sign-in's refusals, the URL system's errors and a cancelled task as the app records
-    /// them everywhere (`AppRootModel.outcome(ofSignInOrConnection:)`), and the module's own
-    /// error by what it says.
+    /// A card's failure for the diagnostics report: `TenantPulseDiagnostics.outcome(for:)` in
+    /// DiagnosticsKit, where the Mac menu bar app can use it too (C10a).
     static func outcome(for error: Error) -> DiagnosticOutcome {
-        if let shared = AppRootModel.outcome(ofSignInOrConnection: error) { return shared }
-        guard let e = error as? TenantPulseError else { return .unknown }
-        switch e {
-        case .consentRequired:    return .consentRequired
-        // As the app records a refused refresh (`AppRootModel.outcome(for:)`).
-        case .sessionEnded:       return .notAuthorized
-        case .signInRenewal:      return .claimsChallenge
-        case .notAuthorized:      return .notAuthorized
-        case .throttled:          return .throttled
-        case .serviceUnavailable: return .serviceUnavailable
-        case .transport(let status): return GraphDiagnostics.outcome(forTransportStatus: status)
-        case .decodeFailure:      return .decodeFailure
-        case .cancelled:          return .userCancelled
-        // As the sign-in records it (`AppRootModel.outcome(for:)`), loop task 43.
-        case .differentAccount:   return .tenantMismatch
-        }
+        TenantPulseDiagnostics.outcome(for: error)
     }
 
     /// After a cancelled load: a card that has an answer keeps it, and any other says what it
