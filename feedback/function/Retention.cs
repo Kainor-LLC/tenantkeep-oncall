@@ -5,8 +5,11 @@ namespace Kainor.TenantKeep.Feedback;
 /// <summary>
 /// What the service deletes, once a day (FEEDBACK-PLAN.md, decision 2, Connor 2026-12-07):
 ///
-/// - a report's record (the token hash, the email HMAC, the issue number and reference, and
-///   the push address once F7 adds one, all in its one row) 90 days after its private issue
+/// - a report's record (the token hash, the email HMAC, the issue number and reference, when
+///   its issue went missing (MissingSince), the claims on the answers being posted or lately
+///   posted (ReplyClaims: each answer's replyId hash, the try that holds it, when it was
+///   claimed and whether it was posted), and the push address once F7 adds one, all in its
+///   one row) 90 days after its private issue
 ///   was closed, by GitHub's closed_at. An open issue's record is never deleted, so a
 ///   reopened issue keeps its record, and its 90 days start again when it is closed again.
 ///   A record whose issue GitHub cannot be asked about is kept: a failure deletes nothing.
@@ -30,6 +33,11 @@ namespace Kainor.TenantKeep.Feedback;
 /// The reports are gone through in token hash order, starting after the last record the
 /// previous run went through (IRetentionState's cursor) and going round once, so a table larger
 /// than one run's share of GitHub's rate limit is reached end to end over successive runs.
+///
+/// The run writes a record only for its MissingSince, and only over the record as last read
+/// (its ETag): when the record was written since, by a reply's claim for one, it reads the
+/// record again and sets MissingSince on that, so a claim taken while the run went on is
+/// never wiped (F4d, review note R1-1 of F4c).
 ///
 /// The private issue itself is never deleted here; that is Connor's.
 /// </summary>
@@ -204,12 +212,27 @@ public sealed class Retention(IFeedbackStore reports, IRetentionState state, IAt
         }
     }
 
-    /// <summary>Stores the record's MissingSince. A failure is logged and the run goes on; the next run tries again.</summary>
+    /// <summary>
+    /// Stores the record's MissingSince over the record as read, by its ETag. When it was
+    /// written meanwhile, the record is read again and MissingSince set on that, so the other
+    /// write's fields (a reply's claim) are kept; a record deleted meanwhile is left gone. A
+    /// failure, or a record written meanwhile three times running, is logged and the run goes
+    /// on; the next run tries again.
+    /// </summary>
     async Task MarkAsync(FeedbackRecord record, CancellationToken cancel)
     {
+        var missingSince = record.MissingSince;
         try
         {
-            await state.UpdateAsync(record, cancel);
+            var current = record;
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                current.MissingSince = missingSince;
+                if (await reports.ReplaceAsync(current, cancel)) return;
+                if (await reports.FindAsync(current.RowKey, cancel) is not { } again) return;
+                current = again;
+            }
+            log.LogWarning("Retention could not store when {Reference}'s issue went missing: the record kept changing.", record.Reference);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {

@@ -304,29 +304,41 @@ public sealed class FeedbackHandler
     public static readonly TimeSpan ReplyHeld = TimeSpan.FromMinutes(5);
     public static readonly TimeSpan ReplyPostBy = TimeSpan.FromMinutes(2);
 
+    /// <summary>
+    /// How many posted answers a record keeps claims for, the newest by claim time, so the
+    /// record stays small. An older answer tried again reads the comments, which still answer
+    /// reply_used.
+    /// </summary>
+    public const int PostedClaimsKept = 20;
+
     enum ReplyClaim { Ours, Posted, Held, NoRecord }
 
     /// <summary>
     /// Claims the answer on the request's record, written only if nobody wrote the record since
-    /// it was read. Posted when this answer was posted; Held when another try of it claimed it
-    /// less than <see cref="ReplyHeld"/> ago; NoRecord when the record went meanwhile.
+    /// it was read. Each answer has a claim of its own, by its replyId's hash, so a different
+    /// answer never takes over this one's (review note R1-4 of F4c). Posted when this answer
+    /// was posted; Held when another try of it claimed it less than <see cref="ReplyHeld"/>
+    /// ago; NoRecord when the record went meanwhile. Claims that ran out and were never marked
+    /// posted are dropped as it writes, and posted ones beyond <see cref="PostedClaimsKept"/>.
     /// </summary>
     async Task<ReplyClaim> ClaimReplyAsync(FeedbackRecord record, string replyHash, string tryId, DateTimeOffset now, CancellationToken cancel)
     {
         for (var attempt = 0; attempt < 3; attempt++)
         {
-            if (record.ReplyClaim == replyHash)
+            var claims = record.ReadClaims();
+            if (claims.Find(c => c.Reply == replyHash) is { } held)
             {
                 // The table client retries a write whose answer was lost, and the retry is
                 // refused because the first try's write changed the record: the claim is ours.
-                if (record.ReplyTry == tryId) return ReplyClaim.Ours;
-                if (record.ReplyPosted) return ReplyClaim.Posted;
-                if (record.ReplyClaimed is { } at && now - at < ReplyHeld) return ReplyClaim.Held;
+                if (held.Try == tryId) return ReplyClaim.Ours;
+                if (held.Posted) return ReplyClaim.Posted;
+                if (now - held.Claimed < ReplyHeld) return ReplyClaim.Held;
             }
-            record.ReplyClaim = replyHash;
-            record.ReplyTry = tryId;
-            record.ReplyClaimed = now;
-            record.ReplyPosted = false;
+            var kept = claims.Where(c => c.Reply != replyHash && !c.Posted && now - c.Claimed < ReplyHeld)
+                .Concat(claims.Where(c => c.Reply != replyHash && c.Posted).OrderByDescending(c => c.Claimed).Take(PostedClaimsKept - 1))
+                .ToList();
+            kept.Add(new ReplyClaimEntry(replyHash, tryId, now, false));
+            record.WriteClaims(kept);
             if (await _store.ReplaceAsync(record, cancel)) return ReplyClaim.Ours;
             if (await _store.FindAsync(record.RowKey, cancel) is not { } again) return ReplyClaim.NoRecord;
             record = again;
@@ -336,26 +348,27 @@ public sealed class FeedbackHandler
 
     /// <summary>
     /// Marks the claimed answer posted, or lets the claim go when it was not, so the next try
-    /// goes at once. Only while this try still holds the claim. Best effort: a claim left
-    /// behind keeps other tries out until <see cref="ReplyHeld"/> is up, and they then read the
-    /// comments first.
+    /// goes at once. Only while this try still holds the claim, and leaving every other
+    /// answer's claim as it is; a record written meanwhile is read again. Best effort: a claim
+    /// left behind keeps other tries out until <see cref="ReplyHeld"/> is up, and they then
+    /// read the comments first.
     /// </summary>
     async Task SettleReplyAsync(string rowKey, string reference, string replyHash, string tryId, bool posted)
     {
         try
         {
-            if (await _store.FindAsync(rowKey, CancellationToken.None) is not { } held || held.ReplyClaim != replyHash || held.ReplyTry != tryId) return;
-            if (posted)
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                held.ReplyPosted = true;
+                if (await _store.FindAsync(rowKey, CancellationToken.None) is not { } held) return;
+                var claims = held.ReadClaims();
+                var index = claims.FindIndex(c => c.Reply == replyHash && c.Try == tryId);
+                if (index < 0) return;
+                if (posted) claims[index] = claims[index] with { Posted = true };
+                else claims.RemoveAt(index);
+                held.WriteClaims(claims);
+                if (await _store.ReplaceAsync(held, CancellationToken.None)) return;
             }
-            else
-            {
-                held.ReplyClaim = "";
-                held.ReplyTry = "";
-                held.ReplyClaimed = null;
-            }
-            await _store.ReplaceAsync(held, CancellationToken.None);
+            _log.LogWarning("The claim on a reply to {Reference} could not be settled: the record kept changing.", reference);
         }
         catch (Exception e)
         {

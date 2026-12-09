@@ -4,7 +4,8 @@ import Security
 // The seventh Keychain item, `com.kainor.tenantkeep.oncall.feedback` (approved by Connor on
 // 2026-12-07, FEEDBACK-PLAN.md): the references of the requests this phone has sent with their
 // reply tokens, kinds and which of Kainor's replies have been opened (loop F4: the time of the
-// newest one opened, F4b, and how many without a time the app could read, F4c), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
+// newest one opened, F4b, and which of those without a time the app could read, each by the
+// SHA-256 of its text, F4d), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
 // and held in memory only. After first unlock, this device only, never
 // synchronized. Nothing a person wrote is in it: not the text, the report or the email.
 //
@@ -15,41 +16,55 @@ import Security
 /// Which of Kainor's replies on a request the person has opened: the time of the newest one,
 /// and how many of Kainor's replies carry exactly that time, since two can share a second. A
 /// reply is told by its time rather than counted, so one deleted and another posted after it
-/// still shows as new (review note R1-6 of F4). `undated` is how many of Kainor's replies had
-/// no time the app could read when the thread was opened: those have no place in time, so they
-/// are counted (F4c, review note R1-4 of F4b). `opened` is the mark of a thread opened with no
-/// reply of Kainor's on it.
+/// still shows as new (review note R1-6 of F4). `undatedSeen` holds, for each of Kainor's
+/// replies that had no time the app could read when the thread was opened, the SHA-256 of its
+/// text (`FeedbackReply.identity`, never the text): those have no place in time, so they are
+/// told apart by what they say, and one deleted and another posted still shows (F4d, review
+/// note R1-3 of F4c). `opened` is the mark of a thread opened with no reply of Kainor's on it.
 nonisolated struct FeedbackSeenMark: Codable, Equatable, Sendable {
     var through: Date
     var atThatTime: Int
-    var undated: Int
+    /// Nil for a mark an earlier build kept, which did not keep them: F4b's build kept nothing
+    /// for such replies and showed none of them as unread, so none of those is unread now
+    /// either (review note R1-2 of F4c); F4c's kept how many there were (`undatedCount`), but
+    /// only above 0, so its mark for a thread opened with none is read as F4b's and covers
+    /// those present at the first read after the update (F4d, review note R1-3).
+    /// Either is kept as identities at the next read of the thread (`FeedbackThread.keeping(_:)`).
+    var undatedSeen: [String]?
+    /// How many such replies F4c's build counted as opened. Read only, until kept as `undatedSeen`.
+    var undatedCount: Int?
 
-    init(through: Date, atThatTime: Int, undated: Int = 0) {
+    init(through: Date, atThatTime: Int, undatedSeen: [String]? = [], undatedCount: Int? = nil) {
         self.through = through
         self.atThatTime = atThatTime
-        self.undated = undated
+        self.undatedSeen = undatedSeen
+        self.undatedCount = undatedCount
     }
 
     static let opened = FeedbackSeenMark(through: .distantPast, atThatTime: 0)
 
     enum CodingKeys: String, CodingKey {
-        case through, atThatTime, undated
+        case through, atThatTime, undatedSeen
+        case undatedCount = "undated"
     }
 
-    /// A mark kept by F4b's build has no `undated`, and reads as none.
+    /// A mark kept by F4b's build has neither field; one kept by F4c's may have `undated`.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         through = try container.decode(Date.self, forKey: .through)
         atThatTime = try container.decode(Int.self, forKey: .atThatTime)
-        undated = try container.decodeIfPresent(Int.self, forKey: .undated) ?? 0
+        undatedSeen = try container.decodeIfPresent([String].self, forKey: .undatedSeen)
+        undatedCount = try container.decodeIfPresent(Int.self, forKey: .undatedCount)
     }
 
-    /// Writes `undated` only when there were such replies.
+    /// Writes `undatedSeen` whenever it is known, empty included, so it never reads back as an
+    /// earlier build's mark.
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(through, forKey: .through)
         try container.encode(atThatTime, forKey: .atThatTime)
-        if undated > 0 { try container.encode(undated, forKey: .undated) }
+        try container.encodeIfPresent(undatedSeen, forKey: .undatedSeen)
+        try container.encodeIfPresent(undatedCount, forKey: .undatedCount)
     }
 }
 

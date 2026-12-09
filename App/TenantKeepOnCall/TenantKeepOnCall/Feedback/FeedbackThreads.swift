@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Replies and status (release 2.1, loop F4; FEEDBACK-PLAN.md, "How It Works" steps 4 and 5).
@@ -70,6 +71,14 @@ nonisolated struct FeedbackReply: Equatable, Sendable {
         case .you: "You"
         }
     }
+
+    /// What tells a reply without a readable time apart from another: the SHA-256 of its text,
+    /// lowercase hex, kept in the seen mark in place of the text (F4d).
+    var identity: String { Self.identity(text) }
+
+    static func identity(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 }
 
 /// A request's status and its replies, in the order the service gives them.
@@ -86,9 +95,17 @@ nonisolated struct FeedbackThread: Equatable, Sendable {
 
     private var kainor: [FeedbackReply] { replies.filter { $0.from == .kainor } }
 
-    /// The times of Kainor's replies, in order. A thread view marks them seen again whenever
-    /// this changes, which a reply deleted and another posted does though the count does not.
-    var kainorTimes: [Date?] { kainor.map(\.at) }
+    /// What tells one of Kainor's replies from another, in order: its time, or for one whose
+    /// time could not be read, its identity.
+    enum ReplyKey: Hashable, Sendable {
+        case at(Date)
+        case undated(String)
+    }
+
+    /// Kainor's replies told apart, in order. A thread view marks them seen again whenever this
+    /// changes, which a reply deleted and another posted does though the count does not, a
+    /// reply without a readable time included (F4d).
+    var kainorTimes: [ReplyKey] { kainor.map { reply in reply.at.map(ReplyKey.at) ?? .undated(reply.identity) } }
 
     /// The mark that covers every one of Kainor's replies here.
     var newestMark: FeedbackSeenMark { Self.mark(covering: kainor) }
@@ -101,21 +118,38 @@ nonisolated struct FeedbackThread: Equatable, Sendable {
 
     /// Kainor's replies `mark` does not cover: each after its time, and those at its time beyond
     /// the number it counted there. All of them when nothing was opened yet. Replies whose time
-    /// could not be read have no place in time, so they are counted: those beyond the number of
-    /// them the thread held when it was opened are unread (F4c, review note R1-4 of F4b).
+    /// could not be read have no place in time, so they are told apart by identity: each one
+    /// the mark does not hold is unread, so one deleted and another posted shows (F4d, review
+    /// note R1-3 of F4c). A mark an earlier build kept is read as `keeping(_:)` keeps it.
     func unseen(after mark: FeedbackSeenMark?) -> Int {
         guard let mark else { return kainorReplies }
         let newer = kainor.filter { reply in reply.at.map { $0 > mark.through } ?? false }.count
         let atTheMark = kainor.filter { $0.at == mark.through }.count
-        let undated = kainor.filter { $0.at == nil }.count
-        return newer + max(0, atTheMark - mark.atThatTime) + max(0, undated - mark.undated)
+        var seen = keeping(mark).undatedSeen ?? []
+        var undatedUnseen = 0
+        for reply in kainor where reply.at == nil {
+            if let index = seen.firstIndex(of: reply.identity) { seen.remove(at: index) } else { undatedUnseen += 1 }
+        }
+        return newer + max(0, atTheMark - mark.atThatTime) + undatedUnseen
+    }
+
+    /// `mark` with the replies without a readable time it covers as identities. One kept by
+    /// F4b's build covers every such reply here, since that build showed none of them as unread
+    /// (review note R1-2 of F4c); one kept by F4c's covers the first as many as it counted.
+    func keeping(_ mark: FeedbackSeenMark) -> FeedbackSeenMark {
+        guard mark.undatedSeen == nil else { return mark }
+        let undated = kainor.filter { $0.at == nil }.map(\.identity)
+        var kept = mark
+        kept.undatedSeen = mark.undatedCount.map { Array(undated.prefix($0)) } ?? undated
+        kept.undatedCount = nil
+        return kept
     }
 
     private static func mark(covering replies: [FeedbackReply]) -> FeedbackSeenMark {
         let times = replies.compactMap(\.at)
-        let undated = replies.count - times.count
-        guard let newest = times.max() else { return FeedbackSeenMark(through: .distantPast, atThatTime: 0, undated: undated) }
-        return FeedbackSeenMark(through: newest, atThatTime: times.filter { $0 == newest }.count, undated: undated)
+        let undated = replies.filter { $0.at == nil }.map(\.identity)
+        guard let newest = times.max() else { return FeedbackSeenMark(through: .distantPast, atThatTime: 0, undatedSeen: undated) }
+        return FeedbackSeenMark(through: newest, atThatTime: times.filter { $0 == newest }.count, undatedSeen: undated)
     }
 
     /// The answer's threads, or nil when it is not the shape the service answers with. A

@@ -668,6 +668,83 @@ public sealed class FeedbackHandlerTests
         Assert.Equal(2, _github.Issues[issue].Comments.Count);
     }
 
+    // One claim for each answer, not one for the record (F4d, review note R1-4 of F4c).
+
+    [Fact]
+    public async Task ADifferentAnswerDoesNotTakeOverAnEarlierAnswersClaim()
+    {
+        var issue = await Sent(Token);
+        var answerA = Body(new { token = Token, replyId = ReplyId, text = "First" });
+        var answerB = Body(new { token = Token, replyId = "otherReplyAAAAbbbbCCCCddddEEEEffffGGGGhhhhII", text = "Second" });
+        var github = new TaskCompletionSource();
+        var commentsRead = 0;
+        _github.Pause = s => s == "comments" && commentsRead++ == 0 ? github.Task : Task.CompletedTask;
+
+        // A's first try claims A and is held at GitHub.
+        var first = Handler().ReplyAsync("TK-142", answerA, From(), default);
+        Assert.False(first.IsCompleted);
+        // B has a claim of its own and is posted.
+        Assert.Equal(201, (await Handler().ReplyAsync("TK-142", answerB, From(), default)).Status);
+        Assert.Equal(["Second"], _github.Issues[issue].Comments.Select(c => FeedbackRequest.ReplyText(c.Body)));
+
+        // A tried again while its first try is still with GitHub: A's claim is still A's.
+        var again = await Handler().ReplyAsync("TK-142", answerA, From(), default);
+        Assert.Equal(503, again.Status);
+        Assert.Equal("unavailable", Json(again).GetProperty("error").GetString());
+        Assert.Single(_github.Issues[issue].Comments);
+
+        github.SetResult();
+        Assert.Equal(201, (await first).Status);
+        Assert.Equal(2, _github.Issues[issue].Comments.Count);
+
+        // Both are marked posted, each on its own claim, without asking GitHub.
+        var opened = _github.Opened;
+        Assert.Equal(409, (await Handler().ReplyAsync("TK-142", answerA, From(), default)).Status);
+        Assert.Equal(409, (await Handler().ReplyAsync("TK-142", answerB, From(), default)).Status);
+        Assert.Equal(opened, _github.Opened);
+        Assert.Equal(2, _github.Issues[issue].Comments.Count);
+    }
+
+    [Fact]
+    public async Task ARecordKeepsClaimsForTheNewestPostedAnswersOnlyAndAnOlderOneIsStillNotPostedAgain()
+    {
+        var issue = await Sent(Token);
+        static string Id(int n) => "answer" + n.ToString("D4") + "bbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjj";
+        for (var n = 0; n <= FeedbackHandler.PostedClaimsKept; n++)
+        {
+            _clock.Now += TimeSpan.FromMinutes(1);
+            Assert.Equal(201, (await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = Id(n), text = "Answer " + n }), From(), default)).Status);
+        }
+        var claims = _store.Rows[FeedbackRequest.TokenHash(Token)].ReadClaims();
+        Assert.Equal(FeedbackHandler.PostedClaimsKept, claims.Count);
+        Assert.All(claims, c => Assert.True(c.Posted));
+        Assert.DoesNotContain(claims, c => c.Reply == FeedbackRequest.TokenHash(Id(0)));
+        Assert.All(claims, c => Assert.DoesNotContain(Id(0), c.Reply));
+
+        // The oldest answer, tried again, is found among the comments and not posted again.
+        var opened = _github.Opened;
+        Assert.Equal(409, (await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = Id(0), text = "Answer 0" }), From(), default)).Status);
+        Assert.Equal(opened + 1, _github.Opened);
+        Assert.Equal(FeedbackHandler.PostedClaimsKept + 1, _github.Issues[issue].Comments.Count);
+    }
+
+    [Fact]
+    public async Task AClaimThatRanOutWithoutBeingMarkedIsDroppedWhenAnotherAnswerClaims()
+    {
+        var issue = await Sent(Token);
+        // GitHub took A and its answer was lost: A's claim stays, unmarked.
+        _github.FailsAfterComment = new GitHubException(0, "lost");
+        Assert.Equal(503, (await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = ReplyId, text = "x" }), From(), default)).Status);
+        _github.FailsAfterComment = null;
+        Assert.Single(_store.Rows[FeedbackRequest.TokenHash(Token)].ReadClaims());
+
+        _clock.Now += FeedbackHandler.ReplyHeld;
+        Assert.Equal(201, (await Handler().ReplyAsync("TK-142", Body(new { token = Token, replyId = "otherReplyAAAAbbbbCCCCddddEEEEffffGGGGhhhhII", text = "y" }), From(), default)).Status);
+        var claim = Assert.Single(_store.Rows[FeedbackRequest.TokenHash(Token)].ReadClaims());
+        Assert.Equal(FeedbackRequest.TokenHash("otherReplyAAAAbbbbCCCCddddEEEEffffGGGGhhhhII"), claim.Reply);
+        Assert.Equal(2, _github.Issues[issue].Comments.Count);
+    }
+
     [Fact]
     public async Task AReplyWhoseRecordCannotBeClaimedIsNotPosted()
     {

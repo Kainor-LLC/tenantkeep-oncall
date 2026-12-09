@@ -197,7 +197,10 @@ final class MyRequestsTests: XCTestCase {
         await later.markSeen("TK-1")
         XCTAssertEqual(later.unseen("TK-1"), 0)
         XCTAssertEqual(store.record.requests.first?.seen,
-                       FeedbackSeenMark(through: F4.time("2026-12-08T10:00:00Z"), atThatTime: 1, undated: 2))
+                       FeedbackSeenMark(through: F4.time("2026-12-08T10:00:00Z"), atThatTime: 1,
+                                        undatedSeen: [FeedbackReply.identity("No time"), FeedbackReply.identity("Also no time")]))
+        let kept = try XCTUnwrap(String(data: JSONEncoder().encode(store.record), encoding: .utf8))
+        XCTAssertFalse(kept.contains("No time"), "an identity, never the text")
 
         // Only undated replies: the first opens as a mark with one, the next shows.
         let undatedOnly = try XCTUnwrap(FeedbackThread.parse(JSONSerialization.data(withJSONObject: ["threads": [F4.thread("TK-1", replies: [
@@ -208,12 +211,113 @@ final class MyRequestsTests: XCTestCase {
         XCTAssertEqual(twoUndated.unseen(after: undatedOnly.newestMark), 1)
     }
 
-    func testAMarkKeptBeforeUndatedRepliesWereCountedReadsAsNone() throws {
-        let json = #"{"requests":[{"reference":"TK-1","token":"token-1","sent":0,"seen":{"through":0,"atThatTime":1}}]}"#
-        let record = try JSONDecoder().decode(FeedbackKeychainRecord.self, from: Data(json.utf8))
-        XCTAssertEqual(record.requests.first?.seen, FeedbackSeenMark(through: Date(timeIntervalSinceReferenceDate: 0), atThatTime: 1, undated: 0))
-        let written = try XCTUnwrap(String(data: JSONEncoder().encode(record), encoding: .utf8))
-        XCTAssertFalse(written.contains("undated"), "written only when there were such replies")
+    // Replies without a readable time, told apart by identity (F4d, review notes R1-2 and R1-3 of F4c).
+
+    func testAMarkKeptByF4bsBuildDoesNotBringBackAnUndatedReplyAndOneThatArrivesLaterShows() async throws {
+        let service = F4Service()
+        var replies: [[String: Any]] = [["from": "kainor", "text": "No time"], F4.kainor("Dated", at: "2026-12-08T10:00:00Z")]
+        service.answer = { request, _ in F4Service.threadsAnswer(["token-1": F4.thread("TK-1", replies: replies)])(request) }
+        // F4b's build opened this thread: its mark has the dated reply's time and nothing for the undated one.
+        let through = F4.time("2026-12-08T10:00:00Z").timeIntervalSinceReferenceDate
+        let json = #"{"requests":[{"reference":"TK-1","token":"token-1","sent":0,"seen":{"through":"# + String(through) + #","atThatTime":1}}],"attestKeyId":"kept-key","attestKeyAttested":true}"#
+        let store = F4Store(try JSONDecoder().decode(FeedbackKeychainRecord.self, from: Data(json.utf8)))
+        let inbox = F4.inbox(service, store)
+        await inbox.refresh(.opened)
+
+        XCTAssertEqual(inbox.unseen("TK-1"), 0, "F4b showed the undated reply as opened, so it stays opened")
+        XCTAssertEqual(store.record.requests.first?.seen,
+                       FeedbackSeenMark(through: F4.time("2026-12-08T10:00:00Z"), atThatTime: 1, undatedSeen: [FeedbackReply.identity("No time")]),
+                       "kept as identities without opening the thread")
+
+        // Another launch on the same item, and then a new undated reply.
+        let later = F4.inbox(service, store)
+        await later.refresh(.opened)
+        XCTAssertEqual(later.unseen("TK-1"), 0)
+        replies.append(["from": "kainor", "text": "Also no time"])
+        await later.refresh(.opened)
+        XCTAssertEqual(later.unseen("TK-1"), 1, "a reply after the update shows")
+    }
+
+    func testAMarkKeptByAnEarlierBuildIsNotKeptFromAThreadReadAsUnavailable() async throws {
+        // F4d, review notes R1-1 and R1-2: a thread the service answers as unavailable carries no replies.
+        let service = F4Service()
+        var unavailable = true
+        let tk1: [[String: Any]] = [["from": "kainor", "text": "No time"], F4.kainor("Dated", at: "2026-12-08T10:00:00Z")]
+        let tk2: [[String: Any]] = [["from": "kainor", "text": "One"], ["from": "kainor", "text": "Two"]]
+        let tk3: [[String: Any]] = [F4.kainor("Opened", at: "2026-12-08T10:00:00Z")]
+        service.answer = { request, _ in
+            F4Service.threadsAnswer([
+                "token-1": unavailable ? F4.thread("TK-1", status: "unavailable") : F4.thread("TK-1", replies: tk1),
+                "token-2": unavailable ? F4.thread("TK-2", status: "unavailable") : F4.thread("TK-2", replies: tk2),
+                "token-3": unavailable ? F4.thread("TK-3", status: "unavailable") : F4.thread("TK-3", replies: tk3),
+            ])(request)
+        }
+        // TK-1 opened by F4b's build, TK-2 by F4c's with both undated replies counted, TK-3 counted by F4's.
+        let through = String(F4.time("2026-12-08T10:00:00Z").timeIntervalSinceReferenceDate)
+        let json = #"{"requests":["#
+            + #"{"reference":"TK-1","token":"token-1","sent":0,"seen":{"through":"# + through + #","atThatTime":1}},"#
+            + #"{"reference":"TK-2","token":"token-2","sent":0,"seen":{"through":0,"atThatTime":0,"undated":2}},"#
+            + #"{"reference":"TK-3","token":"token-3","sent":0,"seenReplies":1}"#
+            + #"],"attestKeyId":"kept-key","attestKeyAttested":true}"#
+        let original = try JSONDecoder().decode(FeedbackKeychainRecord.self, from: Data(json.utf8))
+        let store = F4Store(original)
+        let inbox = F4.inbox(service, store)
+        await inbox.refresh(.opened)
+        XCTAssertEqual(inbox.thread("TK-1")?.status, .unavailable)
+        XCTAssertEqual(store.record, original, "nothing kept from a thread with no replies to read")
+
+        unavailable = false
+        await inbox.refresh(.opened)
+        XCTAssertEqual(inbox.unseen("TK-1"), 0, "F4b showed the undated reply as opened")
+        XCTAssertEqual(inbox.unseen("TK-2"), 0, "F4c counted both as opened")
+        XCTAssertEqual(inbox.unseen("TK-3"), 0, "F4 counted the one reply as opened")
+        XCTAssertEqual(store.record.requests.first { $0.reference == "TK-1" }?.seen?.undatedSeen, [FeedbackReply.identity("No time")])
+        XCTAssertEqual(store.record.requests.first { $0.reference == "TK-2" }?.seen?.undatedSeen,
+                       [FeedbackReply.identity("One"), FeedbackReply.identity("Two")])
+        XCTAssertNil(store.record.requests.first { $0.reference == "TK-3" }?.legacySeenCount)
+    }
+
+    func testAnUndatedReplyDeletedAndAnotherPostedShowsOnTheBadge() async throws {
+        let service = F4Service()
+        var replies: [[String: Any]] = [["from": "kainor", "text": "First"]]
+        service.answer = { request, _ in F4Service.threadsAnswer(["token-1": F4.thread("TK-1", replies: replies)])(request) }
+        let store = F4.store([F4.request(1)])
+        let inbox = F4.inbox(service, store)
+        await inbox.refresh(.opened)
+        let before = try XCTUnwrap(inbox.thread("TK-1"))
+        await inbox.markSeen("TK-1")
+        XCTAssertEqual(inbox.unseen("TK-1"), 0)
+
+        // Kainor deletes it and posts another, whose time the app cannot read either: the count is as it was.
+        replies = [["from": "kainor", "text": "Second", "at": "not a time"]]
+        await inbox.refresh(.opened)
+        XCTAssertEqual(inbox.thread("TK-1")?.kainorReplies, 1)
+        XCTAssertEqual(inbox.unseen("TK-1"), 1, "the new reply shows")
+        XCTAssertNotEqual(before.kainorTimes, inbox.thread("TK-1")?.kainorTimes, "what the thread view's task watches")
+
+        // Another launch on the same item: still unread until opened.
+        let later = F4.inbox(service, store)
+        await later.refresh(.opened)
+        XCTAssertEqual(later.unseen("TK-1"), 1)
+        await later.markSeen("TK-1")
+        XCTAssertEqual(later.unseen("TK-1"), 0)
+    }
+
+    func testAMarkKeptByF4csBuildCountsItsUndatedRepliesOnceThenKeepsThemAsIdentities() async throws {
+        let service = F4Service()
+        let replies: [[String: Any]] = [["from": "kainor", "text": "One"], ["from": "kainor", "text": "Two"]]
+        service.answer = { request, _ in F4Service.threadsAnswer(["token-1": F4.thread("TK-1", replies: replies)])(request) }
+        let json = #"{"requests":[{"reference":"TK-1","token":"token-1","sent":0,"seen":{"through":0,"atThatTime":0,"undated":1}}],"attestKeyId":"kept-key","attestKeyAttested":true}"#
+        let store = F4Store(try JSONDecoder().decode(FeedbackKeychainRecord.self, from: Data(json.utf8)))
+        let inbox = F4.inbox(service, store)
+        await inbox.refresh(.opened)
+
+        XCTAssertEqual(inbox.unseen("TK-1"), 1, "one was opened, as F4c counted")
+        let kept = try XCTUnwrap(store.record.requests.first?.seen)
+        XCTAssertEqual(kept.undatedSeen, [FeedbackReply.identity("One")])
+        XCTAssertNil(kept.undatedCount)
+        let written = try XCTUnwrap(String(data: JSONEncoder().encode(store.record), encoding: .utf8))
+        XCTAssertFalse(written.contains("\"undated\""), written)
     }
 
     func testACountKeptByF4sBuildIsKeptAsTheMarkItStandsForAtTheNextRead() async throws {

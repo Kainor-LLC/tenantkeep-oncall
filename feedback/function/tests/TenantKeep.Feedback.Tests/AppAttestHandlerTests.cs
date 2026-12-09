@@ -343,11 +343,11 @@ public sealed class AppAttestHandlerTests : IDisposable
 
         var first = (await store.FindAsync("r", default))!;
         var second = (await store.FindAsync("r", default))!;
-        first.ReplyClaim = "one";
+        first.ReplyClaims = "one";
         Assert.True(await store.ReplaceAsync(first, default));
-        second.ReplyClaim = "two";
+        second.ReplyClaims = "two";
         Assert.False(await store.ReplaceAsync(second, default), "written meanwhile");
-        Assert.Equal("one", (await store.FindAsync("r", default))!.ReplyClaim);
+        Assert.Equal("one", (await store.FindAsync("r", default))!.ReplyClaims);
 
         table.Rows.Remove("report:r");
         Assert.False(await store.ReplaceAsync(first, default), "no longer there");
@@ -433,7 +433,7 @@ public sealed class AppAttestHandlerTests : IDisposable
         static T Clone<T>(T entity) => entity switch
         {
             AttestedKey k => (T)(object)new AttestedKey { RowKey = k.RowKey, PublicKey = k.PublicKey, Counter = k.Counter, AppId = k.AppId, Environment = k.Environment, Created = k.Created },
-            FeedbackRecord r => (T)(object)new FeedbackRecord { RowKey = r.RowKey, IssueNumber = r.IssueNumber, Reference = r.Reference, ReplyClaim = r.ReplyClaim, ReplyTry = r.ReplyTry, ReplyClaimed = r.ReplyClaimed, ReplyPosted = r.ReplyPosted },
+            FeedbackRecord r => (T)(object)new FeedbackRecord { RowKey = r.RowKey, IssueNumber = r.IssueNumber, Reference = r.Reference, ReplyClaims = r.ReplyClaims },
             _ => entity,
         };
     }

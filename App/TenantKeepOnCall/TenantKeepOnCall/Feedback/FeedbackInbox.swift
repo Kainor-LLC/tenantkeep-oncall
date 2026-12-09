@@ -228,12 +228,23 @@ final class FeedbackInbox {
         if (try? store.save(record)) != nil { reload() }
     }
 
-    /// Keeps each count F4's build left as the mark it stands for, once its thread is read, so
-    /// a reply deleted and another posted before the thread is next opened still shows.
+    /// Whether what an earlier build kept for `request` is still to be kept as today's mark: a
+    /// count from F4's build, or a mark from F4b's or F4c's without the identities of the
+    /// replies whose time could not be read (F4d).
+    private static func keptByAnEarlierBuild(_ request: FeedbackKeychainRecord.Request) -> Bool {
+        request.legacySeenCount != nil || (request.seen != nil && request.seen?.undatedSeen == nil)
+    }
+
+    /// Keeps what an earlier build left (a count from F4's, a mark without identities from
+    /// F4b's or F4c's) as the mark it stands for, once its thread is read, so a reply deleted
+    /// and another posted before the thread is next opened still shows. Not from a thread the
+    /// service answers as unavailable: it carries no replies to read the mark from, so it is
+    /// left as it is until a read returns the replies (F4d, review note R1-1).
     private func keepCountsAsMarks() async {
         let marks = requests.compactMap { request -> (String, FeedbackSeenMark?)? in
-            guard request.legacySeenCount != nil, let thread = thread(request.reference) else { return nil }
-            return (request.reference, Self.mark(request, on: thread))
+            guard Self.keptByAnEarlierBuild(request), let thread = thread(request.reference),
+                  thread.status != .unavailable else { return nil }
+            return (request.reference, Self.mark(request, on: thread).map(thread.keeping))
         }
         guard !marks.isEmpty else { return }
         await gate.enter()
@@ -241,8 +252,8 @@ final class FeedbackInbox {
         guard var record = try? store.load() else { return }
         var changed = false
         for (reference, mark) in marks {
-            // Only a count still kept: a thread opened meanwhile has its own mark.
-            guard record.requests.contains(where: { FeedbackReference.same($0.reference, reference) && $0.legacySeenCount != nil }) else { continue }
+            // Only what is still as an earlier build kept it: a thread opened meanwhile has its own mark.
+            guard record.requests.contains(where: { FeedbackReference.same($0.reference, reference) && Self.keptByAnEarlierBuild($0) }) else { continue }
             record.markSeen(reference, through: mark)
             changed = true
         }

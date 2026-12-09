@@ -1,6 +1,8 @@
 using Azure;
 using Azure.Core;
 using Azure.Data.Tables;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Kainor.TenantKeep.Feedback;
 
@@ -32,19 +34,44 @@ public sealed class FeedbackRecord : ITableEntity
     /// </summary>
     public DateTimeOffset? MissingSince { get; set; }
     /// <summary>
-    /// The answer being posted on this request, or last posted: the SHA-256 of its replyId,
-    /// lowercase hex, never the ID; empty when none was. A try of an answer claims it here
-    /// before it posts (FeedbackHandler.ReplyAsync), so a second try of the same answer that
-    /// arrives while the first is still on its way to GitHub is not posted too.
+    /// The answers being posted on this request, or posted lately, one claim for each answer
+    /// (F4d, review note R1-4 of F4c), as JSON (<see cref="ReplyClaimEntry"/>): for each, the
+    /// SHA-256 of its replyId, lowercase hex, never the ID; which try holds it; when that try
+    /// claimed it; whether it was posted. Never an answer's text. A try of an answer claims it
+    /// here before it posts (FeedbackHandler.ReplyAsync), so a second try of the same answer
+    /// that arrives while the first is still on its way to GitHub is not posted too, and a
+    /// different answer has a claim of its own and never takes over another's. Empty when none.
     /// </summary>
-    public string ReplyClaim { get; set; } = "";
-    /// <summary>Which try holds the claim: a random value of that try's own, so only it marks or releases it.</summary>
-    public string ReplyTry { get; set; } = "";
-    /// <summary>When that try claimed it.</summary>
-    public DateTimeOffset? ReplyClaimed { get; set; }
-    /// <summary>Whether that answer was posted.</summary>
-    public bool ReplyPosted { get; set; }
+    public string ReplyClaims { get; set; } = "";
+
+    /// <summary>The claims stored in <see cref="ReplyClaims"/>; none when it is empty or cannot be read.</summary>
+    public List<ReplyClaimEntry> ReadClaims()
+    {
+        if (ReplyClaims.Length == 0) return [];
+        try
+        {
+            return JsonSerializer.Deserialize<List<ReplyClaimEntry>>(ReplyClaims) ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    public void WriteClaims(IReadOnlyCollection<ReplyClaimEntry> claims) =>
+        ReplyClaims = claims.Count == 0 ? "" : JsonSerializer.Serialize(claims);
 }
+
+/// <summary>
+/// One answer's claim on a request's record: the SHA-256 of its replyId, the random value of
+/// the try that holds it (so only that try marks or releases it), when that try claimed it,
+/// and whether it was posted.
+/// </summary>
+public sealed record ReplyClaimEntry(
+    [property: JsonPropertyName("reply")] string Reply,
+    [property: JsonPropertyName("try")] string Try,
+    [property: JsonPropertyName("claimed")] DateTimeOffset Claimed,
+    [property: JsonPropertyName("posted")] bool Posted);
 
 /// <summary>
 /// Where the last Retention run stopped: the token hash of the last record it went through,
@@ -83,8 +110,6 @@ public interface IFeedbackStore
 /// <summary>What only the daily Retention run writes to the same table (Retention.cs).</summary>
 public interface IRetentionState
 {
-    /// <summary>Writes the record as given over the one stored, for its MissingSince. Throws when it is no longer there.</summary>
-    Task UpdateAsync(FeedbackRecord record, CancellationToken cancel);
     /// <summary>The token hash the last run stopped after, or null when none is stored.</summary>
     Task<string?> CursorAsync(CancellationToken cancel);
     /// <summary>Stores the token hash the next run starts after.</summary>
@@ -159,16 +184,6 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState
     {
         await EnsureAsync(cancel);
         await _table.DeleteEntityAsync(FeedbackRecord.Partition, tokenHash, ETag.All, cancel);
-    }
-
-    /// <summary>
-    /// Only if the record is still there: a record deleted in the meantime is not written
-    /// back (the table answers 404, which throws).
-    /// </summary>
-    public async Task UpdateAsync(FeedbackRecord record, CancellationToken cancel)
-    {
-        await EnsureAsync(cancel);
-        await _table.UpdateEntityAsync(record, ETag.All, TableUpdateMode.Replace, cancel);
     }
 
     public async Task<string?> CursorAsync(CancellationToken cancel)

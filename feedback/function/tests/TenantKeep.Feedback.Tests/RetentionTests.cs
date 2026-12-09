@@ -420,7 +420,7 @@ public sealed class RetentionTests
         await Make().RunAsync(default);
 
         Assert.Equal(Now, _reports.Rows[hash].MissingSince);
-        Assert.Equal(1, _reports.Updated);
+        Assert.Equal(1, _reports.Replaced);
     }
 
     [Theory]
@@ -442,7 +442,7 @@ public sealed class RetentionTests
         // The first answer's date is kept, not moved on by later answers.
         Assert.Equal(Now - TimeSpan.FromDays(180) + TimeSpan.FromSeconds(1), _reports.Rows[almost].MissingSince);
         Assert.Equal((0, 0, 1, 1), (outcome.Reports, outcome.Gone, outcome.Lost, outcome.Unread));
-        Assert.Equal(0, _reports.Updated);
+        Assert.Equal(0, _reports.Replaced);
         var line = Assert.Single(_log.Lines, l => l.StartsWith("Retention reports="));
         Assert.StartsWith("Retention reports=0 gone=0 lost=1 unread=1", line);
     }
@@ -482,6 +482,69 @@ public sealed class RetentionTests
         Assert.Null(_reports.Rows[hash].MissingSince);
     }
 
+    // A reply's claim taken between the run's read and its write (F4d, review note R1-1 of F4c).
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AClaimTakenWhileTheRunGoesOnIsKeptAndASecondTryIsNotPosted(bool missing)
+    {
+        const string token = "tokenAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjj";
+        var hash = FeedbackRequest.TokenHash(token);
+        // The run either clears a stored date (the issue answers again) or stores one (it answers 404).
+        _reports.Rows[hash] = new FeedbackRecord
+        {
+            RowKey = hash, IssueNumber = 142, Reference = "TK-142", Created = Now.AddDays(-1),
+            MissingSince = missing ? null : Now - TimeSpan.FromDays(10),
+        };
+        _github.Issues[142] = new FakeGitHub.Issue { Title = "t", Body = "b", Labels = [] };
+        var handler = new FeedbackHandler(new Attest(true), new RateLimiter(_clock), _reports, _github, new EmailKey(), _clock, _log);
+        var reply = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { token, replyId = "replyAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjj", text = "Still happening" });
+        var caller = new FeedbackHandler.Caller("203.0.113.7", "key", "assertion");
+
+        var runAtGitHub = new TaskCompletionSource();
+        var replyAtGitHub = new TaskCompletionSource();
+        var commentsRead = 0;
+        _github.Pause = step => step switch
+        {
+            "get" => runAtGitHub.Task,
+            "comments" when commentsRead++ == 0 => replyAtGitHub.Task,
+            _ => Task.CompletedTask,
+        };
+
+        // The run has read every record and waits on GitHub for the issue.
+        var run = Make().RunAsync(default);
+        Assert.False(run.IsCompleted);
+        // A reply claims its answer meanwhile, and waits on GitHub for the comments.
+        var first = handler.ReplyAsync("TK-142", reply, caller, default);
+        Assert.False(first.IsCompleted);
+        if (missing) _github.Issues.Remove(142);
+
+        runAtGitHub.SetResult();
+        await run;
+        Assert.Equal(missing ? Now : null, _reports.Rows[hash].MissingSince);
+        Assert.NotEqual("", _reports.Rows[hash].ReplyClaims);
+
+        // The claim is still there, so the person's second try posts nothing.
+        if (missing) _github.Issues[142] = new FakeGitHub.Issue { Title = "t", Body = "b", Labels = [] };
+        Assert.Equal(503, (await handler.ReplyAsync("TK-142", reply, caller, default)).Status);
+        replyAtGitHub.SetResult();
+        Assert.Equal(201, (await first).Status);
+        Assert.Single(_github.Issues[142].Comments);
+    }
+
+    [Fact]
+    public async Task ARecordDeletedBeforeTheRunWritesItIsLeftGone()
+    {
+        var hash = Report(142, closed: false, closedAt: null, issueExists: false);
+        _reports.BeforeReplace = () => _reports.Rows.Remove(hash);
+
+        await Make().RunAsync(default);
+
+        Assert.False(_reports.Rows.ContainsKey(hash));
+        Assert.DoesNotContain("could not store", _log.All);
+    }
+
     [Fact]
     public async Task AFailedReadLeavesTheStoredDateAsItWas()
     {
@@ -492,7 +555,7 @@ public sealed class RetentionTests
         await Make().RunAsync(default);
 
         Assert.Equal(Now - TimeSpan.FromDays(100), _reports.Rows[hash].MissingSince);
-        Assert.Equal(0, _reports.Updated);
+        Assert.Equal(0, _reports.Replaced);
     }
 
     [Fact]
@@ -500,7 +563,7 @@ public sealed class RetentionTests
     {
         var hash = Report(142, closed: false, closedAt: null, issueExists: false);
         var expired = Report(143, closed: true, closedAt: Now - TimeSpan.FromDays(200));
-        _reports.UpdateFails = new RequestFailedException(500, "hash142 hmac142 quoted");
+        _reports.ReplaceFails = new RequestFailedException(500, "hash142 hmac142 quoted");
 
         var outcome = await Make().RunAsync(default);
 
@@ -592,7 +655,7 @@ public sealed class RetentionTests
     }
 
     [Fact]
-    public async Task TheTableStoreKeepsTheCursorInItsOwnPartitionAndWritesARecordBackOnlyIfItIsThere()
+    public async Task TheTableStoreKeepsTheCursorInItsOwnPartition()
     {
         var table = new QueryTable();
         var store = new TableFeedbackStore(table);
@@ -605,14 +668,28 @@ public sealed class RetentionTests
         // The cursor is not a report.
         Assert.Equal(["r1"], (await store.AllAsync(default)).Select(r => r.RowKey));
 
-        var record = Assert.Single(await store.AllAsync(default));
-        record.MissingSince = Now;
-        await store.UpdateAsync(record, default);
-        Assert.Equal(Now, ((FeedbackRecord)table.Rows["report:r1"].Entity).MissingSince);
-
         await store.DeleteAsync("r1", default);
-        await Assert.ThrowsAsync<RequestFailedException>(() => store.UpdateAsync(record, default));
         Assert.Equal(["retention:cursor"], table.Rows.Keys);
+    }
+
+    [Fact]
+    public async Task TheTableStoreReplacesAListedRecordOnlyIfUnchangedSinceItWasListed()
+    {
+        // Retention writes over a record it listed, by that record's ETag (F4d, review note R1-5).
+        var table = new QueryTable();
+        var store = new TableFeedbackStore(table);
+        await store.AddAsync(new FeedbackRecord { RowKey = "r1", IssueNumber = 1, Reference = "TK-1" }, default);
+
+        var listed = Assert.Single(await store.AllAsync(default));
+        Assert.NotEqual(default, listed.ETag);
+        table.Touch("report:r1");
+        listed.MissingSince = Now;
+        Assert.False(await store.ReplaceAsync(listed, default));
+
+        var again = Assert.Single(await store.AllAsync(default));
+        again.MissingSince = Now;
+        Assert.True(await store.ReplaceAsync(again, default));
+        Assert.Equal(Now, ((FeedbackRecord)table.Rows["report:r1"].Entity).MissingSince);
     }
 
     [Fact]
