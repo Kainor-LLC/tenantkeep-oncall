@@ -85,6 +85,10 @@ final class SecurityListModel {
     /// How many times the filter has changed, so a load that answered knows whether a change
     /// made after it set `hasLoaded` has started a load of its own (L12 review R1-1).
     @ObservationIgnored private var filterChanges = 0
+    /// Where each load records its line: the diagnostics recorder (`record`). A test puts a
+    /// stand-in here, to act at the moment a load records (L15 review R1-2).
+    @ObservationIgnored var recordLoad: @MainActor (DiagnosticOutcome, Int?, Date, GraphCallRecord?) async -> Void
+        = SecurityListModel.record
 
     init(provider: any SecurityProviding) {
         self.provider = provider
@@ -175,7 +179,7 @@ final class SecurityListModel {
             // Taken before the recorder's await: a change of filter from here on starts its own
             // load, which may not have begun when the recorder answers (L12 review R1-1).
             let changesAtAnswer = filterChanges
-            await Self.record(.success, since: started)
+            await recordLoad(.success, nil, started, nil)
             // On a fresh screen a change of filter while this read was out started no load of
             // its own, so this answer is the old filter's: read the new one now, rather than
             // leave these rows under a footer naming it until the next appearance (L9 review
@@ -205,8 +209,8 @@ final class SecurityListModel {
             let stillTrue = failure != nil || (paintedLean && leanAsked == asked && (!incidents.isEmpty || hasLoaded))
                 || (settledFilter == asked && (hasLoaded || !incidents.isEmpty))
             if Self.isCancellation(error), stillTrue {
-                await Self.record(.userCancelled, urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started,
-                                  call: GraphDiagnostics.call(behind: .userCancelled, in: watch))
+                await recordLoad(.userCancelled, DiagnosticEvent.urlErrorCode(of: error), started,
+                                 GraphDiagnostics.call(behind: .userCancelled, in: watch))
                 return
             }
             settledFilter = asked
@@ -216,8 +220,8 @@ final class SecurityListModel {
             failure = (message: signInAgain.endedLine ?? line ?? Self.describe(error),
                        consent: (error as? SecurityError) == .consentRequired && signInAgain.endHeard == nil)
             let outcome = Self.outcome(for: error)
-            await Self.record(outcome, urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started,
-                              call: GraphDiagnostics.call(behind: outcome, in: watch))
+            await recordLoad(outcome, DiagnosticEvent.urlErrorCode(of: error), started,
+                             GraphDiagnostics.call(behind: outcome, in: watch))
         }
     }
 

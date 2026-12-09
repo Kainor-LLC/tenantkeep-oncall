@@ -25,6 +25,10 @@ import SecurityKit
 // Loop task L15, from L14's review: R1-1, the row's permission request granted while another
 // load is still out reads after the grant all the same; R1-2, item 4's order comes from the
 // recorder having answered, not from a timed hold of the main thread.
+//
+// Loop task L2b, from L15's review: R1-1, every wait here has a time limit and fails with a
+// reason at it; R1-2, item 4's order comes from a stand-in for the recorder that the test
+// holds (`SecurityListModel.recordLoad`), not from the recorder actor's ordering.
 
 // MARK: - stand-ins
 
@@ -74,18 +78,13 @@ private final class ScriptedConditionalAccess: ConditionalAccessProviding, @unch
     func reset() async {}
 }
 
-/// Security whose first full read waits until released. Each read answers with the rows that
-/// match the filter asked, and the full reads record it.
-private final class HeldFirstFullSecurity: SecurityProviding, @unchecked Sendable {
+/// Security whose reads each answer with the rows that match the filter asked. The full reads
+/// record it.
+private final class FilteredSecurity: SecurityProviding, @unchecked Sendable {
     private let lock = NSLock()
     private var fullFilters: [SecurityFilter] = []
-    private let release: AsyncStream<Void>
-    private let releaser: AsyncStream<Void>.Continuation
-
-    init() { (release, releaser) = AsyncStream<Void>.makeStream() }
 
     var fullAsked: [SecurityFilter] { lock.withLock { fullFilters } }
-    func letTheFirstFullReadAnswer() { releaser.yield() }
 
     static let open = SecurityIncident(id: "i-open", displayName: "Suspicious sign-in", severity: .high, status: .active)
     static let resolved = SecurityIncident(id: "i-resolved", displayName: "Malware detected", severity: .medium, status: .resolved)
@@ -93,13 +92,7 @@ private final class HeldFirstFullSecurity: SecurityProviding, @unchecked Sendabl
 
     func incidents() async throws -> [SecurityIncident] { throw SecurityError.cancelled }
     func incidents(matching filter: SecurityFilter) async throws -> IncidentList {
-        let first = lock.withLock { () -> Bool in
-            fullFilters.append(filter)
-            return fullFilters.count == 1
-        }
-        if first {
-            for await _ in release { break }
-        }
+        lock.withLock { fullFilters.append(filter) }
         return IncidentList(incidents: Self.rows(filter), more: nil)
     }
     func incidentSummaries(matching filter: SecurityFilter) async throws -> IncidentList? {
@@ -177,19 +170,20 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
         return all
     }
 
-    /// Waits, a little at a time, until `done` holds or five seconds pass, letting the window
-    /// lay out meanwhile.
-    private func settle(_ done: () -> Bool) async {
+    /// Waits, a little at a time, until `done` holds, letting the window lay out meanwhile.
+    /// Fails the test at the line that waited when five seconds pass first.
+    private func settle(_ done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
         for _ in 0..<100 where !done() {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             try? await Task.sleep(for: .milliseconds(40))
         }
+        if !done() { XCTFail("waited five seconds and what the test waits for never held", file: file, line: line) }
     }
 
     /// Taps the one control labelled `label` in `window`, as VoiceOver would.
     private func tap(_ label: String, in window: UIWindow, file: StaticString = #filePath, line: UInt = #line) async throws {
         let root = try XCTUnwrap(window.rootViewController?.view, file: file, line: line)
-        await settle { !elements(root, labelled: label).isEmpty }
+        await settle({ !elements(root, labelled: label).isEmpty }, file: file, line: line)
         let control = try XCTUnwrap(elements(root, labelled: label).first, "\(label) is on screen: \(labels(root))",
                                     file: file, line: line)
         XCTAssertTrue(control.accessibilityActivate(), "\(label) takes the tap", file: file, line: line)
@@ -300,7 +294,11 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
                 ConditionalAccessListView(model: model, isDemo: false, selection: .constant(nil),
                                           requestConsent: {
                     other = Task { await model.load() }
-                    while provider.policiesRead < 3 { try? await Task.sleep(for: .milliseconds(10)) }
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while provider.policiesRead < 3, ContinuousClock.now < deadline {
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                    XCTAssertEqual(provider.policiesRead, 3, "the other load's read began within five seconds of the prompt")
                     return nil
                 })
             })
@@ -421,41 +419,29 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
     /// turned off, which starts a load of its own. That load reads the new filter once, and
     /// the answered load does not read it again.
     ///
-    /// The change is made from a task started the moment `hasLoaded` is set, so it runs at the
-    /// recorder's await, the load's first suspension after that. It keeps the main thread
-    /// until the recorder has answered before changing the filter, so the answered load's
-    /// resumption is queued before the change's own load: the order in which it used to read
-    /// the new filter a second time. The recorder has answered when a call to it made after
-    /// the load's own returns: an actor runs one call at a time, the load's was queued first,
-    /// and the later call is queued at the lowest priority, so it cannot go ahead of it.
+    /// The change is made by a stand-in for the recorder, inside the answered load's call to
+    /// record its success, so it comes after the load took its count of filter changes. The
+    /// stand-in returns without suspending, so the answered load goes on at once, before the
+    /// change's own load has begun: the order in which it used to read the new filter a
+    /// second time (L14 item 4, and L15 review R1-2 for the stand-in).
     func testAFilterChangedWhileTheAnswerIsRecordedIsReadOnce() async {
-        let provider = HeldFirstFullSecurity()
+        let provider = FilteredSecurity()
         let model = SecurityListModel(provider: provider)
         model.openOnly = true
         model.severity = .all
-
-        let load = Task { await model.load() }
-        await settle { provider.fullAsked.count == 1 }
-        withObservationTracking {
-            _ = model.hasLoaded
-        } onChange: {
-            Task { @MainActor in
-                let answered = DispatchSemaphore(value: 0)
-                Task.detached(priority: .background) {
-                    _ = await DiagnosticsRecorder.shared.recentEvents()
-                    answered.signal()
-                }
-                answered.wait()
-                model.openOnly = false
-            }
+        var recorded: [DiagnosticOutcome] = []
+        model.recordLoad = { [weak model] outcome, _, _, _ in
+            recorded.append(outcome)
+            if recorded.count == 1 { model?.openOnly = false }
         }
-        provider.letTheFirstFullReadAnswer()
-        await load.value
+
+        await model.load()
         await settle { provider.fullAsked.count >= 2 && !model.isLoading }
         // Room for a third read, if one were coming.
         try? await Task.sleep(for: .milliseconds(300))
         await settle { !model.isLoading }
 
+        XCTAssertEqual(recorded.first, .success, "the filter changed while the answer was recorded")
         XCTAssertEqual(provider.fullAsked, [SecurityFilter(openOnly: true, severity: .all),
                                             SecurityFilter(openOnly: false, severity: .all)],
                        "the new filter is read once")

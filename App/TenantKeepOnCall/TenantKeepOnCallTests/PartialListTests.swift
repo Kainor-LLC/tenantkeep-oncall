@@ -157,11 +157,13 @@ private final class PartialGraph: URLProtocol {
     }
 }
 
-private func settle(until done: () -> Bool) async {
+/// Waits until `done` holds, or fails the test at the line that waited once three seconds pass.
+private func settle(until done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
     let deadline = ContinuousClock.now + .seconds(3)
     while !done(), ContinuousClock.now < deadline {
         try? await Task.sleep(for: .milliseconds(5))
     }
+    if !done() { XCTFail("waited three seconds and what the test waits for never held", file: file, line: line) }
 }
 
 // MARK: - People
@@ -1285,7 +1287,12 @@ final class DevicePartialListTests: XCTestCase {
     /// request anywhere in the process puts it there, does not change what the lists above
     /// say: `list(refusing:)` gives each its own window end. A list that reads the shared
     /// record, as the app's do, says the ended sentence for the same refusals, so the end
-    /// put there is one a list would hear. The record and the ledger are put back after.
+    /// put there is one a list would hear. The record's two kept values are put back after,
+    /// and with them gone the shared record says no end, as before. Two things in memory are
+    /// not put back, as neither has a way back: the process ledger's count of ended
+    /// sessions, raised by one as a sign-out raises it (only taken with nobody signed in),
+    /// and the record's note of the session it heard end, which says nothing once its answer
+    /// is gone (`SessionEndRecord.endHeard(since:)` reads the answer first).
     func testAnEndInTheSharedSessionRecordDoesNotChangeTheseLists() async throws {
         let record = SessionEndRecord.standard
         let ledger = SharedSessionLedger.process
@@ -1335,7 +1342,8 @@ final class DevicePartialListTests: XCTestCase {
             XCTAssertTrue(shared.offersSignInAfterEnd, "read through the shared record, \(refusal)")
         }
 
-        // Put back: with the answer gone, the shared record says no end, as it did before.
+        // Put back: with the answer gone, the shared record says no end, as it did before,
+        // though the ledger's count stays one higher.
         for (name, value) in zip(names, before) {
             if let value { UserDefaults.standard.set(value, forKey: name) } else { UserDefaults.standard.removeObject(forKey: name) }
         }

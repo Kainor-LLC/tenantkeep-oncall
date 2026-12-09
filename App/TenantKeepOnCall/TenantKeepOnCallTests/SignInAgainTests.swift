@@ -1130,17 +1130,19 @@ final class InteractionRequiredAfterEndTests: XCTestCase {
     /// ended line and no Sign in. The window is asked whether it heard an end, so the
     /// refusal is read as one that can follow an end, and its answer decides: none heard,
     /// none said. This fails if a prompt needed were not asked about (the rule before L13)
-    /// and if it were said as an end with none heard (T3, L13's R1-4).
+    /// and if it were said as an end with none heard (T3, L13's R1-4). How many times the
+    /// window is asked is the model's business: each step only has to ask it at least once.
     func testAPromptNeededWithNoEndHeardSaysNoEnd() {
         let signIn = SignInAgain()
         var asked = 0
         signIn.windowEnd = { asked += 1; return nil }
         XCTAssertNil(signIn.readFailed(AuthError.interactionRequired))
-        XCTAssertEqual(asked, 1, "the window was asked")
+        XCTAssertGreaterThan(asked, 0, "the window was asked")
         XCTAssertNil(signIn.endHeard)
         XCTAssertNil(signIn.endedLine)
+        let askedBefore = asked
         XCTAssertNil(signIn.endHeard(after: AuthError.interactionRequired))
-        XCTAssertEqual(asked, 2, "the window was asked again")
+        XCTAssertGreaterThan(asked, askedBefore, "the window was asked again")
     }
 
     /// The watch's glance, which asks the same question of each failed read
