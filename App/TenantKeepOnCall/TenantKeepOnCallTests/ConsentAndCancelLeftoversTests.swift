@@ -39,7 +39,7 @@ import SecurityKit
 /// Conditional Access whose policy reads and trail reads each answer with the next scripted
 /// answer, counting the reads. The policy read numbered `heldPolicyRead`, if any, takes its
 /// answer when it starts and gives it only once released, or after ten seconds, saying so in
-/// `heldReadRanOut`.
+/// `heldReadRanOut`, or at once when its own task is cancelled, which is not running out.
 private final class ScriptedConditionalAccess: ConditionalAccessProviding, @unchecked Sendable {
     private let lock = NSLock()
     private var policyAnswers: [Result<[ConditionalAccessPolicy], Error>]
@@ -62,7 +62,8 @@ private final class ScriptedConditionalAccess: ConditionalAccessProviding, @unch
 
     var policiesRead: Int { lock.withLock { policyReads } }
     var changesRead: Int { lock.withLock { changeReads } }
-    /// The held read waited ten seconds without being released and answered anyway.
+    /// The held read waited ten seconds without being released and answered anyway. Not set
+    /// when the held read's task was cancelled (T5, from T4's review, R1-3).
     var heldReadRanOut: Bool { lock.withLock { heldReadGaveUp } }
     func letTheHeldReadAnswer() { releaser.yield() }
 
@@ -73,17 +74,29 @@ private final class ScriptedConditionalAccess: ConditionalAccessProviding, @unch
         }
         if number == heldPolicyRead {
             let release = release
-            let released = await withTaskGroup(of: Bool.self) { group in
-                group.addTask { for await _ in release { return true }; return false }
-                group.addTask { try? await Task.sleep(for: .seconds(10)); return false }
-                let first = await group.next() ?? false
+            let ended = await withTaskGroup(of: HeldReadEnd.self) { group in
+                group.addTask {
+                    for await _ in release { return .released }
+                    return .cancelled
+                }
+                group.addTask {
+                    do {
+                        try await Task.sleep(for: .seconds(10))
+                        return .ranOut
+                    } catch {
+                        return .cancelled
+                    }
+                }
+                let first = await group.next() ?? .cancelled
                 group.cancelAll()
                 return first
             }
-            if !released { lock.withLock { heldReadGaveUp = true } }
+            if ended == .ranOut { lock.withLock { heldReadGaveUp = true } }
         }
         return try answer.get()
     }
+    private enum HeldReadEnd: Sendable { case released, ranOut, cancelled }
+
     func names(for references: Set<DirectoryReference>) async throws -> [DirectoryReference: String] { [:] }
     func changes(forPolicyId policyId: String) async throws -> [PolicyChange] {
         try lock.withLock { () -> Result<[PolicyChange], Error> in
@@ -345,6 +358,20 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
             XCTAssertFalse(model.isLoading)
             XCTAssertEqual(model.policies.map(\.id), read.map(\.id))
         }
+    }
+
+    /// The stand-in itself (T5, from T4's review, R1-3): a held read whose own task is
+    /// cancelled ends at once and is not said to have run out, which is kept for a held read
+    /// that waited its ten seconds.
+    func testAHeldReadThatIsCancelledIsNotSaidToHaveRunOut() async {
+        let provider = ScriptedConditionalAccess(policies: [.success([])], holdingPolicyRead: 1)
+        let read = Task { _ = try? await provider.policies() }
+        await waitFor(within: .seconds(3)) { provider.policiesRead == 1 }
+        let cancelledAt = ContinuousClock.now
+        read.cancel()
+        await read.value
+        XCTAssertLessThan(ContinuousClock.now - cancelledAt, .seconds(5), "the cancelled read did not wait out its limit")
+        XCTAssertFalse(provider.heldReadRanOut, "a cancelled held read did not run out")
     }
 
     /// The model's side, unchanged: a plain load cut off after a consent refusal keeps the

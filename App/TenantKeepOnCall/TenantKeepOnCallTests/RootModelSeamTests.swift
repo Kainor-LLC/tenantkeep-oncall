@@ -506,7 +506,7 @@ class RootModelSeamTestCase: XCTestCase {
     }
 
     /// Waits until `condition` holds, and fails at the line that waited when three seconds
-    /// pass first. Throws if the test is cancelled, as the sleep it had did.
+    /// pass first. Stops as soon as the test is cancelled and throws, as the sleep it had did.
     fileprivate func waitUntil(_ condition: () async -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
         await waitFor(within: .seconds(3), every: .milliseconds(10), file: file, line: line, condition)
         try Task.checkCancellation()
@@ -514,9 +514,9 @@ class RootModelSeamTestCase: XCTestCase {
 
     /// Until the session check's answer has come back to the root and the root is done
     /// with it, acted on or not: only then does a test look at what it did.
-    fileprivate func waitForAnswer(_ count: Int = 1) async throws {
-        try await waitUntil { root.sessionChecksAnswered >= count }
-        XCTAssertEqual(root.sessionChecksAnswered, count, "the answer came back to the root")
+    fileprivate func waitForAnswer(_ count: Int = 1, file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await waitUntil({ root.sessionChecksAnswered >= count }, file: file, line: line)
+        XCTAssertEqual(root.sessionChecksAnswered, count, "the answer came back to the root", file: file, line: line)
     }
 
     fileprivate func settle() async {

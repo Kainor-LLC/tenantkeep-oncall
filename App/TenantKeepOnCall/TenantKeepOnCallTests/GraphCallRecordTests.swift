@@ -305,8 +305,8 @@ final class GraphCallRecordTests: XCTestCase {
 
         await settle()
         // The lean list's line names no screen's, so settling does not wait for it.
-        for _ in 0..<200 where await DiagnosticsRecorder.shared.recentEvents().count < 4 {
-            try? await Task.sleep(for: .milliseconds(10))
+        await waitFor(within: .seconds(2), every: .milliseconds(10)) {
+            await DiagnosticsRecorder.shared.recentEvents().count >= 4
         }
         let text = await DiagnosticsRecorder.shared.buildReport(environment: DiagnosticsExport.environment(tenantId: nil),
                                                                 includeTenantId: false)
@@ -499,11 +499,10 @@ final class GraphCallRecordTests: XCTestCase {
 
     /// The report once `count` lines stand in the rings, every client line having arrived
     /// from its own task, with the load's line (the one that names a call) and that call's.
-    private func healthReport(count: Int) async -> (lines: [String], events: [DiagnosticEvent],
+    private func healthReport(count: Int, file: StaticString = #filePath, line: UInt = #line) async -> (lines: [String], events: [DiagnosticEvent],
                                                     screen: DiagnosticEvent?, call: DiagnosticEvent?) {
-        for _ in 0..<200 {
-            if await DiagnosticsRecorder.shared.recentEvents().count >= count { break }
-            try? await Task.sleep(for: .milliseconds(10))
+        await waitFor(within: .seconds(2), every: .milliseconds(10), file: file, line: line) {
+            await DiagnosticsRecorder.shared.recentEvents().count >= count
         }
         let (lines, _, _) = await report()
         let events = await DiagnosticsRecorder.shared.recentEvents()
@@ -559,11 +558,10 @@ final class GraphCallRecordTests: XCTestCase {
                                    auth: OneReadHearsTheEnd(at: TenantPulseScopes.health)))
             var screen: DiagnosticEvent?
             var under: [DiagnosticEvent] = []
-            for _ in 0..<200 {
+            await waitFor(within: .seconds(2), every: .milliseconds(10)) {
                 screen = await DiagnosticsRecorder.shared.recentEvents().first { $0.outcomeOfGraphCall != nil }
                 if let screen { under = await DiagnosticsRecorder.shared.calls(under: screen.id) }
-                if under.count == 2 { break }
-                try? await Task.sleep(for: .milliseconds(10))
+                return under.count == 2
             }
             let (lines, _, _) = await report()
             guard let screen else { return XCTFail(lines.joined(separator: "\n")) }
@@ -669,10 +667,9 @@ final class GraphCallRecordTests: XCTestCase {
         let graph = graph(.status(200, headers: [:], body: #"{"value":[]}"#), refusal: .userCancelled)
         _ = try? await graph.send(GraphRequest(path: ConditionalAccessService.policiesPath, scopes: ["Policy.Read.All"]))
         var events: [DiagnosticEvent] = []
-        for _ in 0..<200 {
+        await waitFor(within: .seconds(2), every: .milliseconds(10)) {
             events = await DiagnosticsRecorder.shared.recentEvents()
-            if !events.isEmpty { break }
-            try? await Task.sleep(for: .milliseconds(10))
+            return !events.isEmpty
         }
         guard let line = events.first else { return XCTFail("no line") }
         let (lines, _, _) = await report()
@@ -701,10 +698,9 @@ final class GraphCallRecordTests: XCTestCase {
         connection.end()
         _ = try? await graph.send(GraphRequest(path: ConditionalAccessService.policiesPath, scopes: ["Policy.Read.All"]))
         var events: [DiagnosticEvent] = []
-        for _ in 0..<200 {
+        await waitFor(within: .seconds(2), every: .milliseconds(10)) {
             events = await DiagnosticsRecorder.shared.recentEvents()
-            if !events.isEmpty { break }
-            try? await Task.sleep(for: .milliseconds(10))
+            return !events.isEmpty
         }
         guard let line = events.first else { return XCTFail("no line") }
         XCTAssertEqual(line.reportLine, time(line) + "  graphRead  userCancelled  sent=no  endpoint=" + Self.policies

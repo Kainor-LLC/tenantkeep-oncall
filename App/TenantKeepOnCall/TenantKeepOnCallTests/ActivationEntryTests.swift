@@ -510,13 +510,12 @@ final class ActivateColumnTitleTests: XCTestCase {
         window.isHidden = false
         windows.append(window)
         var drawn: [String] = []
-        for _ in 0..<40 {
-            try? await Task.sleep(for: .milliseconds(100))
+        await waitFor(within: .seconds(4), every: .milliseconds(100)) {
             drawn = views(window, as: UINavigationBar.self)
                 .flatMap { views($0, as: UILabel.self) }
                 .filter { isDrawn($0, in: window) }
                 .compactMap(\.text)
-            if drawn.contains(AppModule.privilegedAccess.title) { break }
+            return drawn.contains(AppModule.privilegedAccess.title)
         }
         let shown = views(window, as: UILabel.self).filter { isDrawn($0, in: window) }.compactMap(\.text)
         XCTAssertTrue(shown.contains("Activate"), "the Activate tab is showing: \(shown)")

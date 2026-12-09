@@ -1098,8 +1098,7 @@ final class GroupsPermissionTests: GroupsModuleTestCase {
         let held = AddMembersModel(search: { _ in try await Task.sleep(for: .seconds(5)); return [] }, members: [])
         held.query = "ja"
         let out = Task { await held.searchNow() }
-        let deadline = Date().addingTimeInterval(2)
-        while !held.searching, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        await waitFor(within: .seconds(2)) { held.searching }
         XCTAssertTrue(held.searching)
         XCTAssertFalse(held.foundNobody, "a search still out has not found that nobody matches")
         held.query = "j"

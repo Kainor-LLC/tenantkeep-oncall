@@ -275,10 +275,8 @@ final class DeviceListDuringRefreshTests: XCTestCase {
             await first.value
 
             // A fill the first load started reaches its held page in a few hops.
-            let deadline = ContinuousClock.now + .milliseconds(200)
-            while await !inventory.isHolding, ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            // It may already have finished, so the hold is not required.
+            await pauseUntil(within: .milliseconds(200)) { await inventory.isHolding }
             await inventory.release()
             // A fill left running would page the rest in at once.
             await pause(for: .milliseconds(300)) { model.devices.count > 1 }
@@ -351,10 +349,7 @@ final class PeopleFillCancellationTests: XCTestCase {
         let model = PeopleDirectoryModel(provider: directory)
 
         model.loadIfNeeded()
-        let deadline = ContinuousClock.now + .seconds(3)
-        while await !directory.isHolding, ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        await waitFor(within: .seconds(3)) { await directory.isHolding }
 
         // A newer read stops the first and reads the directory itself.
         model.retry()
