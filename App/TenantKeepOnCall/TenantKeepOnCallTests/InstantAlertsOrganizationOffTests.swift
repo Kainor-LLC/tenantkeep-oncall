@@ -112,11 +112,17 @@ final class InstantAlertsOrganizationOffTests: XCTestCase {
     }
 
     /// Lets a turn-off the coordinator started run to its end: up to two seconds, while the
-    /// key or the switch is still on. Where nothing should happen it waits the two seconds.
+    /// key or the switch is still on. Where nothing should happen it waits the two seconds, on
+    /// purpose, so it is a pause and never fails: the assertions after it say what is kept.
     private func settle(_ alerts: RelayCoordinator) async {
-        let until = Date().addingTimeInterval(2)
-        while (alerts.phone.isOn || alerts.isOn), Date() < until {
-            try? await Task.sleep(for: .milliseconds(20))
+        await pauseUntil(within: .seconds(2), every: .milliseconds(20)) { !(alerts.phone.isOn || alerts.isOn) }
+    }
+
+    /// The same for a turn-off that should run to its end: fails at the line that waited when
+    /// the key or the switch is still on after two seconds.
+    private func settleOff(_ alerts: RelayCoordinator, file: StaticString = #filePath, line: UInt = #line) async {
+        await waitFor(within: .seconds(2), every: .milliseconds(20), file: file, line: line) {
+            !(alerts.phone.isOn || alerts.isOn)
         }
     }
 
@@ -127,7 +133,7 @@ final class InstantAlertsOrganizationOffTests: XCTestCase {
         let alerts = relay()
         alerts.setup = session()
         alerts.registerIfOn()
-        await settle(alerts)
+        await settleOff(alerts)
         XCTAssertFalse(alerts.phone.isOn, "the alert key is deleted")
         XCTAssertEqual(alerts.status, .off)
         XCTAssertEqual(service.removals, 1, "the service is told with the session's token")
@@ -148,7 +154,7 @@ final class InstantAlertsOrganizationOffTests: XCTestCase {
         XCTAssertTrue(pushes.asked.isEmpty, "no push address is asked for meanwhile")
 
         alerts.setup = session()
-        await settle(alerts)
+        await settleOff(alerts)
         XCTAssertFalse(alerts.phone.isOn)
         XCTAssertFalse(alerts.offWaitsForSignIn)
         XCTAssertEqual(service.removals, 1, "the session tells the service")
@@ -203,7 +209,7 @@ final class InstantAlertsOrganizationOffTests: XCTestCase {
         XCTAssertEqual(service.registrations, 0)
 
         alerts.setup = session()
-        await settle(alerts)
+        await settleOff(alerts)
         XCTAssertFalse(alerts.phone.isOn)
         XCTAssertFalse(alerts.offWaitsForSignIn)
         XCTAssertEqual(service.removals, 1)
@@ -232,7 +238,7 @@ final class InstantAlertsOrganizationOffTests: XCTestCase {
 
         service.removalStatus = 204
         alerts.setup = session()
-        await settle(alerts)
+        await settleOff(alerts)
         XCTAssertFalse(alerts.phone.isOn, "told: the key is deleted")
         XCTAssertFalse(alerts.offWaitsForSignIn)
         XCTAssertEqual(service.removals, 3)
@@ -292,7 +298,7 @@ final class InstantAlertsOrganizationOffTests: XCTestCase {
         organization.off = true
         let alerts = relay(lastCheckIn: Date().addingTimeInterval(-32 * 86_400))
         alerts.registerIfOn()
-        await settle(alerts)
+        await settleOff(alerts)
         XCTAssertFalse(alerts.phone.isOn, "the key is deleted")
         XCTAssertFalse(alerts.offWaitsForSignIn)
         XCTAssertEqual(alerts.status, .off)
@@ -306,7 +312,7 @@ final class InstantAlertsOrganizationOffTests: XCTestCase {
         let alerts = relay(lastCheckIn: Date().addingTimeInterval(-32 * 86_400))
         alerts.setup = session(tokenFails: true)
         alerts.registerIfOn()
-        await settle(alerts)
+        await settleOff(alerts)
         XCTAssertFalse(alerts.phone.isOn, "the key is deleted")
         XCTAssertFalse(alerts.offWaitsForSignIn)
         XCTAssertEqual(service.removals, 0, "no token, so nothing was sent")
@@ -318,7 +324,7 @@ final class InstantAlertsOrganizationOffTests: XCTestCase {
         organization.off = true
         let alerts = relay(lastCheckIn: nil, answerKept: false)
         alerts.registerIfOn()
-        await settle(alerts)
+        await settleOff(alerts)
         XCTAssertFalse(alerts.phone.isOn)
         XCTAssertFalse(alerts.offWaitsForSignIn)
     }
@@ -350,7 +356,7 @@ final class InstantAlertsOrganizationOffTests: XCTestCase {
         organization.off = true
         alerts.organizationSettingsChanged()
         alerts.organizationSettingsChanged()
-        await settle(alerts)
+        await settleOff(alerts)
         XCTAssertFalse(alerts.phone.isOn)
         XCTAssertEqual(service.removals, 1, "told once, however many settings changes arrive")
         XCTAssertEqual(pushes.withheld, [false, true])
@@ -364,7 +370,7 @@ final class InstantAlertsOrganizationOffTests: XCTestCase {
         alerts.watchOrganizationSettings()
         organization.off = true
         NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: nil)
-        await settle(alerts)
+        await settleOff(alerts)
         XCTAssertFalse(alerts.phone.isOn, "the policy took effect while the app ran")
         XCTAssertEqual(service.removals, 1)
         XCTAssertEqual(pushes.withheld, [false, true])
@@ -412,7 +418,7 @@ final class InstantAlertsOrganizationOffTests: XCTestCase {
         organization.off = true
         alerts.planChanged(allows: true)
         await alerts.update()
-        await settle(alerts)
+        await settleOff(alerts)
         XCTAssertEqual(service.registrations, 0, "nothing is registered")
         XCTAssertFalse(alerts.phone.isOn, "and the phone is turned off the usual way")
         XCTAssertEqual(service.removals, 1)

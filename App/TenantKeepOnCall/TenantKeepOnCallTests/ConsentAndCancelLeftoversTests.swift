@@ -29,18 +29,24 @@ import SecurityKit
 // Loop task L2b, from L15's review: R1-1, every wait here has a time limit and fails with a
 // reason at it; R1-2, item 4's order comes from a stand-in for the recorder that the test
 // holds (`SecurityListModel.recordLoad`), not from the recorder actor's ordering.
+//
+// Loop task T4, from L2b's review R1-1: the two waits that had no limit now have one. The
+// stand-in's held read gives up after ten seconds and says so (`heldReadRanOut`), and the
+// test waits for the other load through `settle`, five seconds, not on the task's value.
 
 // MARK: - stand-ins
 
 /// Conditional Access whose policy reads and trail reads each answer with the next scripted
 /// answer, counting the reads. The policy read numbered `heldPolicyRead`, if any, takes its
-/// answer when it starts and gives it only once released.
+/// answer when it starts and gives it only once released, or after ten seconds, saying so in
+/// `heldReadRanOut`.
 private final class ScriptedConditionalAccess: ConditionalAccessProviding, @unchecked Sendable {
     private let lock = NSLock()
     private var policyAnswers: [Result<[ConditionalAccessPolicy], Error>]
     private var changeAnswers: [Result<[PolicyChange], Error>]
     private var policyReads = 0
     private var changeReads = 0
+    private var heldReadGaveUp = false
     private let heldPolicyRead: Int?
     private let release: AsyncStream<Void>
     private let releaser: AsyncStream<Void>.Continuation
@@ -56,6 +62,8 @@ private final class ScriptedConditionalAccess: ConditionalAccessProviding, @unch
 
     var policiesRead: Int { lock.withLock { policyReads } }
     var changesRead: Int { lock.withLock { changeReads } }
+    /// The held read waited ten seconds without being released and answered anyway.
+    var heldReadRanOut: Bool { lock.withLock { heldReadGaveUp } }
     func letTheHeldReadAnswer() { releaser.yield() }
 
     func policies() async throws -> [ConditionalAccessPolicy] {
@@ -64,7 +72,15 @@ private final class ScriptedConditionalAccess: ConditionalAccessProviding, @unch
             return (policyReads, policyAnswers.removeFirst())
         }
         if number == heldPolicyRead {
-            for await _ in release { break }
+            let release = release
+            let released = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { for await _ in release { return true }; return false }
+                group.addTask { try? await Task.sleep(for: .seconds(10)); return false }
+                let first = await group.next() ?? false
+                group.cancelAll()
+                return first
+            }
+            if !released { lock.withLock { heldReadGaveUp = true } }
         }
         return try answer.get()
     }
@@ -76,6 +92,13 @@ private final class ScriptedConditionalAccess: ConditionalAccessProviding, @unch
         }.get()
     }
     func reset() async {}
+}
+
+/// Set once a load the test started in a task of its own has answered, so the test can wait
+/// for it with a time limit rather than on the task's value, which has none.
+@MainActor
+private final class LoadEnd {
+    var done = false
 }
 
 /// Security whose reads each answer with the rows that match the filter asked. The full reads
@@ -173,11 +196,8 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
     /// Waits, a little at a time, until `done` holds, letting the window lay out meanwhile.
     /// Fails the test at the line that waited when five seconds pass first.
     private func settle(_ done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
-        for _ in 0..<100 where !done() {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-            try? await Task.sleep(for: .milliseconds(40))
-        }
-        if !done() { XCTFail("waited five seconds and what the test waits for never held", file: file, line: line) }
+        await waitFor(within: .seconds(5), every: .milliseconds(40), file: file, line: line,
+                      meanwhile: { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }, done)
     }
 
     /// Taps the one control labelled `label` in `window`, as VoiceOver would.
@@ -290,10 +310,14 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
             XCTAssertNotNil(model.problemOverRows)
             XCTAssertTrue(model.lastFailureWasConsent)
             var other: Task<Void, Never>?
+            let otherEnded = LoadEnd()
             let window = try host(NavigationStack {
                 ConditionalAccessListView(model: model, isDemo: false, selection: .constant(nil),
                                           requestConsent: {
-                    other = Task { await model.load() }
+                    other = Task {
+                        await model.load()
+                        otherEnded.done = true
+                    }
                     let deadline = ContinuousClock.now + .seconds(5)
                     while provider.policiesRead < 3, ContinuousClock.now < deadline {
                         try? await Task.sleep(for: .milliseconds(10))
@@ -312,7 +336,8 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
             XCTAssertFalse(model.lastFailureWasConsent)
 
             provider.letTheHeldReadAnswer()
-            await other?.value
+            await settle { otherEnded.done }
+            XCTAssertFalse(provider.heldReadRanOut, "the held read answered because it was released, not at its own limit")
 
             XCTAssertNil(model.problemOverRows, "the overtaken load's answer shows nothing")
             XCTAssertNil(model.errorMessage)

@@ -24,11 +24,8 @@ import UserActionsKit
 // change and the rest named as not sent, and no sign-in beside it.
 
 @MainActor
-private func settle(until done: () -> Bool) async {
-    let deadline = ContinuousClock.now + .seconds(4)
-    while !done(), ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+private func settle(until done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+    await waitFor(within: .seconds(4), file: file, line: line, done)
 }
 
 // MARK: - stand-ins

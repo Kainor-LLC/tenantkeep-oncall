@@ -14,11 +14,8 @@ import SignInTriageKit
 // the clock and the sign-in manager. Nothing here reaches Microsoft.
 
 @MainActor
-private func settle(until done: () -> Bool) async {
-    let deadline = ContinuousClock.now + .seconds(4)
-    while !done(), ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+private func settle(until done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+    await waitFor(within: .seconds(4), file: file, line: line, done)
 }
 
 private let claims = ClaimsChallenge(json: #"{"access_token":{"acrs":{"essential":true,"value":"c1"}}}"#)!

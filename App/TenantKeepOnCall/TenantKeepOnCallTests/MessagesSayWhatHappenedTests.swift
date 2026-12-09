@@ -138,11 +138,8 @@ private final class Graph: URLProtocol {
 
 /// Waits until `done`, or three seconds, for work that runs in a task of its own.
 @MainActor
-private func settle(until done: () -> Bool) async {
-    let deadline = ContinuousClock.now + .seconds(3)
-    while !done(), ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+private func settle(until done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+    await waitFor(within: .seconds(3), file: file, line: line, done)
 }
 
 // MARK: - a 401 without a claims challenge is the account, not the session

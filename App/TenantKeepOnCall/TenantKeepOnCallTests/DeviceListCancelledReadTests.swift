@@ -78,11 +78,8 @@ private func device(_ name: String) -> ManagedDeviceSummary {
 }
 
 @MainActor
-private func settle(until done: () async -> Bool) async {
-    let deadline = ContinuousClock.now + .seconds(3)
-    while await !done(), ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+private func settle(until done: () async -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+    await waitFor(within: .seconds(3), file: file, line: line, done)
 }
 
 /// The events this process's recorder holds now, by id, to count from.

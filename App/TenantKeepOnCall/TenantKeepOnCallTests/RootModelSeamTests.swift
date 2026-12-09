@@ -505,8 +505,11 @@ class RootModelSeamTestCase: XCTestCase {
         return (window, manager)
     }
 
-    fileprivate func waitUntil(_ condition: () async -> Bool) async throws {
-        for _ in 0 ..< 300 where !(await condition()) { try await Task.sleep(for: .milliseconds(10)) }
+    /// Waits until `condition` holds, and fails at the line that waited when three seconds
+    /// pass first. Throws if the test is cancelled, as the sleep it had did.
+    fileprivate func waitUntil(_ condition: () async -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        await waitFor(within: .seconds(3), every: .milliseconds(10), file: file, line: line, condition)
+        try Task.checkCancellation()
     }
 
     /// Until the session check's answer has come back to the root and the root is done

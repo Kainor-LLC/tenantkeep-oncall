@@ -16,11 +16,8 @@ import UserActionsKit
 // end record and ledger, so nothing can reach Microsoft.
 
 @MainActor
-private func settle(until done: () -> Bool) async {
-    let deadline = ContinuousClock.now + .seconds(4)
-    while !done(), ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+private func settle(until done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+    await waitFor(within: .seconds(4), file: file, line: line, done)
 }
 
 /// Every token request is refused with `error`. Counts them.

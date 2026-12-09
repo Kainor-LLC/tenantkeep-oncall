@@ -12,12 +12,15 @@ import SignInTriageKit
 // landed after its fill was stopped joined the list. These run the screens' models against
 // stand-ins whose answers a test holds, as an actor hop or a slow answer holds them.
 
-/// Waits until `done`, at most `limit`.
-private func settle(for limit: Duration = .seconds(3), until done: () -> Bool) async {
-    let deadline = ContinuousClock.now + limit
-    while !done(), ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+/// Waits until `done`, and fails at the line that waited when three seconds pass first.
+private func settle(until done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+    await waitFor(within: .seconds(3), file: file, line: line, done)
+}
+
+/// Waits until `done`, at most `limit`, and never fails: for a test that waits to see that
+/// something does not happen, so the limit passing is what it expects.
+private func pause(for limit: Duration, until done: () -> Bool) async {
+    await pauseUntil(within: limit, done)
 }
 
 /// Pages one device each, with a next-page link kept on a failure, as Graph's is. A call to
@@ -112,11 +115,8 @@ final class DeviceListDuringRefreshTests: XCTestCase {
         return model
     }
 
-    private func waitForTheHold(_ inventory: HeldInventory) async {
-        let deadline = ContinuousClock.now + .seconds(3)
-        while await !inventory.isHolding, ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+    private func waitForTheHold(_ inventory: HeldInventory, file: StaticString = #filePath, line: UInt = #line) async {
+        await waitFor(within: .seconds(3), file: file, line: line) { await inventory.isHolding }
     }
 
     /// S5: Load more tapped while a refresh has its first page and is asking whether more
@@ -187,7 +187,7 @@ final class DeviceListDuringRefreshTests: XCTestCase {
         await inventory.release()
         // The stopped fill has nothing to wait on after its answer: anything it would say is
         // said at once.
-        await settle(for: .milliseconds(500)) { model.errorMessage != nil }
+        await pause(for: .milliseconds(500)) { model.errorMessage != nil }
         XCTAssertNil(model.errorMessage, "the stopped fill's failure is not said over the refresh")
         XCTAssertNil(model.problemOverRows)
         XCTAssertNotEqual(model.failedRead, .fill)
@@ -244,7 +244,7 @@ final class DeviceListDuringRefreshTests: XCTestCase {
 
         await inventory.release()
         // Nothing waits after the page: it would join at once.
-        await settle(for: .milliseconds(500)) { model.devices.count > 1 || model.isFilling }
+        await pause(for: .milliseconds(500)) { model.devices.count > 1 || model.isFilling }
         XCTAssertEqual(model.devices.map(\.id), ["a"], "the stopped fill's page joined nothing")
         XCTAssertEqual(model.fill, .incomplete(loaded: 1))
         XCTAssertFalse(model.isFilling)
@@ -281,7 +281,7 @@ final class DeviceListDuringRefreshTests: XCTestCase {
             }
             await inventory.release()
             // A fill left running would page the rest in at once.
-            await settle(for: .milliseconds(300)) { model.devices.count > 1 }
+            await pause(for: .milliseconds(300)) { model.devices.count > 1 }
             XCTAssertLessThanOrEqual(model.devices.count, 1, "after \(yields) yields: no fill paged after the second load began")
             XCTAssertFalse(model.isFilling, "after \(yields) yields")
             XCTAssertNotNil(model.errorMessage, "after \(yields) yields: the second load's failure is what the list says")
@@ -308,7 +308,7 @@ final class DeviceListDuringRefreshTests: XCTestCase {
         XCTAssertEqual(model.fill, .incomplete(loaded: 0))
 
         await inventory.release()
-        await settle(for: .milliseconds(500)) { !model.devices.isEmpty || model.isFilling }
+        await pause(for: .milliseconds(500)) { !model.devices.isEmpty || model.isFilling }
         XCTAssertTrue(model.devices.isEmpty, "the stopped fill's page joined nothing")
         XCTAssertFalse(model.isFilling)
     }
@@ -363,7 +363,7 @@ final class PeopleFillCancellationTests: XCTestCase {
 
         await directory.release()
         // Nothing waits after the page: it would join at once.
-        await settle(for: .milliseconds(500)) { model.entries.count > 1 }
+        await pause(for: .milliseconds(500)) { model.entries.count > 1 }
         XCTAssertEqual(model.entries.map(\.id), ["u-bo"], "the stopped fill's page joined nothing")
         XCTAssertEqual(model.fill, .complete)
     }

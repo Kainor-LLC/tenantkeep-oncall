@@ -191,16 +191,16 @@ final class GraphCallRecordTests: XCTestCase {
     }
 
     /// Waits for the client's line, recorded from its own task, to reach the recorder: until
-    /// every screen line names a call whose line is listed under it.
-    private func settle() async {
-        for _ in 0..<200 {
+    /// every screen line names a call whose line is listed under it. Fails at the line that
+    /// waited when two seconds pass first.
+    private func settle(file: StaticString = #filePath, line: UInt = #line) async {
+        await waitFor(within: .seconds(2), every: .milliseconds(10), file: file, line: line) {
             let events = await DiagnosticsRecorder.shared.recentEvents()
             var settled = true
             for event in events where event.outcomeOfGraphCall != nil {
                 if await DiagnosticsRecorder.shared.calls(under: event.id).isEmpty { settled = false }
             }
-            if settled && !events.isEmpty { return }
-            try? await Task.sleep(for: .milliseconds(10))
+            return settled && !events.isEmpty
         }
     }
 

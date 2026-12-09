@@ -184,11 +184,19 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
                              "Notify me: \(labels(window))")
     }
 
-    private func settle(_ done: () -> Bool) async {
-        for _ in 0..<50 where !done() {
-            try? await Task.sleep(for: .milliseconds(100))
-            windows.forEach { $0.layoutIfNeeded() }
-        }
+    /// Waits until `done` holds, laying the windows out meanwhile, and fails at the line that
+    /// waited when five seconds pass first. Then lets the run loop turn for 0.3 seconds.
+    private func settle(_ done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        await waitFor(within: .seconds(5), every: .milliseconds(100), file: file, line: line,
+                      meanwhile: { windows.forEach { $0.layoutIfNeeded() } }, done)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    }
+
+    /// Five seconds of the windows laid out, then 0.3 seconds of the run loop, for a test that
+    /// waits to see that nothing changes. Never fails: the assertions after it say what is kept.
+    private func pause() async {
+        await pauseUntil(within: .seconds(5), every: .milliseconds(100),
+                         meanwhile: { windows.forEach { $0.layoutIfNeeded() } }) { false }
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
     }
 
@@ -323,7 +331,7 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
             let alerts = relay(on: true)
             let store = preferences(enabled: [])
             let window = try host(store: store, relay: alerts)
-            await settle { false }
+            await pause()
             let toggle = try XCTUnwrap(instantAlertsSwitch(window), "the switch stays: \(labels(window))")
             XCTAssertEqual(toggle.accessibilityValue, "1", "and reads On")
             XCTAssertTrue(shows(Self.firstLine, in: window), "the line is beside it")
@@ -351,7 +359,7 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
             let window = try host(store: store, relay: alerts)
             XCTAssertNotNil(instantAlertsSwitch(window))
             XCTAssertTrue(try notifyMeSwitch(window).accessibilityActivate())
-            await settle { false }
+            await pause()
             XCTAssertTrue(notifyMe(store), "Notify me stays on until the answer")
             XCTAssertEqual(alerts.status, Self.on)
             XCTAssertEqual(service.removals, 0)
@@ -495,11 +503,10 @@ final class InstantAlertsAfterNotifyTests: XCTestCase {
         }
     }
 
-    /// Lets the coordinator's own tasks run, as the organization's turn-off does.
-    private func settleTasks(_ done: () -> Bool) async {
-        for _ in 0..<50 where !done() {
-            try? await Task.sleep(for: .milliseconds(100))
-        }
+    /// Lets the coordinator's own tasks run, as the organization's turn-off does: until `done`
+    /// holds, failing at the line that waited when five seconds pass first, then 0.3 seconds more.
+    private func settleTasks(_ done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        await waitFor(within: .seconds(5), every: .milliseconds(100), file: file, line: line, done)
         try? await Task.sleep(for: .milliseconds(300))
     }
 

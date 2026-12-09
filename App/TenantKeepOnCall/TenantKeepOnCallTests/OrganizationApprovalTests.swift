@@ -84,9 +84,10 @@ final class OrganizationApprovalTests: XCTestCase {
         return all
     }
 
-    /// Waits, a little at a time, until `done` holds or five seconds pass.
-    private func settle(_ done: () -> Bool) async {
-        for _ in 0..<50 where !done() { try? await Task.sleep(for: .milliseconds(100)) }
+    /// Waits, a little at a time, until `done` holds, and fails at the line that waited when
+    /// five seconds pass first.
+    private func settle(_ done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        await waitFor(within: .seconds(5), every: .milliseconds(100), file: file, line: line, done)
     }
 
     /// The one element labelled `label` that is on screen in `window`, without scrolling.
