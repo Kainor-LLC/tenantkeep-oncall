@@ -2,6 +2,7 @@ import XCTest
 import SwiftUI
 import AuthKit
 import ConditionalAccessKit
+import DiagnosticsKit
 import SecurityKit
 @testable import TenantKeepOnCall
 
@@ -20,32 +21,48 @@ import SecurityKit
 //
 // 4 (L12 review R1-1): on Security, a change of filter during the recorder's await after the
 // first full read answers starts its own load, and that answer starts no second one.
+//
+// Loop task L15, from L14's review: R1-1, the row's permission request granted while another
+// load is still out reads after the grant all the same; R1-2, item 4's order comes from the
+// recorder having answered, not from a timed hold of the main thread.
 
 // MARK: - stand-ins
 
 /// Conditional Access whose policy reads and trail reads each answer with the next scripted
-/// answer, counting the reads.
+/// answer, counting the reads. The policy read numbered `heldPolicyRead`, if any, takes its
+/// answer when it starts and gives it only once released.
 private final class ScriptedConditionalAccess: ConditionalAccessProviding, @unchecked Sendable {
     private let lock = NSLock()
     private var policyAnswers: [Result<[ConditionalAccessPolicy], Error>]
     private var changeAnswers: [Result<[PolicyChange], Error>]
     private var policyReads = 0
     private var changeReads = 0
+    private let heldPolicyRead: Int?
+    private let release: AsyncStream<Void>
+    private let releaser: AsyncStream<Void>.Continuation
 
     init(policies: [Result<[ConditionalAccessPolicy], Error>] = [],
-         changes: [Result<[PolicyChange], Error>] = []) {
+         changes: [Result<[PolicyChange], Error>] = [],
+         holdingPolicyRead heldPolicyRead: Int? = nil) {
         policyAnswers = policies
         changeAnswers = changes
+        self.heldPolicyRead = heldPolicyRead
+        (release, releaser) = AsyncStream<Void>.makeStream()
     }
 
     var policiesRead: Int { lock.withLock { policyReads } }
     var changesRead: Int { lock.withLock { changeReads } }
+    func letTheHeldReadAnswer() { releaser.yield() }
 
     func policies() async throws -> [ConditionalAccessPolicy] {
-        try lock.withLock { () -> Result<[ConditionalAccessPolicy], Error> in
+        let (number, answer) = lock.withLock { () -> (Int, Result<[ConditionalAccessPolicy], Error>) in
             policyReads += 1
-            return policyAnswers.removeFirst()
-        }.get()
+            return (policyReads, policyAnswers.removeFirst())
+        }
+        if number == heldPolicyRead {
+            for await _ in release { break }
+        }
+        return try answer.get()
     }
     func names(for references: Set<DirectoryReference>) async throws -> [DirectoryReference: String] { [:] }
     func changes(forPolicyId policyId: String) async throws -> [PolicyChange] {
@@ -259,6 +276,54 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
         }
     }
 
+    /// The same, with another load started while Microsoft's prompt is up (a pull to refresh)
+    /// and still out when the prompt returns, held there by the stand-in. The read after the
+    /// grant is cut off: the policies stay with no line over them, before and after the other
+    /// load answers. Asking the model after the prompt returned found the consent failure
+    /// hidden by the load still out, read plainly, and put the consent line back (L14 review
+    /// R1-1).
+    func testTheRowsRequestGrantedWithAnotherLoadOutLeavesThePoliciesWithNoLine() async throws {
+        try await withAccessibility {
+            let read = try await policies()
+            let provider = ScriptedConditionalAccess(policies: [.success(read),
+                                                                .failure(ConditionalAccessError.consentRequired),
+                                                                .failure(ConditionalAccessError.consentRequired),
+                                                                .failure(ConditionalAccessError.cancelled)],
+                                                     holdingPolicyRead: 3)
+            let model = listModel(provider)
+            await model.load()
+            await model.load()
+            XCTAssertNotNil(model.problemOverRows)
+            XCTAssertTrue(model.lastFailureWasConsent)
+            var other: Task<Void, Never>?
+            let window = try host(NavigationStack {
+                ConditionalAccessListView(model: model, isDemo: false, selection: .constant(nil),
+                                          requestConsent: {
+                    other = Task { await model.load() }
+                    while provider.policiesRead < 3 { try? await Task.sleep(for: .milliseconds(10)) }
+                    return nil
+                })
+            })
+
+            try await tap("Request permission", in: window)
+            await settle { provider.policiesRead == 4 && !model.isLoading }
+
+            XCTAssertNotNil(other, "the other load started while the prompt was up")
+            XCTAssertEqual(provider.policiesRead, 4, "the held read, then the read after the grant")
+            XCTAssertNil(model.problemOverRows, "the consent line is not put back over the rows")
+            XCTAssertFalse(model.lastFailureWasConsent)
+
+            provider.letTheHeldReadAnswer()
+            await other?.value
+
+            XCTAssertNil(model.problemOverRows, "the overtaken load's answer shows nothing")
+            XCTAssertNil(model.errorMessage)
+            XCTAssertFalse(model.lastFailureWasConsent)
+            XCTAssertFalse(model.isLoading)
+            XCTAssertEqual(model.policies.map(\.id), read.map(\.id))
+        }
+    }
+
     /// The model's side, unchanged: a plain load cut off after a consent refusal keeps the
     /// consent line, since nothing said the permission was granted.
     func testAPlainLoadCutOffAfterAConsentRefusalKeepsTheConsentLine() async throws {
@@ -357,10 +422,12 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
     /// the answered load does not read it again.
     ///
     /// The change is made from a task started the moment `hasLoaded` is set, so it runs at the
-    /// recorder's await, the load's first suspension after that. It waits on the main thread
-    /// until the recorder has answered before changing the filter, so the answered load
-    /// resumes before the change's own load has begun: the order in which it used to read the
-    /// new filter a second time.
+    /// recorder's await, the load's first suspension after that. It keeps the main thread
+    /// until the recorder has answered before changing the filter, so the answered load's
+    /// resumption is queued before the change's own load: the order in which it used to read
+    /// the new filter a second time. The recorder has answered when a call to it made after
+    /// the load's own returns: an actor runs one call at a time, the load's was queued first,
+    /// and the later call is queued at the lowest priority, so it cannot go ahead of it.
     func testAFilterChangedWhileTheAnswerIsRecordedIsReadOnce() async {
         let provider = HeldFirstFullSecurity()
         let model = SecurityListModel(provider: provider)
@@ -373,7 +440,12 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
             _ = model.hasLoaded
         } onChange: {
             Task { @MainActor in
-                Thread.sleep(forTimeInterval: 0.3)
+                let answered = DispatchSemaphore(value: 0)
+                Task.detached(priority: .background) {
+                    _ = await DiagnosticsRecorder.shared.recentEvents()
+                    answered.signal()
+                }
+                answered.wait()
                 model.openOnly = false
             }
         }

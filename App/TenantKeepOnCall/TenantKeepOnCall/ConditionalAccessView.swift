@@ -384,10 +384,15 @@ struct ConditionalAccessListView: View {
                 if let problem = model.problemOverRows {
                     // The row calls this after a granted permission as well as for Try again.
                     // While the problem is the missing permission and the row offers to ask
-                    // for it, only the permission reaches it (L14 item 1).
+                    // for it, only the permission reaches it (L14 item 1). Decided from what
+                    // the row offered when it was drawn, not by asking the model again once
+                    // Microsoft's prompt returns: a load still out then hides the consent
+                    // failure, and a plain load cut off would put the consent line back (L14
+                    // review R1-1).
+                    let offersPermission = model.lastFailureWasConsent && requestConsent != nil
                     RowsProblemRow(message: problem, signIn: model.signInAgain,
                                    consentRequired: model.lastFailureWasConsent, requestConsent: requestConsent) {
-                        if model.lastFailureWasConsent, requestConsent != nil {
+                        if offersPermission {
                             await model.loadAfterConsent()
                         } else {
                             await model.load()
