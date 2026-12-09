@@ -256,8 +256,9 @@ final class MacModel {
 
     /// What the menu says beside a sign-in line about the organization's approval, under the
     /// organization's own app registrations, where no approval link is offered: the iPhone's
-    /// `SignInView.organizationApprovalLine` (A5b, A7b R1-2).
-    static let organizationApprovalLine = "Your organization's Entra administrator grants consent to its own app registrations in the Microsoft Entra admin center, under App registrations, then each app's API permissions and Grant admin consent."
+    /// `SignInView.organizationApprovalLine` (A5b, A7b R1-2). Kept in PrivilegedAccessKit, where
+    /// a role activation's sign-in under the organization's write app says it too (A7d).
+    static let organizationApprovalLine = MenuBarActivation.organizationApprovalLine
 
     /// How many sign-ins have begun here, so a line about a change of app registrations is
     /// shown only until the next sign-in (`MacRegistrationFlow.finished`, A7b R1-6).
@@ -535,12 +536,23 @@ final class MacModel {
         // puts TenantKeep's back in use, and must not let this sign-in skip the checks
         // (A7b R1-3).
         let source = registrations
+        // No sign-in counts as checked until its checks pass, so one kept by the sign-in
+        // library while they run is not restored at the next launch. Under the organization's
+        // own app registrations the record is cleared before Microsoft's page opens, so there
+        // is no moment, after the sign-in library keeps the new person and before this goes
+        // on, when an earlier pass still stands for them (A7d, A7c R1-2 and R2-1). The earlier
+        // pass of the configuration in use is held here, and put back when the sign-in fails
+        // or is cancelled, so a kept sign-in from before is still restored (A7 R2-1).
+        let earlierPass = source.organization.flatMap { organization in
+            checksPassed.passed(organization)
+                ? (organization: organization, writeAppSetUp: checksPassed.writeAppChecked(organization)) : nil
+        }
+        if source.organization != nil { checksPassed.clear() }
         do {
             let signed = try await auth.signIn()
-            // No sign-in counts as checked until its checks pass, so one kept by the sign-in
-            // library while they run is not restored at the next launch. Cleared only once
-            // Microsoft has returned an account: a cancelled or failed sign-in leaves the
-            // record of a kept sign-in from before as it was (A7 R2-1).
+            // Under TenantKeep's app registrations, cleared only once Microsoft has returned
+            // an account, as before: no pass is read under TenantKeep's, so a sign-in that does
+            // not finish leaves a record of another configuration as it was.
             checksPassed.clear()
             // Under the organization's own app registrations, the checks, before anything is
             // read (A5): refused, the person is signed out, every cache is emptied and the
@@ -563,6 +575,12 @@ final class MacModel {
             }
             await enter(auth, signed, policy: policy, justSignedIn: true)
         } catch {
+            // The earlier pass is put back, unless the configuration in use changed while
+            // Microsoft's page was open, as an erase changes it: the erase removed the record,
+            // and it stays removed.
+            if let earlierPass, registrations == source {
+                checksPassed.record(earlierPass.organization, writeAppSetUp: earlierPass.writeAppSetUp)
+            }
             // The iPhone's words for each failure, worded for the Mac, never the error's own
             // description; nothing for a cancel, as on the iPhone. A decline on Microsoft's
             // approval page is read from the detail the sign-in kept, as on the iPhone (C9).
@@ -1115,6 +1133,9 @@ final class MacModel {
         return await MenuBarActivation.activate(
             access, justification: justification, duration: duration,
             through: MacActivationRecording(inner: privileged, recorder: diagnostics, detail: detail),
+            // Through the organization's own write app, its sign-in failing points to the Entra
+            // admin center, not tenantkeep.app/consent (A7d).
+            organizationApps: registrations.organization != nil,
             signIn: {
                 do {
                     _ = try await self.auth?.token(scopes: [access.activateScope], allowInteractive: true)

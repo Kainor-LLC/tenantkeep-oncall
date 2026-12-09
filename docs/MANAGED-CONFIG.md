@@ -199,9 +199,13 @@ organization also controls by which app it approves.
   kept sign-in is restored only if those checks passed for the configuration in use at the last
   sign-in; otherwise nobody is restored, the kept sign-in is emptied and the menu asks for a new
   sign-in. The app keeps which configuration passed in its own preferences: the tenant, the two
-  client IDs and whether the write app was found, nothing about the person. That record is
-  replaced only once Microsoft returns an account at a sign-in; a cancelled or failed sign-in
-  leaves it as it was.
+  client IDs and whether the write app was found, nothing about the person. Under your own app
+  registrations that record is removed when a sign-in begins, before Microsoft's sign-in page
+  opens, so it never stands for a person the checks have not seen. If the sign-in fails or is
+  cancelled, the earlier pass of the configuration in use is put back. If the app quits or the
+  Mac restarts while Microsoft's page is open, it is not put back, and at the next launch a kept
+  sign-in is emptied and the menu asks for a new sign-in. Under TenantKeep's app registrations
+  the record is replaced only once Microsoft returns an account.
 - **A disabled or deleted account.** When Microsoft says the signed-in account is disabled or
   deleted, the menu bar app erases what it holds for the person, as the iPhone app does: every
   sign-in, and every preference the app keeps but the record that Microsoft ended a session,

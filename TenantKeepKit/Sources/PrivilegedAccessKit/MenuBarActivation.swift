@@ -19,11 +19,16 @@ public enum MenuBarActivation {
     /// - `signIn`: the activation registration's first use on this Mac is one sign-in; after
     ///   that it is silent. Nothing is sent when it does not finish.
     /// - `check`: the session check, immediately before the activation is sent.
+    /// - `organizationApps`: the sign-in goes through the organization's own write app, not
+    ///   TenantKeep's. Nothing can be approved for that app at tenantkeep.app/consent, so a
+    ///   sign-in that does not finish says where its administrator grants consent instead
+    ///   (A7d, A7b R1-3).
     public static func activate(
         _ access: EligibleAccess,
         justification: String,
         duration: String,
         through privileged: any PrivilegedAccessProviding,
+        organizationApps: Bool = false,
         signIn: () async throws -> Void,
         check: () async -> MenuBarSession.WriteCheck,
         isolation: isolated (any Actor)? = #isolation
@@ -33,7 +38,7 @@ public enum MenuBarActivation {
         } catch AuthError.sessionEnded(let heard) {
             return SessionStanding.endedSentence(heard: heard) + " Nothing was activated."
         } catch {
-            return "Role activation needs one more sign-in, to the app your organization approved for it, and it didn't complete. An Entra administrator can approve one at tenantkeep.app/consent."
+            return organizationApps ? organizationSignInLine : signInLine
         }
         switch await check() {
         case .go:
@@ -99,6 +104,18 @@ public enum MenuBarActivation {
     /// to activate", which would be a guess (C3). The Roles view offers Try again under it.
     /// The iPhone's words for the same state (C3b).
     public static let interruptedReadLine = ActivationLines.readInterrupted
+
+    /// The activation's sign-in did not finish, under TenantKeep's app registrations.
+    static let signInLine = "Role activation needs one more sign-in, to the app your organization approved for it, and it didn't complete. An Entra administrator can approve one at tenantkeep.app/consent."
+
+    /// Where an organization's Entra administrator grants consent to its own app
+    /// registrations: the iPhone's `SignInView.organizationApprovalLine`, word for word (A5b).
+    /// The Mac's sign-in line uses it too (`MacModel.organizationApprovalLine`).
+    public static let organizationApprovalLine = "Your organization's Entra administrator grants consent to its own app registrations in the Microsoft Entra admin center, under App registrations, then each app's API permissions and Grant admin consent."
+
+    /// The activation's sign-in did not finish, under the organization's own app
+    /// registrations: no tenantkeep.app link, which cannot approve the organization's app.
+    static let organizationSignInLine = "Role activation needs one more sign-in, to your organization's write app, and it didn't complete. " + organizationApprovalLine
 
     static let ticketNumberLine = "Couldn't activate. Your policy may need a ticket number; use the iPhone or iPad app for that."
 

@@ -77,9 +77,11 @@ final class MenuBarActivationTests: XCTestCase {
                 say: { box.mac.said.append($0) }))
     }
 
-    private func activate(_ mac: Mac, limit: Duration = .seconds(5), signIn: () async throws -> Void = {}) async -> String {
+    private func activate(_ mac: Mac, limit: Duration = .seconds(5), organizationApps: Bool = false,
+                          signIn: () async throws -> Void = {}) async -> String {
         let check = session(mac, limit: limit)
         return await MenuBarActivation.activate(role, justification: "INC-1", duration: "PT1H", through: service,
+                                                organizationApps: organizationApps,
                                                 signIn: signIn, check: { await check.beforeWrite() })
     }
 
@@ -157,6 +159,31 @@ final class MenuBarActivationTests: XCTestCase {
         _ = await activate(mac, signIn: { throw AuthError.userCancelled })
         XCTAssertEqual(posts, 0)
         XCTAssertEqual(mac.asked, 0)
+    }
+
+    /// A7d (A7b R1-3): under TenantKeep's app registrations a sign-in that did not finish
+    /// points to tenantkeep.app/consent. Under the organization's own write app nothing can be
+    /// approved there, so it says where the organization's administrator grants consent, in
+    /// the iPhone's words, with no link. Nothing is sent either way.
+    func testASignInThatDidNotFinishUnderTheOrganizationsOwnAppsSaysWhereToApprove() async {
+        StubProtocol.replies = ["roleAssignmentScheduleRequests": [activated]]
+        let kainors = await activate(Mac(), signIn: { throw AuthError.consentRequired })
+        XCTAssertEqual(kainors, "Role activation needs one more sign-in, to the app your organization approved for it, and it didn't complete. An Entra administrator can approve one at tenantkeep.app/consent.")
+
+        let mac = Mac()
+        let organizations = await activate(mac, organizationApps: true, signIn: { throw AuthError.consentRequired })
+        XCTAssertEqual(organizations, "Role activation needs one more sign-in, to your organization's write app, and it didn't complete. Your organization's Entra administrator grants consent to its own app registrations in the Microsoft Entra admin center, under App registrations, then each app's API permissions and Grant admin consent.")
+        XCTAssertFalse(organizations.contains("tenantkeep.app"))
+        XCTAssertEqual(mac.asked, 0)
+        XCTAssertEqual(posts, 0)
+
+        // A session ended is said the same way under either.
+        let ended = await activate(Mac(), organizationApps: true, signIn: { throw AuthError.sessionEnded(.home) })
+        XCTAssertEqual(ended, SessionStanding.endedSentence + " Nothing was activated.")
+        // Signed in, the organization's apps change nothing that is sent or said.
+        let active = await activate(Mac(), organizationApps: true)
+        XCTAssertEqual(active, "Cloud Device Administrator is active.")
+        XCTAssertEqual(posts, 1)
     }
 
     func testASessionEndedAtTheActivationsSignInSaysSo() async {
@@ -241,7 +268,7 @@ final class MenuBarActivationTests: XCTestCase {
     }
 
     func testTheWordsFollowTheRules() {
-        let lines = [MenuBarActivation.ticketNumberLine]
+        let lines = [MenuBarActivation.ticketNumberLine, MenuBarActivation.signInLine, MenuBarActivation.organizationSignInLine]
             + [PrivilegedAccessError.transport, .cancelled, .sessionEnded(scopes: [], heard: .home), .signInDidNotFinish(.userCancelled),
                .signInDidNotFinish(.noAccount), .signInDidNotFinish(.interactionRequired), .notAuthorized].map(MenuBarActivation.line(for:))
             + [PrivilegedAccessError.consentRequired, .notAuthorized, .transport, .decodeFailure].compactMap { MenuBarActivation.eligibleReadLine(for: $0) }
