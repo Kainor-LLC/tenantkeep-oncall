@@ -216,8 +216,17 @@ final class PeoplePartialListTests: XCTestCase {
         await settle { model.fill == .incomplete(loaded: 1) }
         XCTAssertEqual(model.fill, .incomplete(loaded: 1))
 
+        // The two lookups run at once, and Jo shows as soon as the second-address lookup
+        // answers, which can be before the name lookup's request has gone out. So the test
+        // waits for the name lookup to answer too (`isLookingUp` goes false only then)
+        // before reading its request. It read the requests once Jo showed, and failed when
+        // the name lookup was still waiting for its token (T3, seen in lane d's L14
+        // integrate). The name lookup's token is made slow here so that order is the one
+        // run every time.
+        auth.delays = [SignInTriageScopes.users: .milliseconds(150)]
         model.query = "jsmith"
-        await settle { model.visible.contains { $0.id == "u-jo" } }
+        await settle { model.visible.contains { $0.id == "u-jo" } && !model.isLookingUp }
+        XCTAssertFalse(model.isLookingUp, "the name lookup answered")
         XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "found by an old address, and shown")
         XCTAssertNil(model.lookupProblem)
 
@@ -444,7 +453,9 @@ final class PeoplePartialListTests: XCTestCase {
         model.loadIfNeeded()
         await settle { model.fill == .incomplete(loaded: 1) }
         model.query = "jsmith"
-        await settle { model.visible.contains { $0.id == "u-jo" } }
+        // Jo shows when the second-address lookup answers; the name lookup may still be out
+        // (T3), so both are waited for, here and in the tests below.
+        await settle { model.visible.contains { $0.id == "u-jo" } && !model.isLookingUp }
         XCTAssertFalse(model.offersSecondAddressApproval)
     }
 
@@ -495,7 +506,7 @@ final class PeoplePartialListTests: XCTestCase {
         XCTAssertEqual(model.entries.map(\.id), ["u-al"])
 
         model.query = "jsmith"
-        await settle { model.visible.contains { $0.id == "u-jo" } }
+        await settle { model.visible.contains { $0.id == "u-jo" } && !model.isLookingUp }
         XCTAssertEqual(model.visible.map(\.id), ["u-jo"], "found by a lookup, not on the page loaded")
 
         await model.refresh()
@@ -516,7 +527,7 @@ final class PeoplePartialListTests: XCTestCase {
         await settle { model.fill == .incomplete(loaded: 1) }
 
         model.query = "jsmith"
-        await settle { model.visible.contains { $0.id == "u-jo" } }
+        await settle { model.visible.contains { $0.id == "u-jo" } && !model.isLookingUp }
         XCTAssertEqual(model.visible.map(\.id), ["u-jo"])
 
         model.query = "abbott"
@@ -539,7 +550,7 @@ final class PeoplePartialListTests: XCTestCase {
         await settle { model.fill == .incomplete(loaded: 1) }
 
         model.query = "jsmith"
-        await settle { model.visible.contains { $0.id == "u-jo" } }
+        await settle { model.visible.contains { $0.id == "u-jo" } && !model.isLookingUp }
         model.query = ""
         try? await Task.sleep(for: .milliseconds(300))
         await model.refresh()
@@ -547,7 +558,7 @@ final class PeoplePartialListTests: XCTestCase {
         XCTAssertEqual(model.entries.map(\.id), ["u-al"], "nobody kept with no search standing")
 
         model.query = "jsmith"
-        await settle { PartialGraph.count("proxyAddresses/any") == 2 && model.visible.contains { $0.id == "u-jo" } }
+        await settle { PartialGraph.count("proxyAddresses/any") == 2 && model.visible.contains { $0.id == "u-jo" } && !model.isLookingUp }
         XCTAssertEqual(PartialGraph.count("proxyAddresses/any"), 2, "asked again, not taken as already asked")
         XCTAssertEqual(model.visible.map(\.id), ["u-jo"])
         await model.refresh()
@@ -613,8 +624,10 @@ final class PeoplePartialListTests: XCTestCase {
         model.loadIfNeeded()
         await settle { model.fill == .incomplete(loaded: 1) }
 
+        // Both lookups start at once and either request can go out first, so the test waits
+        // for the second-address request to be held as well as for Sam (T3).
         model.query = "smith"
-        await settle { model.visible.contains { $0.id == "u-sam" } }
+        await settle { model.visible.contains { $0.id == "u-sam" } && PartialGraph.lock.withLock { PartialGraph.held.count } == 1 }
         XCTAssertEqual(model.visible.map(\.id), ["u-sam"], "the surname, while the second lookup is still out")
         XCTAssertFalse(model.isLookingUp)
         XCTAssertEqual(PartialGraph.lock.withLock { PartialGraph.held.count }, 1)
@@ -929,13 +942,19 @@ final class DevicePartialListTests: XCTestCase {
     // MARK: Q17b: the session ends during the fill
 
     /// A list whose sign-in refuses the token requests `refusing` names, and the window's
-    /// sign-in it is given, counted.
-    private func list(refusing: [Int: AuthError], signIns: Counter? = nil) -> (DeviceListModel, KeptAuth) {
+    /// sign-in it is given, counted. The end its window has heard elsewhere is the test's
+    /// own, none unless `windowEnd` says one: by default a list reads the process's session
+    /// record (`SignInAgain.endHeardInProcess`), which every test in the process shares, and
+    /// an end left there would turn the refusals that follow an end into the ended sentence
+    /// (T3, L13's R1-1).
+    private func list(refusing: [Int: AuthError], signIns: Counter? = nil,
+                      windowEnd: @escaping @MainActor () -> SessionEndHeard? = { nil }) -> (DeviceListModel, KeptAuth) {
         let auth = KeptAuth()
         auth.refusing = refusing
         let model = DeviceListModel(
             inventory: DeviceInventoryService(auth: auth, pageSize: 1, fillPageSize: 1, session: PartialGraph.session()),
             signInAfterEnd: signIns.map { counter in { _ = counter.next() } })
+        model.signInAgain.windowEnd = windowEnd
         return (model, auth)
     }
 
@@ -1260,6 +1279,67 @@ final class DevicePartialListTests: XCTestCase {
             await settle { !fill.isFilling }
             XCTAssertEqual(fill.problemOverRows, line, "fill, \(refusal)")
         }
+    }
+
+    /// T3 (L13's R1-1): Microsoft's end put into the process's shared session record, as a
+    /// request anywhere in the process puts it there, does not change what the lists above
+    /// say: `list(refusing:)` gives each its own window end. A list that reads the shared
+    /// record, as the app's do, says the ended sentence for the same refusals, so the end
+    /// put there is one a list would hear. The record and the ledger are put back after.
+    func testAnEndInTheSharedSessionRecordDoesNotChangeTheseLists() async throws {
+        let record = SessionEndRecord.standard
+        let ledger = SharedSessionLedger.process
+        try XCTSkipIf(ledger.anyoneActs || ledger.person != nil,
+                      "someone is signed in in the test host, and their session is not ended for a test")
+        // The record keeps its answer in the app's settings under these two names, the only
+        // two an erase leaves; they are put back as they were.
+        let names = ["sessionEnd.answer", "sessionEnd.actedOn"]
+        XCTAssertTrue(names.allSatisfy(SessionEndRecord.outlastsAnErase), "the record's own names")
+        let before = names.map { UserDefaults.standard.object(forKey: $0) }
+        // An answer kept already would name the session ended below once put back, and the
+        // process would say an end to every test after this one.
+        try XCTSkipIf(before.contains { $0 != nil }, "the test host keeps a session end already")
+        let endBefore = SignInAgain.endHeardInProcess()
+        defer {
+            for (name, value) in zip(names, before) {
+                if let value { UserDefaults.standard.set(value, forKey: name) } else { UserDefaults.standard.removeObject(forKey: name) }
+            }
+        }
+
+        XCTAssertTrue(record.keep(.ended, endingSession: ledger.ended))
+        ledger.endSession()
+        XCTAssertEqual(SignInAgain.endHeardInProcess(), .home, "the shared record holds an end")
+
+        let cases: [(AuthError, String)] = [(.noAccount, DeviceListModel.signedOutLine),
+                                            (.interactionRequired, DeviceListModel.needsSignInLine),
+                                            (.consentRequired, DeviceListModel.needsSignInLine)]
+        for (refusal, line) in cases {
+            PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+            let (first, _) = list(refusing: [1: refusal], signIns: Counter())
+            await first.load()
+            XCTAssertEqual(first.errorMessage, line, "first page, \(refusal)")
+            XCTAssertFalse(first.offersSignInAfterEnd, "\(refusal)")
+
+            PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+            let (fill, _) = list(refusing: [2: refusal], signIns: Counter())
+            await fill.load()
+            await settle { !fill.isFilling }
+            XCTAssertEqual(fill.problemOverRows, line, "fill, \(refusal)")
+            XCTAssertFalse(fill.offersSignInAfterEnd, "fill, \(refusal)")
+
+            // The same refusal, read through the shared record as the app's lists read it.
+            PartialGraph.reset(tenant(secondPage: { _ in (200, lastDevicePage) }))
+            let (shared, _) = list(refusing: [1: refusal], signIns: Counter(), windowEnd: SignInAgain.endHeardInProcess)
+            await shared.load()
+            XCTAssertEqual(shared.errorMessage, SessionStanding.endedSentence, "read through the shared record, \(refusal)")
+            XCTAssertTrue(shared.offersSignInAfterEnd, "read through the shared record, \(refusal)")
+        }
+
+        // Put back: with the answer gone, the shared record says no end, as it did before.
+        for (name, value) in zip(names, before) {
+            if let value { UserDefaults.standard.set(value, forKey: name) } else { UserDefaults.standard.removeObject(forKey: name) }
+        }
+        XCTAssertEqual(SignInAgain.endHeardInProcess(), endBefore)
     }
 
     /// The read straight after an end finds nobody signed in, or a token that needs a
