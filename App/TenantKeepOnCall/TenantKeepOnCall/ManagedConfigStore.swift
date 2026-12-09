@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import Observation
+import AuthKit
 import ManagedConfigKit
 
 // The organization's settings, kept current. For an enrolled device iOS writes the managed
@@ -35,5 +36,22 @@ final class ManagedConfigStore {
         ManagedConfiguration.parse(
             device: UserDefaults.standard.dictionary(forKey: ManagedConfiguration.userDefaultsKey),
             appPolicies: ManagedConfiguration.storedAppPolicies(UserDefaults.standard.object(forKey: ManagedConfiguration.appChannelDefaultsKey)))
+    }
+
+    /// What the organization's `signIn.` keys ask for now, as the sign-in side reads it (A3).
+    nonisolated static func managedSignIn() -> ManagedSignIn {
+        managedSignIn(from: read())
+    }
+
+    /// The `signIn.` keys of `config`, checked again by AuthKit's own rules against the
+    /// combined `tenant.pin`: the configuration read here decides only whether the keys are
+    /// set and whether two policies disagree; whether the values can be used is
+    /// `ManagedSignIn.reading`'s, the same check a configuration entered in the app passes.
+    nonisolated static func managedSignIn(from config: ManagedConfiguration) -> ManagedSignIn {
+        let signIn = config.signIn
+        guard signIn.isPresent else { return .absent }
+        if signIn.refusal == .settingsDisagree { return .refused(.settingsDisagree) }
+        return .reading(tenantId: signIn.tenantId, readClientId: signIn.readClientId,
+                        writeClientId: signIn.writeClientId, tenantPin: config.tenantPin)
     }
 }

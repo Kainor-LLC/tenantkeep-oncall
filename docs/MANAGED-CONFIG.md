@@ -6,7 +6,10 @@ described everywhere else on this site, and every default below is the safe one.
 
 A policy can only take things away or ask for more care. It can switch a module off,
 require more confirmation, keep the app to your own tenant, and require the app lock. It
-cannot turn on a write an administrator has not turned on in the app.
+cannot turn on a write an administrator has not turned on in the app. The `signIn.` keys
+are the one kind that changes something else: they name your own app registrations for the
+app to sign in through instead of Kainor's (see Your Own App Registrations, below). They
+grant nothing: a write still needs its switch turned on in the app.
 
 A key the app does not recognise, or a value it cannot use, is ignored and listed in the
 app under Settings, Managed by Your Organization, so a typo is visible instead of silent.
@@ -24,6 +27,45 @@ app under Settings, Managed by Your Organization, so a typo is visible instead o
 | `groupWrite.administrativeUnit` | string | an administrative unit's name | `Helpdesk Managed Groups` | The unit whose groups count as helpdesk-managed under `tagged` |
 | `groupWrite.prefix` | string | a short prefix such as `HD-` | none | Groups whose name starts with it count as helpdesk-managed under `tagged` |
 | `watch.allowed` | boolean, or the strings `true` and `false` | `true`, `false` | `false` | Only matters under an Intune app protection policy. Such a policy cannot reach the Apple Watch, so while one is in force the phone sends the watch nothing and does nothing it asks. `true` lets the watch work as it does with no policy |
+| `signIn.tenantId` | string | your tenant ID (a GUID) or a domain name in your tenant | none | The tenant your own app registrations are in. The app signs in at `https://login.microsoftonline.com/` followed by it. With `tenant.pin` set, it must be that same tenant ID |
+| `signIn.readClientId` | string | the read app's Application (client) ID, a GUID | none | Required with the other two. The app registration every sign-in and every read goes through. It holds read permissions only |
+| `signIn.writeClientId` | string | the write app's Application (client) ID, a GUID | none | Optional. The app registration each write switch signs into, as the person already signed in. It cannot be the read app. Without it, no write switch can sign in |
+
+## Your Own App Registrations
+
+An organization that will not approve an app registration a vendor owns can have the app
+sign in through two of its own: a read app, required, and a write app, optional. The three
+`signIn.` keys above name them.
+
+- **Managed wins, and locks the setting.** While any of the three keys is set, the
+  configuration someone entered in the app is not used and cannot be changed or cleared there.
+  Remove the keys and the app goes back to whatever was entered in it, or to Kainor's
+  registrations if nothing was.
+- **Signing out first.** MSAL keeps its sign-ins per app registration, so when the keys are
+  set, changed or removed, the app signs out whoever is signed in, waits for any request still
+  with Microsoft, and empties every sign-in it keeps before it uses the new registrations.
+  Until it has, everything goes on through the registrations already in use, so no session is
+  moved to another app under it. The change happens as soon as the policy arrives while the
+  app is open, and otherwise when it is next opened or someone next signs in.
+- **Refused keys use Kainor's.** A key that is missing or malformed (the tenant is neither a
+  GUID nor a domain name, a client ID is not a GUID, the read client ID is missing, or the write
+  app is the read app) means nothing custom applies: the app signs in through Kainor's
+  registrations, and what was entered in the app is still not used while the keys are set.
+- **The clash with `tenant.pin`.** A `signIn.tenantId` that is not the tenant ID in
+  `tenant.pin` is a clash, and nothing custom applies either. A domain name cannot be compared
+  with a tenant ID on the device, so with a pin set, give the tenant as its ID. A `tenant.pin`
+  that is not a tenant ID is ignored and listed, as it always is, so it is no clash: it pins
+  nothing and leaves the `signIn.` keys to apply.
+- **A managed devices policy only.** The three `signIn.` keys are read from a managed devices
+  policy, for an enrolled device, and not from a managed apps policy (see A Phone That Is Not
+  Enrolled, below). Intune's app channel reaches the app only while someone is signed in to app
+  protection, and the sign-out that applies a change ends that, so the keys would be gone before
+  they applied. Set in a managed apps policy, each is listed as not used, and nothing changes.
+
+Each refusal is listed under Settings, Managed by Your Organization, naming the key. The
+diagnostic report says whose app registrations are in use, "Kainor's", "the organization's
+(managed)" or "the organization's (saved)", and why the managed keys were refused, by kind:
+never a tenant ID or a client ID.
 
 ## Example policy
 
@@ -59,7 +101,9 @@ The keys above reach an enrolled device through iOS. They also reach a phone you
 organization does not manage, through Intune's app channel, once an app protection policy
 applies to the person (see [APP-PROTECTION.md](APP-PROTECTION.md)). In Intune that is an app
 configuration policy for **managed apps**, targeted at the custom app `com.kainor.tenantkeep.oncall`,
-with the same key names and values under General configuration settings.
+with the same key names and values under General configuration settings. The three `signIn.`
+keys are the exception: they are read from a managed devices policy only, and listed as not
+used when a managed apps policy sets them.
 
 Both channels feed one configuration. Each is read on its own, a key only one of them sets is
 used as it is, and where both set a key the stricter value is used, so neither policy can
@@ -90,7 +134,7 @@ effect the next time the app is opened, not in the session that fetched it.
 
 ## The Mac Menu Bar App
 
-TenantKeep's menu bar app for the Mac is a separate app, and it reads three settings, from a
+TenantKeep's menu bar app for the Mac is a separate app, and it reads six settings, from a
 managed preference for `com.kainor.tenantkeep.menubar`. In Intune: Devices,
 macOS, Configuration, a Preference file profile with that preference domain and a property
 list holding the keys. Only a value the organization manages counts; one written by hand
@@ -101,6 +145,7 @@ with `defaults` is ignored.
 | `menuBar.disabled` | boolean | The app is turned off on the organization's Macs. It says so, signs out whoever was signed in, and reads nothing |
 | `tenant.pin` | string, your tenant ID | The app may be signed in to this organization only. An account from any other is signed straight back out |
 | `modules.disabled` | array of strings, or one string with commas | The iPhone app's key. With `privilegedAccess` in it, the Roles view is gone and no role is activated from the Mac. The menu bar app has no other module it names |
+| `signIn.tenantId`, `signIn.readClientId`, `signIn.writeClientId` | strings | The iPhone app's keys, read the same way and with the same clash against this Mac's `tenant.pin`. Without them the menu bar app signs in through Kainor's registrations. They are read once when the app starts: a change applies the next time it starts, which empties every sign-in it keeps first |
 
 ```xml
 <dict>

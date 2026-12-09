@@ -15,7 +15,7 @@ import Foundation
 public struct OrganizationRegistration: Sendable, Equatable, Hashable {
 
     /// Where the configuration came from. Managed configuration wins over one entered in
-    /// the app and locks the setting (the plan's section 2, built in A3).
+    /// the app and locks the setting (the plan's section 2, `ManagedSignIn`).
     public enum Origin: String, Sendable, Equatable, Hashable {
         /// Intune app configuration, or the Mac's managed preferences.
         case managedConfiguration
@@ -106,6 +106,58 @@ public struct OrganizationRegistration: Sendable, Equatable, Hashable {
         let last = String(labels[labels.count - 1])
         return last.range(of: "^[a-z]{2,63}$", options: .regularExpression) != nil
             || last.range(of: "^xn--[a-z0-9-]+$", options: .regularExpression) != nil
+    }
+}
+
+/// What the organization's management channel says about which app registrations to sign
+/// in through: the `signIn.` keys of Intune app configuration on the phone, or the same keys
+/// as managed preferences on the Mac (A3).
+///
+/// Any of the three keys present locks the setting, whether or not they can be used: the
+/// configuration entered in the app is then not used and cannot be changed. Keys that cannot
+/// be used give Kainor's registrations (`RegistrationSource.choosing`).
+public enum ManagedSignIn: Sendable, Equatable {
+    /// None of the `signIn.` keys is set.
+    case absent
+    /// The organization's own registrations, from the managed keys.
+    case configured(OrganizationRegistration)
+    /// The keys are set but cannot be used, by kind. Nothing custom applies.
+    case refused(Refusal)
+
+    public enum Refusal: Sendable, Equatable {
+        /// A value is missing or malformed, by the field it is in.
+        case invalid(OrganizationRegistration.Problem)
+        /// `signIn.tenantId` is not the tenant in `tenant.pin`. With a pin set the tenant
+        /// must be given as that same tenant ID: a domain name cannot be compared with it
+        /// on the device, so it is a clash too.
+        case clashesWithTenantPin
+        /// Two of the organization's policies set different `signIn.` values.
+        case settingsDisagree
+    }
+
+    /// True when the organization manages the setting, so the app's own is not used.
+    public var locks: Bool { self != .absent }
+
+    /// The managed values as they arrived, each nil when its key is not set, checked as a
+    /// configuration entered in the app is and then against `tenantPin`, the organization's
+    /// own pin (a lowercase tenant ID), when it has one. A value of another type than text
+    /// arrives as its description, which never passes as a GUID or a domain.
+    public static func reading(tenantId: String?, readClientId: String?, writeClientId: String?,
+                               tenantPin: String?) -> ManagedSignIn {
+        guard tenantId != nil || readClientId != nil || writeClientId != nil else { return .absent }
+        let organization: OrganizationRegistration
+        do {
+            organization = try OrganizationRegistration(tenant: tenantId ?? "", readClientId: readClientId ?? "",
+                                                        writeClientId: writeClientId, origin: .managedConfiguration)
+        } catch let problem as OrganizationRegistration.Problem {
+            return .refused(.invalid(problem))
+        } catch {
+            return .refused(.invalid(.tenantNotRecognized))
+        }
+        if let pin = tenantPin?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), organization.tenant != pin {
+            return .refused(.clashesWithTenantPin)
+        }
+        return .configured(organization)
     }
 }
 

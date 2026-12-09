@@ -1066,6 +1066,7 @@ final class AppRootModel {
             SessionAuth.shared.addWindow(made, root: self)
             connectAppProtection()
             observeSessionEnds()
+            observeManagedSignIn()
         } catch {
             signInError = "TenantKeep couldn't start its sign-in system. Reinstalling the app usually fixes this."
         }
@@ -1101,6 +1102,12 @@ final class AppRootModel {
         defer { releaseRestoreWaiters() }
         defer { isRestoringSession = false }
         guard case .signedOut = mode, let auth else { return }
+        // The organization's managed configuration changed while the app was not running,
+        // or a change was refused before: the source wanted is put in use first, after every
+        // cache is emptied, so nobody is restored through the app the organization left
+        // (A3). Refused, it restores through the source in use, which the caches are for.
+        _ = await settleRegistrations(duringOwnRestore: true)
+        guard case .signedOut = mode else { return }
         isRestoringSession = true
         // Under way for the whole process, so no window changes the configuration while
         // this restore reads it (A2, R1-2).
@@ -1229,6 +1236,10 @@ final class AppRootModel {
         // erased before anyone signs in (this fix's first review, R1-6). The next tap signs
         // in.
         if await actOnRecordedEnd(for: nil) { return }
+        // A change of the organization's managed configuration not yet in use is put in use
+        // first, so the sign-in goes through the app the organization chose (A3). Refused,
+        // the sign-in goes through the source in use.
+        if registrations != wantedRegistrations { await settleRegistrations() }
         guard let auth else { return }
         isSigningIn = true
         signInError = nil
@@ -1500,41 +1511,135 @@ final class AppRootModel {
         endSession()
     }
 
-    // MARK: - the organization's own app registrations (CUSTOM-APP-PLAN.md, A2)
+    // MARK: - the organization's own app registrations (CUSTOM-APP-PLAN.md, A2 and A3)
 
-    /// Where the configuration entered in the app is kept: the app's own UserDefaults, which
-    /// the sign-in manager reads too (`RegistrationSource.onThisDevice`). A test gives its own.
+    /// Where the configuration entered in the app is kept: the app's own UserDefaults. Read
+    /// only for what is wanted (`wantedRegistrations`); no request reads it. A test gives its own.
     @ObservationIgnored var registrationStore: any OrganizationRegistrationStoring = OrganizationRegistrationStore.standard
+    /// The source every request uses, which the sign-in managers read too (A3, item 4). A
+    /// test gives its own.
+    @ObservationIgnored var registrationsInUse: RegistrationsInUse = .standard
+    /// What the organization's managed configuration says (the `signIn.` keys). A test
+    /// stands in for it.
+    @ObservationIgnored var managedSignIn: () -> ManagedSignIn = { ManagedConfigStore.managedSignIn() }
+    /// The token requests the process has with Microsoft, which a change waits for (A3,
+    /// item 5). A test gives its own.
+    @ObservationIgnored var tokenRequests: TokenRequestsInFlight = .process
+    /// How long a change waits for them before it is refused. A test makes it short.
+    @ObservationIgnored var tokenRequestsLimit: Duration = .seconds(20)
 
     /// Whose app registrations this device signs in through now: the organization's own, or
-    /// Kainor's. Read again each time, as the sign-in manager reads it for every request, and
+    /// Kainor's. The one the sign-in manager reads for every request (`RegistrationsInUse`),
     /// named by every approval link and approval lookup here.
-    var registrations: RegistrationSource { .onThisDevice(entered: registrationStore) }
+    var registrations: RegistrationSource { registrationsInUse.source }
+
+    /// Whose app registrations the configuration asks for: the managed configuration while
+    /// any `signIn.` key is set, otherwise the configuration entered in the app, otherwise
+    /// Kainor's. It becomes `registrations` once the app has signed out and emptied every
+    /// cache (`settleRegistrations`).
+    var wantedRegistrations: RegistrationSource {
+        .choosing(managed: managedSignIn(), entered: registrationStore.load())
+    }
+
+    /// True while the organization's managed configuration sets any `signIn.` key: the
+    /// configuration entered in the app is not used and cannot be changed (A4 shows it).
+    var registrationLocked: Bool { managedSignIn().locks }
 
     /// Puts `registration`, entered in the app, in place of the configuration kept on this
     /// device, or clears it with nil, so the next sign-in goes through it.
     ///
-    /// Signs out first, as the sign-out button does, and then empties every registration's
-    /// cache and the sign-in cache's Keychain group, as an organization's erase does
-    /// (`forgetEveryone`), whether or not anyone is shown as signed in. MSAL keeps its cache
-    /// per client ID, and every sign-out, sweep and restore afterwards resolves each
-    /// registration through the new configuration only: an account left in the old one's
-    /// clients (a restore that failed without Microsoft ending the session, a removal that
-    /// failed) could not be signed out from then on, and would come back if the
-    /// configuration were changed back (R1-1). Nothing changes, and nobody is signed out,
-    /// when `registration` is what is kept already.
+    /// Signs out first, as the sign-out button does, waits for every token request still
+    /// with Microsoft, and then empties every registration's cache and the sign-in cache's
+    /// Keychain group, as an organization's erase does (`forgetEveryone`), whether or not
+    /// anyone is shown as signed in (`changeRegistrations`). Nothing changes, and nobody is
+    /// signed out, when `registration` is what is kept already and in use.
     ///
-    /// Refused, with nothing changed, while this window's launch restore has not answered,
-    /// while a sign-in is open or a restore is under way in any window, and for a managed
-    /// configuration, which is read from the management channel and never kept (A3).
-    /// Refused after the sign-out, with the configuration unchanged, when anyone is still
-    /// signed in in the process (another window's session, the background check's restore),
-    /// when a sign-in or a sign-out began meanwhile, or when the caches could not all be
-    /// emptied. Returns whether the configuration kept is now `registration`.
+    /// Refused, with nothing changed, while the organization's managed configuration sets
+    /// the `signIn.` keys (A3), and for a managed configuration, which is read from the
+    /// management channel and never kept. Otherwise refused as `changeRegistrations` says.
+    /// Returns whether the configuration kept is now `registration`.
     @discardableResult
     func useOrganizationRegistration(_ registration: OrganizationRegistration?) async -> Bool {
-        guard registration?.origin != .managedConfiguration else { return false }
-        if registrationStore.load() == registration { return true }
+        guard registration?.origin != .managedConfiguration, !registrationLocked else { return false }
+        if registrationStore.load() == registration, registrations == wantedRegistrations { return true }
+        return await changeRegistrations(duringOwnRestore: false) {
+            // Managed keys that arrived during the change lock the setting: nothing is kept.
+            guard !self.registrationLocked else { return false }
+            if let registration {
+                guard self.registrationStore.save(registration) else { return false }
+            } else {
+                self.registrationStore.clear()
+            }
+            self.registrationsInUse.adopt(self.wantedRegistrations)
+            return true
+        }
+    }
+
+    /// Brings the source in use to the one wanted, when they differ: when the organization's
+    /// managed configuration has set, changed or removed the `signIn.` keys since the source
+    /// in use was adopted (A3, item 2). Removing them returns to what the app had saved.
+    /// Signs out first, by the same rule as a change entered in the app
+    /// (`changeRegistrations`); until it can, every request keeps the source in use, so a
+    /// session never moves to another app's client under it.
+    ///
+    /// Run by the launch restore before it restores, by a sign-in before it asks Microsoft,
+    /// and whenever the app's defaults change while it runs, which is how a new managed
+    /// configuration arrives. True when the source in use is now the one wanted.
+    @discardableResult
+    func settleRegistrations() async -> Bool {
+        await settleRegistrations(duringOwnRestore: false)
+    }
+
+    private func settleRegistrations(duringOwnRestore: Bool) async -> Bool {
+        guard registrations != wantedRegistrations else { return true }
+        guard !settlingRegistrations else { return false }
+        settlingRegistrations = true
+        defer { settlingRegistrations = false }
+        return await changeRegistrations(duringOwnRestore: duringOwnRestore) {
+            self.registrationsInUse.adopt(self.wantedRegistrations)
+            return true
+        }
+    }
+
+    @ObservationIgnored private var settlingRegistrations = false
+    @ObservationIgnored private var managedSignInObserver: ObserverToken?
+
+    /// Settles the source when the organization's managed configuration changes while the
+    /// app runs: iOS writes it into the app's defaults, and so does the app for Intune's app
+    /// channel (`ManagedConfigStore`). The observer goes with the window.
+    func observeManagedSignIn() {
+        guard managedSignInObserver == nil else { return }
+        managedSignInObserver = ObserverToken(NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isRestoringSession, self.registrations != self.wantedRegistrations else { return }
+                await self.settleRegistrations()
+            }
+        })
+    }
+
+    /// The change itself, shared by a change entered in the app and one the managed
+    /// configuration asks for: signs out first, waits for every token request still with
+    /// Microsoft, empties every cache, and then runs `commit`, which keeps and adopts the new
+    /// configuration, with no suspension after the last check.
+    ///
+    /// MSAL keeps its cache per client ID, and every sign-out, sweep and restore afterwards
+    /// resolves each registration through the new configuration only: an account left in
+    /// the old one's clients (a restore that failed without Microsoft ending the session, a
+    /// removal that failed) could not be signed out from then on, and would come back if the
+    /// configuration were changed back (A2 R1-1). A token request still with Microsoft would
+    /// save the old app's tokens after the caches are emptied (A2 R1-5): MSAL gives no way to
+    /// stop one, so the change waits for each to come back, and is refused if one is still
+    /// out after the wait or began during the emptying.
+    ///
+    /// Refused, with nothing changed, while this window's launch restore has not answered
+    /// (unless this is that restore, `duringOwnRestore`), or while a sign-in is open or a
+    /// restore is under way in any window. Refused after the sign-out, with the configuration
+    /// unchanged, when anyone is still signed in in the process (another window's session,
+    /// the background check's restore), when a sign-in or a sign-out began meanwhile, when a
+    /// token request is still out, or when the caches could not all be emptied.
+    private func changeRegistrations(duringOwnRestore: Bool, commit: () -> Bool) async -> Bool {
         await signOuts.waitForAll()
         // Before signing anyone out: a sign-in open or a restore under way in any window
         // refuses the change, so nobody is signed out for a change that is then refused.
@@ -1542,15 +1647,14 @@ final class AppRootModel {
         if case .live = mode {
             await signOut()
         }
-        // Checked after each wait, with no suspension between the last check and the save,
+        // Checked after each wait, with no suspension between the last check and the commit,
         // so nothing that reads the configuration begins in between (R1-2).
-        guard nobodyAndNothingUnderWay else { return false }
-        guard await auth.forgetEveryone(), nobodyAndNothingUnderWay else { return false }
-        guard let registration else {
-            registrationStore.clear()
-            return true
-        }
-        return registrationStore.save(registration)
+        guard nobodyAndNothingUnderWay(duringOwnRestore: duringOwnRestore) else { return false }
+        guard await tokenRequests.waitUntilNone(within: tokenRequestsLimit),
+              nobodyAndNothingUnderWay(duringOwnRestore: duringOwnRestore) else { return false }
+        guard await auth.forgetEveryone(), tokenRequests.isEmpty,
+              nobodyAndNothingUnderWay(duringOwnRestore: duringOwnRestore) else { return false }
+        return commit()
     }
 
     /// Nobody is signed in anywhere in the process, by the ledger every sign-in manager
@@ -1559,10 +1663,12 @@ final class AppRootModel {
     /// "Nobody is signed in" is that no manager acts as anyone (`anyoneActs`), not that the
     /// ledger names nobody: a restore that failed without Microsoft ending the session lets go
     /// of its person and leaves the ledger naming them, and the change must still go through
-    /// then, since that cached account is what it empties (R2-1).
-    private var nobodyAndNothingUnderWay: Bool {
+    /// then, since that cached account is what it empties (R2-1). `duringOwnRestore` is this
+    /// window's launch restore settling the source before it restores anyone.
+    private func nobodyAndNothingUnderWay(duringOwnRestore: Bool) -> Bool {
         if case .live = mode { return false }
-        return !ledger.anyoneActs && !signIns.isUnderWay && !signOuts.isFinishing && !isRestoringSession
+        return !ledger.anyoneActs && !signIns.isUnderWay && !signOuts.isFinishing
+            && (duringOwnRestore || !isRestoringSession)
     }
 
     /// The app's side of nobody being signed in. Shared by sign-out, by an organization's

@@ -47,10 +47,15 @@ final class MacModel {
         /// the second review's follow-up (2026-11-24) the Mac activated roles that the
         /// organization had turned off on the phone, as the watch did (R2-3).
         var modulesDisabled: Set<String> = []
+        /// `signIn.tenantId`, `signIn.readClientId` and `signIn.writeClientId`: the
+        /// organization's own app registrations, the iPhone app's keys, with the same clash
+        /// rule against this Mac's `tenant.pin` (A3). Absent unless one of them is forced.
+        var signIn: ManagedSignIn = .absent
 
         static let disabledKey = "menuBar.disabled"
         static let tenantPinKey = "tenant.pin"
         static let modulesDisabledKey = "modules.disabled"
+        static let signInKeys = (tenantId: "signIn.tenantId", read: "signIn.readClientId", write: "signIn.writeClientId")
 
         var privilegedAccessOff: Bool { modulesDisabled.contains("privilegedaccess") }
 
@@ -74,6 +79,13 @@ final class MacModel {
             default:                   names = []
             }
             modulesDisabled = Set(names.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty })
+            // A value of another type than text arrives as its description, which never
+            // passes as a tenant or a client ID, so it is refused rather than ignored.
+            func text(_ key: String) -> String? {
+                value(key).map { ($0 as? String) ?? String(describing: $0) }
+            }
+            signIn = .reading(tenantId: text(Self.signInKeys.tenantId), readClientId: text(Self.signInKeys.read),
+                              writeClientId: text(Self.signInKeys.write), tenantPin: tenantPin)
         }
 
         static let privilegedAccessOffMessage = "Your organization has turned off Privileged Access in TenantKeep."
@@ -174,12 +186,33 @@ final class MacModel {
     static let authConfiguration = AuthConfiguration(
         redirectUri: "msauth." + (Bundle.main.bundleIdentifier ?? "com.kainor.tenantkeep.menubar") + "://auth")
 
-    /// Whose app registrations this Mac signs in through: Kainor's, named outright for its
-    /// sign-in manager, its approval link and its approval lookup. Not the configuration
-    /// kept in UserDefaults, which on a Mac also reads managed preferences and anything
-    /// written with `defaults write`, with none of the iPhone's sign-out on a change or its
-    /// checks (A2, R1-3). A7 brings the organization's own here.
-    nonisolated static let registrations = RegistrationSource.kainor
+    /// Whose app registrations this Mac signs in through, for its sign-in manager, its
+    /// approval link and its approval lookup: the organization's own when its managed
+    /// preferences force the `signIn.` keys and they can be used, otherwise Kainor's (A3).
+    /// Never the configuration the iPhone app keeps in UserDefaults, which on a Mac anyone can
+    /// write with `defaults write` (A2, R1-3): only a value the organization forced counts.
+    ///
+    /// Read once, the first time it is needed, and kept for the whole run, so a session never
+    /// moves to another app's client under it; a change of the managed keys applies at the
+    /// next launch, which empties every cache first (`settleRegistrations`). The rest of A7
+    /// (entering one on the Mac, its checks) is not here.
+    static let registrations: RegistrationSource = source(for: Policy.current())
+
+    /// The source a policy asks for: its `signIn.` keys, or Kainor's.
+    static func source(for policy: Policy) -> RegistrationSource {
+        .choosing(managed: policy.signIn, entered: nil)
+    }
+
+    /// At launch, before the restore: when the source this run uses is not the one the
+    /// caches were last filled under (`inUse`, kept in this app's defaults), every cache is
+    /// emptied first, so an account signed in through the app the organization has left is
+    /// neither restored nor left where no sign-out reaches it. Recorded only once the caches
+    /// are empty; otherwise the next launch tries again.
+    static func settleRegistrations(_ wanted: RegistrationSource, inUse: RegistrationsInUse,
+                                    forget: () async -> Bool) async {
+        guard inUse.source != wanted else { return }
+        if await forget() { inUse.adopt(wanted) }
+    }
 
     /// What the menu says when the launch's restore did not finish within its time limit.
     static let restoreCutShortLine = "Microsoft didn't answer in time to restore your sign-in, so this Mac starts signed out. Sign in to carry on."
@@ -263,6 +296,7 @@ final class MacModel {
             return
         }
         let policy = Policy.current()
+        await Self.settleRegistrations(Self.registrations, inUse: .standard, forget: { await auth.forgetEveryone() })
         // Within a time limit: the restore asks Microsoft twice, and nothing else bounded
         // it but the sign-in library's 300-second request timeout (R4-2). A restore cut
         // short starts signed out and keeps what is cached, for the next sign-in.
@@ -292,7 +326,8 @@ final class MacModel {
     /// The sign-in manager and the session check, made once.
     private func prepare() -> MSALAuthManager? {
         if let auth { return auth }
-        guard let made = try? MSALAuthManager(config: Self.authConfiguration, registrations: { Self.registrations }) else { return nil }
+        let source = Self.registrations
+        guard let made = try? MSALAuthManager(config: Self.authConfiguration, registrations: { source }) else { return nil }
         auth = made
         session = MenuBarSession(
             record: .standard, ledger: .process,

@@ -40,7 +40,7 @@ final class RegistrationSourceTests: XCTestCase {
         XCTAssertEqual(Set(kainorIds.keys), Set(AppRegistration.allCases))
         for registration in AppRegistration.allCases {
             for source in [RegistrationSource.kainor, RegistrationSource(organization: nil),
-                           RegistrationSource.choosing(managed: nil, entered: nil)] {
+                           RegistrationSource.choosing(managed: .absent, entered: nil)] {
                 let resolved = source.resolve(registration)
                 XCTAssertEqual(resolved?.clientId, kainorIds[registration], registration.rawValue)
                 XCTAssertEqual(resolved?.clientId, registration.clientId, registration.rawValue)
@@ -100,9 +100,13 @@ final class RegistrationSourceTests: XCTestCase {
     func testManagedConfigurationWinsOverEntered() throws {
         let managed = try OrganizationRegistration(tenant: tenantId, readClientId: readId, writeClientId: nil, origin: .managedConfiguration)
         let entered = try OrganizationRegistration(tenant: "contoso.com", readClientId: writeId, writeClientId: nil, origin: .enteredInApp)
-        XCTAssertEqual(RegistrationSource.choosing(managed: managed, entered: entered).organization, managed)
-        XCTAssertEqual(RegistrationSource.choosing(managed: nil, entered: entered).organization, entered)
-        XCTAssertEqual(RegistrationSource.choosing(managed: managed, entered: nil).organization, managed)
+        XCTAssertEqual(RegistrationSource.choosing(managed: .configured(managed), entered: entered).organization, managed)
+        XCTAssertEqual(RegistrationSource.choosing(managed: .absent, entered: entered).organization, entered)
+        XCTAssertEqual(RegistrationSource.choosing(managed: .configured(managed), entered: nil).organization, managed)
+        // Managed keys that cannot be used lock the setting all the same: Kainor's, never
+        // the configuration entered in the app (A3).
+        XCTAssertEqual(RegistrationSource.choosing(managed: .refused(.clashesWithTenantPin), entered: entered), .kainor)
+        XCTAssertEqual(RegistrationSource.choosing(managed: .refused(.invalid(.readClientIdMissing)), entered: entered), .kainor)
     }
 
     func testRegistrationsByClientId() throws {
@@ -166,31 +170,71 @@ final class RegistrationSourceTests: XCTestCase {
 
     // MARK: - what MSAL is built from (A2)
 
-    /// The source the sign-in manager asks for every request is the configuration kept on
-    /// the device, read again each time: Kainor's with none, the organization's once one is
-    /// saved, Kainor's again once it is cleared. So a change made in one window reaches
-    /// every other window's manager and the background check without rebuilding them.
-    func testTheDevicesSourceIsWhatIsKeptReadAgainEachTime() throws {
-        let name = "RegistrationSourceTests.onThisDevice." + UUID().uuidString
+    /// The source the sign-in manager asks for every request is the one in use
+    /// (`RegistrationsInUse`, A3): Kainor's with nothing adopted, the organization's once one
+    /// is adopted, kept for the next launch with where it came from, and Kainor's again once
+    /// that is adopted. Saving a configuration entered in the app does not change it: only
+    /// `adopt` does, after the app has signed out and emptied every cache.
+    func testTheSourceInUseIsWhatWasLastAdoptedAndOutlivesALaunch() throws {
+        let name = "RegistrationSourceTests.inUse." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
+        let inUse = RegistrationsInUse(defaults: defaults)
         let store = OrganizationRegistrationStore(defaults: defaults)
 
-        XCTAssertEqual(RegistrationSource.onThisDevice(entered: store), .kainor)
-        XCTAssertEqual(RegistrationSource.onThisDevice(entered: store).resolve(.read)?.authority.absoluteString,
-                       "https://login.microsoftonline.com/common")
+        XCTAssertEqual(inUse.source, .kainor)
+        XCTAssertEqual(inUse.source.resolve(.read)?.authority.absoluteString, "https://login.microsoftonline.com/common")
 
         let entered = try XCTUnwrap(try organization().organization)
         XCTAssertTrue(store.save(entered))
-        let source = RegistrationSource.onThisDevice(entered: store)
+        XCTAssertEqual(inUse.source, .kainor, "saving what was entered is not adopting it")
+        XCTAssertEqual(RegistrationsInUse(defaults: defaults).source, .kainor)
+
+        inUse.adopt(RegistrationSource(organization: entered))
+        let source = inUse.source
         XCTAssertEqual(source.organization, entered)
         XCTAssertEqual(source.resolve(.read), ResolvedRegistration(clientId: readId, tenant: tenantId))
         XCTAssertEqual(source.resolve(.read)?.authority.absoluteString, "https://login.microsoftonline.com/" + tenantId)
         XCTAssertEqual(source.resolve(.deviceActions)?.clientId, writeId)
+        XCTAssertEqual(RegistrationsInUse(defaults: defaults).source, source, "the next launch reads what was adopted")
 
-        store.clear()
-        XCTAssertEqual(RegistrationSource.onThisDevice(entered: store), .kainor)
-        XCTAssertEqual(RegistrationSource.onThisDevice(entered: OrganizationRegistrationStore.none), .kainor)
+        let managed = try XCTUnwrap(try organization(write: nil, origin: .managedConfiguration).organization)
+        inUse.adopt(RegistrationSource(organization: managed))
+        XCTAssertEqual(RegistrationsInUse(defaults: defaults).source.organization?.origin, .managedConfiguration)
+        XCTAssertNil(RegistrationsInUse(defaults: defaults).source.organization?.writeClientId)
+
+        inUse.adopt(.kainor)
+        XCTAssertEqual(inUse.source, .kainor)
+        XCTAssertEqual(RegistrationsInUse(defaults: defaults).source, .kainor)
+        XCTAssertEqual(RegistrationsInUse(defaults: nil).source, .kainor)
+    }
+
+    /// Once the kept record is removed from under it (the erase after a wipe), `readAgain`
+    /// makes this process read what the next launch will (A3 R1-2). Until then it keeps
+    /// what it read.
+    func testReadingAgainAfterTheRecordIsRemovedGivesWhatTheNextLaunchReads() throws {
+        let name = "RegistrationSourceTests.readAgain." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let inUse = RegistrationsInUse(defaults: defaults)
+        let managed = try XCTUnwrap(try organization(write: nil, origin: .managedConfiguration).organization)
+        inUse.adopt(RegistrationSource(organization: managed))
+
+        defaults.removeObject(forKey: "organizationRegistration.inUse")
+        XCTAssertEqual(inUse.source.organization, managed, "what was read is kept until it is read again")
+        inUse.readAgain()
+        XCTAssertEqual(inUse.source, .kainor)
+        XCTAssertEqual(inUse.source, RegistrationsInUse(defaults: defaults).source)
+    }
+
+    /// What was kept and no longer passes validation reads as Kainor's.
+    func testAKeptSourceThatNoLongerValidatesIsKainors() throws {
+        let name = "RegistrationSourceTests.inUseBad." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let bad = try JSONSerialization.data(withJSONObject: ["tenant": "common", "readClientId": readId, "origin": "enteredInApp"])
+        defaults.set(bad, forKey: "organizationRegistration.inUse")
+        XCTAssertEqual(RegistrationsInUse(defaults: defaults).source, .kainor)
     }
 
     /// One MSAL client per client ID and authority. With Kainor's registrations each stands

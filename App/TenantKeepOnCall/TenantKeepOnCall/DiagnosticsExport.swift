@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import CoreTransferable
 import UniformTypeIdentifiers
+import AuthKit
 import DiagnosticsKit
 
 // Packaging a diagnostic report for support.
@@ -46,8 +47,19 @@ enum DiagnosticsExport {
             buildNumber: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown",
             osVersion: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
             deviceModel: hardwareIdentifier(),
-            tenantId: tenantId
+            tenantId: tenantId,
+            registrations: registrations()
         )
+    }
+
+    /// Whose app registrations are in use, by kind only (A3, item 7): the source every
+    /// request uses, why the organization's managed `signIn.` keys are refused when they
+    /// are, and whether a change waits for a sign-out. No tenant or client ID.
+    static func registrations(inUse: RegistrationsInUse = .standard,
+                              managed: ManagedSignIn = ManagedConfigStore.managedSignIn(),
+                              entered: any OrganizationRegistrationStoring = OrganizationRegistrationStore.standard) -> DiagnosticRegistrations {
+        DiagnosticRegistrations(inUse: inUse.source, managed: managed,
+                                wanted: .choosing(managed: managed, entered: entered.load()))
     }
 
     /// The machine identifier ("iPhone16,1"), which is more useful for triage than the

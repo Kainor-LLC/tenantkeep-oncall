@@ -182,9 +182,10 @@ public actor MSALAuthManager: AuthManaging {
     }
 
     /// - `registrations`: whose app registrations to sign in through, asked for every
-    ///   request. By default the configuration kept on this device
-    ///   (`RegistrationSource.onThisDevice`), so the background check and every window read
-    ///   the same one, and a manager made without naming it signs in where the app does.
+    ///   request. By default the configuration in use on this device
+    ///   (`RegistrationsInUse.standard`), the one the app reads too, so the background check
+    ///   and every window read the same one, and a manager made without naming it signs in
+    ///   where the app does.
     /// - `customerName`: the name the person gave a customer organization on this device,
     ///   by its tenant ID, for what a screen says when Microsoft ended the session while
     ///   working there (`SessionEndHeard`, L5). Asked only when such an end is heard; nil
@@ -192,7 +193,7 @@ public actor MSALAuthManager: AuthManaging {
     public init(config: AuthConfiguration, readRoutes: ReadRouteStore = .standard,
                 sessionEnds: SessionEndRecord = .standard,
                 registrations: @escaping @Sendable () -> RegistrationSource = {
-                    .onThisDevice(entered: OrganizationRegistrationStore.standard)
+                    RegistrationsInUse.standard.source
                 },
                 customerName: @escaping @Sendable (String) -> String? = { _ in nil }) throws {
         self.config = config
@@ -1203,8 +1204,12 @@ public actor MSALAuthManager: AuthManaging {
         let result: MSALResult
         do {
             result = try await withCheckedThrowingContinuation { cont in
+                // Counted until the library calls back (`TokenRequestsInFlight`, A3).
+                let inFlight = TokenRequestsInFlight.process
+                inFlight.begin()
                 DispatchQueue.main.async {
                     app.acquireToken(with: params) { result, error in
+                        inFlight.end()
                         if let result { cont.resume(returning: result) }
                         else { cont.resume(throwing: MSALFailure(error: error)) }
                     }
@@ -1285,6 +1290,9 @@ public actor MSALAuthManager: AuthManaging {
         let ask = ledger.ask(through: registration(of: app), interactive: false)
         let asked = SilentRequest.Asked(ask: ask, tenant: params.authority?.url.lastPathComponent,
                                         home: pinnedAccount?.tenantId, person: params.account?.identifier)
+        // The request is counted from here until the library calls back, waited for or not:
+        // a change of configuration waits for it (`TokenRequestsInFlight`, A3).
+        let app = CountedClient(app)
         do {
             return try await silentRequests.send(
                 asked, on: self,
@@ -1296,6 +1304,25 @@ public actor MSALAuthManager: AuthManaging {
                 removePerson: { (me: isolated MSALAuthManager, person: String) in me.sweep(.sessionEnded(person)) })
         } catch let refused as SilentRequest.Refused {
             throw MSALFailure(error: refused.error, standing: refused.standing, tenant: asked.tenant)
+        }
+    }
+
+    /// An MSAL client whose silent requests are counted in `TokenRequestsInFlight.process`
+    /// from when each is handed to MSAL until MSAL calls back, whether or not anyone still
+    /// waits for the answer. MSAL saves a token before it calls back and gives no way to stop
+    /// a request, so a change of configuration waits for the count to reach none (A3).
+    private struct CountedClient: @unchecked Sendable {
+        let client: MSALPublicClientApplication
+        init(_ client: MSALPublicClientApplication) { self.client = client }
+
+        func acquireTokenSilent(with params: MSALSilentTokenParameters,
+                                completionBlock: @escaping (MSALResult?, Error?) -> Void) {
+            let inFlight = TokenRequestsInFlight.process
+            inFlight.begin()
+            client.acquireTokenSilent(with: params) { result, error in
+                inFlight.end()
+                completionBlock(result, error)
+            }
         }
     }
 

@@ -369,4 +369,80 @@ final class MacModelWiringTests: XCTestCase {
         XCTAssertNil(model.rolesError)
         XCTAssertTrue(model.eligible.isEmpty)
     }
+
+    // MARK: - the organization's own app registrations from managed preferences (A3, item 6)
+
+    private let pinned = "4470dc21-a4b7-4729-a232-56d4c0eedf73"
+    private let otherTenant = "9b1f0e8a-3c2d-4e5f-8a7b-6c5d4e3f2a1b"
+    private let readApp = "11111111-2222-4333-8444-555555555555"
+    private let writeApp = "66666666-7777-4888-9999-aaaaaaaaaaaa"
+
+    /// A policy from forced values, as `Policy.current()` reads only what the organization forced.
+    private func policy(_ forced: [String: Any]) -> MacModel.Policy {
+        MacModel.Policy { forced[$0] }
+    }
+
+    /// No `signIn.` key forced: Kainor's registrations, as before.
+    func testWithNoManagedSignInKeysTheMacUsesKainors() {
+        let none = policy(["tenant.pin": pinned])
+        XCTAssertEqual(none.signIn, .absent)
+        XCTAssertEqual(MacModel.source(for: none), .kainor)
+        XCTAssertEqual(MacModel.source(for: policy([:])), .kainor)
+    }
+
+    /// The same three keys as the iPhone, forced: the organization's own registrations at its
+    /// tenant, with the write app when it is given.
+    func testForcedSignInKeysAreTheOrganizationsRegistrations() throws {
+        let forced = policy(["signIn.tenantId": pinned.uppercased(), "signIn.readClientId": readApp,
+                             "signIn.writeClientId": writeApp, "tenant.pin": pinned])
+        let expected = try OrganizationRegistration(tenant: pinned, readClientId: readApp, writeClientId: writeApp,
+                                                    origin: .managedConfiguration)
+        XCTAssertEqual(forced.signIn, .configured(expected))
+        let source = MacModel.source(for: forced)
+        XCTAssertEqual(source.organization, expected)
+        XCTAssertEqual(source.resolve(.read)?.authority.absoluteString, "https://login.microsoftonline.com/" + pinned)
+        XCTAssertEqual(source.resolve(.roleActivation)?.clientId, writeApp)
+    }
+
+    /// The clash rule against this Mac's `tenant.pin`: nothing custom applies.
+    func testASignInTenantThatIsNotTheMacsPinClashes() {
+        let clash = policy(["signIn.tenantId": otherTenant, "signIn.readClientId": readApp, "tenant.pin": pinned])
+        XCTAssertEqual(clash.signIn, .refused(.clashesWithTenantPin))
+        XCTAssertEqual(MacModel.source(for: clash), .kainor)
+    }
+
+    /// Malformed forced values, or values of another type than text, are refused by kind and
+    /// give Kainor's, never a guess.
+    func testMalformedForcedKeysAreRefusedByKind() {
+        XCTAssertEqual(policy(["signIn.tenantId": pinned]).signIn, .refused(.invalid(.readClientIdMissing)))
+        XCTAssertEqual(policy(["signIn.tenantId": pinned, "signIn.readClientId": 42]).signIn,
+                       .refused(.invalid(.readClientIdNotGUID)))
+        XCTAssertEqual(policy(["signIn.readClientId": readApp]).signIn, .refused(.invalid(.tenantMissing)))
+        XCTAssertEqual(MacModel.source(for: policy(["signIn.tenantId": "common", "signIn.readClientId": readApp])), .kainor)
+    }
+
+    /// At launch: a source that is not the one the caches were last filled under empties
+    /// every cache first, and is recorded only once they are empty.
+    func testALaunchWithAChangedSourceEmptiesTheCachesFirst() async throws {
+        let organization = try OrganizationRegistration(tenant: pinned, readClientId: readApp, writeClientId: nil,
+                                                        origin: .managedConfiguration)
+        let wanted = RegistrationSource(organization: organization)
+        let inUse = RegistrationsInUse(defaults: nil)
+        var forgets = 0
+
+        await MacModel.settleRegistrations(wanted, inUse: inUse, forget: { forgets += 1; return false })
+        XCTAssertEqual(forgets, 1)
+        XCTAssertEqual(inUse.source, .kainor, "not recorded while the caches could not be emptied")
+
+        await MacModel.settleRegistrations(wanted, inUse: inUse, forget: { forgets += 1; return true })
+        XCTAssertEqual(forgets, 2)
+        XCTAssertEqual(inUse.source, wanted)
+
+        await MacModel.settleRegistrations(wanted, inUse: inUse, forget: { forgets += 1; return true })
+        XCTAssertEqual(forgets, 2, "the same source empties nothing")
+
+        await MacModel.settleRegistrations(.kainor, inUse: inUse, forget: { forgets += 1; return true })
+        XCTAssertEqual(forgets, 3, "removing the managed keys empties the caches too")
+        XCTAssertEqual(inUse.source, .kainor)
+    }
 }

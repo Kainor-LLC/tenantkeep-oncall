@@ -10,11 +10,16 @@ import RelayKit
 //
 // Each test runs `AppRootModel.useOrganizationRegistration` on a root with a stand-in for the
 // sign-in manager and a stand-in for the store the configuration is kept in, both writing to
-// one record of what happened in what order. The stand-in sign-in reads the source from the
-// same store when it is asked to sign in, as `MSALAuthManager` reads
-// `RegistrationSource.onThisDevice` for every request. What no test here reaches: the real
+// one record of what happened in what order. The stand-in sign-in reads the source in use
+// (`RegistrationsInUse`, the same one the root reads) when it is asked to sign in, as
+// `MSALAuthManager` reads it for every request. What no test here reaches: the real
 // manager building its MSAL clients from that source (`MSALAuthManager.application(for:)`),
-// which needs MSAL and a device.
+// and its counting of the token requests it hands to MSAL (`TokenRequestsInFlight`), which
+// need MSAL and a device.
+//
+// A3 adds the organization's managed configuration (a stand-in for the `signIn.` keys): it
+// locks the setting, and a change of it is put in use only after signing out, waiting for
+// the token requests still with Microsoft and emptying every cache.
 
 private let home = "4470dc21-a4b7-4729-a232-56d4c0eedf73"
 private let person = AdminAccount(id: "aaaaaaaa-0000-4000-8000-000000000001." + home, tenantId: home,
@@ -61,9 +66,11 @@ private final class NotingStore: OrganizationRegistrationStoring, @unchecked Sen
 private actor NotingSignIn: AppSignIn {
     private let ledger: SharedSessionLedger
     private let happened: Happened
-    private let store: any OrganizationRegistrationStoring
+    private let inUse: RegistrationsInUse
     private var signedIn = SignedInPerson()
     private(set) var sourcesAtSignIn: [RegistrationSource] = []
+    /// The source in use when each restore asked, and whether the cache still held anyone.
+    private(set) var sourcesAtRestore: [RegistrationSource] = []
     /// Whom the cache holds.
     private(set) var cached: AdminAccount?
     /// Whether a restore that finds `cached` goes live, or fails as an expired token with no
@@ -73,11 +80,11 @@ private actor NotingSignIn: AppSignIn {
     private var holding: Set<String> = []
     private var held: [String: CheckedContinuation<Void, Never>] = [:]
 
-    init(ledger: SharedSessionLedger, happened: Happened, store: any OrganizationRegistrationStoring,
+    init(ledger: SharedSessionLedger, happened: Happened, inUse: RegistrationsInUse,
          cached: AdminAccount?, restoreAnswers: Bool, forgets: Bool = true) {
         self.ledger = ledger
         self.happened = happened
-        self.store = store
+        self.inUse = inUse
         self.cached = cached
         self.restoreAnswers = restoreAnswers
         self.forgets = forgets
@@ -107,6 +114,7 @@ private actor NotingSignIn: AppSignIn {
     var pendingReadUpdate: ReadUpdate? { nil }
     func restoreSession() async -> AdminAccount? {
         await wait("restore")
+        sourcesAtRestore.append(inUse.source)
         guard let cached else { return nil }
         // As the real manager's restore does: it acts as the cached person before asking for
         // a token, and a token that fails without Microsoft ending the session lets go of
@@ -120,7 +128,7 @@ private actor NotingSignIn: AppSignIn {
     }
     func signIn(handingOver scopes: [String], from earlier: (@Sendable (String) -> Bool)?) async throws -> (account: AdminAccount, earlierToken: String?) {
         happened.note("signIn")
-        sourcesAtSignIn.append(RegistrationSource.onThisDevice(entered: store))
+        sourcesAtSignIn.append(inUse.source)
         await wait("signIn")
         cached = person
         signedIn.set(person, in: ledger)
@@ -159,8 +167,17 @@ private actor NotingSignIn: AppSignIn {
     }
 }
 
+/// The organization's managed configuration, as the management channel says it now. A test
+/// changes it as Intune would.
+@MainActor
+private final class ManagedChannel {
+    var signIn: ManagedSignIn
+    init(_ signIn: ManagedSignIn) { self.signIn = signIn }
+}
+
 /// What several windows of one process share: the ledger, the sign-ins and sign-outs under
-/// way, the store the configuration is kept in, and the record of what happened.
+/// way, the store the configuration is kept in, the source in use, the managed
+/// configuration, the token requests with Microsoft, and the record of what happened.
 @MainActor
 private struct OneProcess {
     let ledger = SharedSessionLedger()
@@ -168,8 +185,15 @@ private struct OneProcess {
     let signOuts = SignOutsUnderWay()
     let happened = Happened()
     let store: NotingStore
-    init(kept: OrganizationRegistration?) {
+    let inUse = RegistrationsInUse(defaults: nil)
+    let managed: ManagedChannel
+    let tokenRequests = TokenRequestsInFlight()
+    /// `kept` entered in the app; `managed` from the management channel; the source in use
+    /// the one they ask for, unless `inUse` says otherwise (a change not yet put in use).
+    init(kept: OrganizationRegistration?, managed: ManagedSignIn = .absent, inUse: RegistrationSource? = nil) {
         store = NotingStore(kept, happened: happened)
+        self.managed = ManagedChannel(managed)
+        self.inUse.adopt(inUse ?? .choosing(managed: managed, entered: kept))
     }
 }
 
@@ -212,6 +236,10 @@ final class RegistrationConfigurationChangeTests: XCTestCase {
         let root = AppRootModel(sessionEnds: SessionEndRecord(defaults: nil), ledger: process.ledger, relay: relay(),
                                 signIn: signIn, signOuts: process.signOuts, signIns: process.signIns)
         root.registrationStore = process.store
+        root.registrationsInUse = process.inUse
+        let managed = process.managed
+        root.managedSignIn = { managed.signIn }
+        root.tokenRequests = process.tokenRequests
         root.eraseStandIn = { true }
         root.inFrontStandIn = { true }
         root.tenantStoreStandIn = InMemoryTenantStore()
@@ -221,14 +249,15 @@ final class RegistrationConfigurationChangeTests: XCTestCase {
 
     private func manager(in process: OneProcess, cached: AdminAccount?, restoreAnswers: Bool,
                         forgets: Bool = true) -> NotingSignIn {
-        NotingSignIn(ledger: process.ledger, happened: process.happened, store: process.store,
+        NotingSignIn(ledger: process.ledger, happened: process.happened, inUse: process.inUse,
                      cached: cached, restoreAnswers: restoreAnswers, forgets: forgets)
     }
 
     /// A root whose configuration kept is `kept`, restored as `person` when `live`, or at the
     /// sign-in screen after a restore that found nobody.
-    private func root(kept: OrganizationRegistration?, live: Bool) async throws -> (AppRootModel, NotingSignIn, NotingStore, OneProcess) {
-        let process = OneProcess(kept: kept)
+    private func root(kept: OrganizationRegistration?, live: Bool,
+                      managed: ManagedSignIn = .absent) async throws -> (AppRootModel, NotingSignIn, NotingStore, OneProcess) {
+        let process = OneProcess(kept: kept, managed: managed)
         let signIn = manager(in: process, cached: live ? person : nil, restoreAnswers: live)
         let root = window(in: process, signIn: signIn)
         // The launch restore: `person`, or nobody and the sign-in screen.
@@ -530,5 +559,206 @@ final class RegistrationConfigurationChangeTests: XCTestCase {
         XCTAssertEqual(process.happened.all, [])
         XCTAssertNil(process.store.load())
         XCTAssertEqual(other.mode, .live(person))
+    }
+
+    // MARK: - managed configuration (A3)
+
+    private func managedOrganization(write: String? = nil) throws -> OrganizationRegistration {
+        try organization(write: write, origin: .managedConfiguration)
+    }
+
+    /// Item 2: while the managed keys are set, the configuration entered in the app cannot be
+    /// changed or cleared: refused with nothing done and nobody signed out.
+    func testWhileManagedTheAppsOwnConfigurationCannotBeChanged() async throws {
+        let (root, _, store, process) = try await root(kept: nil, live: true,
+                                                       managed: .configured(try managedOrganization()))
+        XCTAssertTrue(root.registrationLocked)
+        XCTAssertEqual(root.registrations.organization, try managedOrganization())
+
+        let entered = await root.useOrganizationRegistration(try organization())
+        let cleared = await root.useOrganizationRegistration(nil)
+
+        XCTAssertFalse(entered)
+        XCTAssertFalse(cleared)
+        XCTAssertEqual(process.happened.all, [])
+        XCTAssertEqual(root.mode, .live(person))
+        XCTAssertNil(store.load())
+        XCTAssertEqual(root.registrations.organization, try managedOrganization())
+    }
+
+    /// Item 2 and 3: managed keys that cannot be used (a clash with `tenant.pin`) lock the
+    /// setting all the same, and nothing custom applies: what was entered in the app is not
+    /// used, Kainor's are.
+    func testRefusedManagedKeysLockAndGiveKainors() async throws {
+        let (root, _, _, process) = try await root(kept: try organization(), live: false,
+                                                   managed: .refused(.clashesWithTenantPin))
+        XCTAssertTrue(root.registrationLocked)
+        XCTAssertEqual(root.registrations, .kainor)
+        XCTAssertEqual(root.wantedRegistrations, .kainor)
+
+        let changed = await root.useOrganizationRegistration(nil)
+        XCTAssertFalse(changed)
+        XCTAssertEqual(process.happened.all, [])
+    }
+
+    /// Item 2: Intune sets the keys while someone is signed in through Kainor's. Nothing moves
+    /// under the session: requests keep the source in use until the change, which signs out
+    /// first, empties every cache and then puts the organization's in use; the next sign-in
+    /// goes through it.
+    func testManagedKeysArrivingSignOutFirstThenTheNextSignInUsesThem() async throws {
+        let (root, signIn, store, process) = try await root(kept: nil, live: true)
+        process.managed.signIn = .configured(try managedOrganization())
+
+        XCTAssertEqual(root.registrations, .kainor, "the session keeps the app it signed in through")
+        XCTAssertEqual(root.wantedRegistrations.organization, try managedOrganization())
+        XCTAssertTrue(root.registrationLocked)
+
+        let settled = await root.settleRegistrations()
+
+        XCTAssertTrue(settled)
+        XCTAssertEqual(process.happened.all, ["signOut", "forgetEveryone"])
+        XCTAssertEqual(root.mode, .signedOut)
+        XCTAssertNil(store.load(), "a managed configuration is never kept as the app's own")
+        XCTAssertEqual(process.inUse.source.organization, try managedOrganization())
+
+        await root.signIn()
+        let asked = await signIn.sourcesAtSignIn
+        XCTAssertEqual(asked.map(\.organization), [try managedOrganization()])
+    }
+
+    /// Item 2: removing the managed keys returns to what the app had saved, signing out first.
+    func testRemovingTheManagedKeysReturnsToWhatWasSavedSigningOutFirst() async throws {
+        let saved = try organization()
+        let (root, _, store, process) = try await root(kept: saved, live: true,
+                                                       managed: .configured(try managedOrganization()))
+        XCTAssertEqual(root.registrations.organization?.origin, .managedConfiguration)
+
+        process.managed.signIn = .absent
+        XCTAssertFalse(root.registrationLocked)
+        let settled = await root.settleRegistrations()
+
+        XCTAssertTrue(settled)
+        XCTAssertEqual(process.happened.all, ["signOut", "forgetEveryone"])
+        XCTAssertEqual(store.load(), saved)
+        XCTAssertEqual(root.registrations.organization, saved)
+        XCTAssertEqual(root.registrations.organization?.origin, .enteredInApp)
+    }
+
+    /// Nothing to settle: nobody is signed out.
+    func testSettlingWithNoChangeSignsNobodyOut() async throws {
+        let (root, _, _, process) = try await root(kept: nil, live: true,
+                                                   managed: .configured(try managedOrganization()))
+        let settled = await root.settleRegistrations()
+        XCTAssertTrue(settled)
+        XCTAssertEqual(process.happened.all, [])
+        XCTAssertEqual(root.mode, .live(person))
+    }
+
+    /// The managed keys changed while the app was not running: the launch restore empties
+    /// every cache and puts the new source in use before it restores, so nobody is restored
+    /// through the app the organization left.
+    func testTheLaunchRestorePutsAManagedChangeInUseBeforeRestoring() async throws {
+        let process = OneProcess(kept: nil, managed: .configured(try managedOrganization()), inUse: .kainor)
+        let signIn = manager(in: process, cached: person, restoreAnswers: true)
+        let root = window(in: process, signIn: signIn)
+
+        await root.restoreSession()
+
+        XCTAssertEqual(process.happened.all, ["forgetEveryone"])
+        XCTAssertEqual(process.inUse.source.organization, try managedOrganization())
+        let asked = await signIn.sourcesAtRestore
+        XCTAssertEqual(asked.map(\.organization), [try managedOrganization()], "the restore asked through the new source")
+        XCTAssertEqual(root.mode, .signedOut, "the person cached through Kainor's was not restored")
+        XCTAssertFalse(root.isRestoringSession)
+    }
+
+    /// A change not yet in use when the person taps Sign in is put in use first.
+    func testASignInPutsAPendingManagedChangeInUseFirst() async throws {
+        let (root, signIn, _, process) = try await root(kept: nil, live: false)
+        process.managed.signIn = .configured(try managedOrganization())
+
+        await root.signIn()
+
+        XCTAssertEqual(process.happened.all, ["forgetEveryone", "signIn"])
+        let asked = await signIn.sourcesAtSignIn
+        XCTAssertEqual(asked.map(\.organization), [try managedOrganization()])
+    }
+
+    // MARK: - token requests still with Microsoft (A3, item 5; A2 R1-5 and R3-2)
+
+    /// A token request still with Microsoft when the change begins: the caches are not
+    /// emptied until it has come back, so it cannot save the old app's tokens after them.
+    func testAChangeWaitsForATokenRequestStillInFlightBeforeEmptyingTheCaches() async throws {
+        let (root, _, store, process) = try await root(kept: nil, live: true)
+        process.tokenRequests.begin()
+        let changing = Task { await root.useOrganizationRegistration(try organization()) }
+        await until { process.happened.all == ["signOut"] }
+        // Turns go by and the caches are still not emptied while the request is out.
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(process.happened.all, ["signOut"], "the caches were emptied with a request still out")
+        XCTAssertNil(store.load())
+
+        process.tokenRequests.end()
+        let changed = try await changing.value
+
+        XCTAssertTrue(changed)
+        XCTAssertEqual(process.happened.all, ["signOut", "forgetEveryone", "save"])
+        XCTAssertEqual(root.registrations.organization, try organization())
+    }
+
+    /// The same for a managed change.
+    func testAManagedChangeWaitsForATokenRequestStillInFlight() async throws {
+        let (root, _, _, process) = try await root(kept: nil, live: false)
+        process.managed.signIn = .configured(try managedOrganization())
+        process.tokenRequests.begin()
+        let settling = Task { await root.settleRegistrations() }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(process.happened.all, [])
+        XCTAssertEqual(root.registrations, .kainor)
+
+        process.tokenRequests.end()
+        let settled = await settling.value
+
+        XCTAssertTrue(settled)
+        XCTAssertEqual(process.happened.all, ["forgetEveryone"])
+        XCTAssertEqual(root.registrations.organization, try managedOrganization())
+    }
+
+    /// A request still out at the end of the wait: refused, the caches are not emptied and
+    /// the configuration is unchanged.
+    func testARequestStillOutAfterTheWaitRefusesTheChange() async throws {
+        let (root, _, store, process) = try await root(kept: nil, live: false)
+        root.tokenRequestsLimit = .milliseconds(100)
+        process.tokenRequests.begin()
+        defer { process.tokenRequests.end() }
+
+        let changed = await root.useOrganizationRegistration(try organization())
+
+        XCTAssertFalse(changed)
+        XCTAssertEqual(process.happened.all, [])
+        XCTAssertNil(store.load())
+        XCTAssertEqual(root.registrations, .kainor)
+    }
+
+    /// A request that begins while the caches are being emptied may save into the old app's
+    /// cache after them: refused, and the configuration in use is unchanged.
+    func testARequestThatBeginsWhileTheCachesAreEmptiedRefusesTheChange() async throws {
+        let process = OneProcess(kept: nil)
+        let signIn = manager(in: process, cached: nil, restoreAnswers: false)
+        let root = window(in: process, signIn: signIn)
+        await root.restoreSession()
+        await signIn.hold("forgetEveryone")
+        let changing = Task { await root.useOrganizationRegistration(try organization()) }
+        await until { await signIn.isHeld("forgetEveryone") }
+        process.tokenRequests.begin()
+        defer { process.tokenRequests.end() }
+
+        await signIn.release("forgetEveryone")
+        let changed = try await changing.value
+
+        XCTAssertFalse(changed)
+        XCTAssertEqual(process.happened.all, ["forgetEveryone"])
+        XCTAssertNil(process.store.load())
+        XCTAssertEqual(root.registrations, .kainor)
     }
 }

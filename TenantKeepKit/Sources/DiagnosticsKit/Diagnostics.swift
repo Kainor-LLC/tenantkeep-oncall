@@ -313,13 +313,106 @@ public struct DiagnosticEnvironment: Sendable, Codable {
     /// identifies the customer organization, so it is their choice to share, and it is
     /// what lets Microsoft support correlate an audit log.
     public let tenantId: String?
+    /// Whose app registrations the app signs in through, by kind only (A3). Nil leaves the
+    /// line out.
+    public let registrations: DiagnosticRegistrations?
 
-    public init(appVersion: String, buildNumber: String, osVersion: String, deviceModel: String, tenantId: String?) {
+    public init(appVersion: String, buildNumber: String, osVersion: String, deviceModel: String, tenantId: String?,
+                registrations: DiagnosticRegistrations? = nil) {
         self.appVersion = appVersion
         self.buildNumber = buildNumber
         self.osVersion = osVersion
         self.deviceModel = deviceModel
         self.tenantId = tenantId
+        self.registrations = registrations
+    }
+}
+
+/// Whose app registrations are in use, for the report: Kainor's, or the organization's from
+/// managed configuration or saved in the app; why the organization's managed `signIn.` keys
+/// are not used, when they are not; and whether a change waits for a sign-out (A3). Kinds
+/// only: no tenant or client ID has anywhere to go, so none can reach the report.
+public struct DiagnosticRegistrations: Sendable, Codable, Equatable {
+
+    public enum InUse: String, Sendable, Codable, Equatable {
+        case kainors
+        case organizationsManaged
+        case organizationsSaved
+    }
+
+    /// Why the managed keys are not used, by kind.
+    public enum Refused: String, Sendable, Codable, Equatable {
+        case tenantMissing
+        case tenantNotRecognized
+        case readAppMissing
+        case readAppNotGUID
+        case writeAppNotGUID
+        case writeAppSameAsRead
+        case clashWithTenantPin
+        case policiesDisagree
+    }
+
+    public let inUse: InUse
+    public let managedRefused: Refused?
+    /// The configuration wanted is not the one in use yet: the app signs out and empties
+    /// every cache before it changes.
+    public let changeWaiting: Bool
+
+    public init(inUse: InUse, managedRefused: Refused?, changeWaiting: Bool) {
+        self.inUse = inUse
+        self.managedRefused = managedRefused
+        self.changeWaiting = changeWaiting
+    }
+
+    /// From the source every request uses, what the management channel says, and the source
+    /// wanted now.
+    public init(inUse: RegistrationSource, managed: ManagedSignIn, wanted: RegistrationSource) {
+        switch inUse.organization?.origin {
+        case nil: self.inUse = .kainors
+        case .managedConfiguration: self.inUse = .organizationsManaged
+        case .enteredInApp: self.inUse = .organizationsSaved
+        }
+        if case .refused(let refusal) = managed {
+            switch refusal {
+            case .invalid(.tenantMissing): managedRefused = .tenantMissing
+            case .invalid(.tenantNotRecognized): managedRefused = .tenantNotRecognized
+            case .invalid(.readClientIdMissing): managedRefused = .readAppMissing
+            case .invalid(.readClientIdNotGUID): managedRefused = .readAppNotGUID
+            case .invalid(.writeClientIdNotGUID): managedRefused = .writeAppNotGUID
+            case .invalid(.writeClientIdSameAsRead): managedRefused = .writeAppSameAsRead
+            case .clashesWithTenantPin: managedRefused = .clashWithTenantPin
+            case .settingsDisagree: managedRefused = .policiesDisagree
+            }
+        } else {
+            managedRefused = nil
+        }
+        changeWaiting = inUse != wanted
+    }
+
+    /// The report's lines, in fixed words.
+    public var reportLines: [String] {
+        var lines: [String]
+        switch inUse {
+        case .kainors: lines = ["App registrations: Kainor's"]
+        case .organizationsManaged: lines = ["App registrations: the organization's (managed)"]
+        case .organizationsSaved: lines = ["App registrations: the organization's (saved)"]
+        }
+        if let managedRefused {
+            let why: String
+            switch managedRefused {
+            case .tenantMissing: why = "tenant missing"
+            case .tenantNotRecognized: why = "tenant not recognized"
+            case .readAppMissing: why = "read app missing"
+            case .readAppNotGUID: why = "read app not a GUID"
+            case .writeAppNotGUID: why = "write app not a GUID"
+            case .writeAppSameAsRead: why = "write app is the read app"
+            case .clashWithTenantPin: why = "clash with tenant pin"
+            case .policiesDisagree: why = "policies disagree"
+            }
+            lines.append("App registrations from managed configuration refused: " + why)
+        }
+        if changeWaiting { lines.append("App registrations: a change waits for sign-out") }
+        return lines
     }
 }
 
@@ -495,6 +588,7 @@ public actor DiagnosticsRecorder {
         } else {
             lines.append("Tenant: not included")
         }
+        lines.append(contentsOf: environment.registrations?.reportLines ?? [])
         lines.append("")
         lines.append(DiagnosticReportText.safetySentence)
         lines.append("")

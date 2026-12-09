@@ -116,8 +116,9 @@ final class AppProtection {
         }
         URLCache.shared.removeAllCachedResponses()
         for defaults in [UserDefaults.standard, UserDefaults(suiteName: group)].compactMap({ $0 }) {
-            let domain = defaults === UserDefaults.standard ? (Bundle.main.bundleIdentifier ?? "") : group
-            eraseSettings(in: defaults, domain: domain)
+            let standard = defaults === UserDefaults.standard
+            eraseSettings(in: defaults, domain: standard ? (Bundle.main.bundleIdentifier ?? "") : group,
+                          inUse: standard ? .standard : nil)
         }
         return complete
     }
@@ -126,11 +127,17 @@ final class AppProtection {
     /// Microsoft ended a session (`SessionEndRecord`), which names nobody. An erase that
     /// follows a disabled account must not forget why the session ended (fix 5a), which the
     /// sign-in after it is to read (fix 5b).
-    nonisolated static func eraseSettings(in defaults: UserDefaults, domain: String) {
+    ///
+    /// `inUse`, the record of the app registrations in use kept in `defaults`, is told to
+    /// read again once its record has gone, so this process and the next launch agree on
+    /// Kainor's (A3 R1-2). The sign-ins and caches went before the settings, so no account
+    /// is left under the registrations it forgets.
+    nonisolated static func eraseSettings(in defaults: UserDefaults, domain: String, inUse: RegistrationsInUse? = nil) {
         for key in (defaults.persistentDomain(forName: domain) ?? [:]).keys
         where !Self.isMicrosofts(key) && !SessionEndRecord.outlastsAnErase(key) {
             defaults.removeObject(forKey: key)
         }
+        inUse?.readAgain()
     }
 
     /// Whether a file or folder is the app's to delete. Not Microsoft's SDK's own folders,
