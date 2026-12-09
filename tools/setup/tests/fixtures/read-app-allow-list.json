@@ -1,0 +1,12 @@
+{
+  "about": "What an organization's own read app may hold beside the read registration's list (docs/app-registrations.json, key read). Both sides test against this file: TenantKeepKit's CustomAppScriptFixtureTests holds RegistrationChecks.allowedOnReadApp to exactly the read list and these, and tools/setup/tests/New-TenantKeepCustomApp.Tests.ps1 holds the read app New-TenantKeepCustomApp.ps1 creates to exactly the same. Change all three together.",
+  "addsToTheReadList": [
+    "Application.Read.All",
+    "Directory.Read.All",
+    "User.Read",
+    "openid",
+    "profile",
+    "offline_access",
+    "email"
+  ]
+}

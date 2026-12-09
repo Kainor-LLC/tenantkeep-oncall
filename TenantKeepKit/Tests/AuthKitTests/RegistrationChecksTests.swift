@@ -206,12 +206,27 @@ final class RegistrationChecksTests: XCTestCase {
     /// use and the OpenID scopes pass.
     func testTheExactAllowListPasses() async throws {
         answer([principalKey(readId): owner(readId, Self.tenant)])
-        let granted = readList + ["Application.Read.All", "Directory.Read.All", "openid", "profile", "offline_access", "email"]
+        let granted = readList + ["Application.Read.All", "Directory.Read.All", "User.Read", "openid", "profile", "offline_access", "email"]
         let result = await run(try organization(), granted: granted)
         XCTAssertEqual(result, .passed(writeAppNotSetUp: false))
         XCTAssertEqual(RegistrationChecks.notAllowed(in: granted), [])
-        XCTAssertEqual(RegistrationChecks.allowedOnReadApp.count, Set((readList + ["openid", "profile", "offline_access", "email"]).map { $0.lowercased() }).count,
-                       "the read list, its two directory reads and the four OpenID scopes, nothing more")
+        XCTAssertEqual(RegistrationChecks.allowedOnReadApp.count, Set((readList + ["User.Read", "openid", "profile", "offline_access", "email"]).map { $0.lowercased() }).count,
+                       "the read list, its two directory reads, User.Read and the four OpenID scopes, nothing more")
+    }
+
+    /// A5c item 1 (Connor 2026-12-09): the Entra portal gives every new registration
+    /// User.Read, so a read app holding it passes, in Microsoft's spelling or its full name.
+    /// The permissions beside it, the writes on the signed-in person and on every user, are
+    /// still refused, and named.
+    func testUserReadOnTheReadAppPassesAndItsNeighboursAreStillRefused() async throws {
+        answer([principalKey(readId): owner(readId, Self.tenant)])
+        let result = await run(try organization(), granted: readList + ["User.Read", "https://graph.microsoft.com/user.read"])
+        XCTAssertEqual(result, .passed(writeAppNotSetUp: false))
+
+        for neighbour in ["User.ReadWrite", "User.ReadWrite.All", "User.Read.Write", "User.Read.Self", "Mail.Read"] {
+            let refusal = await refusal(try organization(), granted: readList + ["User.Read", neighbour])
+            XCTAssertEqual(refusal, .notAllowedOnReadApp([neighbour]), neighbour)
+        }
     }
 
     /// Item 1: Directory.ReadWrite.All is in no registration's table, so A5's list of writes

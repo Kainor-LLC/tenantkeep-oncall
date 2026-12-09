@@ -361,7 +361,8 @@ final class AppRegistrationTests: XCTestCase {
     /// Scopes written in the source that no registration holds, each with its reason. A
     /// permission added to a module without a home in `AppRegistration` fails the test below.
     private static let notRouted: [String: String] = [
-        "SecurityAlert.Read.All": "defined in SecurityKit, held in reserve, never requested"
+        "SecurityAlert.Read.All": "defined in SecurityKit, held in reserve, never requested",
+        "User.Read": "allowed on an organization's read app (RegistrationChecks, Connor 2026-12-09), never requested"
     ]
 
     func testEveryPermissionWrittenInTheSourceHasARegistration() throws {

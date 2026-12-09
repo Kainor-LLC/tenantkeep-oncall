@@ -1,0 +1,32 @@
+{
+  "about": "A sample permission list, shaped as docs/app-registrations.json, so the tests can show that New-TenantKeepCustomApp.ps1 takes its lists from the file it is given and not from anything written into it.",
+  "registrations": [
+    {
+      "key": "read",
+      "scopes": [
+        "Device.Read.All",
+        "AuditLog.Read.All",
+        "Directory.Read.All"
+      ],
+      "ownScopes": [],
+      "serviceScopes": []
+    },
+    {
+      "key": "actions",
+      "scopes": [
+        "GroupMember.ReadWrite.All",
+        "User.RevokeSessions.All"
+      ],
+      "ownScopes": [],
+      "serviceScopes": []
+    },
+    {
+      "key": "appProtection",
+      "scopes": [],
+      "ownScopes": [],
+      "serviceScopes": [
+        "https://msmamservice.api.application/DeviceManagementManagedApps.ReadWrite"
+      ]
+    }
+  ]
+}

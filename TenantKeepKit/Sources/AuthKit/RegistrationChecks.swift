@@ -328,11 +328,15 @@ public struct RegistrationChecks: Sendable {
 
     /// What the organization's read app may hold (decided by Connor 2026-12-09): the read
     /// registration's permissions, which include the directory reads these checks use
-    /// (`Application.Read.All`, `Directory.Read.All`, R1-3), and the OpenID scopes a sign-in
-    /// asks for or Microsoft adds. Normalized as `ReadPermissionCheck` compares them.
+    /// (`Application.Read.All`, `Directory.Read.All`, R1-3), the OpenID scopes a sign-in
+    /// asks for or Microsoft adds, and `User.Read`, which the Entra portal gives every new
+    /// registration (Connor 2026-12-09, A5c item 1; TenantKeep never asks for it).
+    /// Normalized as `ReadPermissionCheck` compares them.
+    /// `tools/setup/New-TenantKeepCustomApp.ps1` gives a read app exactly this, held to it by
+    /// `tools/setup/tests/fixtures/read-app-allow-list.json`.
     public static let allowedOnReadApp: Set<String> = {
         let openId = ["openid", "profile", "offline_access", "email"]
-        let lists = AppRegistration.read.scopes + [applicationRead, directoryRead] + openId
+        let lists = AppRegistration.read.scopes + [applicationRead, directoryRead, userRead] + openId
         return Set(lists.map(ReadPermissionCheck.normalize))
     }()
 
@@ -355,6 +359,7 @@ public struct RegistrationChecks: Sendable {
 
     static let applicationRead = "Application.Read.All"
     static let directoryRead = "Directory.Read.All"
+    static let userRead = "User.Read"
 
     private static func split(_ granted: [String]) -> [String] {
         granted.flatMap { $0.split(whereSeparator: \.isWhitespace).map(String.init) }
