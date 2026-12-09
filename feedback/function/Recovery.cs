@@ -240,9 +240,13 @@ public sealed class RecoveryHandler
 
     /// <summary>
     /// Moves the record to a new token's hash, keeping everything else it holds (the claims on
-    /// answers being posted among them, F4c and F4d), only over the record as read. When it was
-    /// written meanwhile it is read again and moved as it now stands; a record deleted
-    /// meanwhile is left gone. Null when it was not moved.
+    /// answers being posted among them, F4c and F4d) except the push address, only over the
+    /// record as read. When it was written meanwhile it is read again and moved as it now
+    /// stands; a record deleted meanwhile is left gone. Null when it was not moved.
+    ///
+    /// The push address (F7a) belongs to the phone that turned push on, which after a recovery
+    /// no longer holds the request and could not turn it off: its token no longer matches. So
+    /// the address is emptied, and the phone that recovered the request turns push on itself.
     /// </summary>
     async Task<Moved?> RotateAsync(FeedbackRecord record, string hmac)
     {
@@ -250,7 +254,10 @@ public sealed class RecoveryHandler
         for (var attempt = 0; attempt < 3; attempt++)
         {
             var token = NewToken();
-            if (await _store.RotateAsync(current, current.WithTokenHash(FeedbackRequest.TokenHash(token)), CancellationToken.None))
+            var moved = current.WithTokenHash(FeedbackRequest.TokenHash(token));
+            moved.PushToken = "";
+            moved.PushEnvironment = "";
+            if (await _store.RotateAsync(current, moved, CancellationToken.None))
                 return new Moved(current.Reference, token, current.Created);
             if (await _reports.FindAsync(current.RowKey, CancellationToken.None) is not { } again || again.EmailHmac != hmac) return null;
             current = again;

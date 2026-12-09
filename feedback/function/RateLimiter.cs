@@ -18,13 +18,13 @@ namespace Kainor.TenantKeep.Feedback;
 /// </summary>
 public sealed class RateLimiter
 {
-    public enum Kind { Send, Threads, Reply, Challenge, Attest, RecoverStart, RecoverFinish }
+    public enum Kind { Send, Threads, Reply, Challenge, Attest, RecoverStart, RecoverFinish, Push }
 
     /// <summary>Per attested key.</summary>
-    public const int SendPerKey = 5, ThreadsPerKey = 60, ReplyPerKey = 20, RecoverStartPerKey = 5, RecoverFinishPerKey = 10;
+    public const int SendPerKey = 5, ThreadsPerKey = 60, ReplyPerKey = 20, RecoverStartPerKey = 5, RecoverFinishPerKey = 10, PushPerKey = 20;
     /// <summary>Per address: the backstop for the three above, and the only limit for a challenge and an attestation.</summary>
     public const int SendPerAddress = 20, ThreadsPerAddress = 240, ReplyPerAddress = 80, ChallengePerAddress = 20, AttestPerAddress = 10,
-        RecoverStartPerAddress = 20, RecoverFinishPerAddress = 40;
+        RecoverStartPerAddress = 20, RecoverFinishPerAddress = 40, PushPerAddress = 80;
     /// <summary>
     /// Per email address, by its HMAC: codes asked for, and codes tried. A code also allows
     /// only <see cref="RecoveryHandler.MaxTries"/> tries of its own.
@@ -56,6 +56,7 @@ public sealed class RateLimiter
             Kind.Challenge => ChallengePerAddress,
             Kind.RecoverStart => RecoverStartPerAddress,
             Kind.RecoverFinish => RecoverFinishPerAddress,
+            Kind.Push => PushPerAddress,
             _ => AttestPerAddress,
         };
         return Count("a:" + kind + ":" + Hash(address ?? "unknown"), limit);
@@ -74,6 +75,7 @@ public sealed class RateLimiter
             Kind.Reply => ReplyPerKey,
             Kind.RecoverStart => RecoverStartPerKey,
             Kind.RecoverFinish => RecoverFinishPerKey,
+            Kind.Push => PushPerKey,
             _ => throw new ArgumentOutOfRangeException(nameof(kind), "Only calls made with an attested key are counted by key."),
         };
         return Count("k:" + kind + ":" + Hash(key), limit);

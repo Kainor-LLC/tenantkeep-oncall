@@ -2,9 +2,9 @@ namespace Kainor.TenantKeep.Feedback;
 
 /// <summary>
 /// The function's settings, from the app settings New-FeedbackService.ps1 writes. Nothing here
-/// is a secret: the GitHub App's private key, the key for the email HMAC and the mail
-/// resource's connection string are Key Vault secrets, read through the function's managed
-/// identity.
+/// is a secret: the GitHub App's private key, the key for the email HMAC, the mail
+/// resource's connection string, the APNs key and the GitHub webhook's secret are Key Vault
+/// secrets, read through the function's managed identity.
 /// </summary>
 public sealed class FeedbackOptions
 {
@@ -44,6 +44,29 @@ public sealed class FeedbackOptions
     /// <summary>Whether recovery codes can be sent.</summary>
     public bool MailConfigured => MailSender is not null && MailConnectionSecretUri is not null;
 
+    /// <summary>
+    /// The Key Vault secret that holds the feedback service's own APNs key, the .p8 file's
+    /// PEM, by its full URI, APNS_KEY_SECRET_URI (loop F7a). A key of its own, never the
+    /// relay's. Set together with <see cref="ApnsKeyId"/> and <see cref="ApnsTeamId"/> or not
+    /// at all; without them POST /feedback/push answers 503 unavailable.
+    /// </summary>
+    public string? ApnsKeySecretUri { get; init; }
+    /// <summary>The APNs key's ten-character key ID, APNS_KEY_ID, the provider token's kid.</summary>
+    public string? ApnsKeyId { get; init; }
+    /// <summary>Kainor's ten-character team ID, APNS_TEAM_ID, the provider token's iss.</summary>
+    public string? ApnsTeamId { get; init; }
+    /// <summary>
+    /// The Key Vault secret that holds the GitHub webhook's secret, by its full URI,
+    /// GITHUB_WEBHOOK_SECRET_URI. Without it POST /github/webhook answers 503 unavailable.
+    /// </summary>
+    public string? WebhookSecretUri { get; init; }
+
+    /// <summary>Whether replies can be pushed: the APNs key, its ID and the team ID are all set.</summary>
+    public bool ApnsConfigured => ApnsKeySecretUri is not null && ApnsKeyId is not null && ApnsTeamId is not null;
+
+    /// <summary>The app pushes go to: the iPhone app. The Mac menu bar app (F6) is not pushed to.</summary>
+    public const string ApnsTopic = "com.kainor.tenantkeep.oncall";
+
     public static FeedbackOptions FromEnvironment() => new()
     {
         StorageAccount = Required("FEEDBACK_STORAGE_ACCOUNT"),
@@ -60,7 +83,38 @@ public sealed class FeedbackOptions
             Environment.GetEnvironmentVariable("AZURE_FUNCTIONS_ENVIRONMENT")),
         MailSender = Mail(Environment.GetEnvironmentVariable("MAIL_SENDER"), Environment.GetEnvironmentVariable("MAIL_CONNECTION_SECRET_URI")).Sender,
         MailConnectionSecretUri = Mail(Environment.GetEnvironmentVariable("MAIL_SENDER"), Environment.GetEnvironmentVariable("MAIL_CONNECTION_SECRET_URI")).SecretUri,
+        ApnsKeySecretUri = ApnsSettings().SecretUri,
+        ApnsKeyId = ApnsSettings().KeyId,
+        ApnsTeamId = ApnsSettings().TeamId,
+        WebhookSecretUri = Optional(Environment.GetEnvironmentVariable("GITHUB_WEBHOOK_SECRET_URI")),
     };
+
+    static (string? SecretUri, string? KeyId, string? TeamId) ApnsSettings() => Apns(
+        Environment.GetEnvironmentVariable("APNS_KEY_SECRET_URI"),
+        Environment.GetEnvironmentVariable("APNS_KEY_ID"),
+        Environment.GetEnvironmentVariable("APNS_TEAM_ID"));
+
+    /// <summary>
+    /// The three APNs settings, all or none, the key ID and team ID each ten capital letters
+    /// or digits as Apple writes them. Anything else stops the service starting, so a half-made
+    /// setup is found at once rather than at the first reply.
+    /// </summary>
+    internal static (string? SecretUri, string? KeyId, string? TeamId) Apns(string? secretUri, string? keyId, string? teamId)
+    {
+        secretUri = Optional(secretUri);
+        keyId = Optional(keyId);
+        teamId = Optional(teamId);
+        var given = new[] { secretUri, keyId, teamId }.Count(v => v is not null);
+        if (given == 0) return (null, null, null);
+        if (given != 3)
+            throw new InvalidOperationException("The app settings APNS_KEY_SECRET_URI, APNS_KEY_ID and APNS_TEAM_ID are set together or not at all.");
+        static bool AppleId(string value) => value.Length == 10 && value.All(c => char.IsAsciiDigit(c) || char.IsAsciiLetterUpper(c));
+        if (!AppleId(keyId!) || !AppleId(teamId!))
+            throw new InvalidOperationException("The app settings APNS_KEY_ID and APNS_TEAM_ID are each ten capital letters or digits.");
+        return (secretUri, keyId, teamId);
+    }
+
+    static string? Optional(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
     /// <summary>
     /// The two mail settings, both or neither. One without the other stops the service

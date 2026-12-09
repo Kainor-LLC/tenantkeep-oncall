@@ -22,7 +22,7 @@ sealed class Attest(bool genuine) : IAppAttest
 }
 
 /// <summary>The table in memory.</summary>
-sealed class MemoryStore : IFeedbackStore, IRetentionState, IRecoveryStore
+sealed class MemoryStore : IFeedbackStore, IRetentionState, IRecoveryStore, IWebhookDeliveries
 {
     public Dictionary<string, FeedbackRecord> Rows { get; } = [];
     public Exception? AddFails { get; set; }
@@ -88,9 +88,35 @@ sealed class MemoryStore : IFeedbackStore, IRetentionState, IRecoveryStore
     {
         RowKey = r.RowKey, IssueNumber = r.IssueNumber, Reference = r.Reference,
         EmailHmac = r.EmailHmac, Created = r.Created, MissingSince = r.MissingSince,
-        ReplyClaims = r.ReplyClaims,
+        ReplyClaims = r.ReplyClaims, PushToken = r.PushToken, PushEnvironment = r.PushEnvironment,
         ETag = r.ETag,
     };
+
+    public Exception? ByIssueFails { get; set; }
+
+    public Task<IReadOnlyList<FeedbackRecord>> ByIssueAsync(int issue, CancellationToken cancel)
+    {
+        if (ByIssueFails is { } e) throw e;
+        return Task.FromResult<IReadOnlyList<FeedbackRecord>>([.. Rows.Values.Where(r => r.IssueNumber == issue).Select(Copy)]);
+    }
+
+    // The webhook's deliveries (IWebhookDeliveries, loop F7a): each delivery ID and when it was seen.
+
+    public Dictionary<string, DateTimeOffset> Deliveries { get; } = [];
+    public Exception? ClaimFails { get; set; }
+
+    public Task<bool> TryClaimAsync(string deliveryId, DateTimeOffset now, CancellationToken cancel)
+    {
+        if (ClaimFails is { } e) throw e;
+        return Task.FromResult(Deliveries.TryAdd(deliveryId, now));
+    }
+
+    public Task<int> DeleteDeliveriesAsync(DateTimeOffset before, CancellationToken cancel)
+    {
+        var old = Deliveries.Where(d => d.Value <= before).Select(d => d.Key).ToList();
+        foreach (var key in old) Deliveries.Remove(key);
+        return Task.FromResult(old.Count);
+    }
 
     public Task DeleteAsync(string tokenHash, CancellationToken cancel)
     {
@@ -311,7 +337,7 @@ sealed class FakeGitHub : IGitHub, IGitHubRepository
 }
 
 /// <summary>Every line the handler logs, written out with its values as a log sink would.</summary>
-sealed class CapturedLog : ILogger<FeedbackHandler>, ILogger<Retention>, ILogger<RecoveryHandler>
+sealed class CapturedLog : ILogger<FeedbackHandler>, ILogger<Retention>, ILogger<RecoveryHandler>, ILogger<PushHandler>, ILogger<WebhookHandler>
 {
     public List<string> Lines { get; } = [];
     public string All => string.Join("\n", Lines);
@@ -345,4 +371,34 @@ sealed class Clock(DateTimeOffset now) : TimeProvider
 {
     public DateTimeOffset Now { get; set; } = now;
     public override DateTimeOffset GetUtcNow() => Now;
+}
+
+/// <summary>APNs' stand-in: each push it was asked to send, answering as the test says.</summary>
+sealed class Apns(bool configured = true) : IApnsSender
+{
+    public List<(string DeviceToken, string Environment, string Reference)> Sent { get; } = [];
+    public Func<string, ApnsResult> Answer { get; set; } = _ => new ApnsResult(200, null);
+    public Exception? Fails { get; set; }
+    /// <summary>Runs before each push is answered: a test changes the record here, as the phone would meanwhile.</summary>
+    public Action? Before { get; set; }
+    public bool Configured => configured;
+    public Task<ApnsResult> SendAsync(string deviceToken, string environment, string reference, CancellationToken cancel)
+    {
+        if (Fails is { } e) throw e;
+        Sent.Add((deviceToken, environment, reference));
+        Before?.Invoke();
+        return Task.FromResult(Answer(deviceToken));
+    }
+}
+
+/// <summary>The webhook secret's stand-in.</summary>
+sealed class WebhookSecret(string? secret) : IWebhookSecret
+{
+    public bool Configured => secret is not null;
+    public int Reads { get; private set; }
+    public Task<byte[]> ReadAsync(CancellationToken cancel)
+    {
+        Reads++;
+        return Task.FromResult(Encoding.UTF8.GetBytes(secret!));
+    }
 }

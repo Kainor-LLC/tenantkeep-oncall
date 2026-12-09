@@ -6,8 +6,9 @@ namespace Kainor.TenantKeep.Feedback;
 
 /// <summary>
 /// POST /feedback/attest/challenge, POST /feedback/attest, POST /feedback, GET /feedback/threads,
-/// POST /feedback/threads/{ref}/reply, and POST /feedback/recover/start and /finish. Each reads
-/// the body, hands it to FeedbackHandler or RecoveryHandler, writes the answer. No logger here: nothing about a
+/// POST /feedback/threads/{ref}/reply, POST /feedback/recover/start and /finish, POST
+/// /feedback/push and POST /github/webhook. Each reads the body, hands it to FeedbackHandler,
+/// RecoveryHandler, PushHandler or WebhookHandler, writes the answer. No logger here: nothing about a
 /// request is written down, and the body is never logged.
 /// </summary>
 public sealed class FeedbackFunction
@@ -18,11 +19,15 @@ public sealed class FeedbackFunction
 
     readonly FeedbackHandler _handler;
     readonly RecoveryHandler _recovery;
+    readonly PushHandler _push;
+    readonly WebhookHandler _webhook;
 
-    public FeedbackFunction(FeedbackHandler handler, RecoveryHandler recovery)
+    public FeedbackFunction(FeedbackHandler handler, RecoveryHandler recovery, PushHandler push, WebhookHandler webhook)
     {
         _handler = handler;
         _recovery = recovery;
+        _push = push;
+        _webhook = webhook;
     }
 
     [Function("Send")]
@@ -53,6 +58,18 @@ public sealed class FeedbackFunction
     public async Task<IActionResult> RecoverFinish([HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "feedback/recover/finish")] HttpRequest request, CancellationToken cancel) =>
         Write(request, await _recovery.FinishAsync(await ReadAsync(request, cancel), CallerOf(request), cancel));
 
+    [Function("Push")]
+    public async Task<IActionResult> Push([HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "feedback/push")] HttpRequest request, CancellationToken cancel) =>
+        Write(request, await _push.SetAsync(await ReadAsync(request, cancel), CallerOf(request), cancel));
+
+    [Function("GitHubWebhook")]
+    public async Task<IActionResult> GitHubWebhook([HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "github/webhook")] HttpRequest request, CancellationToken cancel) =>
+        Write(request, await _webhook.HandleAsync(await ReadAsync(request, cancel),
+            request.Headers[WebhookHandler.SignatureHeader].ToString(),
+            request.Headers[WebhookHandler.EventHeader].ToString(),
+            request.Headers[WebhookHandler.DeliveryHeader].ToString(),
+            cancel));
+
     static FeedbackHandler.Caller CallerOf(HttpRequest request) => new(
         request.HttpContext.Connection.RemoteIpAddress?.ToString(),
         request.Headers[AttestKeyHeader].ToString() is { Length: > 0 } key ? key : null,
@@ -73,8 +90,9 @@ public sealed class FeedbackFunction
         return buffer.ToArray();
     }
 
-    static ContentResult Write(HttpRequest request, FeedbackHandler.Answer answer)
+    static IActionResult Write(HttpRequest request, FeedbackHandler.Answer answer)
     {
+        if (answer.Status == 204) return new NoContentResult();
         if (answer.RetryAfter is int seconds) request.HttpContext.Response.Headers.RetryAfter = seconds.ToString();
         return new ContentResult { StatusCode = answer.Status, Content = answer.Body, ContentType = "application/json; charset=utf-8" };
     }

@@ -362,6 +362,25 @@ public sealed class RecoveryTests
     }
 
     [Fact]
+    public async Task ARecoveredRequestNoLongerNotifiesThePhoneThatTurnedPushOn()
+    {
+        // Review finding F7a R1-1: the old phone has lost the request and could not turn push off.
+        var record = Report(142, OldToken);
+        record.PushToken = new string('a', 64);
+        record.PushEnvironment = PushRequest.Production;
+        var code = await StartAndReadCode();
+
+        var answer = await Recovery().FinishAsync(FinishBody(code), From(), default);
+        var token = Json(answer).GetProperty("requests")[0].GetProperty("token").GetString()!;
+
+        var moved = _store.Rows[FeedbackRequest.TokenHash(token)];
+        Assert.Equal("", moved.PushToken);
+        Assert.Equal("", moved.PushEnvironment);
+        Assert.Equal("TK-142", moved.Reference);
+        Assert.DoesNotContain(await _store.ByIssueAsync(142, default), r => r.PushToken.Length > 0);
+    }
+
+    [Fact]
     public async Task ARecordWrittenWhileItMovesIsMovedAsItNowStands()
     {
         Report(142, OldToken);
@@ -504,6 +523,7 @@ public sealed class RecoveryTests
         var record = new FeedbackRecord
         {
             RowKey = "old", IssueNumber = 7, Reference = "TK-7", EmailHmac = "h", Created = Now, MissingSince = Now.AddDays(-1), ReplyClaims = "[]",
+            PushToken = "ab12", PushEnvironment = "sandbox",
             ETag = new ETag("e"), Timestamp = Now,
         };
         var moved = record.WithTokenHash("new");
@@ -511,7 +531,11 @@ public sealed class RecoveryTests
         Assert.Equal("new", moved.RowKey);
         var skipped = new[] { nameof(FeedbackRecord.RowKey), nameof(FeedbackRecord.ETag), nameof(FeedbackRecord.Timestamp) };
         foreach (var property in typeof(FeedbackRecord).GetProperties().Where(p => p.CanWrite && !skipped.Contains(p.Name)))
+        {
+            // Every field is set on the record above, so a field left out of WithTokenHash shows here.
+            if (property.Name != nameof(FeedbackRecord.PartitionKey)) Assert.NotEqual(property.GetValue(new FeedbackRecord()), property.GetValue(record));
             Assert.Equal(property.GetValue(record), property.GetValue(moved));
+        }
     }
 
     [Fact]
@@ -649,7 +673,7 @@ public sealed class RecoveryTests
     /// A table with ETags, filtered queries and transactions within a partition, answering 404,
     /// 409 and 412 as Azure Tables does. A failed transaction changes nothing.
     /// </summary>
-    sealed class RecoveryTable : TableClient
+    internal sealed class RecoveryTable : TableClient
     {
         public Dictionary<string, (ITableEntity Entity, ETag ETag)> Rows { get; } = [];
         int _version;

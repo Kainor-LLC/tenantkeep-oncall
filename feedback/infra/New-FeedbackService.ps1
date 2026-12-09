@@ -16,29 +16,44 @@
     3. A Log Analytics workspace capped at 0.1 GB a day and Application Insights on it. Run
        watch/infra/Set-LogLocationBlanking.ps1 against the workspace afterwards, so its log
        keeps no city or country.
-    4. A Key Vault with role-based access and purge protection, holding two secrets, and a
-       third once recovery by email is set up:
+    4. A Key Vault with role-based access and purge protection, holding two secrets, and
+       more once recovery by email and push for replies are set up:
        feedback-email-key, 32 random bytes made in memory here when it does not exist (the key
        of the reply email's HMAC; it must never change, so an existing one is never
        replaced), and github-app-key, the GitHub App's private key, from -GitHubAppKeyPath
        when given; and mail-connection, the connection string of the Azure Communication
        Services Email resource that sends recovery codes (loop F5), from -MailConnectionPath
-       when given. Each goes straight to Key Vault's REST API from this process, never as an
-       argument to az, so none shows in the process list.
+       when given; apns-key, the feedback service's own APNs key (the .p8 file, loop F7a),
+       from -ApnsKeyPath when given; and github-webhook-secret, the secret GitHub signs the
+       webhook's deliveries with, from -WebhookSecretPath when given. Each goes straight to
+       Key Vault's REST API from this process, never as an argument to az, so none shows in
+       the process list.
     5. A Flex Consumption function app, .NET 10 isolated, with a system-assigned identity.
        httpsOnly is false when such an app is created, so it is set and then read back; the
        script stops if it is not true.
     6. The identity's roles, and nothing more: Storage Blob Data Owner and Storage Queue Data
        Contributor (the Functions host's own storage), Storage Table Data Contributor (the
        feedback table), Key Vault Secrets User (the vault's secrets: the email key, the App's
-       private key and, once stored, the mail connection string).
+       private key and, once stored, the mail connection string, the APNs key and the webhook
+       secret).
     7. The app settings the function reads (feedback/function/FeedbackOptions.cs). MAIL_SENDER
        and MAIL_CONNECTION_SECRET_URI only with -MailSender, and only once mail-connection is
        in the vault; until then recovery by email answers 503 recovery_unavailable.
+       APNS_KEY_SECRET_URI, APNS_KEY_ID and APNS_TEAM_ID only with -ApnsKeyId, and only once
+       apns-key is in the vault; until then POST /feedback/push answers 503 unavailable.
+       GITHUB_WEBHOOK_SECRET_URI once github-webhook-secret is in the vault; until then
+       POST /github/webhook answers 503 unavailable.
 
     The mail resource, its Kainor domain and the domain's DNS records are not made here: they
     are Connor's, by hand (feedback/README.md). The identity needs no further role for mail:
     it reads the connection string with Key Vault Secrets User.
+
+    Nor are the APNs key or the GitHub webhook made here (loop F7a). Connor creates a new APNs
+    key for the feedback service in the Apple Developer account, separate from the relay's
+    (check the account's count of APNs keys first: Apple allows only a few), downloads its .p8
+    file once, and passes it with -ApnsKeyId. He makes the webhook on the private repository
+    by hand, for issue comments, to the function's /github/webhook, with the same secret as
+    the file given to -WebhookSecretPath. This script creates nothing at Apple or GitHub.
 
     Nothing is published: the code goes up separately, on Connor's word, with
     func azure functionapp publish. The GitHub App and the repositories are made by hand
@@ -62,6 +77,23 @@
 .PARAMETER MailConnectionPath
     A file holding the mail resource's connection string (its Keys page), one line. Stored as
     mail-connection, replacing what is there. Only with -MailSender. Delete the file afterwards.
+
+.PARAMETER ApnsKeyPath
+    The feedback service's own APNs key, the .p8 file Apple offers once when the key is made.
+    Stored as apns-key, replacing what is there. Only with -ApnsKeyId. Keep the file somewhere
+    safe or delete it afterwards: Apple does not offer it again.
+
+.PARAMETER ApnsKeyId
+    That key's ten-character key ID, from the Keys page of the Apple Developer account. Leave it
+    out and push for replies stays unavailable.
+
+.PARAMETER ApnsTeamId
+    Kainor's ten-character team ID, the provider token's issuer. 72C7PQBP52 unless given.
+
+.PARAMETER WebhookSecretPath
+    A file holding the GitHub webhook's secret, one line, at least 16 characters: the same text
+    typed into the webhook's settings on the private repository. Stored as
+    github-webhook-secret, replacing what is there. Delete the file afterwards.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -72,6 +104,10 @@ param(
     [string] $GitHubAppKeyPath,
     [string] $MailSender,
     [string] $MailConnectionPath,
+    [string] $ApnsKeyPath,
+    [string] $ApnsKeyId,
+    [string] $ApnsTeamId = '72C7PQBP52',
+    [string] $WebhookSecretPath,
     [string] $Prefix = 'kainor-feedback-prod',
     [string] $Location = 'centralus'
 )
@@ -85,6 +121,12 @@ if ($GitHubAppKeyPath -and -not (Test-Path -LiteralPath $GitHubAppKeyPath -PathT
 if ($MailSender -and $MailSender -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { throw '-MailSender is the address codes are sent from.' }
 if ($MailConnectionPath -and -not $MailSender) { throw '-MailConnectionPath goes with -MailSender.' }
 if ($MailConnectionPath -and -not (Test-Path -LiteralPath $MailConnectionPath -PathType Leaf)) { throw "No file at $MailConnectionPath." }
+if ($ApnsKeyId -and $ApnsKeyId -cnotmatch '^[A-Z0-9]{10}$') { throw '-ApnsKeyId is the APNs key''s ten-character key ID.' }
+if ($ApnsTeamId -cnotmatch '^[A-Z0-9]{10}$') { throw '-ApnsTeamId is the ten-character team ID.' }
+if ($ApnsKeyPath -and -not $ApnsKeyId) { throw '-ApnsKeyPath goes with -ApnsKeyId.' }
+if ($ApnsKeyPath -and -not (Test-Path -LiteralPath $ApnsKeyPath -PathType Leaf)) { throw "No file at $ApnsKeyPath." }
+if ($WebhookSecretPath -and -not (Test-Path -LiteralPath $WebhookSecretPath -PathType Leaf)) { throw "No file at $WebhookSecretPath." }
+if ($WebhookSecretPath -and "$(Get-Content -LiteralPath $WebhookSecretPath -Raw)".Trim().Length -lt 16) { throw "The webhook secret in $WebhookSecretPath is shorter than 16 characters." }
 
 $group = "$Prefix-rg"
 $storage = ($Prefix -replace '-', '') + 'st'
@@ -96,6 +138,8 @@ $table = 'feedback'
 $emailSecret = 'feedback-email-key'
 $githubSecret = 'github-app-key'
 $mailSecret = 'mail-connection'
+$apnsSecret = 'apns-key'
+$webhookSecret = 'github-webhook-secret'
 
 function Invoke-Az {
     $out = & az @args --only-show-errors
@@ -208,6 +252,36 @@ if ($MailConnectionPath) {
     else { Write-Warning "$vault has no $mailSecret yet, so the mail settings were not written. Run this again with -MailSender and -MailConnectionPath; until then recovery by email is unavailable." }
 }
 
+# Push for replies (loop F7a): the same rule, the APNs settings only once the key is in the
+# vault, and the webhook's setting only once its secret is.
+$apnsReady = $false
+if ($ApnsKeyPath) {
+    if ($PSCmdlet.ShouldProcess("$vault/$apnsSecret", "Store the APNs key from $ApnsKeyPath")) {
+        Set-VaultSecret $apnsSecret (Get-Content -LiteralPath $ApnsKeyPath -Raw) 'application/x-pem-file'
+        $apnsReady = $true
+    } elseif ($WhatIfPreference -or $secrets -contains $apnsSecret) {
+        $apnsReady = $true
+    } else {
+        Write-Warning "$apnsSecret was not stored, so the APNs settings were not written."
+    }
+} elseif ($ApnsKeyId) {
+    if ($secrets -contains $apnsSecret) { $apnsReady = $true }
+    else { Write-Warning "$vault has no $apnsSecret yet, so the APNs settings were not written. Run this again with -ApnsKeyId and -ApnsKeyPath; until then push for replies is unavailable." }
+}
+$webhookReady = $false
+if ($WebhookSecretPath) {
+    if ($PSCmdlet.ShouldProcess("$vault/$webhookSecret", "Store the GitHub webhook's secret from $WebhookSecretPath")) {
+        Set-VaultSecret $webhookSecret (Get-Content -LiteralPath $WebhookSecretPath -Raw).Trim() 'text/plain'
+        $webhookReady = $true
+    } elseif ($WhatIfPreference -or $secrets -contains $webhookSecret) {
+        $webhookReady = $true
+    } else {
+        Write-Warning "$webhookSecret was not stored, so the webhook setting was not written."
+    }
+} elseif ($secrets -contains $webhookSecret) {
+    $webhookReady = $true
+}
+
 # 5. The function app, and httpsOnly read back
 $site = Find-Az functionapp show --name $function --resource-group $group
 if (-not $site) {
@@ -270,6 +344,14 @@ $settings = [ordered]@{
 if ($mailReady) {
     $settings['MAIL_SENDER'] = $MailSender
     $settings['MAIL_CONNECTION_SECRET_URI'] = "https://$vault.vault.azure.net/secrets/$mailSecret"
+}
+if ($apnsReady) {
+    $settings['APNS_KEY_SECRET_URI'] = "https://$vault.vault.azure.net/secrets/$apnsSecret"
+    $settings['APNS_KEY_ID'] = $ApnsKeyId
+    $settings['APNS_TEAM_ID'] = $ApnsTeamId
+}
+if ($webhookReady) {
+    $settings['GITHUB_WEBHOOK_SECRET_URI'] = "https://$vault.vault.azure.net/secrets/$webhookSecret"
 }
 if ($site -or $WhatIfPreference) {
     if ($PSCmdlet.ShouldProcess($function, "Set the app settings: $($settings.Keys -join ', ')")) {

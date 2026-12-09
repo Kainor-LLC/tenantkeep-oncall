@@ -465,11 +465,19 @@ public sealed class FeedbackHandler
         {
             if (c.ViaAppId is { } app && app == _github.AppId && FeedbackRequest.ReplyText(c.Body) is { } mine)
                 replies.Add(new { from = "you", text = mine, at = c.Created });
-            else if (c.ViaAppId is null && c.Association is "OWNER" or "MEMBER" && !c.Body.TrimStart().StartsWith('/'))
+            else if (IsKainorReply(c.ViaAppId, c.Association, c.Body))
                 replies.Add(new { from = "kainor", text = c.Body, at = c.Created });
         }
         return [.. replies];
     }
+
+    /// <summary>
+    /// A comment the app shows as Kainor's: by an owner or member of the organization, not
+    /// posted through an app, and not an instruction to the repository's automation (a body
+    /// that starts with a slash). The threads read and the webhook's push (loop F7a) both ask this.
+    /// </summary>
+    internal static bool IsKainorReply(long? viaAppId, string? association, string body) =>
+        viaAppId is null && association is "OWNER" or "MEMBER" && !body.TrimStart().StartsWith('/');
 }
 
 /// <summary>

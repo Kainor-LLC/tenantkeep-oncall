@@ -300,6 +300,7 @@ public sealed class AppAttestHandlerTests : IDisposable
             _looks++ == 0 ? Task.FromResult<FeedbackRecord?>(null) : inner.FindAsync(tokenHash, cancel);
         public Task<bool> AddAsync(FeedbackRecord record, CancellationToken cancel) => inner.AddAsync(record, cancel);
         public Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel) => inner.ReplaceAsync(record, cancel);
+        public Task<IReadOnlyList<FeedbackRecord>> ByIssueAsync(int issue, CancellationToken cancel) => inner.ByIssueAsync(issue, cancel);
         public Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel) => inner.AllAsync(cancel);
         public Task DeleteAsync(string tokenHash, CancellationToken cancel) => inner.DeleteAsync(tokenHash, cancel);
     }
@@ -328,6 +329,7 @@ public sealed class AppAttestHandlerTests : IDisposable
             return Task.FromResult(false);
         }
         public Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel) => throw new NotSupportedException();
+        public Task<IReadOnlyList<FeedbackRecord>> ByIssueAsync(int issue, CancellationToken cancel) => throw new NotSupportedException();
         public Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel) => throw new NotSupportedException();
         public Task DeleteAsync(string tokenHash, CancellationToken cancel) => throw new NotSupportedException();
     }

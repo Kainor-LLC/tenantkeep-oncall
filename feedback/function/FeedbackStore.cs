@@ -9,8 +9,9 @@ namespace Kainor.TenantKeep.Feedback;
 /// <summary>
 /// What the service keeps for one report (FEEDBACK-PLAN.md, "The service"): the SHA-256 of the
 /// phone's reply token as the row's key, the issue's number and reference, an HMAC of the
-/// reply email when one was given, and when it was sent. Never the token, the email, the text,
-/// the report, or any tenant, account or device identifier.
+/// reply email when one was given, when it was sent, and the push address while the person has
+/// asked for a notification of replies (loop F7a). Never the token, the email, the text, the
+/// report, or any tenant, account or device identifier beyond that push address.
 /// </summary>
 public sealed class FeedbackRecord : ITableEntity
 {
@@ -44,6 +45,15 @@ public sealed class FeedbackRecord : ITableEntity
     /// </summary>
     public string ReplyClaims { get; set; } = "";
 
+    /// <summary>
+    /// The APNs device token Kainor's replies on this request are pushed to, lowercase hex, as
+    /// POST /feedback/push turned it on (loop F7a); empty when push is off. Deleted when the
+    /// person turns it off, and when Apple answers BadDeviceToken or Unregistered for it.
+    /// </summary>
+    public string PushToken { get; set; } = "";
+    /// <summary>Which APNs environment <see cref="PushToken"/> belongs to, sandbox or production; empty when push is off.</summary>
+    public string PushEnvironment { get; set; } = "";
+
     /// <summary>The claims stored in <see cref="ReplyClaims"/>; none when it is empty or cannot be read.</summary>
     public List<ReplyClaimEntry> ReadClaims()
     {
@@ -62,9 +72,10 @@ public sealed class FeedbackRecord : ITableEntity
         ReplyClaims = claims.Count == 0 ? "" : JsonSerializer.Serialize(claims);
 
     /// <summary>
-    /// The same record under another reply token's hash, for recovery by email (loop F5): every
-    /// field it holds is kept, the claims on answers included. A field added to the record
-    /// must be copied here too (a test checks every property).
+    /// The same record under another reply token's hash: every field it holds is kept, the
+    /// claims on answers and the push address included. A field added to the record must be
+    /// copied here too (a test checks every property). Recovery by email (loop F5) empties the
+    /// push address on the copy it moves (RecoveryHandler.RotateAsync says why).
     /// </summary>
     public FeedbackRecord WithTokenHash(string tokenHash) => new()
     {
@@ -75,6 +86,8 @@ public sealed class FeedbackRecord : ITableEntity
         Created = Created,
         MissingSince = MissingSince,
         ReplyClaims = ReplyClaims,
+        PushToken = PushToken,
+        PushEnvironment = PushEnvironment,
     };
 }
 
@@ -128,6 +141,34 @@ public sealed class RecoveryCode : ITableEntity
     public int Tries { get; set; }
 }
 
+/// <summary>
+/// A GitHub webhook delivery that has sent its pushes (loop F7a), keyed by GitHub's delivery
+/// ID in its own partition, so a delivery sent again (GitHub's redeliver) sends nothing more.
+/// Deleted by the daily Retention run a week after it was seen.
+/// </summary>
+public sealed class WebhookDelivery : ITableEntity
+{
+    public const string Partition = "delivery";
+
+    public string PartitionKey { get; set; } = Partition;
+    /// <summary>GitHub's X-GitHub-Delivery, a GUID GitHub makes for each delivery.</summary>
+    public string RowKey { get; set; } = "";
+    public DateTimeOffset? Timestamp { get; set; }
+    public ETag ETag { get; set; }
+
+    public DateTimeOffset Seen { get; set; }
+}
+
+/// <summary>The webhook deliveries already taken (loop F7a).</summary>
+public interface IWebhookDeliveries
+{
+    /// <summary>
+    /// Records the delivery as taken. True the first time; false when it was taken before, so
+    /// its pushes are not sent again.
+    /// </summary>
+    Task<bool> TryClaimAsync(string deliveryId, DateTimeOffset now, CancellationToken cancel);
+}
+
 /// <summary>What recovery by email reads and writes in the same table (loop F5).</summary>
 public interface IRecoveryStore
 {
@@ -161,6 +202,8 @@ public interface IFeedbackStore
     /// (its ETag). False when it was written meanwhile or is no longer there.
     /// </summary>
     Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel);
+    /// <summary>Every report's record for this issue number; normally one (loop F7a, for the webhook).</summary>
+    Task<IReadOnlyList<FeedbackRecord>> ByIssueAsync(int issue, CancellationToken cancel);
     /// <summary>Every report's record, for the daily retention run (Retention.cs).</summary>
     Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel);
     /// <summary>Deletes the record whose reply token has this hash. Nothing happens when it is not there.</summary>
@@ -176,10 +219,12 @@ public interface IRetentionState
     Task SaveCursorAsync(string after, CancellationToken cancel);
     /// <summary>Deletes every recovery code that expired at or before <paramref name="now"/>; how many.</summary>
     Task<int> DeleteExpiredCodesAsync(DateTimeOffset now, CancellationToken cancel);
+    /// <summary>Deletes every webhook delivery seen at or before <paramref name="before"/>; how many.</summary>
+    Task<int> DeleteDeliveriesAsync(DateTimeOffset before, CancellationToken cancel);
 }
 
 /// <summary>The feedback table in Azure Table Storage, reached by the function's identity.</summary>
-public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecoveryStore
+public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecoveryStore, IWebhookDeliveries
 {
     public const string TableName = "feedback";
 
@@ -234,6 +279,15 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecov
         }
     }
 
+    public async Task<IReadOnlyList<FeedbackRecord>> ByIssueAsync(int issue, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        var found = new List<FeedbackRecord>();
+        await foreach (var record in _table.QueryAsync<FeedbackRecord>(r => r.PartitionKey == FeedbackRecord.Partition && r.IssueNumber == issue, cancellationToken: cancel))
+            found.Add(record);
+        return found;
+    }
+
     public async Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel)
     {
         await EnsureAsync(cancel);
@@ -282,6 +336,44 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecov
             }
         }
         return deleted;
+    }
+
+    public async Task<int> DeleteDeliveriesAsync(DateTimeOffset before, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        var old = new List<WebhookDelivery>();
+        await foreach (var delivery in _table.QueryAsync<WebhookDelivery>(r => r.PartitionKey == WebhookDelivery.Partition, cancellationToken: cancel))
+            if (delivery.Seen <= before) old.Add(delivery);
+        var deleted = 0;
+        foreach (var delivery in old)
+        {
+            try
+            {
+                await _table.DeleteEntityAsync(WebhookDelivery.Partition, delivery.RowKey, delivery.ETag, cancel);
+                deleted++;
+            }
+            catch (RequestFailedException e) when (e.Status is 412 or 404)
+            {
+                // Gone already: left as it is.
+            }
+        }
+        return deleted;
+    }
+
+    // The GitHub webhook (IWebhookDeliveries, loop F7a).
+
+    public async Task<bool> TryClaimAsync(string deliveryId, DateTimeOffset now, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        try
+        {
+            await _table.AddEntityAsync(new WebhookDelivery { RowKey = deliveryId, Seen = now }, cancel);
+            return true;
+        }
+        catch (RequestFailedException e) when (e.Status == 409)
+        {
+            return false;
+        }
     }
 
     // Recovery by email (IRecoveryStore).

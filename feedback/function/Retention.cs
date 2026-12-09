@@ -8,7 +8,8 @@ namespace Kainor.TenantKeep.Feedback;
 /// - a report's record (the token hash, the email HMAC, the issue number and reference, when
 ///   its issue went missing (MissingSince), the claims on the answers being posted or lately
 ///   posted (ReplyClaims: each answer's replyId hash, the try that holds it, when it was
-///   claimed and whether it was posted), and the push address once F7 adds one, all in its
+///   claimed and whether it was posted), and the push address and its environment while push
+///   is on (PushToken, PushEnvironment, loop F7a), all in its
 ///   one row) 90 days after its private issue
 ///   was closed, by GitHub's closed_at. An open issue's record is never deleted, so a
 ///   reopened issue keeps its record, and its 90 days start again when it is closed again.
@@ -30,7 +31,9 @@ namespace Kainor.TenantKeep.Feedback;
 /// - an App Attest key no assertion has used for 180 days (the table's Timestamp, written by
 ///   every counter update), unless one uses it while the run is deciding;
 /// - a recovery code (loop F5: the email address's HMAC, an HMAC of the code, its expiry and
-///   try count) whose 10 minutes are up and that nobody used, deleted, or replaced since.
+///   try count) whose 10 minutes are up and that nobody used, deleted, or replaced since;
+/// - a GitHub webhook delivery (loop F7a: GitHub's delivery ID and when it was seen) a week
+///   after it was seen, by when GitHub no longer offers to deliver it again.
 ///
 /// The reports are gone through in token hash order, starting after the last record the
 /// previous run went through (IRetentionState's cursor) and going round once, so a table larger
@@ -49,13 +52,14 @@ public sealed class Retention(IFeedbackStore reports, IRetentionState state, IAt
     public static readonly TimeSpan MissingKept = TimeSpan.FromDays(180);
     public static readonly TimeSpan ChallengeKept = TimeSpan.FromDays(1);
     public static readonly TimeSpan KeyUnused = TimeSpan.FromDays(180);
+    public static readonly TimeSpan DeliveryKept = TimeSpan.FromDays(7);
 
     /// <summary>
     /// How many of each were deleted (<paramref name="Gone"/>: reports whose issue was deleted;
     /// <paramref name="Lost"/>: reports whose issue answered 404 or 301 for 180 days), and how
     /// many reports were kept because GitHub could not be asked or did not show the issue.
     /// </summary>
-    public sealed record Outcome(int Reports, int Unread, int Challenges, int Keys, int Gone = 0, int Lost = 0, int Codes = 0);
+    public sealed record Outcome(int Reports, int Unread, int Challenges, int Keys, int Gone = 0, int Lost = 0, int Codes = 0, int Deliveries = 0);
 
     /// <summary>
     /// Whether a report's record goes, given its issue as GitHub answered: closed, with a
@@ -72,10 +76,11 @@ public sealed class Retention(IFeedbackStore reports, IRetentionState state, IAt
         var challenges = await ChallengesAsync(now, cancel);
         var keys = await KeysAsync(now, cancel);
         var codes = await CodesAsync(now, cancel);
+        var deliveries = await DeliveriesAsync(now, cancel);
         // Counts only: one line a day that says the run happened and what it did.
-        log.LogInformation("Retention reports={Reports} gone={Gone} lost={Lost} unread={Unread} challenges={Challenges} keys={Keys} codes={Codes}",
-            deleted, gone, lost, unread, challenges, keys, codes);
-        return new Outcome(deleted, unread, challenges, keys, gone, lost, codes);
+        log.LogInformation("Retention reports={Reports} gone={Gone} lost={Lost} unread={Unread} challenges={Challenges} keys={Keys} codes={Codes} deliveries={Deliveries}",
+            deleted, gone, lost, unread, challenges, keys, codes, deliveries);
+        return new Outcome(deleted, unread, challenges, keys, gone, lost, codes, deliveries);
     }
 
     async Task<(int Deleted, int Gone, int Lost, int Unread)> ReportsAsync(DateTimeOffset now, CancellationToken cancel)
@@ -303,6 +308,19 @@ public sealed class Retention(IFeedbackStore reports, IRetentionState state, IAt
         catch (Exception e) when (e is not OperationCanceledException)
         {
             log.LogWarning("Retention stopped deleting expired recovery codes: {Failure}.", e.GetType().Name);
+            return 0;
+        }
+    }
+
+    async Task<int> DeliveriesAsync(DateTimeOffset now, CancellationToken cancel)
+    {
+        try
+        {
+            return await state.DeleteDeliveriesAsync(now - DeliveryKept, cancel);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.LogWarning("Retention stopped deleting webhook deliveries: {Failure}.", e.GetType().Name);
             return 0;
         }
     }

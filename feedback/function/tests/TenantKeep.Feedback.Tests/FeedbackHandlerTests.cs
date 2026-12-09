@@ -763,6 +763,7 @@ public sealed class FeedbackHandlerTests
         public Task<FeedbackRecord?> FindAsync(string tokenHash, CancellationToken cancel) => inner.FindAsync(tokenHash, cancel);
         public Task<bool> AddAsync(FeedbackRecord record, CancellationToken cancel) => inner.AddAsync(record, cancel);
         public Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel) => Task.FromResult(false);
+        public Task<IReadOnlyList<FeedbackRecord>> ByIssueAsync(int issue, CancellationToken cancel) => inner.ByIssueAsync(issue, cancel);
         public Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel) => inner.AllAsync(cancel);
         public Task DeleteAsync(string tokenHash, CancellationToken cancel) => inner.DeleteAsync(tokenHash, cancel);
     }

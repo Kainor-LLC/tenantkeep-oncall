@@ -65,6 +65,36 @@ else
     builder.Services.AddSingleton<IRecoveryMail>(new NoRecoveryMail());
 }
 builder.Services.AddSingleton<RecoveryHandler>();
+// Push for replies (loop F7a): straight to APNs with the service's own key, never through the
+// relay, once APNS_KEY_SECRET_URI, APNS_KEY_ID and APNS_TEAM_ID are set; until then POST
+// /feedback/push answers 503 unavailable. The webhook answers 503 until
+// GITHUB_WEBHOOK_SECRET_URI is set.
+if (options.ApnsConfigured)
+{
+    var apnsKey = new KeyVaultSecretIdentifier(new Uri(options.ApnsKeySecretUri!));
+    builder.Services.AddSingleton<IApnsSender>(provider => new ApnsSender(
+        ApnsSender.NewHttpClient(),
+        new KeyVaultPrivateKey(Vault(options.ApnsKeySecretUri!), apnsKey.Name),
+        options.ApnsKeyId!,
+        options.ApnsTeamId!,
+        provider.GetRequiredService<TimeProvider>()));
+}
+else
+{
+    builder.Services.AddSingleton<IApnsSender>(new NoApnsSender());
+}
+if (options.WebhookSecretUri is { } webhookSecretUri)
+{
+    var webhookSecret = new KeyVaultSecretIdentifier(new Uri(webhookSecretUri));
+    builder.Services.AddSingleton<IWebhookSecret>(new KeyVaultWebhookSecret(Vault(webhookSecretUri), webhookSecret.Name));
+}
+else
+{
+    builder.Services.AddSingleton<IWebhookSecret>(new NoWebhookSecret());
+}
+builder.Services.AddSingleton<IWebhookDeliveries>(feedbackTable);
+builder.Services.AddSingleton<PushHandler>();
+builder.Services.AddSingleton<WebhookHandler>();
 // Retention (loop F2c): once a day, what the service keeps is deleted when its time is up.
 builder.Services.AddSingleton<Retention>();
 
