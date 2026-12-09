@@ -232,21 +232,18 @@ final class RegistrationLinkTests: A4RootTestCase {
         return window
     }
 
-    private func presented(over controller: UIViewController) async -> UIAlertController? {
-        for _ in 0..<50 {
-            if let alert = controller.presentedViewController as? UIAlertController { return alert }
-            try? await Task.sleep(for: .milliseconds(100))
+    private func presented(over controller: UIViewController, file: StaticString = #filePath, line: UInt = #line) async -> UIAlertController? {
+        await waitFor(within: .seconds(5), every: .milliseconds(100), file: file, line: line) {
+            controller.presentedViewController is UIAlertController
         }
-        return nil
+        return controller.presentedViewController as? UIAlertController
     }
 
     /// Waits until `controller` is presented and in its window, with no transition moving.
-    private func shown(_ controller: UIViewController) async {
-        for _ in 0..<50 {
-            if controller.view.window != nil, controller.transitionCoordinator == nil, !controller.isBeingPresented { return }
-            try? await Task.sleep(for: .milliseconds(100))
+    private func shown(_ controller: UIViewController, file: StaticString = #filePath, line: UInt = #line) async {
+        await waitFor(within: .seconds(5), every: .milliseconds(100), file: file, line: line) {
+            controller.view.window != nil && controller.transitionCoordinator == nil && !controller.isBeingPresented
         }
-        XCTFail("never shown")
     }
 
     /// With nothing open, the notice is presented by the window's own controller.

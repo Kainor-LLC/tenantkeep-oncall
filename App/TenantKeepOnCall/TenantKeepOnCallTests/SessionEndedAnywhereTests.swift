@@ -72,8 +72,9 @@ final class SessionEndActedOnInFrontTests: XCTestCase {
         return (root, erasures)
     }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        for _ in 0 ..< 200 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+    /// Waits until `condition` holds, failing at the line that waited after 2 seconds.
+    private func waitUntil(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async throws {
+        await waitFor(within: .seconds(2), every: .milliseconds(10), file: file, line: line, condition)
     }
 
     // MARK: - in front

@@ -349,10 +349,7 @@ final class GraphReadOneOutcomeTests: XCTestCase {
         // line, and the screen said none before the change.
         XCTAssertNil(filtered.errorMessage)
         filtered.openOnly = false
-        let deadline = ContinuousClock.now + .seconds(5)
-        while filtered.isLoading || filtered.errorMessage == nil, ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        await waitFor(within: .seconds(5)) { !filtered.isLoading && filtered.errorMessage != nil }
         XCTAssertFalse(filtered.isLoading)
         XCTAssertFalse(filtered.isFiltered)
         XCTAssertEqual(filtered.errorMessage, SecurityListModel.describe(SecurityError.cancelled))

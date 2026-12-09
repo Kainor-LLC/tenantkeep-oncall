@@ -331,10 +331,7 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
                         await model.load()
                         otherEnded.done = true
                     }
-                    let deadline = ContinuousClock.now + .seconds(5)
-                    while provider.policiesRead < 3, ContinuousClock.now < deadline {
-                        try? await Task.sleep(for: .milliseconds(10))
-                    }
+                    await waitFor(within: .seconds(5), every: .milliseconds(10)) { provider.policiesRead >= 3 }
                     XCTAssertEqual(provider.policiesRead, 3, "the other load's read began within five seconds of the prompt")
                     return nil
                 })

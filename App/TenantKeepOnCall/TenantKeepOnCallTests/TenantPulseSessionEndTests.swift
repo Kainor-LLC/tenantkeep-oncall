@@ -109,15 +109,15 @@ final class TenantPulseSessionEndTests: XCTestCase {
     /// The report from the failure summary to its end, once every one of the load's `calls`
     /// client lines has reached the recorder, from a task of its own: the one end, its line
     /// (the one that names a call) and the calls under it.
-    private func report(calls: Int) async -> (lines: [String], screen: DiagnosticEvent?, under: [DiagnosticEvent]) {
+    private func report(calls: Int, file: StaticString = #filePath, line: UInt = #line)
+        async -> (lines: [String], screen: DiagnosticEvent?, under: [DiagnosticEvent]) {
         var screen: DiagnosticEvent?
         var under: [DiagnosticEvent] = []
-        for _ in 0..<300 {
+        await waitFor(within: .seconds(3), every: .milliseconds(10), file: file, line: line) {
             let events = await DiagnosticsRecorder.shared.recentEvents()
             screen = events.first { $0.endpointTemplate == Self.pulse }
             if let screen { under = await DiagnosticsRecorder.shared.calls(under: screen.id) }
-            if screen != nil, under.count == calls { break }
-            try? await Task.sleep(for: .milliseconds(10))
+            return screen != nil && under.count == calls
         }
         let text = await DiagnosticsRecorder.shared.buildReport(environment: DiagnosticsExport.environment(tenantId: nil),
                                                                 includeTenantId: false)
@@ -130,7 +130,7 @@ final class TenantPulseSessionEndTests: XCTestCase {
     /// the client recorded listed under it, and none of them a failure of its own.
     private func assertOneEnd(calls: Int, heardOnThisLoad: Bool, _ name: String,
                               file: StaticString = #filePath, line: UInt = #line) async {
-        let (lines, screen, under) = await report(calls: calls)
+        let (lines, screen, under) = await report(calls: calls, file: file, line: line)
         guard let screen else { return XCTFail(name + "\n" + lines.joined(separator: "\n"), file: file, line: line) }
         XCTAssertGreaterThan(calls, 4, name, file: file, line: line)
         XCTAssertEqual(under.count, calls, name, file: file, line: line)

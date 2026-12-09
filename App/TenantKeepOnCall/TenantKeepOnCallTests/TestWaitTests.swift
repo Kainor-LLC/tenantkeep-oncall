@@ -10,8 +10,10 @@ import XCTest
 @MainActor
 final class TestWaitTests: XCTestCase {
 
-    /// Expects exactly one failure from this test, at `line` of this file, whose words
-    /// contain `words`. Anything else recorded is an unexpected failure.
+    /// Expects a failure from this test at `line` of this file whose words contain `words`:
+    /// the test fails if none is recorded. XCTExpectFailure takes every failure that matches,
+    /// so two at that line would pass too; it does not count them. Any failure that does not
+    /// match is an unexpected failure.
     private func expectOneFailure(at line: Int, saying words: String) {
         let options = XCTExpectedFailure.Options()
         options.issueMatcher = { issue in

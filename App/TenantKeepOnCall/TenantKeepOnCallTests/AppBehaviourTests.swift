@@ -1123,7 +1123,7 @@ final class InstantAlertsOwnOrganizationTests: XCTestCase {
         let (alerts, _) = relay(store(), service, session: "t-customer")
         addressGiven(alerts)
         alerts.planChanged(allows: true)
-        for _ in 0..<200 where service.lists.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        await waitFor(within: .seconds(2), every: .milliseconds(10)) { !service.lists.isEmpty }
         XCTAssertEqual(organizations(service), ["POST t-home"], "the check-in")
         XCTAssertEqual(service.lists, [["bg@contoso.com"]])
     }

@@ -160,8 +160,7 @@ final class WriteSessionEndedTests: XCTestCase {
                                      authenticate: { _ in .authenticated })
 
         model.confirmed(.revokeSessions)
-        let deadline = ContinuousClock.now + .seconds(3)
-        while model.errorMessage == nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+        await waitFor(within: .seconds(3)) { model.errorMessage != nil }
 
         let sentence = SessionStanding.endedSentence(heard: heard)
         XCTAssertEqual(model.errorMessage, sentence)
@@ -187,8 +186,7 @@ final class WriteSessionEndedTests: XCTestCase {
                                      authenticate: { _ in .authenticated })
 
         model.confirmed(.issueTemporaryAccessPass)
-        let deadline = ContinuousClock.now + .seconds(3)
-        while model.lastEntry == nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+        await waitFor(within: .seconds(3)) { model.lastEntry != nil }
 
         XCTAssertEqual(model.errorMessage, SessionStanding.endedSentence + " Nothing was issued.")
         XCTAssertNotEqual(model.errorMessage, UserActionsModel.passNotKnown)
@@ -212,8 +210,7 @@ final class WriteSessionEndedTests: XCTestCase {
                                      authenticate: { _ in .authenticated })
 
         model.confirmed(.authenticationWipe)
-        let deadline = ContinuousClock.now + .seconds(3)
-        while model.errorMessage == nil || model.working != nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+        await waitFor(within: .seconds(3)) { model.errorMessage != nil && model.working == nil }
 
         let sentence = SessionStanding.endedSentence(heard: heard)
         XCTAssertEqual(model.errorMessage, sentence)
@@ -242,8 +239,7 @@ final class WriteSessionEndedTests: XCTestCase {
         WipeGraph.reset()
 
         model.confirmed(.authenticationWipe)
-        let deadline = ContinuousClock.now + .seconds(3)
-        while model.errorMessage == nil || model.working != nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+        await waitFor(within: .seconds(3)) { model.errorMessage != nil && model.working == nil }
 
         XCTAssertEqual(model.errorMessage, SessionStanding.endedSentence
                        + " Removed: Microsoft Authenticator. Not removed: Phone, FIDO2 security key. Kept: Password. Run it again to remove what is left.")

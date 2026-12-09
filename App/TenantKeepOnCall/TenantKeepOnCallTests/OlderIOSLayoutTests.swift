@@ -249,7 +249,7 @@ final class OlderIOSLayoutTests: XCTestCase {
         await incidents.load()
         people.loadIfNeeded()
         groups.loadIfNeeded()
-        for _ in 0..<50 where people.entries.isEmpty || groups.visible.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+        await waitFor(within: .seconds(5), every: .milliseconds(100)) { !people.entries.isEmpty && !groups.visible.isEmpty }
         let lists: [(name: String, typed: String, query: () -> String, shown: () -> Int, view: AnyView)] = [
             ("Devices", "KIOSK", { devices.query }, { devices.visibleDevices.count },
              AnyView(DeviceListView(model: devices, isDemo: true, selection: .constant(nil), searchPresented: .constant(false)))),

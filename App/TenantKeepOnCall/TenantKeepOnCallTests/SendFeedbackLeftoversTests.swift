@@ -235,8 +235,7 @@ final class SendFeedbackLeftoversTests: XCTestCase {
         XCTAssertNotNil(left)
         ledger.endSession()
         // The ledger's announcement arrives on the main queue; nothing reads the shelf here.
-        let deadline = ContinuousClock.now + .seconds(2)
-        while left != nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+        await waitFor(within: .seconds(2)) { left == nil }
         XCTAssertNil(left, "the person's text, email, report and token are not held in memory after the session")
     }
 
@@ -320,10 +319,7 @@ final class SendFeedbackLeftoversTests: XCTestCase {
         } else {
             UserDefaults.standard.removeObject(forKey: ManagedConfiguration.userDefaultsKey)
         }
-        let deadline = ContinuousClock.now + .seconds(4)
-        while ManagedConfigStore.shared.config.feedbackDisabled != disabled, ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        await waitFor(within: .seconds(4)) { ManagedConfigStore.shared.config.feedbackDisabled == disabled }
         XCTAssertEqual(ManagedConfigStore.shared.config.feedbackDisabled, disabled, "the organization's settings did not arrive")
     }
 

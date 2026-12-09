@@ -225,8 +225,7 @@ final class ApprovalLookupAndDifferentAccountTests: XCTestCase {
                                      authenticate: { _ in .authenticated })
 
         model.confirmed(.revokeSessions)
-        let deadline = ContinuousClock.now + .seconds(3)
-        while model.pendingChallenge == nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+        await waitFor(within: .seconds(3)) { model.pendingChallenge != nil }
         XCTAssertNotNil(model.pendingChallenge)
         await model.continueSignIn()
 
@@ -248,8 +247,7 @@ final class ApprovalLookupAndDifferentAccountTests: XCTestCase {
                                      authenticate: { _ in .authenticated })
 
         model.confirmed(.issueTemporaryAccessPass)
-        let deadline = ContinuousClock.now + .seconds(3)
-        while model.lastEntry == nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+        await waitFor(within: .seconds(3)) { model.lastEntry != nil }
 
         XCTAssertEqual(model.errorMessage, GraphError.differentAccountLine + " Nothing was issued.")
         XCTAssertNotEqual(model.errorMessage, UserActionsModel.passNotKnown)

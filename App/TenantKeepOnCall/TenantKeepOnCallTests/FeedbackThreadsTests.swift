@@ -247,7 +247,7 @@ final class FeedbackThreadsTests: XCTestCase {
         let inbox = F4.inbox(service, F4.store([F4.request(1)]), log: log)
 
         let help = Task { await inbox.refresh(.opened) }
-        for _ in 0..<2000 where service.calls == 0 { try await Task.sleep(nanoseconds: 1_000_000) }
+        await waitFor(within: .seconds(2), every: .milliseconds(1)) { service.calls != 0 }
         XCTAssertEqual(service.calls, 1, "the read is out")
         let sendFeedback = Task { () -> (Bool, String) in
             let asked = await inbox.refresh(.opened)

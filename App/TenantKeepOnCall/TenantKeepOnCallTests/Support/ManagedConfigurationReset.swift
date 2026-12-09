@@ -19,10 +19,7 @@ import ManagedConfigKit
 @MainActor
 func resetManagedConfiguration(file: StaticString = #filePath, line: UInt = #line) async {
     ManagedConfigurationReset.removeKeys()
-    let deadline = ContinuousClock.now + .seconds(4)
-    while !ManagedConfigurationReset.storeCaughtUp, ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+    await waitFor(within: .seconds(4), file: file, line: line) { ManagedConfigurationReset.storeCaughtUp }
     XCTAssertFalse(ManagedConfigStore.shared.config.isManaged, "the organization settings were not cleared", file: file, line: line)
 }
 

@@ -159,11 +159,7 @@ private final class PartialGraph: URLProtocol {
 
 /// Waits until `done` holds, or fails the test at the line that waited once three seconds pass.
 private func settle(until done: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
-    let deadline = ContinuousClock.now + .seconds(3)
-    while !done(), ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(5))
-    }
-    if !done() { XCTFail("waited three seconds and what the test waits for never held", file: file, line: line) }
+    await waitFor(within: .seconds(3), file: file, line: line, done)
 }
 
 // MARK: - People

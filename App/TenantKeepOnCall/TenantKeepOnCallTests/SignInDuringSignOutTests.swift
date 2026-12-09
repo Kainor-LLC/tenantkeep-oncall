@@ -227,8 +227,9 @@ final class SignInDuringSignOutTests: XCTestCase {
         return (root, signIn)
     }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        for _ in 0 ..< 500 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+    /// Waits until `condition` holds, failing at the line that waited after 5 seconds.
+    private func waitUntil(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async throws {
+        await waitFor(within: .seconds(5), every: .milliseconds(10), file: file, line: line, condition)
     }
 
     /// The session ends elsewhere while this window's sign-out waits on the alert service
@@ -299,10 +300,7 @@ final class SignInDuringSignOutTests: XCTestCase {
         // Sign in in the other window: nothing is signing out, so Microsoft's sheet opens.
         await otherManager.holdNextSignIn()
         let signingIn = Task { await otherWindow.signIn() }
-        for _ in 0 ..< 500 {
-            if await otherManager.isHoldingSignIn { break }
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await waitFor(within: .seconds(5), every: .milliseconds(10)) { await otherManager.isHoldingSignIn }
         let sheetOpen = await otherManager.isHoldingSignIn
         XCTAssertTrue(sheetOpen, "Microsoft's sign-in is open")
 

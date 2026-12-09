@@ -235,7 +235,7 @@ final class DeinitPathTests: XCTestCase {
         // Out of the scene first, as unlocking does: a visible window is held by its scene.
         window?.isHidden = true
         await Task.detached { autoreleasepool { handover.letGo() } }.value
-        for _ in 0..<50 where window != nil { try await Task.sleep(for: .milliseconds(20)) }
+        await waitFor(within: .seconds(1), every: .milliseconds(20)) { window == nil }
         XCTAssertNil(window)
         scene.windows.filter { $0.windowLevel == .normal }.forEach { $0.accessibilityElementsHidden = false }
         scene.windows.first { $0.windowLevel == .normal && !$0.isHidden }?.makeKey()

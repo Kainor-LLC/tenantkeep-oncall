@@ -155,9 +155,17 @@ final class InstantAlertsScreenStatesTests: XCTestCase {
         InstantAlertsSetup(token: { _ in "stand-in" }, tenantId: "t-home", watching: { _, own in own }, person: { "person-1" })
     }
 
-    private func waitForRegistrations(_ count: Int) async {
-        let until = Date().addingTimeInterval(2)
-        while service.registrations < count, Date() < until { try? await Task.sleep(for: .milliseconds(20)) }
+    /// Waits until the service has taken `count` registrations, failing at the line that
+    /// waited after two seconds, then 50 milliseconds more for what follows them.
+    private func waitForRegistrations(_ count: Int, file: StaticString = #filePath, line: UInt = #line) async {
+        await waitFor(within: .seconds(2), every: .milliseconds(20), file: file, line: line) { service.registrations >= count }
+        try? await Task.sleep(for: .milliseconds(50))
+    }
+
+    /// The same wait where the test expects fewer than `count` registrations: the two
+    /// seconds passing is the expected outcome, and the assertions after it say so.
+    private func pauseForRegistrations(_ count: Int) async {
+        await pauseUntil(within: .seconds(2), every: .milliseconds(20)) { service.registrations >= count }
         try? await Task.sleep(for: .milliseconds(50))
     }
 
@@ -256,7 +264,7 @@ final class InstantAlertsScreenStatesTests: XCTestCase {
 
         alerts.planChanged(allows: true)
         alerts.planChanged(allows: true)
-        await waitForRegistrations(2)
+        await pauseForRegistrations(2)
         XCTAssertEqual(service.registrations, 1, "no second check-in in this launch")
     }
 
@@ -319,8 +327,7 @@ final class InstantAlertsScreenStatesTests: XCTestCase {
         await held.hold()
         alerts.registered(token: Self.sameAddress)
         alerts.planChanged(allows: true)
-        let until = Date().addingTimeInterval(2)
-        while await held.registrationsOut < 1, Date() < until { try? await Task.sleep(for: .milliseconds(20)) }
+        await waitFor(within: .seconds(2), every: .milliseconds(20)) { await held.registrationsOut >= 1 }
         let out = await held.registrationsOut
         XCTAssertEqual(out, 1, "the check-in with the old address is out")
 
@@ -344,14 +351,13 @@ final class InstantAlertsScreenStatesTests: XCTestCase {
         await held.hold()
         alerts.registered(token: Self.sameAddress)
         alerts.planChanged(allows: true)
-        let until = Date().addingTimeInterval(2)
-        while await held.registrationsOut < 1, Date() < until { try? await Task.sleep(for: .milliseconds(20)) }
+        await waitFor(within: .seconds(2), every: .milliseconds(20)) { await held.registrationsOut >= 1 }
         let out = await held.registrationsOut
         XCTAssertEqual(out, 1, "the check-in with the old address is out")
 
         alerts.registered(token: Data(repeating: 0xcd, count: 32))
         await held.release()
-        await waitForRegistrations(2)
+        await pauseForRegistrations(2)
         XCTAssertEqual(service.registrations, 1, "no second check-in after the refusal")
         XCTAssertEqual(service.addresses, [String(repeating: "ab", count: 32)])
         XCTAssertNotNil(alerts.problem, "the refusal is shown as Update shows it")
@@ -373,15 +379,14 @@ final class InstantAlertsScreenStatesTests: XCTestCase {
         await held.hold()
         alerts.registered(token: Self.sameAddress)
         alerts.planChanged(allows: true)
-        let until = Date().addingTimeInterval(2)
-        while await held.registrationsOut < 1, Date() < until { try? await Task.sleep(for: .milliseconds(20)) }
+        await waitFor(within: .seconds(2), every: .milliseconds(20)) { await held.registrationsOut >= 1 }
         let out = await held.registrationsOut
         XCTAssertEqual(out, 1, "the check-in with the old address is out")
 
         alerts.registered(token: Data(repeating: 0xcd, count: 32))
         recorder.off = true
         await held.release()
-        await waitForRegistrations(2)
+        await pauseForRegistrations(2)
         XCTAssertEqual(service.registrations, 1, "no second check-in while the organization is off")
         XCTAssertNotNil(alerts.serviceRemovesThePhoneBy, "the date the accepted check-in wrote is left alone")
     }

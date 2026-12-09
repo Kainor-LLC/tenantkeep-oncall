@@ -114,12 +114,9 @@ final class ListNotesTests: XCTestCase {
     }
 
     /// Waits until a device list has read the whole tenant, for up to three seconds.
-    private func filled(_ list: DeviceListModel) async {
-        let deadline = ContinuousClock.now + .seconds(3)
-        while list.fill != .complete, ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        XCTAssertEqual(list.fill, .complete)
+    private func filled(_ list: DeviceListModel, file: StaticString = #filePath, line: UInt = #line) async {
+        await waitFor(within: .seconds(3), file: file, line: line) { list.fill == .complete }
+        XCTAssertEqual(list.fill, .complete, file: file, line: line)
     }
 
     private func devicesWithShortcuts() async throws -> DeviceListModel {
@@ -163,7 +160,7 @@ final class ListNotesTests: XCTestCase {
         let groups = GroupDirectoryModel(provider: DemoGroupWritesProvider(latency: .zero))
         people.loadIfNeeded()
         groups.loadIfNeeded()
-        for _ in 0..<50 where people.entries.isEmpty || groups.visible.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+        await waitFor(within: .seconds(5), every: .milliseconds(100)) { !people.entries.isEmpty && !groups.visible.isEmpty }
         var note = 0
         if #available(iOS 26, *) { note = 1 }
         return [
