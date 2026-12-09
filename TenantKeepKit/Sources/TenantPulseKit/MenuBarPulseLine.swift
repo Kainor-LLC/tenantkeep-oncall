@@ -22,10 +22,12 @@ public enum MenuBarPulseLine {
     }
 
     /// What a read meets once the session has ended: nobody signed in, or a token the
-    /// sign-in says needs a permission, which `GraphClient` hands on as consent required.
+    /// sign-in says needs a permission or an interactive sign-in, which `GraphClient` hands
+    /// on as consent required. Interaction required counts as the phone's
+    /// `SignInAgain.followsAnEnd` counts it (L13), for a refusal that reaches here unmapped.
     static func followsAnEnd(_ error: Error) -> Bool {
         switch error {
-        case let e as AuthError:        return e == .noAccount || e == .consentRequired
+        case let e as AuthError:        return e == .noAccount || e == .consentRequired || e == .interactionRequired
         case let e as GraphError:       return e == .consentRequired
         case let e as TenantPulseError: return e == .consentRequired
         default:                        return false

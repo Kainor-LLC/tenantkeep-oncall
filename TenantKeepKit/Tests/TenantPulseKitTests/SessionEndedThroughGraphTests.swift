@@ -260,6 +260,18 @@ final class MenuBarPulseLineTests: XCTestCase {
                        SessionStanding.endedSentence(heard: .customer("Contoso")))
     }
 
+    /// L16 (L13 R1-2): the sign-in's interaction required, met directly rather than through
+    /// `GraphClient`, follows an end as no account and consent required do, as on the phone.
+    /// With no end heard it keeps the permission line.
+    func testInteractionRequiredAfterAnEndSaysTheEndedSentence() {
+        XCTAssertEqual(MenuBarPulseLine.describe(AuthError.interactionRequired, endHeard: .home),
+                       SessionStanding.endedSentence)
+        XCTAssertEqual(MenuBarPulseLine.describe(AuthError.interactionRequired, endHeard: .customer(nil)),
+                       SessionStanding.endedInCustomerSentence)
+        XCTAssertEqual(MenuBarPulseLine.describe(AuthError.interactionRequired, endHeard: nil),
+                       MenuBarPulseLine.needsPermissionLine)
+    }
+
     func testAFailureThatIsNotTheEndKeepsItsWordsAfterAnEnd() {
         XCTAssertEqual(MenuBarPulseLine.describe(TenantPulseError.throttled(retryAfter: nil), endHeard: .home),
                        MenuBarPulseLine.needsPermissionLine)
