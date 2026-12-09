@@ -90,6 +90,16 @@ public sealed class PartsTests
             Held.Add(entity);
             return Task.FromResult<Response>(new Answer(204));
         }
+        /// Adds only, all or nothing, within one partition, as Azure Tables does.
+        public override Task<Response<IReadOnlyList<Response>>> SubmitTransactionAsync(IEnumerable<TableTransactionAction> transactionActions, CancellationToken cancellationToken = default)
+        {
+            var actions = transactionActions.ToList();
+            if (actions.Any(a => a.ActionType != TableTransactionActionType.Add)) throw new NotSupportedException();
+            if (actions.Select(a => a.Entity.PartitionKey).Distinct().Count() != 1) throw new RequestFailedException(400, "One partition only.");
+            if (actions.Any(a => Held.Any(r => r.PartitionKey == a.Entity.PartitionKey && r.RowKey == a.Entity.RowKey))) throw new RequestFailedException(409, "There already.");
+            Held.AddRange(actions.Select(a => a.Entity));
+            return Task.FromResult(Response.FromValue<IReadOnlyList<Response>>([.. actions.Select(_ => (Response)new Answer(204))], new Answer(202)));
+        }
         public override Task<NullableResponse<T>> GetEntityIfExistsAsync<T>(string partitionKey, string rowKey, IEnumerable<string>? select = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(Held.OfType<T>().SingleOrDefault(r => r.PartitionKey == partitionKey && r.RowKey == rowKey) is { } found
                 ? (NullableResponse<T>)Response.FromValue(found, new Answer(200))
@@ -113,8 +123,12 @@ public sealed class PartsTests
 
         Assert.True(await store.AddAsync(record, default));
         Assert.False(await store.AddAsync(new FeedbackRecord { RowKey = hash, IssueNumber = 143 }, default));
-        var row = Assert.IsType<FeedbackRecord>(Assert.Single(table.Held));
+        // The record, and beside it the row that finds it by its issue (loop F7c); no email, so no row for one.
+        Assert.Equal(2, table.Held.Count);
+        var row = Assert.Single(table.Held.OfType<FeedbackRecord>());
         Assert.Equal(("report", hash), (row.PartitionKey, row.RowKey));
+        var lookup = Assert.Single(table.Held.OfType<FeedbackLookup>());
+        Assert.Equal(("report", "~issue-0000000142-" + hash, hash), (lookup.PartitionKey, lookup.RowKey, lookup.TokenHash));
         Assert.Equal(142, (await store.FindAsync(hash, default))?.IssueNumber);
         Assert.Null(await store.FindAsync("0", default));
     }

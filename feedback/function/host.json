@@ -5,6 +5,7 @@
       "default": "Warning",
       "Function": "Warning",
       "Function.Retention.User": "Information",
+      "Function.GitHubWebhook.User": "Information",
       "Host.Results": "Error",
       "Host.Aggregator": "Error",
       "Microsoft": "Warning",

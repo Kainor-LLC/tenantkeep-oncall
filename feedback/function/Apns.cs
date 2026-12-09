@@ -15,9 +15,20 @@ public sealed record ApnsResult(int Status, string? Reason)
     /// <summary>
     /// The address is no longer good: 400 BadDeviceToken (an address that does not belong to
     /// this environment or topic) or 410 (Unregistered, the app is gone from the phone or has
-    /// stopped taking pushes). The stored address is deleted, as the watcher does.
+    /// stopped taking pushes). The stored address is deleted at once, as the watcher does
+    /// (TenantWatch.DeadAddress). Apple's 410 also carries the time it last knew the address was
+    /// gone; it is not read, as the watcher does not read it: a reinstalled app is given a new
+    /// address, so one Apple called gone is not taken back.
     /// </summary>
     public bool AddressGone => (Status == 400 && Reason == "BadDeviceToken") || Status == 410;
+
+    /// <summary>
+    /// 400 DeviceTokenNotForTopic: an address that belongs to another app, such as the Mac menu
+    /// bar app's. Every address would get this if the topic were wrong, so, as the watcher does
+    /// (TenantWatch.AddressForAnotherApp), it is deleted only once Apple has taken a push under
+    /// the same topic (WebhookHandler).
+    /// </summary>
+    public bool ForAnotherApp => Status == 400 && Reason == "DeviceTokenNotForTopic";
 
     /// <summary>No answer at all: Apple could not be reached, or did not answer in time.</summary>
     public static readonly ApnsResult NoAnswer = new(0, null);

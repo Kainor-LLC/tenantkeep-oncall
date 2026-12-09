@@ -126,14 +126,17 @@ public sealed class RecoveryHandler
     /// is logged by kind and the caller is still answered as if the code went: answering it
     /// otherwise would say the address has requests. The person asks again. So is an address
     /// over its daily ceiling (MaxStartsPerDay codes, or MaxWrongPerDay wrong tries): no code is
-    /// stored or mailed, and the answer and its time are the same as ever.
+    /// stored or mailed, and the answer and its time are the same as ever. A code whose mail
+    /// failed is given back to the day's count (GiveBackAsync).
     /// </summary>
     async Task SendCodeAsync(byte[] key, string hmac, string email)
     {
         var code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6", CultureInfo.InvariantCulture);
+        DateTimeOffset day;
         try
         {
-            if (!await StoreCodeAsync(key, hmac, code)) return;
+            if (await StoreCodeAsync(key, hmac, code) is not { } stored) return;
+            day = stored;
         }
         catch (Exception e)
         {
@@ -147,16 +150,17 @@ public sealed class RecoveryHandler
         catch (Exception e)
         {
             _log.LogWarning("A recovery code could not be mailed: {Failure}.", e.GetType().Name);
+            await GiveBackAsync(hmac, CodeHash(key, hmac, code), day);
         }
     }
 
     /// <summary>
     /// Writes the new code on the address's row, counting it among the day's codes, only over
     /// the row as read (or adding it when there is none), so starts at the same moment cannot
-    /// share a count. False, logged by kind, when the address is over its ceiling for the day
-    /// or the row kept changing.
+    /// share a count. The day it was counted for; null, logged by kind, when the address is over
+    /// its ceiling for the day or the row kept changing.
     /// </summary>
-    async Task<bool> StoreCodeAsync(byte[] key, string hmac, string code)
+    async Task<DateTimeOffset?> StoreCodeAsync(byte[] key, string hmac, string code)
     {
         for (var attempt = 0; attempt < 3; attempt++)
         {
@@ -168,16 +172,44 @@ public sealed class RecoveryHandler
             if (row.Started >= MaxStartsPerDay || row.Wrong >= MaxWrongPerDay)
             {
                 _log.LogWarning("A recovery code was not sent: the address is over its ceiling for the day.");
-                return false;
+                return null;
             }
             row.Started++;
             row.CodeHash = CodeHash(key, hmac, code);
             row.Expires = now + CodeLifetime;
             row.Tries = 0;
-            if (adding ? await _store.AddCodeAsync(row, CancellationToken.None) : await _store.ReplaceCodeAsync(row, CancellationToken.None)) return true;
+            if (adding ? await _store.AddCodeAsync(row, CancellationToken.None) : await _store.ReplaceCodeAsync(row, CancellationToken.None)) return row.Day;
         }
         _log.LogWarning("A recovery code was not stored, so none was sent: its row kept changing.");
-        return false;
+        return null;
+    }
+
+    /// <summary>
+    /// After the mail service refused a code or failed: takes it off the day's count of codes
+    /// started (loop F7c, review note F5b R1-2), so a failing mail service cannot use up an
+    /// address's five codes for the day. Only over the row as read, and only while the row still
+    /// holds that code for that day: a code started since counts for itself, and a new day has
+    /// its own count. The code is left on the row: whether a mail that failed on its way reached
+    /// the person is not known, and a code nobody has can only be guessed at, within its tries.
+    /// Logged by kind when it cannot be done.
+    /// </summary>
+    async Task GiveBackAsync(string hmac, string codeHash, DateTimeOffset day)
+    {
+        try
+        {
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                if (await _store.FindCodeAsync(hmac, CancellationToken.None) is not { } row
+                    || row.Day != day || row.CodeHash != codeHash || row.Started == 0) return;
+                row.Started--;
+                if (await _store.ReplaceCodeAsync(row, CancellationToken.None)) return;
+            }
+            _log.LogWarning("A recovery code that was not mailed still counts for the day: its row kept changing.");
+        }
+        catch (Exception e)
+        {
+            _log.LogWarning("A recovery code that was not mailed still counts for the day: {Failure}.", e.GetType().Name);
+        }
     }
 
     /// <summary>Codes started for one address in one UTC day, past which a start mails nothing (F5b, R1-2).</summary>
@@ -286,7 +318,11 @@ public sealed class RecoveryHandler
     /// <summary>
     /// Puts a right code back on the row it was taken from, only over the row as this finish
     /// left it, after the moves failed part way. When the row was written since (a new code was
-    /// started), it is left as it is and the person uses that code.
+    /// started), it is left as it is and the person uses that code. When the write itself fails
+    /// (loop F7c, review note F5b R1-3), the code is lost: the row says no code is waiting, the
+    /// same code is refused from then on, and the person asks for a new one, which counts among
+    /// the day's codes; that code moves every record again, those moved before the failure
+    /// included. Logged by kind either way.
     /// </summary>
     async Task PutBackAsync(RecoveryCode code, string codeHash)
     {
@@ -298,7 +334,7 @@ public sealed class RecoveryHandler
         }
         catch (Exception e)
         {
-            _log.LogWarning("A right recovery code was not put back: {Failure}.", e.GetType().Name);
+            _log.LogWarning("A right recovery code was not put back, so it is lost: {Failure}.", e.GetType().Name);
         }
     }
 

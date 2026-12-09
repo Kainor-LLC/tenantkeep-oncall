@@ -267,8 +267,15 @@ public sealed class PushTests
     static string Sign(byte[] body, string secret = Secret) =>
         "sha256=" + Convert.ToHexStringLower(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), body));
 
-    Task<FeedbackHandler.Answer> Deliver(byte[] body, string? signature = null, string eventName = "issue_comment", string? delivery = Delivery, WebhookHandler? handler = null) =>
-        (handler ?? Webhook()).HandleAsync(body, signature ?? Sign(body), eventName, delivery, default);
+    /// The delivery's answer, read once the pushes it started have finished: they go on after the
+    /// answer (loop F7c), and the tests read what they did.
+    async Task<FeedbackHandler.Answer> Deliver(byte[] body, string? signature = null, string eventName = "issue_comment", string? delivery = Delivery, WebhookHandler? handler = null)
+    {
+        handler ??= Webhook();
+        var answer = await handler.HandleAsync(body, signature ?? Sign(body), eventName, delivery, default);
+        await handler.Sending.WaitAsync(TimeSpan.FromSeconds(10));
+        return answer;
+    }
 
     [Fact]
     public async Task KainorsCommentOnARequestWithPushOnSendsOnePush()
@@ -427,9 +434,11 @@ public sealed class PushTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task AVaultReadThatFailsIsHeldForAMinuteAndNotReadAgainForEveryDelivery(bool tooShort)
+    public async Task AVaultReadThatFailsIsHeldForFiveSecondsAndNotReadAgainForEveryDelivery(bool tooShort)
     {
-        // Review finding F7a R1-6.
+        // Review finding F7a R1-6, and note F7a R2-1: held long enough to keep a flood of
+        // unsigned deliveries off the vault, and no longer, so signed ones are refused for
+        // seconds, not a minute.
         var vault = new Vault(n => n == 1 ? (tooShort ? "short" : throw new RequestFailedException(500, "vault down")) : Secret);
         var webhookSecret = new KeyVaultWebhookSecret(vault, "github-webhook-secret", _clock);
         var handler = new WebhookHandler(webhookSecret, _store, _store, _apns, Options, _clock, _log);
@@ -438,8 +447,11 @@ public sealed class PushTests
 
         for (var i = 0; i < 5; i++) Assert.Equal(503, (await Deliver(body, handler: handler, signature: "sha256=00")).Status);
         Assert.Equal(1, vault.Reads);
+        _clock.Now += TimeSpan.FromSeconds(4);
+        Assert.Equal(503, (await Deliver(body, handler: handler)).Status);
+        Assert.Equal(1, vault.Reads);
 
-        _clock.Now += KeyVaultWebhookSecret.FailureHeld;
+        _clock.Now += TimeSpan.FromSeconds(1);
         Assert.Equal(204, (await Deliver(body, handler: handler)).Status);
         Assert.Equal(2, vault.Reads);
         Assert.Single(_apns.Sent);
@@ -546,6 +558,102 @@ public sealed class PushTests
         Assert.Equal(fresh, Stored().PushToken);
     }
 
+    // GitHub is answered before the pushes finish (loop F7c, review note F7a R1-8).
+
+    /// APNs held: each push waits until the test lets it go, as a slow Apple would.
+    sealed class HeldApns : IApnsSender
+    {
+        public TaskCompletionSource Asked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Configured => true;
+        public async Task<ApnsResult> SendAsync(string deviceToken, string environment, string reference, CancellationToken cancel)
+        {
+            Asked.TrySetResult();
+            await Release.Task;
+            return new ApnsResult(200, null);
+        }
+    }
+
+    [Fact]
+    public async Task GitHubIsAnsweredBeforeASlowPushFinishesAndThePushGoesOn()
+    {
+        Report(push: Device, environment: "production");
+        var apns = new HeldApns();
+        var handler = Webhook(apns: apns);
+        var body = Comment();
+
+        var answer = await handler.HandleAsync(body, Sign(body), "issue_comment", Delivery, default).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(204, answer.Status);
+        Assert.True(_store.Deliveries.ContainsKey(Delivery), "the delivery is taken before the answer");
+        await apns.Asked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(handler.Sending.IsCompleted);
+        Assert.DoesNotContain(_log.Lines, l => l.StartsWith("Webhook pushes"));
+
+        apns.Release.SetResult();
+        await handler.Sending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains(_log.Lines, l => l.StartsWith("Webhook pushes sent=1 refused=0 failed=0 dropped=0"));
+    }
+
+    [Fact]
+    public async Task EachDeliverysPushesAreLoggedAsCountsOnly()
+    {
+        var gone = new string('a', 64);
+        var unreachable = new string('b', 64);
+        Report(push: Device, environment: "production");
+        Report(token: OtherToken, push: gone, environment: "production");
+        Report(token: "tokenCCCCbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjj", push: unreachable, environment: "sandbox");
+        _apns.Answer = device => device == gone ? new ApnsResult(410, "Unregistered") : device == unreachable ? ApnsResult.NoAnswer : new ApnsResult(200, null);
+
+        await Deliver(Comment());
+
+        var line = Assert.Single(_log.Lines, l => l.StartsWith("Webhook pushes"));
+        Assert.StartsWith("Webhook pushes sent=1 refused=1 failed=1 dropped=1", line);
+        Assert.DoesNotContain("TK-", line);
+        Assert.DoesNotContain(gone, _log.All);
+    }
+
+    // DeviceTokenNotForTopic, by the watcher's rule (loop F7c, review note F7a R1-4).
+
+    [Fact]
+    public async Task AnAddressForAnotherAppIsKeptUntilAppleHasTakenAPushThenDeleted()
+    {
+        Report(push: Device, environment: "production");
+        var good = new string('d', 64);
+        Report(143, OtherToken, push: good, environment: "production");
+        _apns.Answer = device => device == Device ? new ApnsResult(400, "DeviceTokenNotForTopic") : new ApnsResult(200, null);
+        var handler = Webhook();
+
+        // Apple has taken nothing from this instance yet: the topic itself may be wrong, so the address stays.
+        await Deliver(Comment(), handler: handler);
+        Assert.Equal(Device, Stored().PushToken);
+        Assert.Contains(_log.Lines, l => l.Contains("another app's were kept"));
+
+        // Apple takes a push under the same topic.
+        await Deliver(Comment(issue: 143), handler: handler, delivery: "0b7d1a52-0000-4000-8000-000000000003");
+        Assert.Equal(good, Stored(OtherToken).PushToken);
+
+        await Deliver(Comment(body: "Again."), handler: handler, delivery: "0b7d1a52-0000-4000-8000-000000000004");
+        Assert.Equal("", Stored().PushToken);
+        Assert.Equal("", Stored().PushEnvironment);
+        Assert.Contains(_log.Lines, l => l.StartsWith("Webhook pushes sent=0 refused=1 failed=0 dropped=1"));
+    }
+
+    [Fact]
+    public async Task AnAddressForAnotherAppIsDeletedWhenAppleTakesALaterPushOfTheSameDelivery()
+    {
+        Report(push: Device, environment: "production");
+        var good = new string('d', 64);
+        Report(token: OtherToken, push: good, environment: "production");
+        _apns.Answer = device => device == Device ? new ApnsResult(400, "DeviceTokenNotForTopic") : new ApnsResult(200, null);
+
+        await Deliver(Comment());
+
+        Assert.Equal([Device, good], _apns.Sent.Select(s => s.DeviceToken));
+        Assert.Equal("", Stored().PushToken);
+        Assert.Equal(good, Stored(OtherToken).PushToken);
+    }
+
     [Fact]
     public async Task TheLogNeverHoldsTheAddressTheCommentOrTheSecret()
     {
@@ -592,7 +700,7 @@ public sealed class PushTests
         await store.TryClaimAsync("new", Now - TimeSpan.FromDays(6), default);
 
         Assert.Equal(1, await store.DeleteDeliveriesAsync(Now - Retention.DeliveryKept, default));
-        Assert.Equal(["delivery:new", "report:r"], table.Rows.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(["delivery:new", "report:r", "report:~issue-0000000001-r"], table.Rows.Keys.Order(StringComparer.Ordinal));
     }
 
     [Fact]

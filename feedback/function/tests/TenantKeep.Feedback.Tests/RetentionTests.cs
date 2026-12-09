@@ -760,7 +760,7 @@ public sealed class RetentionTests
         {
             // Every row reads as T, whatever kind it is, as the table hands back any row's
             // properties as the type asked for: only the filter keeps the partitions apart.
-            var matches = filter.Compile();
+            var matches = TableFilter.Compile(filter);
             var found = Rows.Values
                 .Select(r =>
                 {
@@ -784,5 +784,53 @@ public sealed class RetentionTests
             }
             return Task.FromResult<Response>(new Answer(204));
         }
+
+        public override Task<NullableResponse<T>> GetEntityIfExistsAsync<T>(string partitionKey, string rowKey, IEnumerable<string>? select = null, CancellationToken cancellationToken = default)
+        {
+            if (Rows.TryGetValue(Id(partitionKey, rowKey), out var held) && held.Entity is T found)
+            {
+                found.ETag = held.ETag;
+                return Task.FromResult((NullableResponse<T>)Response.FromValue(found, new Answer(200)));
+            }
+            return Task.FromResult<NullableResponse<T>>(new Missing<T>());
+        }
+
+        /// Adds and deletes within one partition, all or nothing, as Azure Tables does.
+        public override Task<Response<IReadOnlyList<Response>>> SubmitTransactionAsync(IEnumerable<TableTransactionAction> transactionActions, CancellationToken cancellationToken = default)
+        {
+            var actions = transactionActions.ToList();
+            if (actions.Select(a => a.Entity.PartitionKey).Distinct().Count() != 1) throw new RequestFailedException(400, "One partition only.");
+            foreach (var action in actions)
+            {
+                var id = Id(action.Entity.PartitionKey, action.Entity.RowKey);
+                switch (action.ActionType)
+                {
+                    case TableTransactionActionType.Add when Rows.ContainsKey(id):
+                        throw new RequestFailedException(409, "There already.");
+                    case TableTransactionActionType.Delete when !Rows.ContainsKey(id):
+                        throw new RequestFailedException(404, "Not there.");
+                    case TableTransactionActionType.Delete when action.ETag != ETag.All && action.ETag != Rows[id].ETag:
+                        throw new RequestFailedException(412, "Changed.");
+                    case TableTransactionActionType.Add or TableTransactionActionType.Delete:
+                        break;
+                    default:
+                        throw new NotSupportedException();
+                }
+            }
+            foreach (var action in actions)
+            {
+                var id = Id(action.Entity.PartitionKey, action.Entity.RowKey);
+                if (action.ActionType == TableTransactionActionType.Delete) Rows.Remove(id);
+                else Rows[id] = (action.Entity, new ETag((++_version).ToString()));
+            }
+            return Task.FromResult(Response.FromValue<IReadOnlyList<Response>>([.. actions.Select(_ => (Response)new Answer(204))], new Answer(202)));
+        }
+    }
+
+    sealed class Missing<T> : NullableResponse<T>
+    {
+        public override bool HasValue => false;
+        public override T? Value => default;
+        public override Response GetRawResponse() => new Answer(404);
     }
 }

@@ -26,11 +26,14 @@ public sealed class NoWebhookSecret : IWebhookSecret
 /// The webhook's secret, read from Key Vault once per process, so a flood of unsigned
 /// deliveries does not become a flood of reads of the vault. A secret replaced in the vault is
 /// used once the function restarts. A read that fails, or a secret under 16 characters, is
-/// held as a failure for a minute, so that flood does not reach the vault either.
+/// held as a failure for five seconds, so that flood reaches the vault at most once in five
+/// seconds. Not longer (loop F7c, review note F7a R2-1): GitHub does not send a failed delivery
+/// again on its own, so every signed delivery refused while a failure is held is a reply
+/// nobody is told of until Redeliver.
 /// </summary>
 public sealed class KeyVaultWebhookSecret(SecretClient client, string name, TimeProvider? time = null) : IWebhookSecret
 {
-    public static readonly TimeSpan FailureHeld = TimeSpan.FromMinutes(1);
+    public static readonly TimeSpan FailureHeld = TimeSpan.FromSeconds(5);
 
     readonly SemaphoreSlim _gate = new(1, 1);
     readonly TimeProvider _time = time ?? TimeProvider.System;
@@ -83,9 +86,12 @@ public sealed class KeyVaultWebhookSecret(SecretClient client, string name, Time
 /// GitHub's delivery ID, X-GitHub-Delivery, recorded once in the table, so a delivery sent
 /// again sends nothing. Anything that is not such a comment answers 204 and does nothing.
 ///
-/// Apple answering BadDeviceToken or Unregistered deletes the stored address. Logged: a
-/// failure's kind, Apple's status and reason, and a reference, never the address, a token,
-/// the comment or anything else the delivery carried.
+/// GitHub is answered once the delivery is taken, before the pushes are sent; they go on after
+/// the answer. Apple answering BadDeviceToken or Unregistered deletes the stored address, and
+/// DeviceTokenNotForTopic deletes it once Apple has taken a push from this instance, as the
+/// watcher's rules have it. Logged: a failure's kind, Apple's status and reason, and a
+/// reference, never the address, a token, the comment or anything else the delivery carried;
+/// and for each delivery that pushed, its counts.
 /// </summary>
 public sealed class WebhookHandler
 {
@@ -169,13 +175,71 @@ public sealed class WebhookHandler
             return FeedbackHandler.Unavailable;
         }
 
-        // From here the delivery is taken, so the pushes go on whether or not GitHub is still
-        // waiting: a delivery sent again finds it taken and sends nothing.
-        foreach (var record in pushed) await PushAsync(record);
+        // From here the delivery is taken, so a delivery sent again finds it taken and sends
+        // nothing. GitHub is answered now and the pushes go on after it (loop F7c, review note
+        // F7a R1-8): GitHub gives a delivery 10 seconds and each push may take 15, so waiting
+        // for them showed a delivery that was taken as failed. Their outcome is logged instead.
+        var pushes = Task.Run(() => PushAllAsync(pushed));
+        lock (_sendingGate) _sending = _sending.IsCompleted ? pushes : Task.WhenAll(_sending, pushes);
         return Nothing;
     }
 
-    async Task PushAsync(FeedbackRecord record)
+    readonly object _sendingGate = new();
+    Task _sending = Task.CompletedTask;
+    int _topicTaken;
+
+    /// <summary>
+    /// The pushes of deliveries already answered that have not finished. Nothing in the service
+    /// waits for it; a test does, to read what the pushes did.
+    /// </summary>
+    internal Task Sending
+    {
+        get { lock (_sendingGate) return _sending; }
+    }
+
+    sealed class Outcome
+    {
+        public int Sent, Refused, Failed, Dropped;
+        public readonly List<FeedbackRecord> ForAnotherApp = [];
+    }
+
+    /// <summary>
+    /// Sends one delivery's pushes one after another, then logs how they went, as counts only.
+    /// An address Apple called another app's is deleted only after them all, and only once
+    /// Apple has taken a push from this instance (ApnsResult.ForAnotherApp says why). The
+    /// watcher asks that of one run; here a delivery normally carries one push, and the topic is
+    /// the same fixed one for every push an instance sends, so a push Apple took at any time
+    /// shows the topic is right.
+    /// </summary>
+    async Task PushAllAsync(IReadOnlyList<FeedbackRecord> pushed)
+    {
+        var outcome = new Outcome();
+        try
+        {
+            foreach (var record in pushed) await PushAsync(record, outcome);
+            if (outcome.ForAnotherApp.Count > 0)
+            {
+                if (Volatile.Read(ref _topicTaken) == 1)
+                {
+                    foreach (var record in outcome.ForAnotherApp)
+                        if (await ForgetAddressAsync(record)) outcome.Dropped++;
+                }
+                else
+                {
+                    _log.LogWarning("{Count} push addresses Apple called another app's were kept: Apple has not yet taken a push from this instance.",
+                        outcome.ForAnotherApp.Count);
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            _log.LogWarning("A delivery's pushes stopped: {Failure}.", e.GetType().Name);
+        }
+        _log.LogInformation("Webhook pushes sent={Sent} refused={Refused} failed={Failed} dropped={Dropped}",
+            outcome.Sent, outcome.Refused, outcome.Failed, outcome.Dropped);
+    }
+
+    async Task PushAsync(FeedbackRecord record, Outcome outcome)
     {
         ApnsResult result;
         try
@@ -184,20 +248,36 @@ public sealed class WebhookHandler
         }
         catch (Exception e)
         {
+            outcome.Failed++;
             _log.LogWarning("The push for {Reference} was not sent: {Failure}.", record.Reference, e.GetType().Name);
             return;
         }
-        if (result.Sent) return;
+        if (result.Sent)
+        {
+            outcome.Sent++;
+            Volatile.Write(ref _topicTaken, 1);
+            return;
+        }
+        if (result.Status == 0) outcome.Failed++;
+        else outcome.Refused++;
         _log.LogWarning("Apple refused the push for {Reference}: status {Status}, {Reason}.", record.Reference, result.Status, result.Reason ?? "no reason");
-        if (result.AddressGone) await ForgetAddressAsync(record);
+        if (result.AddressGone)
+        {
+            if (await ForgetAddressAsync(record)) outcome.Dropped++;
+        }
+        else if (result.ForAnotherApp)
+        {
+            outcome.ForAnotherApp.Add(record);
+        }
     }
 
     /// <summary>
-    /// Deletes the address Apple called gone, only while the record still holds that one, and
-    /// only over the record as read, so a claim on an answer, or an address the phone turned
-    /// on again meanwhile, is kept. Best effort: the next push to it is refused the same way.
+    /// Deletes the address Apple refused, only while the record still holds that one, and only
+    /// over the record as read, so a claim on an answer, or an address the phone turned on
+    /// again meanwhile, is kept. Best effort: the next push to it is refused the same way.
+    /// True when it was deleted.
     /// </summary>
-    async Task ForgetAddressAsync(FeedbackRecord record)
+    async Task<bool> ForgetAddressAsync(FeedbackRecord record)
     {
         var address = record.PushToken;
         try
@@ -205,11 +285,11 @@ public sealed class WebhookHandler
             var current = record;
             for (var attempt = 0; attempt < 3; attempt++)
             {
-                if (current.PushToken != address) return;
+                if (current.PushToken != address) return false;
                 current.PushToken = "";
                 current.PushEnvironment = "";
-                if (await _store.ReplaceAsync(current, CancellationToken.None)) return;
-                if (await _store.FindAsync(record.RowKey, CancellationToken.None) is not { } again) return;
+                if (await _store.ReplaceAsync(current, CancellationToken.None)) return true;
+                if (await _store.FindAsync(record.RowKey, CancellationToken.None) is not { } again) return false;
                 current = again;
             }
             _log.LogWarning("The push address for {Reference} was not deleted: the record kept changing.", record.Reference);
@@ -218,6 +298,7 @@ public sealed class WebhookHandler
         {
             _log.LogWarning("The push address for {Reference} was not deleted: {Failure}.", record.Reference, e.GetType().Name);
         }
+        return false;
     }
 
     /// <summary>

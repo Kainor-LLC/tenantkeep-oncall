@@ -1,6 +1,7 @@
 using Azure;
 using Azure.Core;
 using Azure.Data.Tables;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -103,6 +104,47 @@ public sealed record ReplyClaimEntry(
     [property: JsonPropertyName("posted")] bool Posted);
 
 /// <summary>
+/// A row that finds a report's record without reading every record (loop F7c, review notes
+/// F7a R1-7 and F5 R1-6): one for its issue number, which the webhook looks up, and one for its
+/// email HMAC when it has one, which recovery by email looks up. Each is kept in the report
+/// partition, so it is added, moved and deleted in the same transaction as its record and is
+/// never there without it, nor the record without it. Its key starts with <see cref="Start"/>,
+/// which sorts after every token hash (lowercase hex), so the records are the part of the
+/// partition before it. It holds the record's token hash and nothing else.
+/// </summary>
+public sealed class FeedbackLookup : ITableEntity
+{
+    /// <summary>The first character of every lookup row's key.</summary>
+    public const string Start = "~";
+
+    public string PartitionKey { get; set; } = FeedbackRecord.Partition;
+    /// <summary>The issue's or the email HMAC's prefix, then the record's token hash.</summary>
+    public string RowKey { get; set; } = "";
+    public DateTimeOffset? Timestamp { get; set; }
+    public ETag ETag { get; set; }
+
+    /// <summary>The token hash of the record this row finds.</summary>
+    public string TokenHash { get; set; } = "";
+
+    /// <summary>The start of the keys of the rows for one issue number.</summary>
+    internal static string IssuePrefix(int issue) => Start + "issue-" + issue.ToString("D10", CultureInfo.InvariantCulture) + "-";
+
+    /// <summary>The start of the keys of the rows for one email HMAC.</summary>
+    internal static string EmailPrefix(string emailHmac) => Start + "email-" + emailHmac + "-";
+
+    /// <summary>The first key after every key that starts with <paramref name="prefix"/>, which ends with a hyphen.</summary>
+    internal static string After(string prefix) => prefix[..^1] + ".";
+
+    /// <summary>The rows that find <paramref name="record"/>: by its issue, and by its email HMAC when it has one.</summary>
+    internal static List<FeedbackLookup> For(FeedbackRecord record)
+    {
+        var rows = new List<FeedbackLookup> { new() { RowKey = IssuePrefix(record.IssueNumber) + record.RowKey, TokenHash = record.RowKey } };
+        if (record.EmailHmac.Length > 0) rows.Add(new() { RowKey = EmailPrefix(record.EmailHmac) + record.RowKey, TokenHash = record.RowKey });
+        return rows;
+    }
+}
+
+/// <summary>
 /// Where the last Retention run stopped: the token hash of the last record it went through,
 /// in its own partition of the same table, so the next run starts after it.
 /// </summary>
@@ -148,7 +190,7 @@ public sealed class RecoveryCode : ITableEntity
 
     /// <summary>Midnight UTC starting the day Started and Wrong count for.</summary>
     public DateTimeOffset Day { get; set; }
-    /// <summary>Codes started for the address on Day.</summary>
+    /// <summary>Codes started for the address on Day, less any whose mail failed (RecoveryHandler.GiveBackAsync).</summary>
     public int Started { get; set; }
     /// <summary>Wrong tries for the address on Day, over every code.</summary>
     public int Wrong { get; set; }
@@ -191,13 +233,16 @@ public interface IWebhookDeliveries
 /// <summary>What recovery by email reads and writes in the same table (loop F5).</summary>
 public interface IRecoveryStore
 {
-    /// <summary>Every report's record that carries this email HMAC.</summary>
+    /// <summary>
+    /// Every report's record that carries this email HMAC, found by its lookup rows
+    /// (<see cref="FeedbackLookup"/>), never by reading every record.
+    /// </summary>
     Task<IReadOnlyList<FeedbackRecord>> ByEmailAsync(string emailHmac, CancellationToken cancel);
     /// <summary>
     /// Moves a record to a new token hash in one step: the record as read is deleted only if
     /// nobody has written it since (its ETag), and <paramref name="replacement"/> is added in
-    /// the same transaction. False, with nothing changed, when it was written meanwhile or is
-    /// no longer there.
+    /// the same transaction, each with its lookup rows. False, with nothing changed, when it was
+    /// written meanwhile or is no longer there.
     /// </summary>
     Task<bool> RotateAsync(FeedbackRecord current, FeedbackRecord replacement, CancellationToken cancel);
     /// <summary>The address's recovery row for this email HMAC, or null.</summary>
@@ -218,18 +263,29 @@ public interface IFeedbackStore
 {
     /// <summary>The record whose reply token has this hash, or null.</summary>
     Task<FeedbackRecord?> FindAsync(string tokenHash, CancellationToken cancel);
-    /// <summary>Adds the record. False when a record with the same token hash is already there.</summary>
+    /// <summary>
+    /// Adds the record, with its lookup rows in the same transaction. False when a record with
+    /// the same token hash is already there.
+    /// </summary>
     Task<bool> AddAsync(FeedbackRecord record, CancellationToken cancel);
     /// <summary>
     /// Writes the record over the one stored, only if nobody has written it since it was read
-    /// (its ETag). False when it was written meanwhile or is no longer there.
+    /// (its ETag). False when it was written meanwhile or is no longer there. Its issue number
+    /// and email HMAC are never changed this way: its lookup rows are made from them when it is
+    /// added or moved, and are not written here.
     /// </summary>
     Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel);
-    /// <summary>Every report's record for this issue number; normally one (loop F7a, for the webhook).</summary>
+    /// <summary>
+    /// Every report's record for this issue number; normally one (loop F7a, for the webhook).
+    /// Found by its lookup rows (<see cref="FeedbackLookup"/>), never by reading every record.
+    /// </summary>
     Task<IReadOnlyList<FeedbackRecord>> ByIssueAsync(int issue, CancellationToken cancel);
-    /// <summary>Every report's record, for the daily retention run (Retention.cs).</summary>
+    /// <summary>Every report's record, for the daily retention run (Retention.cs); not its lookup rows.</summary>
     Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel);
-    /// <summary>Deletes the record whose reply token has this hash. Nothing happens when it is not there.</summary>
+    /// <summary>
+    /// Deletes the record whose reply token has this hash, with its lookup rows in the same
+    /// transaction. Nothing happens when it is not there.
+    /// </summary>
     Task DeleteAsync(string tokenHash, CancellationToken cancel);
 }
 
@@ -279,13 +335,42 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecov
         await EnsureAsync(cancel);
         try
         {
-            await _table.AddEntityAsync(record, cancel);
+            await _table.SubmitTransactionAsync([new TableTransactionAction(TableTransactionActionType.Add, record), .. Adds(record)], cancel);
             return true;
         }
         catch (RequestFailedException e) when (e.Status == 409)
         {
             return false;
         }
+    }
+
+    static IEnumerable<TableTransactionAction> Adds(FeedbackRecord record) =>
+        FeedbackLookup.For(record).Select(l => new TableTransactionAction(TableTransactionActionType.Add, l));
+
+    // A lookup row is deleted whatever its ETag: only its key matters, and it is never written over.
+    static IEnumerable<TableTransactionAction> Deletes(FeedbackRecord record) =>
+        FeedbackLookup.For(record).Select(l => new TableTransactionAction(TableTransactionActionType.Delete, l, ETag.All));
+
+    /// <summary>
+    /// The records whose lookup rows start with <paramref name="prefix"/>: one query over a
+    /// range of keys in the report partition, which the table answers from its index, then one
+    /// read of each record it names, by its key. A record is taken only when it still says what
+    /// its lookup row says (<paramref name="matches"/>).
+    /// </summary>
+    async Task<IReadOnlyList<FeedbackRecord>> ByLookupAsync(string prefix, Func<FeedbackRecord, bool> matches, CancellationToken cancel)
+    {
+        await EnsureAsync(cancel);
+        var after = FeedbackLookup.After(prefix);
+        var hashes = new List<string>();
+        await foreach (var row in _table.QueryAsync<FeedbackLookup>(
+            // The table compares keys ordinally; CompareTo is what its filter takes for ge and lt.
+            r => r.PartitionKey == FeedbackRecord.Partition && r.RowKey.CompareTo(prefix) >= 0 && r.RowKey.CompareTo(after) < 0,
+            cancellationToken: cancel))
+            hashes.Add(row.TokenHash);
+        var found = new List<FeedbackRecord>();
+        foreach (var hash in hashes)
+            if (await FindAsync(hash, cancel) is { } record && matches(record)) found.Add(record);
+        return found;
     }
 
     public async Task<bool> ReplaceAsync(FeedbackRecord record, CancellationToken cancel)
@@ -302,27 +387,37 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecov
         }
     }
 
-    public async Task<IReadOnlyList<FeedbackRecord>> ByIssueAsync(int issue, CancellationToken cancel)
-    {
-        await EnsureAsync(cancel);
-        var found = new List<FeedbackRecord>();
-        await foreach (var record in _table.QueryAsync<FeedbackRecord>(r => r.PartitionKey == FeedbackRecord.Partition && r.IssueNumber == issue, cancellationToken: cancel))
-            found.Add(record);
-        return found;
-    }
+    public Task<IReadOnlyList<FeedbackRecord>> ByIssueAsync(int issue, CancellationToken cancel) =>
+        ByLookupAsync(FeedbackLookup.IssuePrefix(issue), r => r.IssueNumber == issue, cancel);
 
     public async Task<IReadOnlyList<FeedbackRecord>> AllAsync(CancellationToken cancel)
     {
         await EnsureAsync(cancel);
         var all = new List<FeedbackRecord>();
-        await foreach (var record in _table.QueryAsync<FeedbackRecord>(r => r.PartitionKey == FeedbackRecord.Partition, cancellationToken: cancel)) all.Add(record);
+        await foreach (var record in _table.QueryAsync<FeedbackRecord>(
+            r => r.PartitionKey == FeedbackRecord.Partition && r.RowKey.CompareTo(FeedbackLookup.Start) < 0, cancellationToken: cancel))
+            all.Add(record);
         return all;
     }
 
     public async Task DeleteAsync(string tokenHash, CancellationToken cancel)
     {
-        await EnsureAsync(cancel);
-        await _table.DeleteEntityAsync(FeedbackRecord.Partition, tokenHash, ETag.All, cancel);
+        // The record is read for its issue and email HMAC, which name its lookup rows, and is
+        // deleted only as read, so the rows deleted with it are its own.
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            if (await FindAsync(tokenHash, cancel) is not { } record) return;
+            try
+            {
+                await _table.SubmitTransactionAsync([new TableTransactionAction(TableTransactionActionType.Delete, record, record.ETag), .. Deletes(record)], cancel);
+                return;
+            }
+            catch (RequestFailedException e) when (e.Status is 412 or 404)
+            {
+                // Written or deleted meanwhile: read it again.
+            }
+        }
+        throw new InvalidOperationException("The record kept changing while it was being deleted.");
     }
 
     public async Task<string?> CursorAsync(CancellationToken cancel)
@@ -401,24 +496,21 @@ public sealed class TableFeedbackStore : IFeedbackStore, IRetentionState, IRecov
 
     // Recovery by email (IRecoveryStore).
 
-    public async Task<IReadOnlyList<FeedbackRecord>> ByEmailAsync(string emailHmac, CancellationToken cancel)
-    {
-        await EnsureAsync(cancel);
-        var found = new List<FeedbackRecord>();
-        await foreach (var record in _table.QueryAsync<FeedbackRecord>(r => r.PartitionKey == FeedbackRecord.Partition && r.EmailHmac == emailHmac, cancellationToken: cancel))
-            found.Add(record);
-        return found;
-    }
+    public Task<IReadOnlyList<FeedbackRecord>> ByEmailAsync(string emailHmac, CancellationToken cancel) =>
+        ByLookupAsync(FeedbackLookup.EmailPrefix(emailHmac), r => r.EmailHmac == emailHmac, cancel);
 
     public async Task<bool> RotateAsync(FeedbackRecord current, FeedbackRecord replacement, CancellationToken cancel)
     {
         await EnsureAsync(cancel);
         try
         {
+            // The record and its lookup rows go, and the replacement and its own come, together.
             await _table.SubmitTransactionAsync(
             [
                 new TableTransactionAction(TableTransactionActionType.Delete, current, current.ETag),
+                .. Deletes(current),
                 new TableTransactionAction(TableTransactionActionType.Add, replacement),
+                .. Adds(replacement),
             ], cancel);
             return true;
         }

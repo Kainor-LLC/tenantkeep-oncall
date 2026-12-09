@@ -13,8 +13,10 @@ builder.ConfigureFunctionsWebApplication();
 
 // Warning and above only, and the code never logs anything a request carried.
 builder.Logging.SetMinimumLevel(LogLevel.Warning);
-// Except Retention's one run line a day, which carries counts only.
+// Except Retention's one run line a day, and the webhook's line for each delivery's pushes
+// (loop F7c), which carry counts only.
 builder.Logging.AddFilter("Kainor.TenantKeep.Feedback.Retention", LogLevel.Information);
+builder.Logging.AddFilter("Kainor.TenantKeep.Feedback.WebhookHandler", LogLevel.Information);
 
 var options = FeedbackOptions.FromEnvironment();
 TokenCredential identity = new ManagedIdentityCredential(ManagedIdentityId.SystemAssigned);

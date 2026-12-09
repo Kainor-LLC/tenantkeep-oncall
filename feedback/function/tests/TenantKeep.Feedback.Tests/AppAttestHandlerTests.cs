@@ -413,6 +413,17 @@ public sealed class AppAttestHandlerTests : IDisposable
             return Task.FromResult<Response>(new Answer(204));
         }
 
+        /// Adds only, all or nothing, within one partition, as Azure Tables does.
+        public override Task<Response<IReadOnlyList<Response>>> SubmitTransactionAsync(IEnumerable<TableTransactionAction> transactionActions, CancellationToken cancellationToken = default)
+        {
+            var actions = transactionActions.ToList();
+            if (actions.Any(a => a.ActionType != TableTransactionActionType.Add)) throw new NotSupportedException();
+            if (actions.Select(a => a.Entity.PartitionKey).Distinct().Count() != 1) throw new RequestFailedException(400, "One partition only.");
+            if (actions.Any(a => Rows.ContainsKey(Id(a.Entity.PartitionKey, a.Entity.RowKey)))) throw new RequestFailedException(409, "There already.");
+            foreach (var action in actions) Rows[Id(action.Entity.PartitionKey, action.Entity.RowKey)] = (action.Entity, new ETag((++_version).ToString()));
+            return Task.FromResult(Response.FromValue<IReadOnlyList<Response>>([.. actions.Select(_ => (Response)new Answer(204))], new Answer(202)));
+        }
+
         public override Task<Response> UpdateEntityAsync<T>(T entity, ETag ifMatch, TableUpdateMode mode = TableUpdateMode.Merge, CancellationToken cancellationToken = default)
         {
             if (!Rows.TryGetValue(Id(entity.PartitionKey, entity.RowKey), out var held)) throw new RequestFailedException(404, "Not there.");

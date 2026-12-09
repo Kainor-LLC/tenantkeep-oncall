@@ -1,8 +1,30 @@
+using System.Linq.Expressions;
 using System.Text;
 using Kainor.TenantKeep.Feedback;
 using Microsoft.Extensions.Logging;
 
 namespace Kainor.TenantKeep.Feedback.Tests;
+
+/// <summary>
+/// A query's filter as the in-memory tables run it: Azure Tables compares keys ordinally, so a
+/// string's CompareTo in the filter, which the table client sends as ge, gt, le or lt, is run
+/// as an ordinal comparison here and not by the test machine's culture.
+/// </summary>
+static class TableFilter
+{
+    public static Func<T, bool> Compile<T>(Expression<Func<T, bool>> filter) =>
+        ((Expression<Func<T, bool>>)new Ordinal().Visit(filter)).Compile();
+
+    sealed class Ordinal : ExpressionVisitor
+    {
+        static readonly System.Reflection.MethodInfo CompareOrdinal = typeof(string).GetMethod(nameof(string.CompareOrdinal), [typeof(string), typeof(string)])!;
+
+        protected override Expression VisitMethodCall(MethodCallExpression node) =>
+            node.Method.Name == nameof(string.CompareTo) && node.Object?.Type == typeof(string) && node.Arguments is [{ Type: var argument }] && argument == typeof(string)
+                ? Expression.Call(CompareOrdinal, Visit(node.Object), Visit(node.Arguments[0]))
+                : base.VisitMethodCall(node);
+    }
+}
 
 /// <summary>
 /// App Attest's seam, answering as the test says. A genuine call's key is the key ID it

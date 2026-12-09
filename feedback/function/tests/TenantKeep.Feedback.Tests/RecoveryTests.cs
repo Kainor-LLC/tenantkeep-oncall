@@ -664,6 +664,150 @@ public sealed class RecoveryTests
         Assert.Equal(0, _store.RotateRefused);
     }
 
+    /// <summary>
+    /// The recovery rows, holding each read of the address's row until two finishes have read
+    /// it, so both read it before either writes; one at a time otherwise, as the stand-in is not
+    /// made for two callers at once.
+    /// </summary>
+    sealed class BothReadFirst(MemoryStore inner) : IRecoveryStore
+    {
+        readonly TaskCompletionSource _both = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly SemaphoreSlim _one = new(1, 1);
+        int _reads;
+
+        async Task<T> One<T>(Func<Task<T>> step)
+        {
+            await _one.WaitAsync();
+            try { return await step(); }
+            finally { _one.Release(); }
+        }
+
+        public async Task<RecoveryCode?> FindCodeAsync(string emailHmac, CancellationToken cancel)
+        {
+            var row = await One(() => inner.FindCodeAsync(emailHmac, cancel));
+            if (Interlocked.Increment(ref _reads) >= 2) _both.TrySetResult();
+            await _both.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            return row;
+        }
+
+        public Task<IReadOnlyList<FeedbackRecord>> ByEmailAsync(string emailHmac, CancellationToken cancel) => One(() => inner.ByEmailAsync(emailHmac, cancel));
+        public Task<bool> RotateAsync(FeedbackRecord current, FeedbackRecord replacement, CancellationToken cancel) => One(() => inner.RotateAsync(current, replacement, cancel));
+        public Task<bool> AddCodeAsync(RecoveryCode code, CancellationToken cancel) => One(() => inner.AddCodeAsync(code, cancel));
+        public Task<bool> ReplaceCodeAsync(RecoveryCode code, CancellationToken cancel) => One(() => inner.ReplaceCodeAsync(code, cancel));
+    }
+
+    [Fact]
+    public async Task TwoRightFinishesThatBothReadTheRowBeforeEitherWritesMoveTheTokensOnce()
+    {
+        // Loop F7c, review note F5b R1-4.
+        Report(142, OldToken);
+        var code = await StartAndReadCode();
+        var rows = new BothReadFirst(_store);
+        RecoveryHandler Finisher() => new(_attest, Limiter, _store, rows, _mail, new EmailKey(), _clock, _log) { StartHold = TimeSpan.Zero, FinishHold = TimeSpan.Zero };
+
+        var answers = await Task.WhenAll(
+            Task.Run(() => Finisher().FinishAsync(FinishBody(code), From("key-1"), default)),
+            Task.Run(() => Finisher().FinishAsync(FinishBody(code), From("key-2"), default))).WaitAsync(TimeSpan.FromSeconds(20));
+
+        var moved = Assert.Single(answers, a => a.Status == 200);
+        var refused = Assert.Single(answers, a => a.Status != 200);
+        Assert.Equal((403, RecoveryHandler.CodeRefused.Body), (refused.Status, refused.Body));
+        var token = Assert.Single(Json(moved).GetProperty("requests").EnumerateArray()).GetProperty("token").GetString()!;
+        Assert.Equal(FeedbackRequest.TokenHash(token), Assert.Single(_store.Rows).Key);
+        Assert.Equal("", _store.Codes[Hmac(Email)].CodeHash);
+    }
+
+    // A right code that cannot be put back (loop F7c, review note F5b R1-3).
+
+    [Fact]
+    public async Task ARightCodeThatCannotBePutBackIsLostAndSaidSoByKindAndANewCodeStillWorks()
+    {
+        Report(142, OldToken);
+        var code = await StartAndReadCode();
+        // The moves fail, and so does the write that would put the code back.
+        _store.BeforeRotate = _ =>
+        {
+            _store.BeforeReplaceCode = () => throw new RequestFailedException(500, "table down for " + Email);
+            throw new RequestFailedException(500, "table down for " + Email);
+        };
+
+        var failed = await Recovery().FinishAsync(FinishBody(code), From(), default);
+
+        Assert.Equal(503, failed.Status);
+        Assert.Contains("not put back, so it is lost: RequestFailedException", _log.All);
+        Assert.DoesNotContain("example.invalid", _log.All, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("", _store.Codes[Hmac(Email)].CodeHash);
+
+        _store.BeforeRotate = null;
+        _store.BeforeReplaceCode = null;
+        var again = await Recovery().FinishAsync(FinishBody(code), From(), default);
+        Assert.Equal((403, RecoveryHandler.CodeRefused.Body), (again.Status, again.Body));
+        var fresh = await StartAndReadCode(key: "key-2");
+        var recovered = await Recovery().FinishAsync(FinishBody(fresh), From("key-2"), default);
+        Assert.Equal(200, recovered.Status);
+        Assert.Single(Json(recovered).GetProperty("requests").EnumerateArray());
+    }
+
+    // A code whose mail failed (loop F7c, review note F5b R1-2).
+
+    [Fact]
+    public async Task ACodeWhoseMailFailedIsGivenBackSoAFailingMailServiceCannotUseUpTheDay()
+    {
+        Report(142, OldToken);
+        _mail.Fails = new InvalidOperationException("mail service down");
+        for (var i = 0; i < RecoveryHandler.MaxStartsPerDay + 2; i++)
+        {
+            // Ten minutes apart, so the ten-minute limits are not what stops a start.
+            _clock.Now = Now + TimeSpan.FromMinutes(10 * i);
+            Assert.Equal(202, (await Recovery().StartAsync(StartBody(), From("key-" + i), default)).Status);
+            Assert.Equal(0, _store.Codes[Hmac(Email)].Started);
+        }
+
+        _mail.Fails = null;
+        _clock.Now = Now + TimeSpan.FromMinutes(70);
+        await Recovery().StartAsync(StartBody(), From("key-mailed"), default);
+
+        var (_, code) = Assert.Single(_mail.Sent);
+        var row = _store.Codes[Hmac(Email)];
+        Assert.Equal(1, row.Started);
+        Assert.Equal(RecoveryHandler.CodeHash(EmailKey.Bytes, Hmac(Email), code), row.CodeHash);
+        Assert.DoesNotContain(_log.Lines, l => l.Contains("over its ceiling"));
+    }
+
+    [Fact]
+    public async Task AFailedMailGivesBackOnlyItsOwnCode()
+    {
+        Report(142, OldToken);
+        Row(Today, started: 2);
+        // Another start writes its own code on the row while this one's mail is failing.
+        var once = true;
+        var mail = new FailingAfter(() =>
+        {
+            if (!once) return;
+            once = false;
+            var held = _store.Codes[Hmac(Email)];
+            held.Started++;
+            held.CodeHash = "another start's code";
+            held.ETag = new ETag("other-start");
+        });
+
+        await Recovery(mail).StartAsync(StartBody(), From(), default);
+
+        var row = _store.Codes[Hmac(Email)];
+        Assert.Equal((4, "another start's code"), (row.Started, row.CodeHash));
+    }
+
+    /// A mail sender that runs the test's step, then fails, as a mail service that is down would.
+    sealed class FailingAfter(Action meanwhile) : IRecoveryMail
+    {
+        public bool Configured => true;
+        public Task SendCodeAsync(string to, string code, CancellationToken cancel)
+        {
+            meanwhile();
+            throw new InvalidOperationException("mail service down");
+        }
+    }
+
     // The time a refused finish takes (review note R2-1).
 
     [Fact]
@@ -837,13 +981,78 @@ public sealed class RecoveryTests
         var listed = Assert.Single(await store.ByEmailAsync("h", default));
         table.Touch("report:old");
         Assert.False(await store.RotateAsync(listed, listed.WithTokenHash("new"), default), "written since it was listed");
-        Assert.Equal(["report:old", "report:other"], table.Rows.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(
+            ["report:old", "report:other", "report:~email-g-other", "report:~email-h-old", "report:~issue-0000000001-old", "report:~issue-0000000002-other"],
+            table.Rows.Keys.Order(StringComparer.Ordinal));
 
         var again = Assert.Single(await store.ByEmailAsync("h", default));
         Assert.True(await store.RotateAsync(again, again.WithTokenHash("new"), default));
-        Assert.Equal(["report:new", "report:other"], table.Rows.Keys.Order(StringComparer.Ordinal));
+        // The record's lookup rows moved with it, in the same transaction (loop F7c).
+        Assert.Equal(
+            ["report:new", "report:other", "report:~email-g-other", "report:~email-h-new", "report:~issue-0000000001-new", "report:~issue-0000000002-other"],
+            table.Rows.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal("new", Assert.Single(await store.ByEmailAsync("h", default)).RowKey);
+        Assert.Equal("new", Assert.Single(await store.ByIssueAsync(1, default)).RowKey);
         Assert.Equal("c", ((FeedbackRecord)table.Rows["report:new"].Entity).ReplyClaims);
         Assert.False(await store.RotateAsync(again, again.WithTokenHash("newer"), default), "no longer there");
+    }
+
+    [Fact]
+    public async Task TheTableStoreFindsByIssueAndByEmailWithOneKeyRangeQueryAndOneReadPerRecordFound()
+    {
+        // Loop F7c, review notes F7a R1-7 and F5 R1-6: never a read of every record.
+        var table = new RecoveryTable();
+        var store = new TableFeedbackStore(table);
+        for (var i = 1; i <= 40; i++)
+            await store.AddAsync(new FeedbackRecord { RowKey = "r" + i, IssueNumber = i, Reference = "TK-" + i, EmailHmac = i % 2 == 0 ? "even" : "odd" }, default);
+        // Keys that start the same way: issue 140 beside 14, and an HMAC that starts with another.
+        await store.AddAsync(new FeedbackRecord { RowKey = "r140", IssueNumber = 140, Reference = "TK-140", EmailHmac = "evens" }, default);
+
+        var (reads, queries) = (table.PointReads, table.Queries.Count);
+        Assert.Equal("r14", Assert.Single(await store.ByIssueAsync(14, default)).RowKey);
+        var byIssue = Assert.Single(table.Queries.Skip(queries));
+        Assert.Equal(1, byIssue.Rows);
+        Assert.Equal(1, table.PointReads - reads);
+        Assert.Equal(
+            "((PartitionKey eq 'report') and (RowKey ge '~issue-0000000014-')) and (RowKey lt '~issue-0000000014.')",
+            TableClient.CreateQueryFilter((Expression<Func<FeedbackLookup, bool>>)byIssue.Filter));
+
+        (reads, queries) = (table.PointReads, table.Queries.Count);
+        var byEmail = await store.ByEmailAsync("even", default);
+        Assert.Equal(20, byEmail.Count);
+        Assert.All(byEmail, r => Assert.Equal("even", r.EmailHmac));
+        var emailQuery = Assert.Single(table.Queries.Skip(queries));
+        Assert.Equal(20, emailQuery.Rows);
+        Assert.Equal(20, table.PointReads - reads);
+        Assert.Equal(
+            "((PartitionKey eq 'report') and (RowKey ge '~email-even-')) and (RowKey lt '~email-even.')",
+            TableClient.CreateQueryFilter((Expression<Func<FeedbackLookup, bool>>)emailQuery.Filter));
+
+        Assert.Empty(await store.ByIssueAsync(41, default));
+        Assert.Empty(await store.ByEmailAsync("none", default));
+
+        // The daily run's list is the records alone, by a range of keys too.
+        queries = table.Queries.Count;
+        Assert.Equal(41, (await store.AllAsync(default)).Count);
+        Assert.Equal(
+            "(PartitionKey eq 'report') and (RowKey lt '~')",
+            TableClient.CreateQueryFilter((Expression<Func<FeedbackRecord, bool>>)Assert.Single(table.Queries.Skip(queries)).Filter));
+    }
+
+    [Fact]
+    public async Task TheTableStoreDeletesARecordWithItsLookupRows()
+    {
+        var table = new RecoveryTable();
+        var store = new TableFeedbackStore(table);
+        await store.AddAsync(new FeedbackRecord { RowKey = "gone", IssueNumber = 7, Reference = "TK-7", EmailHmac = "h" }, default);
+        await store.AddAsync(new FeedbackRecord { RowKey = "kept", IssueNumber = 7, Reference = "TK-7", EmailHmac = "h" }, default);
+
+        await store.DeleteAsync("gone", default);
+        await store.DeleteAsync("never-there", default);
+
+        Assert.Equal(["report:kept", "report:~email-h-kept", "report:~issue-0000000007-kept"], table.Rows.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal("kept", Assert.Single(await store.ByIssueAsync(7, default)).RowKey);
+        Assert.Equal("kept", Assert.Single(await store.ByEmailAsync("h", default)).RowKey);
     }
 
     [Fact]
@@ -883,7 +1092,7 @@ public sealed class RecoveryTests
         await store.AddCodeAsync(new RecoveryCode { RowKey = "new", Expires = Now + TimeSpan.FromMinutes(1), Day = today }, default);
 
         Assert.Equal(1, await store.DeleteExpiredCodesAsync(Now, default));
-        Assert.Equal(["recovery:new", "recovery:used-today", "report:r"], table.Rows.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(["recovery:new", "recovery:used-today", "report:r", "report:~issue-0000000001-r"], table.Rows.Keys.Order(StringComparer.Ordinal));
     }
 
     sealed class Answer(int status, ETag? etag = null) : Response
@@ -956,8 +1165,13 @@ public sealed class RecoveryTests
             return Task.FromResult<Response>(new Answer(204, etag));
         }
 
+        /// Each read of one row by its key, and each query's filter with how many rows it handed back (loop F7c).
+        public int PointReads { get; private set; }
+        public List<(Expression Filter, int Rows)> Queries { get; } = [];
+
         public override Task<NullableResponse<T>> GetEntityIfExistsAsync<T>(string partitionKey, string rowKey, IEnumerable<string>? select = null, CancellationToken cancellationToken = default)
         {
+            PointReads++;
             if (Rows.TryGetValue(Id(partitionKey, rowKey), out var held) && held.Entity is T)
             {
                 var copy = (T)(object)Clone(held.Entity);
@@ -969,7 +1183,7 @@ public sealed class RecoveryTests
 
         public override AsyncPageable<T> QueryAsync<T>(Expression<Func<T, bool>> filter, int? maxPerPage = null, IEnumerable<string>? select = null, CancellationToken cancellationToken = default)
         {
-            var matches = filter.Compile();
+            var matches = TableFilter.Compile(filter);
             var found = Rows.Values
                 .Select(r =>
                 {
@@ -981,6 +1195,7 @@ public sealed class RecoveryTests
                 })
                 .Where(matches)
                 .ToList();
+            Queries.Add((filter, found.Count));
             return AsyncPageable<T>.FromPages([Page<T>.FromValues(found, null, new Answer(200))]);
         }
 
