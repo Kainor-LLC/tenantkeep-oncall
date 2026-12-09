@@ -177,11 +177,12 @@ final class FirstLaunchTour {
 
     /// The last page's ending before the sign-in screen: Sign in, Try the demo, and the
     /// organization approval for administrators. The approval is the sign-in screen's link,
-    /// `AppRootModel.consentURL`, so the tour and the sign-in screen open the same URL, built
-    /// in one place: the read-only app with every permission On-Call asks it for. Opening it
-    /// records nothing, so the tour is still there when the person comes back from Safari.
+    /// `AppRootModel.readApprovalURL`, so the tour and the sign-in screen open the same URL,
+    /// built in one place: the read-only app with every permission On-Call asks it for, and
+    /// none under the organization's own app registrations (A5b R1-2). Opening it records
+    /// nothing, so the tour is still there when the person comes back from Safari.
     func ending(for root: AppRootModel) -> TourView.Ending {
-        .firstLaunch(signIn: { self.signIn(root) }, tryDemo: { self.tryDemo(root) }, approvalURL: root.consentURL)
+        .firstLaunch(signIn: { self.signIn(root) }, tryDemo: { self.tryDemo(root) }, approvalURL: root.readApprovalURL)
     }
 
     /// Skip or Done on the tour shown again from Settings (`TourReplay`), begun when

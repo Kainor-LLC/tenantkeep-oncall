@@ -33,6 +33,17 @@ struct SettingsActionsPage: View {
 
     var body: some View {
         Form {
+            // Above every switch: the organization's write app is not set up in its tenant
+            // yet, so none of them can be turned on (A5 R1-2). Each says it again if tapped.
+            if let note = registrations?.writeAppNote, !isDemo {
+                Section {
+                    Label(note, systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("Your Organization's Write App")
+                }
+            }
             deviceActionsSection
             userActionsSection
             groupWritesSection

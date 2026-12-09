@@ -21,6 +21,9 @@ struct SettingsRegistrations {
     var readConsentURL: URL?
     var writeRouteChoice: WriteRouteChoice
     var setWriteRouteChoice: (WriteRouteChoice) async -> Void
+    /// Under the organization's own app registrations, while its write app has no service
+    /// principal in its tenant yet: what the write switches say (A5 R1-2). Nil otherwise.
+    var writeAppNote: String? = nil
 }
 
 /// Shown at the top of Settings while an install from before the split waits for an

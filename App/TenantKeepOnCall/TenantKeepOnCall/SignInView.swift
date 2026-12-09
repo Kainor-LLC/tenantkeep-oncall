@@ -135,7 +135,12 @@ public struct SignInView: View {
             Text(state.explanation)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            if let label = state.actionLabel {
+            if organizationRegistration != nil, state.actionLabel != nil {
+                // No approval link for the organization's own app registrations (A4 R1-5).
+                Text(Self.organizationApprovalLine)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else if let label = state.actionLabel {
                 Button(label) { showingApprovalSheet = true }
                     .font(.subheadline.weight(.semibold))
             }
@@ -205,18 +210,27 @@ public struct SignInView: View {
             Text("First Time in Your Organization?")
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
-            Text("An Entra administrator approves TenantKeep once for everyone. If you're approving now, choose **Consent on behalf of your organization**. Without it, TenantKeep will work only for your own account and your team will be blocked.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            // The link this opens is the one the sheet shares: both are `consentURL`.
-            if let consentURL {
-                OrganizationApprovalButton(url: consentURL)
-                    .font(.subheadline.weight(.semibold))
+            if organizationRegistration != nil {
+                // Under the organization's own app registrations there is no approval link
+                // (A4 R1-5): Microsoft's approval page returns to an address those apps do not
+                // list. Their administrator grants consent where the apps were created.
+                Text(Self.organizationApprovalLine)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("An Entra administrator approves TenantKeep once for everyone. If you're approving now, choose **Consent on behalf of your organization**. Without it, TenantKeep will work only for your own account and your team will be blocked.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                // The link this opens is the one the sheet shares: both are `consentURL`.
+                if let consentURL {
+                    OrganizationApprovalButton(url: consentURL)
+                        .font(.subheadline.weight(.semibold))
+                }
+                Button("Send the approval link to an administrator") {
+                    showingApprovalSheet = true
+                }
+                .font(.subheadline.weight(.semibold))
             }
-            Button("Send the approval link to an administrator") {
-                showingApprovalSheet = true
-            }
-            .font(.subheadline.weight(.semibold))
         }
         .padding(16)
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
@@ -245,6 +259,9 @@ public struct SignInView: View {
     }
 
     static let useOrganizationTitle = "Use your organization's own app registration"
+    /// What the sign-in screen says in place of the approval link under the organization's
+    /// own app registrations (A4 R1-5).
+    static let organizationApprovalLine = "Your organization's Entra administrator grants consent to its own app registrations in the Microsoft Entra admin center, under App registrations, then each app's API permissions and Grant admin consent."
     /// What the button says while a change of app registrations waits.
     static let changingRegistrationsTitle = "Changing app registrations…"
 

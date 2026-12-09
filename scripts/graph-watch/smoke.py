@@ -126,6 +126,16 @@ def any_group(access):
     return items[0]["id"] if items and items[0].get("id") else None
 
 
+def any_app_id(access):
+    """The application ID of a real service principal, for the read that addresses one by
+    its appId, as the registration checks do (auth.registrationOwner). A made-up one answers 404."""
+    status, body = get(access, "v1.0", "/servicePrincipals?$top=1&$select=appId")
+    if status != 200:
+        return None
+    items = body.get("value", [])
+    return items[0]["appId"] if items and items[0].get("appId") else None
+
+
 def check(access, call, context=None):
     path = call["smoke"]
     for key, value in (context or {}).items():
@@ -237,7 +247,7 @@ def main(argv):
             handle.write(rotated)
     features = {f.strip().lower() for f in os.environ.get("GW_TENANT_FEATURES", "").split(",") if f.strip()}
     context = {}
-    for key, finder in (("deviceUserId", device_user), ("anyGroupId", any_group)):
+    for key, finder in (("deviceUserId", device_user), ("anyGroupId", any_group), ("anyAppId", any_app_id)):
         if any("{" + key + "}" in (c.get("smoke") or "") for c in manifest["calls"]):
             found = finder(access)
             if found:
@@ -258,7 +268,7 @@ def main(argv):
         for key, value in context.items():
             filled = filled.replace("{" + key + "}", value)
         if re.search(r"\{[A-Za-z]+\}", filled):
-            skipped.append(call["id"] + " (nothing to read it for: no device with a primary user, or no group)")
+            skipped.append(call["id"] + " (nothing to read it for: no device with a primary user, no group, or no service principal)")
             continue
         reason = refuse(call)
         if reason:

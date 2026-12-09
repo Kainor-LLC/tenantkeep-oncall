@@ -1,26 +1,30 @@
 import Foundation
 
-// The checks an organization's own app registrations must pass before TenantKeep signs in
-// through them (CUSTOM-APP-PLAN.md, sections 1 and 3, loop A5).
+// The checks an organization's own app registrations must pass before TenantKeep reads
+// anything through them (CUSTOM-APP-PLAN.md, sections 1 and 3, loops A5 and A5b).
 //
 // Two moments:
 //
 //   * At entry (`RegistrationChecks.atEntry`), before anything is saved and before any
 //     sign-in: Kainor's own client IDs, and a clash with the organization's tenant pin.
 //     Pure, no request.
-//   * After the first sign-in through the read app (`RegistrationChecks.afterSignIn`), with
-//     the token's `tid` and the permissions Microsoft granted the read app (2.1 item 9b,
-//     `GrantedReadScopes`): the entry checks again, then a write permission on the read app,
-//     the tenant, and who owns each app. Up to three Graph reads, all through the read app's
-//     own token and `GraphClient`.
+//   * After a sign-in through the read app (`RegistrationChecks.afterSignIn`), before any
+//     other Graph read: the entry checks again, then what the read app holds against the
+//     allow-list, the tenant, and who owns each app. The permissions and the tenant are taken
+//     from the read app's own access token, which the check asks for itself: its `scp` and
+//     `tid` claims, and nothing a caller hands in (A5 R1-4). Then up to three Graph reads,
+//     all through the read app's own token and `GraphClient`.
 //
-// The first refusal found is returned; nil means the configuration may be used. Every
-// failure to read is a refusal, never a pass: the checks exist to stop a QR code or a link
-// steering someone into a registration owned by somebody else, and a check that passes when
-// it cannot see would let exactly that through on a bad connection.
+// The first refusal found is returned. Every failure to read is a refusal, never a pass: the
+// checks exist to stop a QR code or a link steering someone into a registration owned by
+// somebody else, and a check that passes when it cannot see would let exactly that through
+// on a bad connection. The one exception is a write app Microsoft has no service principal
+// for yet (404): the read sign-in goes on, and the write switches say the write app is not
+// set up yet (A5 R1-2). No token is asked through it until a later sign-in has checked it
+// (`RegistrationChecksPassed`).
 //
-// Wiring into the sign-in flow and the confirmation screen is A5b. Nothing here stores or
-// sends anything but the reads named below, and no refusal's diagnostics kind carries an ID.
+// Nothing here stores or sends anything but the reads named below and the record of a pass
+// (`RegistrationChecksPassed`), and no refusal's diagnostics kind carries an ID.
 //
 // Which permission covers the reads. Both are delegated reads the read registration
 // already holds (`AppRegistration.read.scopes`), so no permission or scope is added:
@@ -32,6 +36,11 @@ import Foundation
 //   * `GET /organization`: `Directory.Read.All` covers it (Microsoft's least privileged is
 //     `User.Read`, which the read registration does not hold). Only read when the tenant was
 //     given as a domain.
+//
+// GraphClient throws a token request's tenant mismatch (the sign-in library's §3.3 guard) as
+// `transport(status: -1)`, the same as a dropped connection (A5 R1-5). It can reach these
+// reads, so the checks watch their own token requests (`TenantWatch`) and call it what it
+// is, a tenant mismatch, instead of saying Microsoft could not be reached.
 
 /// One of the organization's two apps, for words and diagnostics. Never its client ID.
 public enum OrganizationApp: String, Sendable, Equatable, CaseIterable {
@@ -41,7 +50,8 @@ public enum OrganizationApp: String, Sendable, Equatable, CaseIterable {
     var name: String { self == .read ? "read app" : "write app" }
 }
 
-/// Why a check's Graph read gave no answer. Every one of them refuses the configuration.
+/// Why a check's read gave no answer. Every one of them refuses the configuration, except a
+/// write app's `notFound`.
 public enum RegistrationCheckReadFailure: String, Sendable, Equatable, CaseIterable {
     /// Microsoft granted the read app none of the permissions that can make the read, so
     /// nothing was sent.
@@ -68,6 +78,19 @@ public enum RegistrationCheckReadFailure: String, Sendable, Equatable, CaseItera
         case .badRequest, .decodeFailure, .differentAccount: return .unexpectedAnswer
         }
     }
+
+    /// What the read app's own token request's failure is, from the error the sign-in threw.
+    /// A tenant mismatch is not one of these: it refuses as `RegistrationRefusal.tenantMismatch`.
+    static func fromToken(_ error: Error) -> RegistrationCheckReadFailure {
+        if error is CancellationError { return .cutOff }
+        guard let auth = error as? AuthError else { return .unexpectedAnswer }
+        switch auth {
+        case .noAccount, .sessionEnded, .userCancelled: return .cutOff
+        case .interactionRequired, .consentRequired, .differentAccount: return .forbidden
+        case .underlying: return .unreachable
+        case .tenantMismatch: return .unexpectedAnswer
+        }
+    }
 }
 
 /// Why an organization's configuration is not used, by kind.
@@ -77,10 +100,15 @@ public enum RegistrationRefusal: Sendable, Equatable {
     /// The tenant is not the organization's tenant pin (A3's rule, for a configuration
     /// entered in the app as for a managed one).
     case clashesWithTenantPin
-    /// Microsoft granted the read app permissions that `AppRegistration` classes as writes,
-    /// as Microsoft spelled them, each once, in the order granted.
-    case writeOnReadApp([String])
-    /// The token's `tid` is not the configured tenant, or the token named no tenant.
+    /// No token for the read app could be had, or its token named no permissions, so what
+    /// the read app holds could not be checked.
+    case readTokenUnavailable(RegistrationCheckReadFailure)
+    /// Microsoft granted the read app permissions outside the allow-list
+    /// (`RegistrationChecks.allowedOnReadApp`), as Microsoft spelled them, each once, in the
+    /// order granted. Decided by Connor 2026-12-09, in place of A5's list of writes.
+    case notAllowedOnReadApp([String])
+    /// The token's `tid` is not the configured tenant, the token named no tenant, or one of
+    /// the checks' token requests came back for another tenant.
     case tenantMismatch
     /// The tenant was given as a domain and whether it belongs to the token's tenant could
     /// not be read.
@@ -96,7 +124,8 @@ public enum RegistrationRefusal: Sendable, Equatable {
         switch self {
         case .kainorsOwnRegistration: return "kainorsOwnRegistration"
         case .clashesWithTenantPin: return "clashesWithTenantPin"
-        case .writeOnReadApp: return "writeOnReadApp"
+        case .readTokenUnavailable(let failure): return "readTokenUnavailable." + failure.rawValue
+        case .notAllowedOnReadApp: return "notAllowedOnReadApp"
         case .tenantMismatch: return "tenantMismatch"
         case .tenantUnconfirmed(let failure): return "tenantUnconfirmed." + failure.rawValue
         case .notOwned(let app): return "notOwned." + app.rawValue
@@ -104,18 +133,25 @@ public enum RegistrationRefusal: Sendable, Equatable {
         }
     }
 
+    /// How a refusal says what TenantKeep did, naming what it did not use, so no sentence
+    /// leaves "it" to be guessed (A5 R1-5).
+    private static let notUsed = "so TenantKeep didn't use your organization's app registrations"
+    private static let notUsedYet = "so TenantKeep didn't use your organization's app registrations this time"
+
     /// The sentence the screen says.
     public var line: String {
         switch self {
         case .kainorsOwnRegistration:
             return "That client ID is TenantKeep's own app registration, not your organization's. Enter the client IDs of the apps your organization created."
         case .clashesWithTenantPin:
-            return "This app registration names a different tenant than the one your organization pins TenantKeep to, so it isn't used."
-        case .writeOnReadApp(let scopes):
-            return "Your organization's read app holds permissions that can make changes: " + ReadPermissionCheck.list(scopes)
-                + ". Move them to the write app, then sign in again."
+            return "This app registration names a different tenant than the one your organization pins TenantKeep to, " + Self.notUsed + "."
+        case .readTokenUnavailable(let failure):
+            return Self.readTokenLine(failure)
+        case .notAllowedOnReadApp(let scopes):
+            return "Your organization's read app holds permissions TenantKeep doesn't ask it for: " + ReadPermissionCheck.list(scopes)
+                + ". Remove them, or move them to the write app, then sign in again."
         case .tenantMismatch:
-            return "You signed in to a different organization than the one this app registration names, so TenantKeep didn't use it."
+            return "You signed in to a different organization than the one this app registration names, " + Self.notUsed + "."
         case .tenantUnconfirmed(let failure):
             return Self.tenantUnconfirmedLine(failure)
         case .notOwned(let app):
@@ -125,21 +161,34 @@ public enum RegistrationRefusal: Sendable, Equatable {
         }
     }
 
+    private static func readTokenLine(_ failure: RegistrationCheckReadFailure) -> String {
+        switch failure {
+        case .noPermission, .forbidden:
+            return "Microsoft didn't give TenantKeep a token for your organization's read app, " + notUsed + ". Sign in again."
+        case .cutOff:
+            return "TenantKeep's check of what your organization's read app holds was cut off, " + notUsedYet + ". Sign in again."
+        case .unreachable:
+            return "TenantKeep couldn't reach Microsoft to check your organization's read app, " + notUsedYet + ". Try again when you're connected."
+        case .notFound, .unexpectedAnswer:
+            return "Microsoft's token for your organization's read app couldn't be read, " + notUsed + "."
+        }
+    }
+
     private static func ownerUnreadableLine(_ app: OrganizationApp, _ failure: RegistrationCheckReadFailure) -> String {
         let check = "TenantKeep's check of who owns the " + app.name
         switch failure {
         case .noPermission:
             return "TenantKeep couldn't check who owns the " + app.name + ", because the read app doesn't hold Application.Read.All or Directory.Read.All. Grant one of them to the read app, then sign in again."
         case .forbidden:
-            return "Microsoft refused " + check + ", so it isn't used. The read app needs Application.Read.All or Directory.Read.All, and your account must be able to read app registrations."
+            return "Microsoft refused " + check + ", " + notUsed + ". The read app needs Application.Read.All or Directory.Read.All, and your account must be able to read app registrations."
         case .notFound:
-            return "Microsoft has no record of the " + app.name + " in your organization, so it isn't used. Check its client ID."
+            return "Microsoft has no record of the " + app.name + " in your organization, " + notUsed + ". Check its client ID."
         case .cutOff:
-            return check + " was cut off, so it isn't used yet. Sign in again."
+            return check + " was cut off, " + notUsedYet + ". Sign in again."
         case .unreachable:
-            return "TenantKeep couldn't reach Microsoft to check who owns the " + app.name + ", so it isn't used yet. Try again when you're connected."
+            return "TenantKeep couldn't reach Microsoft to check who owns the " + app.name + ", " + notUsedYet + ". Try again when you're connected."
         case .unexpectedAnswer:
-            return "Microsoft's answer to " + check + " couldn't be read, so it isn't used."
+            return "Microsoft's answer to " + check + " couldn't be read, " + notUsed + "."
         }
     }
 
@@ -149,13 +198,13 @@ public enum RegistrationRefusal: Sendable, Equatable {
         case .noPermission:
             return "TenantKeep couldn't check " + subject + ", because the read app doesn't hold Directory.Read.All. Grant it, or enter the tenant ID in place of the domain."
         case .forbidden:
-            return "Microsoft refused TenantKeep's check " + subject + ", so it isn't used. Enter the tenant ID in place of the domain."
+            return "Microsoft refused TenantKeep's check " + subject + ", " + notUsed + ". Enter the tenant ID in place of the domain."
         case .notFound, .unexpectedAnswer:
-            return "Microsoft's answer to TenantKeep's check " + subject + " couldn't be read, so it isn't used."
+            return "Microsoft's answer to TenantKeep's check " + subject + " couldn't be read, " + notUsed + "."
         case .cutOff:
-            return "TenantKeep's check " + subject + " was cut off, so it isn't used yet. Sign in again."
+            return "TenantKeep's check " + subject + " was cut off, " + notUsedYet + ". Sign in again."
         case .unreachable:
-            return "TenantKeep couldn't reach Microsoft to check " + subject + ", so it isn't used yet. Try again when you're connected."
+            return "TenantKeep couldn't reach Microsoft to check " + subject + ", " + notUsedYet + ". Try again when you're connected."
         }
     }
 
@@ -167,15 +216,41 @@ public enum RegistrationRefusal: Sendable, Equatable {
     }
 }
 
+/// What the checks after a sign-in found.
+public enum RegistrationCheckResult: Sendable, Equatable {
+    /// Every check passed. `writeAppNotSetUp`: the configuration names a write app and
+    /// Microsoft has no service principal for it in the organization yet (404), so no token
+    /// is asked through it until a later sign-in finds it set up and owned by the organization.
+    case passed(writeAppNotSetUp: Bool)
+    case refused(RegistrationRefusal)
+
+    public var refusal: RegistrationRefusal? {
+        if case .refused(let refusal) = self { return refusal }
+        return nil
+    }
+
+    /// What the write switches say while the write app is not set up yet (A5 R1-2).
+    public static let writeAppNotSetUpLine = "Your organization's write app isn't set up in its tenant yet, so changes stay off. Once an Entra administrator has added it, sign out and sign in again."
+}
+
 /// The checks themselves.
 public struct RegistrationChecks: Sendable {
 
+    private let auth: TenantWatch
     private let graph: GraphClient
 
-    /// - Parameter graph: a client whose sign-in is the organization's read app, signed in
-    ///   as the person whose token's `tid` is checked.
-    public init(graph: GraphClient) {
-        self.graph = graph
+    /// - Parameters:
+    ///   - auth: the sign-in, for the person just signed in through the organization's read
+    ///     app, in their own organization (the app passes `SessionPinnedAuth` over its sign-in
+    ///     manager). The checks ask it for the read app's token, and every read's token goes
+    ///     through it too.
+    ///   - graph: makes the client the reads go through, on the auth it is handed, which is
+    ///     `auth` watched for a tenant mismatch. A client made on any other auth would not be
+    ///     watched.
+    public init(auth: any AuthManaging, graph: (any AuthManaging) -> GraphClient) {
+        let watch = TenantWatch(auth)
+        self.auth = watch
+        self.graph = graph(watch)
     }
 
     // MARK: - at entry
@@ -195,53 +270,81 @@ public struct RegistrationChecks: Sendable {
 
     // MARK: - after sign-in
 
-    /// After the first sign-in through the read app.
+    /// After a sign-in through the read app, before anything else is read.
     ///
-    /// - Parameters:
-    ///   - tokenTenant: the `tid` of the read app's token.
-    ///   - granted: the permissions Microsoft granted the read app, as `GrantedReadScopes`
-    ///     keeps them: any casing, with or without Graph's address, several to an element.
+    /// What the read app holds and which tenant the token is for come from the read app's
+    /// own access token, asked for here, silently, for the sign-in permissions
+    /// (`SignInScopes.all`, which only the read registration holds): its `scp` and `tid`
+    /// claims. There is no other way in: no list or tenant is taken from a caller, so a list
+    /// read some other way (an answer's `scopes`, `GrantedReadScopes`' fallback) cannot
+    /// reach the allow-list (A5 R1-4).
     ///
     /// The write app, when there is one, is checked here too and not when its switch first
     /// signs in: the read app's token reads its service principal as well as it reads its
     /// own, so no write sign-in is needed, and a configuration whose write app another
-    /// organization owns is refused before anyone turns a switch on. It costs one more read
-    /// at sign-in, once.
-    public func afterSignIn(_ organization: OrganizationRegistration, tenantPin: String?,
-                            tokenTenant: String?, granted: [String]) async -> RegistrationRefusal? {
-        if let refusal = Self.atEntry(organization, tenantPin: tenantPin) { return refusal }
+    /// organization owns is refused before anyone turns a switch on. A write app with no
+    /// service principal yet passes as not set up.
+    public func afterSignIn(_ organization: OrganizationRegistration, tenantPin: String?) async -> RegistrationCheckResult {
+        if let refusal = Self.atEntry(organization, tenantPin: tenantPin) { return .refused(refusal) }
+        auth.reset()
 
-        let writes = Self.writePermissions(in: granted)
-        if !writes.isEmpty { return .writeOnReadApp(writes) }
+        let claims: ReadTokenClaims
+        do {
+            let token = try await auth.token(scopes: SignInScopes.all, allowInteractive: false)
+            guard let read = ReadTokenClaims(accessToken: token) else { return .refused(.readTokenUnavailable(.unexpectedAnswer)) }
+            claims = read
+        } catch AuthError.tenantMismatch {
+            return .refused(.tenantMismatch)
+        } catch {
+            return .refused(.readTokenUnavailable(RegistrationCheckReadFailure.fromToken(error)))
+        }
+        let granted = claims.scopes
 
-        guard let tid = tokenTenant?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !tid.isEmpty
-        else { return .tenantMismatch }
+        let outside = Self.notAllowed(in: granted)
+        if !outside.isEmpty { return .refused(.notAllowedOnReadApp(outside)) }
+
+        guard let tid = claims.tenant else { return .refused(.tenantMismatch) }
 
         if organization.tenantIsId {
-            if organization.tenant != tid { return .tenantMismatch }
+            if organization.tenant != tid { return .refused(.tenantMismatch) }
         } else if let refusal = await domainCheck(organization.tenant, tid: tid, granted: granted) {
-            return refusal
+            return .refused(refusal)
         }
 
         if let refusal = await ownerCheck(organization.readClientId, app: .read, tid: tid, granted: granted) {
-            return refusal
+            return .refused(refusal)
         }
-        if let write = organization.writeClientId,
-           let refusal = await ownerCheck(write, app: .write, tid: tid, granted: granted) {
-            return refusal
+        guard let write = organization.writeClientId else { return .passed(writeAppNotSetUp: false) }
+        switch await ownerCheck(write, app: .write, tid: tid, granted: granted) {
+        case nil:
+            return .passed(writeAppNotSetUp: false)
+        case .ownerUnreadable(.write, .notFound)?:
+            // No service principal for the write app in the organization yet (A5 R1-2).
+            return .passed(writeAppNotSetUp: true)
+        case let refusal?:
+            return .refused(refusal)
         }
-        return nil
     }
 
-    /// The permissions in `granted` that `AppRegistration` classes as writes: held by a
-    /// registration that writes and not by the read registration. As Microsoft spelled them,
-    /// each once, in the order granted.
-    public static func writePermissions(in granted: [String]) -> [String] {
+    /// What the organization's read app may hold (decided by Connor 2026-12-09): the read
+    /// registration's permissions, which include the directory reads these checks use
+    /// (`Application.Read.All`, `Directory.Read.All`, R1-3), and the OpenID scopes a sign-in
+    /// asks for or Microsoft adds. Normalized as `ReadPermissionCheck` compares them.
+    public static let allowedOnReadApp: Set<String> = {
+        let openId = ["openid", "profile", "offline_access", "email"]
+        let lists = AppRegistration.read.scopes + [applicationRead, directoryRead] + openId
+        return Set(lists.map(ReadPermissionCheck.normalize))
+    }()
+
+    /// The permissions in `granted` outside `allowedOnReadApp`: as Microsoft spelled them,
+    /// each once, in the order granted. A permission the read app lacks is not named here;
+    /// the sign-in's permission check (2.1 item 9b) names those.
+    public static func notAllowed(in granted: [String]) -> [String] {
         var found: [String] = []
         var seen: Set<String> = []
         for scope in split(granted) {
             let key = ReadPermissionCheck.normalize(scope)
-            guard writes.contains(key), !seen.contains(key) else { continue }
+            guard !allowedOnReadApp.contains(key), !seen.contains(key) else { continue }
             seen.insert(key)
             found.append(scope)
         }
@@ -249,14 +352,6 @@ public struct RegistrationChecks: Sendable {
     }
 
     // MARK: - pieces
-
-    /// Every Graph permission a registration other than `.read` holds, less those `.read`
-    /// holds too (a write registration may hold a read, `AppRegistration.userActions`).
-    static let writes: Set<String> = {
-        let reads = Set(AppRegistration.read.scopes.map(ReadPermissionCheck.normalize))
-        let others = AppRegistration.allCases.filter { $0 != .read }.flatMap(\.scopes).map(ReadPermissionCheck.normalize)
-        return Set(others).subtracting(reads)
-    }()
 
     static let applicationRead = "Application.Read.All"
     static let directoryRead = "Directory.Read.All"
@@ -294,6 +389,7 @@ public struct RegistrationChecks: Sendable {
         do {
             principal = try await graph.decode(Principal.self, from: request)
         } catch {
+            if auth.sawTenantMismatch { return .tenantMismatch }
             return .ownerUnreadable(app, RegistrationCheckReadFailure.from(error))
         }
         let owner = principal.appOwnerOrganizationId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -327,6 +423,7 @@ public struct RegistrationChecks: Sendable {
         do {
             organizations = try await graph.decode(Organizations.self, from: request)
         } catch {
+            if auth.sawTenantMismatch { return .tenantMismatch }
             return .tenantUnconfirmed(RegistrationCheckReadFailure.from(error))
         }
         let match = organizations.value.contains { organization in
@@ -334,5 +431,190 @@ public struct RegistrationChecks: Sendable {
                 && (organization.verifiedDomains ?? []).contains { $0.name?.lowercased() == domain }
         }
         return match ? nil : .tenantMismatch
+    }
+}
+
+/// The two claims the checks read from the read app's access token: `scp`, the delegated
+/// permissions Microsoft granted it, and `tid`, the tenant it was issued in. Decoded, not
+/// validated (the sign-in library validated the answer it came in), and not kept: only these
+/// two are read, and the token goes no further. Nil when the token is not a JWT, its claims
+/// cannot be read, or it has no `scp`.
+struct ReadTokenClaims: Equatable {
+    let scopes: [String]
+    /// Lowercased and trimmed; nil when the token names none.
+    let tenant: String?
+
+    init?(accessToken token: String) {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return nil }
+        var payload = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let remainder = payload.count % 4
+        if remainder > 0 { payload += String(repeating: "=", count: 4 - remainder) }
+        guard let data = Data(base64Encoded: payload),
+              let claims = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let scp = claims["scp"] as? String
+        else { return nil }
+        let list = scp.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !list.isEmpty else { return nil }
+        scopes = list
+        let tid = (claims["tid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        tenant = tid?.isEmpty == false ? tid : nil
+    }
+}
+
+/// The checks' sign-in, which notes whether any token request came back for another tenant:
+/// `GraphClient` throws that as a lost connection, and the checks say it is a tenant
+/// mismatch instead (A5 R1-5).
+final class TenantWatch: AuthManaging, @unchecked Sendable {
+    private let base: any AuthManaging
+    private let lock = NSLock()
+    private var mismatch = false
+
+    init(_ base: any AuthManaging) { self.base = base }
+
+    var sawTenantMismatch: Bool { lock.withLock { mismatch } }
+    /// A run of the checks begins: nothing seen yet.
+    func reset() { lock.withLock { mismatch = false } }
+
+    private func watching(_ body: () async throws -> String) async throws -> String {
+        do {
+            return try await body()
+        } catch AuthError.tenantMismatch {
+            lock.withLock { mismatch = true }
+            throw AuthError.tenantMismatch
+        }
+    }
+
+    var currentAccount: AdminAccount? { get async { await base.currentAccount } }
+    var operatingTenantId: String? { get async { await base.operatingTenantId } }
+    func objectId(inTenant tenantId: String) async -> String? { await base.objectId(inTenant: tenantId) }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        try await watching { try await base.token(scopes: scopes, allowInteractive: allowInteractive) }
+    }
+    func token(scopes: [String], claims: String?, allowInteractive: Bool) async throws -> String {
+        try await watching { try await base.token(scopes: scopes, claims: claims, allowInteractive: allowInteractive) }
+    }
+    func silentToken(scopes: [String], tenantId: String) async throws -> String {
+        try await watching { try await base.silentToken(scopes: scopes, tenantId: tenantId) }
+    }
+    func signIn() async throws -> AdminAccount { throw AuthError.interactionRequired }
+    func signOut(account: AdminAccount) async throws { try await base.signOut(account: account) }
+}
+
+/// Which organization configuration passed the checks at the last sign-in, and whether its
+/// write app was found set up. Read by every sign-in manager before it restores a session or
+/// asks for a token through the write app, so nothing reads or writes through a
+/// configuration the checks have not passed: the app's restore, the background check's and
+/// the watch's background launch's (A5b, item 3).
+///
+/// Cleared when a sign-in begins and recorded once its checks pass, so a session left by a
+/// sign-in whose checks never finished (the app stopped meanwhile) or were refused is not
+/// restored. Kept in the app's UserDefaults, as `RegistrationsInUse` keeps the configuration
+/// itself: a tenant, two client IDs and a yes or no, none of it secret. An organization's
+/// erase removes it with every other setting.
+public final class RegistrationChecksPassed: @unchecked Sendable {
+    private let lock = NSLock()
+    private let defaults: UserDefaults?
+    /// Only when `defaults` is nil.
+    private var memory: Kept?
+    static let key = "organizationRegistration.checked"
+
+    private struct Kept: Codable, Equatable {
+        var tenant: String
+        var readClientId: String
+        var writeClientId: String?
+        var writeAppSetUp: Bool
+    }
+
+    /// `defaults` nil keeps it in memory only.
+    public init(defaults: UserDefaults?) {
+        self.defaults = defaults
+    }
+
+    public static let standard = RegistrationChecksPassed(defaults: .standard)
+
+    /// `organization` passed the checks; `writeAppSetUp` false when its write app has no
+    /// service principal yet, or it has no write app.
+    public func record(_ organization: OrganizationRegistration, writeAppSetUp: Bool) {
+        let kept = Kept(tenant: organization.tenant, readClientId: organization.readClientId,
+                        writeClientId: organization.writeClientId, writeAppSetUp: writeAppSetUp)
+        lock.withLock {
+            guard let defaults else { memory = kept; return }
+            if let data = try? JSONEncoder().encode(kept) { defaults.set(data, forKey: Self.key) }
+        }
+    }
+
+    /// A sign-in has begun: nothing has passed for it yet.
+    public func clear() {
+        lock.withLock {
+            memory = nil
+            defaults?.removeObject(forKey: Self.key)
+        }
+    }
+
+    private func kept(for organization: OrganizationRegistration) -> Kept? {
+        lock.withLock {
+            let kept: Kept?
+            if let defaults {
+                kept = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(Kept.self, from: $0) }
+            } else {
+                kept = memory
+            }
+            guard let kept, kept.tenant == organization.tenant, kept.readClientId == organization.readClientId,
+                  kept.writeClientId == organization.writeClientId else { return nil }
+            return kept
+        }
+    }
+
+    /// Whether `organization`, exactly as it is, passed the checks at the last sign-in.
+    public func passed(_ organization: OrganizationRegistration) -> Bool {
+        kept(for: organization) != nil
+    }
+
+    /// Whether `organization` passed with its write app found set up and owned by it.
+    public func writeAppChecked(_ organization: OrganizationRegistration) -> Bool {
+        guard organization.writeClientId != nil else { return false }
+        return kept(for: organization)?.writeAppSetUp == true
+    }
+
+    /// Whether a session may be restored under `source`: always with Kainor's registrations,
+    /// and under an organization's own only once that configuration passed the checks.
+    public func allowsRestore(under source: RegistrationSource) -> Bool {
+        guard let organization = source.organization else { return true }
+        return passed(organization)
+    }
+
+    /// Whether a token may be asked through `registration` under `source`: always, except
+    /// through an organization's write app before the checks found it set up and owned by
+    /// the organization. The read app's own token is not held back: the checks need it.
+    public func allowsTokens(through registration: AppRegistration, under source: RegistrationSource) -> Bool {
+        guard let organization = source.organization, let write = organization.writeClientId,
+              source.resolve(registration)?.clientId == write else { return true }
+        return writeAppChecked(organization)
+    }
+
+    /// What a token request through an unchecked write app is refused with.
+    public static let writeAppNotChecked = AuthError.underlying("the organization's write app has not passed the checks")
+
+    /// `allowsTokens(through:under:)` for a sign-in manager that may be held to no record:
+    /// `checked` nil allows every token, as before A5b. The Mac menu bar app's manager is
+    /// held to none until its own checks are wired (A7): it never records a pass, so holding
+    /// it to the phone's record would refuse its write app for good (A5b R1-1).
+    public static func allowsTokens(_ checked: RegistrationChecksPassed?, through registration: AppRegistration,
+                                    under source: RegistrationSource) -> Bool {
+        checked?.allowsTokens(through: registration, under: source) ?? true
+    }
+}
+
+extension SessionRestore {
+    /// `allowed(by:)`, and under an organization's own app registrations, nobody restored
+    /// until that configuration passed the checks: the person signs in again, and the checks
+    /// run then. Nothing is removed here; the next sign-in or sign-out removes what is cached.
+    /// `checked` nil holds the restore to no record (the Mac until A7, A5b R1-1): exactly
+    /// `allowed(by:)`.
+    public func allowed(by source: RegistrationSource, checked: RegistrationChecksPassed?) -> SessionRestore {
+        let decided = allowed(by: source)
+        guard let checked, case .through = decided, !checked.allowsRestore(under: source) else { return decided }
+        return .signIn
     }
 }

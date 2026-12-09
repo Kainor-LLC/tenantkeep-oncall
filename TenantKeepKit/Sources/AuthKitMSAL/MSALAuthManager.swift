@@ -73,6 +73,13 @@ public actor MSALAuthManager: AuthManaging {
     /// change of configuration signs out first (`AppRootModel.useOrganizationRegistration`),
     /// and every manager in the process then builds its clients from the new one.
     private let registrations: @Sendable () -> RegistrationSource
+    /// Which organization configuration passed the checks at the last sign-in (A5b): read
+    /// before a restore and before any token through the write app. Handed in by whoever
+    /// makes the manager, the phone's record by the iPhone app, which records it. Nil holds
+    /// this manager to no record: the Mac menu bar app, which records no pass until its own
+    /// checks are wired (A7), so a Mac under the organization's `signIn.` keys restores and
+    /// uses the write app as before (A5b R1-1).
+    private let checksPassed: RegistrationChecksPassed?
 
     /// The person this manager acts as, while the session it signed in or restored is the
     /// one going on in the process. Once any manager here ends a session (a sign-out in
@@ -186,6 +193,9 @@ public actor MSALAuthManager: AuthManaging {
     ///   (`RegistrationsInUse.standard`), the one the app reads too, so the background check
     ///   and every window read the same one, and a manager made without naming it signs in
     ///   where the app does.
+    /// - `checksPassed`: the record of which organization configuration passed the checks at
+    ///   a sign-in, read before a restore and before a token through the write app (A5b).
+    ///   Nil, the default, holds the manager to none: the Mac menu bar app until A7.
     /// - `customerName`: the name the person gave a customer organization on this device,
     ///   by its tenant ID, for what a screen says when Microsoft ended the session while
     ///   working there (`SessionEndHeard`, L5). Asked only when such an end is heard; nil
@@ -195,9 +205,11 @@ public actor MSALAuthManager: AuthManaging {
                 registrations: @escaping @Sendable () -> RegistrationSource = {
                     RegistrationsInUse.standard.source
                 },
+                checksPassed: RegistrationChecksPassed? = nil,
                 customerName: @escaping @Sendable (String) -> String? = { _ in nil }) throws {
         self.config = config
         self.registrations = registrations
+        self.checksPassed = checksPassed
         self.readRoutes = readRoutes
         self.sessionEnds = sessionEnds
         self.customerName = customerName
@@ -306,7 +318,14 @@ public actor MSALAuthManager: AuthManaging {
         } catch {
             throw AuthError.underlying("no scopes to ask for")
         }
-        return try application(for: route(in: tenant).client(for: home))
+        let registration = route(in: tenant).client(for: home)
+        // No token through an organization's write app until the checks found it set up and
+        // owned by the organization (A5b, from A5 R1-2): every request for a token chooses
+        // its client here, so a switch, a device action or anything else is held back alike.
+        guard RegistrationChecksPassed.allowsTokens(checksPassed, through: registration, under: source) else {
+            throw RegistrationChecksPassed.writeAppNotChecked
+        }
+        return try application(for: registration)
     }
 
     public var currentAccount: AdminAccount? {
@@ -505,7 +524,12 @@ public actor MSALAuthManager: AuthManaging {
         // holds more than one person is emptied instead of guessed at. So is an install
         // that has moved with nobody left on the read registration: a removal that failed
         // on the original registration does not make it one that never moved.
-        switch SessionRestore.atLaunch(people: { cachedPeople(on: $0) }, routes: readRoutes).allowed(by: registrations()) {
+        // Under an organization's own app registrations, only once the configuration passed
+        // the checks at a sign-in (A5b): a session left by a sign-in whose checks were
+        // refused or never finished is not restored, here, in the background check or in the
+        // watch's background launch, and the person signs in again.
+        switch SessionRestore.atLaunch(people: { cachedPeople(on: $0) }, routes: readRoutes)
+            .allowed(by: registrations(), checked: checksPassed) {
         case .through(let registration):
             guard let account = await restore(through: registration) else { return nil }
             // Nobody else's session stays cached beside the one restored.

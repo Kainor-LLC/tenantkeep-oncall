@@ -644,7 +644,7 @@ final class SessionAuth {
     /// cache, so either empties it. False when no manager could be made.
     func forgetEveryoneWithoutWindow() async -> Bool {
         await Self.forgetEveryone(restored: restored, letGo: { self.restored = nil },
-                                  make: { try? MSALAuthManager(config: .vendorDefault) },
+                                  make: { try? MSALAuthManager(config: .vendorDefault, checksPassed: .standard) },
                                   forget: { await $0.forgetEveryone() })
     }
 
@@ -693,7 +693,7 @@ final class SessionAuth {
     nonisolated private func restoring() async -> (manager: MSALAuthManager?, problem: AuthError?) {
         let (windows, earlier) = await MainActor.run(body: { (self.windowManagers, self.restored) })
         return await Self.forCheck(windows: windows, earlier: earlier) {
-            guard let manager = try? MSALAuthManager(config: .vendorDefault,
+            guard let manager = try? MSALAuthManager(config: .vendorDefault, checksPassed: .standard,
                                                      customerName: { TenantStores.name(of: $0) }) else { return (nil, nil) }
             guard await manager.restoreSession() != nil else { return (nil, await manager.restoreProblem) }
             await MainActor.run { self.restored = manager }
@@ -712,14 +712,32 @@ final class SessionAuth {
     /// has gone, in the caches every manager shares, and says why it found nobody when
     /// Microsoft was asked. When it finds nobody cached at all, a window's manager is used,
     /// as before this fix: every probe then finds nobody signed in and asks for a sign-in.
+    ///
+    /// None at all while `allowed` is false: under the organization's own app registrations
+    /// until the checks passed at a sign-in (A5b R1-3). A window's manager acts as the person
+    /// as soon as Microsoft's sign-in returns, while the checks are still running or about to
+    /// refuse; the background check and the wrist must not read through it meanwhile.
     nonisolated static func forCheck<M: AuthManaging>(
-        windows: [M], earlier: M?, restore: @Sendable () async -> (M?, AuthError?)
+        windows: [M], earlier: M?, allowed: Bool = sessionsAllowed(),
+        restore: @Sendable () async -> (M?, AuthError?)
     ) async -> (manager: M?, problem: AuthError?) {
+        guard allowed else { return (nil, nil) }
         if let found = await signedIn(among: windows + [earlier].compactMap({ $0 })) { return (found.manager, nil) }
         let (fresh, problem) = await restore()
         if let fresh { return (fresh, nil) }
         if problem == nil, let window = windows.first { return (window, nil) }
         return (nil, problem)
+    }
+
+    /// Whether the background check and the wrist may act as anyone now: always with
+    /// Kainor's registrations, and under the organization's own only once that configuration
+    /// passed the checks at a sign-in, by the record every iPhone sign-in manager reads
+    /// (A5b R1-3). The same rule the manager's restore follows.
+    nonisolated static func sessionsAllowed(
+        under source: RegistrationSource = RegistrationsInUse.standard.source,
+        checked: RegistrationChecksPassed = .standard
+    ) -> Bool {
+        checked.allowsRestore(under: source)
     }
 
     /// The first of `managers` that acts as someone now, and who: as `objectId`, when one

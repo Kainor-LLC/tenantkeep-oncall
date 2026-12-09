@@ -188,6 +188,29 @@ class SmokeLicensingTests(unittest.TestCase):
                 self.assertEqual(smoke.main(["smoke.py", str(path)]), 0)
         self.assertEqual(sent, [])
 
+    def test_the_owner_read_is_made_as_the_checks_make_it(self):
+        """A5 R1-5: the registration checks read one service principal by its appId. The smoke
+        read addresses one the same way, with a real appId found at run time, and selects the
+        field the checks read."""
+        from unittest import mock
+        manifest = json.loads((Path(__file__).parent / "manifest.json").read_text())
+        call = {c["id"]: c for c in manifest["calls"]}["auth.registrationOwner"]
+        self.assertEqual(call["smoke"], "/servicePrincipals(appId='{anyAppId}')?$select=appOwnerOrganizationId")
+        self.assertEqual(call["select"], ["appOwnerOrganizationId"])
+        asked = []
+
+        def answer(access, version, path):
+            asked.append(path)
+            if path.startswith("/servicePrincipals?"):
+                return 200, {"value": [{"appId": "aaaaaaaa-1111-4222-8333-444444444444"}]}
+            return 200, {"appOwnerOrganizationId": "bbbbbbbb-1111-4222-8333-444444444444"}
+        with mock.patch.object(smoke, "get", side_effect=answer):
+            context = {"anyAppId": smoke.any_app_id("x")}
+            self.assertEqual(smoke.check("x", call, context), [])
+        self.assertEqual(asked[-1], "/servicePrincipals(appId='aaaaaaaa-1111-4222-8333-444444444444')?$select=appOwnerOrganizationId")
+        with mock.patch.object(smoke, "get", return_value=(200, {"id": "x"})):
+            self.assertEqual(smoke.check("x", call, context), ["response no longer carries appOwnerOrganizationId"])
+
 
 class BootstrapCallbackTests(unittest.TestCase):
     def test_the_local_callback_takes_the_code_only_with_the_right_state(self):

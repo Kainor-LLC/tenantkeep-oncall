@@ -1077,7 +1077,9 @@ final class AppRootModel {
 
         guard auth == nil else { return }
         do {
+            // Held to the record this window's sign-ins write (A5b).
             let made = try MSALAuthManager(config: .vendorDefault, sessionEnds: sessionEnds,
+                                           checksPassed: registrationChecksPassed,
                                            customerName: { TenantStores.name(of: $0) })
             auth = made
             SessionAuth.shared.addWindow(made, root: self)
@@ -1155,6 +1157,14 @@ final class AppRootModel {
         if let refusal = await refuseIfOutsidePin(account, auth: auth, justSignedIn: false) {
             signInError = refusal
             return
+        }
+        // The sign-in manager restores a session under the organization's own app
+        // registrations only once they passed the checks at a sign-in (A5b); what those found
+        // of the write app still holds.
+        writeAppNotSetUp = false
+        if let organization = registrations.organization, organization.writeClientId != nil,
+           registrationChecksPassed.passed(organization) {
+            writeAppNotSetUp = !registrationChecksPassed.writeAppChecked(organization)
         }
         let tenant = await auth.operatingTenantId ?? account.tenantId
         operatingTenantId = tenant
@@ -1269,6 +1279,10 @@ final class AppRootModel {
         // The session in the process when the sign-in began, to say why if it ends while
         // Microsoft's sign-in is open (R2-4).
         let began = ledger.ended
+        // Nothing has passed the checks for this sign-in yet: until it does, no sign-in
+        // manager restores the session it begins, or asks for a token through the write app
+        // (A5b).
+        registrationChecksPassed.clear()
 
         do {
             // With one token for whoever turned Instant alerts on here, asked before their
@@ -1288,6 +1302,10 @@ final class AppRootModel {
                 signInError = refusal
                 return
             }
+            // Under the organization's own app registrations, the checks, before anything
+            // reads Graph: no session, module, approval lookup or Instant alerts until they
+            // pass. Refused, the person is signed out and the sign-in screen says why (A5b).
+            guard await passRegistrationChecks(for: account, auth: auth) else { return }
             let tenant = await auth.operatingTenantId ?? account.tenantId
             operatingTenantId = tenant
             await auth.setCombinedWrites(WriteRoutes.startingRoute(for: tenant, beforeTheSplit: false), inTenant: tenant)
@@ -1783,6 +1801,86 @@ final class AppRootModel {
         return registrations
     }
 
+    // MARK: - the checks on the organization's own app registrations (A5b)
+
+    /// The checks a sign-in through the organization's own app registrations must pass
+    /// before anything reads Graph: the organization's configuration, the tenant pin, the
+    /// person just signed in, and the sign-in manager. The real ones (`checkRegistrations`)
+    /// everywhere but the app's tests' windows made with a stand-in for the sign-in manager,
+    /// whose tokens are not Microsoft's: those pass unless a test runs the real ones here.
+    @ObservationIgnored var registrationChecks: @MainActor (OrganizationRegistration, String?, AdminAccount, any AppSignIn) async
+        -> RegistrationCheckResult = { organization, pin, account, auth in
+            await AppRootModel.checkRegistrations(organization, tenantPin: pin, account: account, auth: auth)
+        }
+    /// Which configuration passed them at the last sign-in, which every sign-in manager reads
+    /// before it restores a session or asks for a token through the write app. The app's
+    /// own; a test gives its own.
+    @ObservationIgnored var registrationChecksPassed: RegistrationChecksPassed = .standard
+    /// The organization's write app has no service principal in its tenant yet, as the
+    /// checks found at this session's sign-in: the write switches say so, and nothing signs
+    /// into it (A5 R1-2). False out of a session, and with Kainor's registrations.
+    private(set) var writeAppNotSetUp = false
+
+    /// What the write switches say while the organization's write app is not set up, or nil.
+    var writeAppNote: String? {
+        writeAppNotSetUp ? RegistrationCheckResult.writeAppNotSetUpLine : nil
+    }
+
+    /// The real checks, through the person's own organization's read app: the read app's
+    /// token through the sign-in manager, and the reads through a Graph client of their own
+    /// on `session`, ended when they are done. Every read is recorded in diagnostics, as the
+    /// session's are.
+    static func checkRegistrations(_ organization: OrganizationRegistration, tenantPin: String?, account: AdminAccount,
+                                   auth: any AppSignIn, session: URLSession? = nil,
+                                   ledger: SharedSessionLedger = .process,
+                                   sessionEnds: SessionEndRecord = .standard) async -> RegistrationCheckResult {
+        let connection = SessionConnection(session ?? GraphClient.makeSession())
+        defer { connection.end() }
+        let checks = RegistrationChecks(auth: SessionPinnedAuth(base: auth, tenantId: account.tenantId)) { watched in
+            GraphClient(auth: watched, connection: connection, observer: { record in
+                Task { await DiagnosticsRecorder.shared.record(GraphDiagnostics.event(for: record)) }
+            }, ledger: ledger, sessionEnds: sessionEnds)
+        }
+        return await checks.afterSignIn(organization, tenantPin: tenantPin)
+    }
+
+    /// After a sign-in, before anything reads Graph: under the organization's own app
+    /// registrations, the checks. Passed, it is recorded, so a later launch may restore the
+    /// session and the write app is used only once found set up. Refused, the person is
+    /// signed out as the organization's tenant pin signs them out, every sign-in cache is
+    /// emptied (A2's rule), the sign-in screen says why, and the kind is recorded in
+    /// diagnostics. True when the sign-in may go on. Always true with Kainor's.
+    private func passRegistrationChecks(for account: AdminAccount, auth: any AppSignIn) async -> Bool {
+        writeAppNotSetUp = false
+        guard let organization = registrations.organization else { return true }
+        let result = await registrationChecks(organization, ManagedConfigStore.read().tenantPin, account, auth)
+        switch result {
+        case .passed(let notSetUp):
+            registrationChecksPassed.record(organization, writeAppSetUp: organization.writeClientId != nil && !notSetUp)
+            writeAppNotSetUp = organization.writeClientId != nil && notSetUp
+            return true
+        case .refused(let refusal):
+            try? await auth.refuseSignIn(account: account)
+            _ = await auth.forgetEveryone()
+            signInError = refusal.line
+            await DiagnosticsRecorder.shared.record(DiagnosticEvent(
+                operation: .signIn, outcome: .registrationRefused, registrationRefusal: refusal))
+            return false
+        }
+    }
+
+    /// The read approval link the screens offer: the sign-in screen, the tour's last page
+    /// and the signed-in notice of a missing read. None under the organization's own app
+    /// registrations (A4 R1-5, A5b R1-2). Microsoft's approval page returns to Kainor's web
+    /// address, which the organization's apps do not list, and whether it would take the
+    /// app's own sign-in address instead cannot be shown without a tenant. So the sign-in
+    /// screen says the organization's administrator grants consent in the Entra admin center.
+    /// Settings' Update Waiting link is not given it: that section shows only for an install
+    /// from before the split, which never applies under the organization's own.
+    var readApprovalURL: URL? {
+        registrations.organization == nil ? consentURL : nil
+    }
+
     /// Why `nobodyAndNothingUnderWay` does not hold, or nil when it does: someone acting as
     /// a person in the process (this window, another one, or the background check's
     /// restore), or a sign-in, restore or sign-out under way.
@@ -1827,6 +1925,7 @@ final class AppRootModel {
         consentState = nil
         readPermissions = .unknown
         readApprovalDismissed = false
+        writeAppNotSetUp = false
         recomputeEntitlement()
     }
 
@@ -1906,6 +2005,12 @@ final class AppRootModel {
                      signIn: any AppSignIn, signOuts: SignOutsUnderWay? = nil, signIns: SignInsUnderWay? = nil) {
         self.init(sessionEnds: sessionEnds, ledger: ledger, relay: relay, signOuts: signOuts, signIns: signIns)
         auth = signIn
+        // A stand-in's tokens are not Microsoft's, so the checks on the organization's own
+        // app registrations pass here unless a test runs the real ones
+        // (RegistrationChecksWiredTests), and what passed is kept in memory, never in the
+        // simulator's defaults.
+        registrationChecks = { _, _, _, _ in .passed(writeAppNotSetUp: false) }
+        registrationChecksPassed = RegistrationChecksPassed(defaults: nil)
     }
     #endif
 
@@ -2534,6 +2639,10 @@ final class AppRootModel {
         do {
             for request in try ScopeRouter.requests(for: scopes) {
                 asking = request.registration
+                // The organization's write app has no service principal in its tenant yet:
+                // nothing is asked of it, and the switch says why (A5 R1-2). The sign-in
+                // manager refuses any token through it too.
+                if asking != .read, writeAppNotSetUp { return RegistrationCheckResult.writeAppNotSetUpLine }
                 await settleWriteRoute(for: asking)
                 let needed = asking == .read ? request.scopes : request.scopes.filter { !notNeededToTurnOn.contains($0) }
                 _ = try await auth.token(scopes: needed, allowInteractive: true)
@@ -3508,7 +3617,8 @@ struct AppRootView: View {
                                     // The link is for the organization Finish updating signs in to.
                                     readConsentURL: root.updateWaiting == .thisCustomer ? root.consentURL(for: .read) : root.consentURL,
                                     writeRouteChoice: root.writeRouteChoice,
-                                    setWriteRouteChoice: { await root.setWriteRouteChoice($0) }),
+                                    setWriteRouteChoice: { await root.setWriteRouteChoice($0) },
+                                    writeAppNote: root.writeAppNote),
                                 privilegedSheet: AppModule.privilegedAccess.isEnabled ? {
                                     privilegedAccessView(deviceName: nil, embedded: false)
                                 } : nil,
@@ -3528,7 +3638,7 @@ struct AppRootView: View {
                         pendingSearch: $root.pendingSearch,
                         updateWaiting: root.updateWaiting,
                         readApproval: root.missingReadAreas.map { areas in
-                            ReadApprovalNotice(areas: areas, consentURL: root.consentURL,
+                            ReadApprovalNotice(areas: areas, consentURL: root.readApprovalURL,
                                                dismiss: { root.dismissReadApproval() })
                         }
                     )
@@ -3619,7 +3729,7 @@ struct AppRootView: View {
         VStack(spacing: 0) {
             SignInView(
                 consentState: root.consentState,
-                consentURL: root.consentURL,
+                consentURL: root.readApprovalURL,
                 isBusy: root.isSigningIn || root.isChangingRegistrations,
                 onOpenSettings: { showingSignedOutSettings = true },
                 organizationRegistration: root.registrationsShown.organization,

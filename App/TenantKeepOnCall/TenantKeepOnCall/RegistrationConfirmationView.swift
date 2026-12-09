@@ -59,8 +59,8 @@ final class RegistrationConfirmation {
         "Customer organizations are not available while these are in use.",
     ]
 
-    /// Until the checks against the organization exist (A5).
-    static let notYetChecked = "TenantKeep has not yet checked these IDs against your organization. Confirm only if they are your organization's own app registrations."
+    /// What happens to the IDs at the first sign-in (A5b): `RegistrationChecks.afterSignIn`.
+    static let checkedAtFirstSignIn = "TenantKeep checks these IDs at the first sign-in: that the apps are your organization's own, in the tenant you sign in to, and that the read app holds only what TenantKeep asks it for. If a check fails, you're signed out and told why."
 
     static let confirmTitle = "Use these app registrations"
 }
@@ -102,7 +102,7 @@ struct RegistrationConfirmationView: View {
                 Text("When You Confirm")
             }
             Section {
-                Label(RegistrationConfirmation.notYetChecked, systemImage: "exclamationmark.shield")
+                Label(RegistrationConfirmation.checkedAtFirstSignIn, systemImage: "checkmark.shield")
                     .font(.callout)
             }
             Section {

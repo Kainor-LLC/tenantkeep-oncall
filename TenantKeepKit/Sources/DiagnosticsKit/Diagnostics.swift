@@ -83,6 +83,10 @@ public enum DiagnosticOutcome: String, Sendable, Codable, CaseIterable {
     /// outcome because nothing was sent to Microsoft: a reader would otherwise look for a
     /// refusal from Microsoft that never happened. The customer is not recorded.
     case customersUnavailable
+    /// A sign-in through the organization's own app registrations that the checks refused
+    /// (A5b): the person was signed out again before anything was read. Which check refused
+    /// is the event's `registrationRefusal`, by kind, with no ID, domain or permission.
+    case registrationRefused
 }
 
 /// One recorded event. Note what ISN'T here: no device name, no UPN, no serial, no URL,
@@ -173,6 +177,16 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
     /// request for one failed. Nil otherwise. Said as `sent=no`.
     public let sentToGraph: Bool?
 
+    /// On a `registrationRefused` line: which check refused the organization's own app
+    /// registrations, by kind (`RegistrationRefusal.diagnosticsKind`), such as `notOwned.write`
+    /// or `ownerUnreadable.read.unreachable`. Words joined by dots and nothing else
+    /// (`registrationRefusalShape`), so no client ID, tenant ID, domain or permission can ride
+    /// in it. Optional, so an event encoded before it decodes as one without it.
+    public let registrationRefusal: String?
+
+    /// What `registrationRefusal` may look like: up to three words of letters, joined by dots.
+    static let registrationRefusalShape = "^[A-Za-z]{3,40}(\\.[A-Za-z]{3,40}){0,2}$"
+
     public init(
         operation: DiagnosticOperation,
         outcome: DiagnosticOutcome,
@@ -191,7 +205,8 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         graphCallId: Int? = nil,
         outcomeOfGraphCall: Int? = nil,
         outcomeOfOtherGraphCalls: [Int] = [],
-        sentToGraph: Bool? = nil
+        sentToGraph: Bool? = nil,
+        registrationRefusal: RegistrationRefusal? = nil
     ) {
         self.id = UUID()
         self.timestamp = Date()
@@ -220,6 +235,7 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         self.outcomeOfOtherGraphCalls = outcomeOfGraphCall == nil || others.isEmpty ? nil : others
         // Only ever said when it was not sent.
         self.sentToGraph = sentToGraph == false ? false : nil
+        self.registrationRefusal = Self.sanitizedShape(registrationRefusal?.diagnosticsKind, Self.registrationRefusalShape)
     }
 
     /// The URL system's code for an error that is a `URLError`, or an `NSError` in
@@ -304,6 +320,7 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         if let brokerInvolved { parts.append("broker-responded=\(brokerInvolved ? "yes" : "no")") }
         if let correlationId { parts.append("correlation-id=\(correlationId)") }
         if let graphErrorCode { parts.append("graph-error=\(graphErrorCode)") }
+        if let registrationRefusal { parts.append("refused=\(registrationRefusal)") }
         return parts.joined(separator: "  ")
     }
 }
@@ -678,6 +695,7 @@ public enum DiagnosticReportText {
         let msalErrorCode: Int?
         let oauthError: String?
         let sentToGraph: Bool?
+        let registrationRefusal: String?
 
         init(_ event: DiagnosticEvent) {
             operation = event.operation
@@ -690,6 +708,7 @@ public enum DiagnosticReportText {
             msalErrorCode = event.msalErrorCode
             oauthError = event.oauthError
             sentToGraph = event.sentToGraph
+            registrationRefusal = event.registrationRefusal
         }
 
         var description: String {
@@ -702,6 +721,7 @@ public enum DiagnosticReportText {
             if let aadErrorCode { parts.append("aad=\(aadErrorCode)") }
             if let msalErrorCode { parts.append("msal=\(msalErrorCode)") }
             if let oauthError { parts.append("oauth=\(oauthError)") }
+            if let registrationRefusal { parts.append("refused=\(registrationRefusal)") }
             return parts.joined(separator: "  ")
         }
     }
