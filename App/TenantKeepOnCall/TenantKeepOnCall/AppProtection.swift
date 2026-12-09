@@ -302,20 +302,36 @@ final class AppProtection {
 
     /// Once the person has a sign-in on the App Protection registration. Asks Intune
     /// whether a policy is targeted at them.
-    func signedIn(objectId: String) {
+    ///
+    /// `enrolment` is what the SDK is told before it enrols anyone (A6): the client and
+    /// authority the app's token for it comes from, which `RegistrationSource` chooses. An
+    /// account the SDK holds through another app is unenrolled first, so an enrolment is
+    /// never carried from one app to another; the sign-out a change of app registrations
+    /// begins with unenrols too (`signingOut`), and this covers an enrolment kept from an
+    /// earlier launch.
+    func signedIn(objectId: String, enrolment: AppProtectionEnrolment = .for(RegistrationsInUse.standard.source)) {
         let manager = IntuneMAMEnrollmentManager.instance()
-        if Self.holds(manager.enrolledAccountIds(), objectId) {
+        let held = AppProtectionEnrolment(clientIdOverride: IntuneMAMSettings.aadClientIdOverride,
+                                          authorityOverride: IntuneMAMSettings.aadAuthorityUriOverride)
+        let enrolled = Self.holds(manager.enrolledAccountIds(), objectId)
+        let startsOver = enrolment.startsOver(accountHeld: enrolled, held: held)
+        if enrolled, !startsOver {
             // Intune already answered for this person; the SDK refreshes that by itself.
             state = isManaged(objectId: objectId) ? .managed : .notTargeted
             refresh()
             return
         }
         state = .checking
-        if Self.holds(manager.registeredAccountIds(), objectId) {
+        if startsOver || Self.holds(manager.registeredAccountIds(), objectId) {
             // Known but never enrolled: the SDK would try again once a day. Start over, so
-            // the token it could not get last time is asked for now.
+            // the token it could not get last time is asked for now. Or enrolled through
+            // another app than the one the token now comes from.
             manager.deRegisterAndUnenrollAccountId(objectId, withWipe: false)
         }
+        // After any unenrolment, which clears the overrides, and before the enrolment. Nil
+        // clears one, and Info.plist's value stands.
+        IntuneMAMSettings.aadClientIdOverride = enrolment.clientIdOverride
+        IntuneMAMSettings.aadAuthorityUriOverride = enrolment.authorityOverride
         manager.registerAndEnrollAccountId(objectId)
     }
 

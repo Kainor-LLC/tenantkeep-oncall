@@ -71,6 +71,43 @@ final class RegistrationLinkTests: A4RootTestCase {
                        .signInLibrary)
     }
 
+    // MARK: - the Intune scheme twin (A6, from A4 R1-6)
+
+    /// Microsoft asks an app that integrates its Intune App SDK to register an `-intunemam`
+    /// twin of each URL scheme it declares, which a managed app uses under a policy. The
+    /// built app registers the link's twin in the same entry as the link's scheme.
+    func testTheBuiltAppRegistersTheLinksIntuneTwin() throws {
+        let types = try XCTUnwrap(Bundle.main.infoDictionary?["CFBundleURLTypes"] as? [[String: Any]])
+        let entry = try XCTUnwrap(types.first { (($0["CFBundleURLSchemes"] as? [String]) ?? []).contains(RegistrationLink.scheme) })
+        XCTAssertEqual(entry["CFBundleURLSchemes"] as? [String], [RegistrationLink.scheme, "tenantkeep-oncall-intunemam"])
+        XCTAssertEqual(RegistrationLink.intuneScheme, "tenantkeep-oncall-intunemam")
+    }
+
+    /// A link arriving through the twin is routed, parsed and answered exactly as the same
+    /// link through the app's own scheme: the same confirmation screen, nothing saved, and
+    /// never MSAL.
+    func testALinkThroughTheIntuneTwinReachesTheSameConfirmation() async throws {
+        let window = try await makeWindow(live: false)
+        let twin = try XCTUnwrap(URL(string: "tenantkeep-oncall-intunemam://registration?tenant=" + a4Home
+                                     + "&read=" + a4ReadApp + "&write=" + a4WriteApp))
+        var toMSAL = 0
+        var answers: [RegistrationLinkAnswer?] = []
+        let handled = RegistrationLinkRouter.open(twin, signInLibrary: { _ in toMSAL += 1; return true },
+                                                  registrationLink: { answers.append(window.root.answer(toLink: $0)) })
+
+        XCTAssertTrue(handled)
+        XCTAssertEqual(toMSAL, 0)
+        XCTAssertEqual(RegistrationLinkRouter.destination(of: twin), .registrationLink)
+        XCTAssertEqual(RegistrationLink.parse(twin), RegistrationLink.parse(goodLink))
+        XCTAssertEqual(answers, [.confirm(try organization())])
+        XCTAssertNil(window.store.load(), "opening a link saves nothing")
+        XCTAssertEqual(window.root.registrations, .kainor)
+
+        // Malformed through the twin is answered in words, as through the app's own scheme.
+        let malformed = try XCTUnwrap(URL(string: "TENANTKEEP-ONCALL-INTUNEMAM://other"))
+        XCTAssertEqual(window.root.answer(toLink: RegistrationLink.parse(malformed)), .notice(.malformed))
+    }
+
     // MARK: - what a window answers
 
     func testSignedOutAGoodLinkOpensTheConfirmationAndSavesNothing() async throws {

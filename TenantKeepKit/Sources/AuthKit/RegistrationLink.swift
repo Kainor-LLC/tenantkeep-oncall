@@ -19,6 +19,12 @@ public enum RegistrationLink {
 
     /// The URL scheme, registered in the app's Info.plist beside MSAL's redirect scheme.
     public static let scheme = "tenantkeep-oncall"
+    /// The same scheme as Microsoft's Intune App SDK names it (A6): under an app protection
+    /// policy that keeps an organization's data among managed apps, a managed app opens
+    /// another app's link with `-intunemam` after its scheme, and Microsoft asks every app
+    /// that integrates the SDK to register that twin of each scheme it declares. A link that
+    /// arrives that way is the same link.
+    public static let intuneScheme = scheme + "-intunemam"
     /// The one kind of link the scheme carries today.
     public static let host = "registration"
 
@@ -42,7 +48,8 @@ public enum RegistrationLink {
     /// True when `url` uses this app's link scheme, whatever else it holds. Every such URL is
     /// the app's own to answer, malformed or not, and none is handed to the sign-in library.
     public static func isRegistrationScheme(_ url: URL) -> Bool {
-        url.scheme?.lowercased() == scheme
+        guard let given = url.scheme?.lowercased() else { return false }
+        return given == scheme || given == intuneScheme
     }
 
     /// The configuration a link carries, entered in the app, or why it cannot be used.
