@@ -267,9 +267,11 @@ final class RegistrationScreensTests: A4RootTestCase {
         XCTAssertTrue(said.contains("signed out"))
         XCTAssertTrue(said.contains("empties its sign-in records"))
         XCTAssertTrue(said.contains("Customer organizations are not available"))
-        // A5b: the IDs are checked at the first sign-in, and the screen no longer says they are not.
-        XCTAssertTrue(RegistrationConfirmation.checkedAtFirstSignIn.hasPrefix("TenantKeep checks these IDs at the first sign-in"))
-        XCTAssertFalse(RegistrationConfirmation.checkedAtFirstSignIn.contains("not yet checked"))
+        // A5b, A5c item 6: the IDs are checked at every sign-in, as `AppRootModel.signIn` runs
+        // the checks, and the screen no longer says they are not, or only at the first.
+        XCTAssertTrue(RegistrationConfirmation.checkedAtEverySignIn.hasPrefix("TenantKeep checks these IDs at every sign-in"))
+        XCTAssertFalse(RegistrationConfirmation.checkedAtEverySignIn.contains("not yet checked"))
+        XCTAssertFalse(RegistrationConfirmation.checkedAtEverySignIn.contains("first sign-in"))
     }
 
     /// Confirm saves through the root's change, which signs out first and empties every

@@ -536,6 +536,12 @@ final class UserActionsModel {
             return (.cancelled, "Cancelled. Nothing was issued.")
         case .consentRequired, .interactionRequired, .noAccount:
             return (.consentRequired, "This organization hasn't granted permission to issue a Temporary Access Pass. Nothing was issued.")
+        // The sign-in manager refused a token through the organization's write app, which
+        // the checks did not find set up: nothing was sent. Said in the write switches' words
+        // (A5c item 5).
+        case .underlying where RegistrationChecksPassed.refusalLine(for: error) != nil:
+            let line = RegistrationChecksPassed.refusalLine(for: error) ?? ""
+            return (.refused(reason: line), line + " Nothing was issued.")
         case .tenantMismatch, .underlying:
             return (.refused(reason: "The sign-in for the pass failed before anything was sent."),
                     "Couldn't issue a pass: the sign-in failed before anything was sent. Nothing was issued.")

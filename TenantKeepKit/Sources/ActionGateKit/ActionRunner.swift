@@ -167,6 +167,12 @@ public actor ActionRunner {
             }
             return await record(action, .failed(Self.failure(for: error)), requestId: nil)
         } catch {
+            // The write's token was refused because the organization's write app has not
+            // passed the checks: nothing was sent, so it is refused with the line the write
+            // switches say, never a transport failure that may have arrived (A5c item 5).
+            if let line = RegistrationChecksPassed.refusalLine(for: error) {
+                return await record(action, .failed(.refused(reason: line)), requestId: nil)
+            }
             return await record(action, .failed(.transport(status: -1)), requestId: nil)
         }
         let outcome = await classify(response)

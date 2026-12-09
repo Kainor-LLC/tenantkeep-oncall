@@ -1013,6 +1013,12 @@ public final class GraphClient: Sendable {
                    refusal: refusal ?? (error == .cancelled ? .cancelled : nil), requestId: lastRequestId,
                    endedBeforeSending: !sentOnce)
             throw error
+        } catch let error as AuthError where error == RegistrationChecksPassed.writeAppNotChecked {
+            // A write's token refused at the organization's unchecked write app (`token(for:)`):
+            // recorded as a sign-in that failed, never sent, and thrown as it is (A5c item 5).
+            record(request, status: nil, started: started, retries: retries, urlErrorCode: nil,
+                   refusal: .signInFailed, requestId: nil, endedBeforeSending: true)
+            throw error
         } catch {
             // Only the injected sleep can throw anything else, and it throws on cancellation.
             record(request, status: lastStatus, started: started, retries: retries, urlErrorCode: lastURLErrorCode,
@@ -1067,6 +1073,11 @@ public final class GraphClient: Sendable {
             case .differentAccount:
                 throw GraphError.differentAccount
             case .tenantMismatch, .underlying:
+                // A write's token refused because the organization's write app has not
+                // passed the checks: nothing was sent. Carried through as it is, so
+                // `ActionRunner` says the plain line instead of a transport failure's "may
+                // still have arrived" (A5c item 5). A read keeps the transport failure.
+                if !request.isRetryable, error == RegistrationChecksPassed.writeAppNotChecked { throw error }
                 throw GraphError.transport(status: -1)
             }
         } catch is CancellationError {

@@ -145,6 +145,14 @@ final class DeviceDetailModel {
     /// Builds that link when it is needed, for the organization and registration of the
     /// moment. Nil in demo, which never needs one.
     @ObservationIgnored private let bitLockerApprovalLink: (@MainActor () async -> URL?)?
+    /// Under the organization's own app registrations, which have no approval link: where an
+    /// administrator may have to approve, the section says where the organization's
+    /// administrator grants consent instead (A5c item 2).
+    @ObservationIgnored private let bitLockerApprovalInEntra: Bool
+    /// True once an ask ended where an administrator may have to approve, under the
+    /// organization's own app registrations: the section shows
+    /// `SignInView.organizationApprovalLine` in place of the link.
+    private(set) var bitLockerApprovalInEntraShown = false
     /// True when the list could not load because Microsoft refused the refresh: the session
     /// ended. The section then offers what the session check gives, the sign-in
     /// (`signInAfterSessionEnded()`), where it showed the ended sentence with no control
@@ -235,6 +243,7 @@ final class DeviceDetailModel {
         meter: RevealMeter? = nil,
         isPro: Bool = false,
         bitLockerApprovalLink: (@MainActor () async -> URL?)? = nil,
+        bitLockerApprovalInEntra: Bool = false,
         signInAfterEnd: (@MainActor () async -> Void)? = nil,
         fileVault: (any FileVaultKeyProviding)? = nil,
         fileVaultRevealEnabled: @escaping @Sendable () -> Bool = { false },
@@ -247,6 +256,7 @@ final class DeviceDetailModel {
         self.provider = provider
         self.bitLocker = bitLocker
         self.bitLockerApprovalLink = bitLockerApprovalLink
+        self.bitLockerApprovalInEntra = bitLockerApprovalInEntra
         self.signInAfterEnd = signInAfterEnd
         self.capabilities = provider.capabilities
         self.isDemo = isDemo
@@ -640,12 +650,17 @@ final class DeviceDetailModel {
         isAskingForBitLockerPermission = true
         bitLockerPermissionNote = nil
         bitLockerApprovalURL = nil
+        bitLockerApprovalInEntraShown = false
         do {
             try await bitLocker.requestListPermission()
         } catch {
             bitLockerPermissionNote = Self.describeBitLockerPermission(error)
             if Self.anAdministratorMayHaveToApprove(error) {
-                bitLockerApprovalURL = await bitLockerApprovalLink?()
+                if bitLockerApprovalInEntra {
+                    bitLockerApprovalInEntraShown = true
+                } else {
+                    bitLockerApprovalURL = await bitLockerApprovalLink?()
+                }
             }
             isAskingForBitLockerPermission = false
             return
@@ -1063,6 +1078,12 @@ final class DeviceDetailModel {
         case .differentAccount:
             let sentence = subject.named.prefix(1).uppercased() + subject.named.dropFirst()
             return "Microsoft signed in a different account, so TenantKeep did not use it and removed it from this device. \(sentence) wasn't shown."
+        case .underlying where RegistrationChecksPassed.refusalLine(for: error) != nil:
+            // The Mac password and FileVault key reveals ask for their permission through
+            // the organization's write app, which TenantKeep refused itself because the app
+            // was not found set up: Microsoft was never asked (A5c item 5, R1-1).
+            let sentence = subject.named.prefix(1).uppercased() + subject.named.dropFirst()
+            return (RegistrationChecksPassed.refusalLine(for: error) ?? "") + " \(sentence) wasn't shown."
         case .underlying:
             return "Microsoft stopped the sign-in for \(subject.named) with an error, so \(subject.short) wasn't shown. A diagnostics report from Settings carries Microsoft's error details."
         }
@@ -1806,6 +1827,11 @@ struct DeviceDetailView: View {
         .accessibilityHint("Opens Microsoft's permission screen for this one permission.")
         if let note = model.bitLockerPermissionNote {
             explanation(note, icon: "exclamationmark.triangle")
+        }
+        if model.bitLockerApprovalInEntraShown {
+            Text(SignInView.organizationApprovalLine)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
         if let url = model.bitLockerApprovalURL {
             Text("An administrator can approve it for everyone in your organization from this link. It asks for the two BitLocker permissions and nothing else.")

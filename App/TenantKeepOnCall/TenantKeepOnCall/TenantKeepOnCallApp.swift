@@ -764,21 +764,29 @@ final class AppRootModel {
         return AdminConsentLink.url(registration: .read, tenant: tenant, source: registrations)
     }
 
-    /// The link that approves one registration for the organization being worked in.
+    /// The link that approves one registration for the organization being worked in. None
+    /// under the organization's own app registrations, as for every approval link a screen
+    /// is given (`readApprovalURL`, A5c item 2).
     func consentURL(for registration: AppRegistration) -> URL? {
-        AdminConsentLink.url(registration: registration, tenant: operatingTenantId ?? signedInTenantId,
-                             source: registrations)
+        let source = registrations
+        guard source.organization == nil else { return nil }
+        return AdminConsentLink.url(registration: registration, tenant: operatingTenantId ?? signedInTenantId,
+                                    source: source)
     }
 
     /// The link that approves reading BitLocker keys, the two permissions alone, for the
     /// organization being worked in, through the registration its reads go through now.
     /// Read from the sign-in manager when the link is shown: a customer can move to the
-    /// read-only app while a device screen is open.
+    /// read-only app while a device screen is open. None under the organization's own app
+    /// registrations: the device screen says where its administrator grants consent instead
+    /// (A5c item 2).
     func bitLockerApprovalURL() async -> URL? {
         guard let auth else { return nil }
+        let source = registrations
+        guard source.organization == nil else { return nil }
         let route = await auth.registrationRoute
         return DeviceDetailModel.bitLockerApprovalLink(route: route, tenant: operatingTenantId ?? signedInTenantId,
-                                                       source: registrations)
+                                                       source: source)
     }
 
     /// Contract section 7.7: `storeKit || tier != free`. StoreKit is not wired yet, so the
@@ -1289,10 +1297,6 @@ final class AppRootModel {
         // The session in the process when the sign-in began, to say why if it ends while
         // Microsoft's sign-in is open (R2-4).
         let began = ledger.ended
-        // Nothing has passed the checks for this sign-in yet: until it does, no sign-in
-        // manager restores the session it begins, or asks for a token through the write app
-        // (A5b).
-        registrationChecksPassed.clear()
 
         do {
             // With one token for whoever turned Instant alerts on here, asked before their
@@ -1307,6 +1311,14 @@ final class AppRootModel {
             // finished, the manager acts as nobody, the window does not go live, and the
             // sign-in screen says the sign-in was overtaken (`goLive`, below).
             await signOuts.waitForAll()
+            // Microsoft's sign-in completed. Under a configuration other than the one the
+            // record names, nothing has passed for it yet, so the record is cleared now: no
+            // sign-in manager restores the session this sign-in began, or asks for a token
+            // through its write app, until its checks pass. Under the same configuration the
+            // pass stands until a check fails, so a sign-in cancelled or still open in another
+            // iPad window takes nothing from a window already signed in (A5c item 4, A5b R1-6
+            // and R2-1).
+            clearChecksPassedUnlessFor(registrations)
             let account = signedIn.account
             if let refusal = await refuseIfOutsidePin(account, auth: auth, justSignedIn: true) {
                 signInError = refusal
@@ -1315,7 +1327,7 @@ final class AppRootModel {
             // Under the organization's own app registrations, the checks, before anything
             // reads Graph: no session, module, approval lookup or Instant alerts until they
             // pass. Refused, the person is signed out and the sign-in screen says why (A5b).
-            guard await passRegistrationChecks(for: account, auth: auth) else { return }
+            guard await passRegistrationChecks(for: account, auth: auth, earlierToken: signedIn.earlierToken) else { return }
             let tenant = await auth.operatingTenantId ?? account.tenantId
             operatingTenantId = tenant
             await auth.setCombinedWrites(WriteRoutes.startingRoute(for: tenant, beforeTheSplit: false), inTenant: tenant)
@@ -1793,7 +1805,19 @@ final class AppRootModel {
     /// signed out as the organization's tenant pin signs them out, every sign-in cache is
     /// emptied (A2's rule), the sign-in screen says why, and the kind is recorded in
     /// diagnostics. True when the sign-in may go on. Always true with Kainor's.
-    private func passRegistrationChecks(for account: AdminAccount, auth: any AppSignIn) async -> Bool {
+    ///
+    /// A refusal clears the record of a pass, whichever configuration it named: a check has
+    /// failed, so nothing is restored or asked through the write app until a sign-in passes.
+    ///
+    /// `earlierToken` is the token the sign-in asked for whoever turned Instant alerts on here,
+    /// before it removed their sign-in (Q12). A refused sign-in does not start a session, so
+    /// the hand-over a session start makes (`RelayCoordinator.sessionStarted`) is made here
+    /// instead: their Instant alerts are turned off with their own token, as they would have
+    /// been had the checks passed, rather than the token being dropped and their
+    /// organization's alerts left arriving on a phone they are no longer signed in on (A5c
+    /// item 6, from A5b R1-8).
+    private func passRegistrationChecks(for account: AdminAccount, auth: any AppSignIn,
+                                        earlierToken: String? = nil) async -> Bool {
         writeAppNotSetUp = false
         guard let organization = registrations.organization else { return true }
         let result = await registrationChecks(organization, ManagedConfigStore.read().tenantPin, account, auth)
@@ -1803,12 +1827,21 @@ final class AppRootModel {
             writeAppNotSetUp = organization.writeClientId != nil && notSetUp
             return true
         case .refused(let refusal):
+            registrationChecksPassed.clear()
             try? await auth.refuseSignIn(account: account)
             _ = await auth.forgetEveryone()
             signInError = refusal.line
             await DiagnosticsRecorder.shared.record(SignInDiagnostics.registrationRefusedEvent(refusal))
+            if let earlierToken { await relay.turnOff(with: earlierToken) }
             return false
         }
+    }
+
+    /// Clears the record of a pass unless it is for `source`'s configuration, exactly as it
+    /// is. With Kainor's registrations nothing is checked, and the record is cleared too.
+    private func clearChecksPassedUnlessFor(_ source: RegistrationSource) {
+        if let organization = source.organization, registrationChecksPassed.passed(organization) { return }
+        registrationChecksPassed.clear()
     }
 
     /// The read approval link the screens offer: the sign-in screen, the tour's last page
@@ -1820,7 +1853,17 @@ final class AppRootModel {
     /// Settings' Update Waiting link is not given it: that section shows only for an install
     /// from before the split, which never applies under the organization's own.
     var readApprovalURL: URL? {
-        registrations.organization == nil ? consentURL : nil
+        signInApproval.link
+    }
+
+    /// What the sign-in screen shows of whose app registrations are in use and of the read
+    /// approval link, decided on one reading of the source in use, so the two cannot
+    /// disagree, while a managed change waits or at any other time (A5c item 6, from A5b
+    /// R1-8): the organization's own and no link, or Kainor's and its link.
+    var signInApproval: (organization: OrganizationRegistration?, link: URL?) {
+        let source = registrationsShown
+        if let organization = source.organization { return (organization, nil) }
+        return (nil, AdminConsentLink.url(registration: .read, tenant: signedInTenantId, source: source))
     }
 
     /// Why `nobodyAndNothingUnderWay` does not hold, or nil when it does: someone acting as
@@ -3417,6 +3460,7 @@ struct AppRootView: View {
                                         meter: RevealMeters.live,
                                         isPro: root.isPro,
                                         bitLockerApprovalLink: { await root.bitLockerApprovalURL() },
+                                        bitLockerApprovalInEntra: root.registrations.organization != nil,
                                         // After Microsoft ended the session: what the session
                                         // check gives, never a sign-in over a live session
                                         // (fix 5b; fix 8, from fix 5b's review, R2-4).
@@ -3525,7 +3569,7 @@ struct AppRootView: View {
                                     customerCount: root.savedTenants.count,
                                     finishReadUpgrade: { await root.finishReadUpgrade() },
                                     // The link is for the organization Finish updating signs in to.
-                                    readConsentURL: root.updateWaiting == .thisCustomer ? root.consentURL(for: .read) : root.consentURL,
+                                    readConsentURL: root.updateWaiting == .thisCustomer ? root.consentURL(for: .read) : root.readApprovalURL,
                                     writeRouteChoice: root.writeRouteChoice,
                                     setWriteRouteChoice: { await root.setWriteRouteChoice($0) },
                                     writeAppNote: root.writeAppNote),
@@ -3637,12 +3681,13 @@ struct AppRootView: View {
 
     private var signInScreen: some View {
         VStack(spacing: 0) {
+            let approval = root.signInApproval
             SignInView(
                 consentState: root.consentState,
-                consentURL: root.readApprovalURL,
+                consentURL: approval.link,
                 isBusy: root.isSigningIn || root.isChangingRegistrations,
                 onOpenSettings: { showingSignedOutSettings = true },
-                organizationRegistration: root.registrationsShown.organization,
+                organizationRegistration: approval.organization,
                 onUseOrganizationRegistration: root.registrationLocked ? nil : { registrationScreen = .entry },
                 busyTitle: root.isChangingRegistrations ? SignInView.changingRegistrationsTitle : nil
             ) {

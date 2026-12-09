@@ -580,6 +580,11 @@ enum WatchHandlers {
         switch error as? PrivilegedAccessError {
         case .signInDidNotFinish(.sessionEnded(let heard))?, .sessionEnded(_, let heard)?:
             return WatchReply(outcome: .failed, message: endedLine(heard))
+        case .signInDidNotFinish(let auth)? where RegistrationChecksPassed.refusalLine(for: auth) != nil:
+            // Refused by TenantKeep through the organization's unchecked write app, so the
+            // iPhone would refuse it too: the write switches' line, not "activate it on your
+            // iPhone" (A5c item 5, R1-1).
+            return WatchReply(outcome: .failed, message: (RegistrationChecksPassed.refusalLine(for: auth) ?? "") + " " + name + " was not activated.")
         case .signInDidNotFinish?:
             return WatchReply(outcome: .failed, message: "The sign-in this needed didn't finish, so " + name + " was not activated. Activate it on your iPhone.")
         case .cancelled?:

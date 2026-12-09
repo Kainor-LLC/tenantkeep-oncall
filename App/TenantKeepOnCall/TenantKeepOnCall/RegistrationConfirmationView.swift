@@ -59,8 +59,8 @@ final class RegistrationConfirmation {
         "Customer organizations are not available while these are in use.",
     ]
 
-    /// What happens to the IDs at the first sign-in (A5b): `RegistrationChecks.afterSignIn`.
-    static let checkedAtFirstSignIn = "TenantKeep checks these IDs at the first sign-in: that the apps are your organization's own, in the tenant you sign in to, and that the read app holds only what TenantKeep asks it for. If a check fails, you're signed out and told why."
+    /// What happens to the IDs at every sign-in (A5b, A5c item 6): `RegistrationChecks.afterSignIn`.
+    static let checkedAtEverySignIn = "TenantKeep checks these IDs at every sign-in: that the apps are your organization's own, in the tenant you sign in to, and that the read app holds only what TenantKeep asks it for. If a check fails, you're signed out and told why."
 
     static let confirmTitle = "Use these app registrations"
 }
@@ -102,7 +102,7 @@ struct RegistrationConfirmationView: View {
                 Text("When You Confirm")
             }
             Section {
-                Label(RegistrationConfirmation.checkedAtFirstSignIn, systemImage: "checkmark.shield")
+                Label(RegistrationConfirmation.checkedAtEverySignIn, systemImage: "checkmark.shield")
                     .font(.callout)
             }
             Section {

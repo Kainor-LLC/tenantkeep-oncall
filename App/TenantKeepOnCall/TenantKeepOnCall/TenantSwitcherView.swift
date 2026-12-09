@@ -453,9 +453,14 @@ extension AppRootModel {
             switchTo: { [weak self] in await self?.switchTenant(to: $0) ?? .failed(.noAccount) },
             remember: { [weak self] in self?.rememberTenant($0) },
             forget: { [weak self] in self?.forgetTenant($0) },
+            // No approval link under the organization's own app registrations (A5c item 2): the
+            // switcher then shows only the organization itself and why customers are not
+            // available, so no failure that would offer one is shown either.
             consentURL: { [weak self] tenant in
                 guard let self else { return nil }
-                return AdminConsentLink.url(registration: .read, tenant: tenant, source: self.registrations)
+                let source = self.registrations
+                guard source.organization == nil else { return nil }
+                return AdminConsentLink.url(registration: .read, tenant: tenant, source: source)
             },
             ownUpdateWaiting: updateWaiting == .ownOrganization,
             waitingToMove: customersWaitingToMove,

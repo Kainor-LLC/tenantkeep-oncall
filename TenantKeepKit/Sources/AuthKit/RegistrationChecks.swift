@@ -512,9 +512,15 @@ final class TenantWatch: AuthManaging, @unchecked Sendable {
 /// configuration the checks have not passed: the app's restore, the background check's and
 /// the watch's background launch's (A5b, item 3).
 ///
-/// Cleared when a sign-in begins and recorded once its checks pass, so a session left by a
-/// sign-in whose checks never finished (the app stopped meanwhile) or were refused is not
-/// restored. Kept in the app's UserDefaults, as `RegistrationsInUse` keeps the configuration
+/// Recorded once a sign-in's checks pass. On the phone it is cleared when Microsoft's
+/// sign-in completes under a configuration other than the one recorded, and when a check
+/// fails, so a session left by a sign-in under a new configuration whose checks never
+/// finished (the app stopped meanwhile), or whose checks were refused, is not restored; a
+/// sign-in cancelled in another iPad window takes nothing from one already signed in (A5c
+/// item 4). The cost of that: under the configuration that already passed, a sign-in whose
+/// checks never finished leaves the earlier pass standing, so the next launch restores it,
+/// and the background check, the watch and write-app tokens go on under the earlier pass
+/// until a check passes or fails (A5c R1-2, the window A5b R2-1 named). Kept in the app's UserDefaults, as `RegistrationsInUse` keeps the configuration
 /// itself: a tenant, two client IDs and a yes or no, none of it secret. An organization's
 /// erase removes it with every other setting.
 public final class RegistrationChecksPassed: @unchecked Sendable {
@@ -549,7 +555,7 @@ public final class RegistrationChecksPassed: @unchecked Sendable {
         }
     }
 
-    /// A sign-in has begun: nothing has passed for it yet.
+    /// Nothing has passed: a sign-in under another configuration completed, or a check failed.
     public func clear() {
         lock.withLock {
             memory = nil
@@ -600,6 +606,15 @@ public final class RegistrationChecksPassed: @unchecked Sendable {
 
     /// What a token request through an unchecked write app is refused with.
     public static let writeAppNotChecked = AuthError.underlying("the organization's write app has not passed the checks")
+
+    /// The plain line for `writeAppNotChecked`, the words the write switches say
+    /// (`RegistrationCheckResult.writeAppNotSetUpLine`), so a screen that meets the refusal
+    /// outside the switches says them too instead of its words for an unknown sign-in error
+    /// (A5c item 5, from A5b R1-7). Nil for every other error.
+    public static func refusalLine(for error: Error) -> String? {
+        guard let error = error as? AuthError, error == writeAppNotChecked else { return nil }
+        return RegistrationCheckResult.writeAppNotSetUpLine
+    }
 
     /// `allowsTokens(through:under:)` for a sign-in manager that may be held to no record:
     /// `checked` nil allows every token, as before A5b. The Mac menu bar app's manager is

@@ -135,12 +135,10 @@ public struct SignInView: View {
             Text(state.explanation)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            if organizationRegistration != nil, state.actionLabel != nil {
-                // No approval link for the organization's own app registrations (A4 R1-5).
-                Text(Self.organizationApprovalLine)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else if let label = state.actionLabel {
+            // No approval link for the organization's own app registrations (A4 R1-5). Where
+            // their administrator grants consent is said once, in the section below, not here
+            // as well (A5c item 6).
+            if organizationRegistration == nil, let label = state.actionLabel {
                 Button(label) { showingApprovalSheet = true }
                     .font(.subheadline.weight(.semibold))
             }

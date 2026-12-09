@@ -891,6 +891,11 @@ struct PrivilegedFailure: Equatable {
             return SessionStanding.endedSentence(heard: heard) + " Nothing was activated."
         case .noAccount:
             return "You're signed out, so nothing was activated."
+        // The sign-in manager refused a token through the organization's write app, which
+        // the checks did not find set up: nothing reached Microsoft. Said in the write
+        // switches' words, not as Microsoft's error (A5c item 5).
+        case .underlying where RegistrationChecksPassed.refusalLine(for: error) != nil:
+            return (RegistrationChecksPassed.refusalLine(for: error) ?? "") + " Nothing was activated."
         case .underlying:
             return "Microsoft stopped the sign-in with an error, so nothing was activated. That happens when an account is blocked from signing in, and when the connection drops. A diagnostics report from Settings carries Microsoft's error details."
         }

@@ -674,6 +674,12 @@ final class SessionAuth {
     /// can say so (fix 5a; this fix's first review, R1-4).
     nonisolated func restoredForCheck() async -> AlertsRunner.Restored {
         let (manager, problem) = await restoring()
+        return await Self.restored(manager, problem)
+    }
+
+    /// What the background check makes of `forCheck`'s answer: the manager, or nobody and
+    /// why, read as a probe's answer is.
+    static func restored(_ manager: (any AuthManaging)?, _ problem: AuthError?) -> AlertsRunner.Restored {
         if let manager { return .restored(manager) }
         return .nobody(problem.map { AlertsRunner.probeOutcome(for: $0) })
     }
@@ -717,11 +723,15 @@ final class SessionAuth {
     /// until the checks passed at a sign-in (A5b R1-3). A window's manager acts as the person
     /// as soon as Microsoft's sign-in returns, while the checks are still running or about to
     /// refuse; the background check and the wrist must not read through it meanwhile.
+    /// Nobody is signed in through that configuration as far as they can tell, so the
+    /// answer says so (`noAccount`), and the background check posts its usual notice that a
+    /// sign-in is needed, as it did before A5b, when it was handed a window's manager acting
+    /// as nobody (A5c item 7, from A5b R2-3).
     nonisolated static func forCheck<M: AuthManaging>(
         windows: [M], earlier: M?, allowed: Bool = sessionsAllowed(),
         restore: @Sendable () async -> (M?, AuthError?)
     ) async -> (manager: M?, problem: AuthError?) {
-        guard allowed else { return (nil, nil) }
+        guard allowed else { return (nil, .noAccount) }
         if let found = await signedIn(among: windows + [earlier].compactMap({ $0 })) { return (found.manager, nil) }
         let (fresh, problem) = await restore()
         if let fresh { return (fresh, nil) }

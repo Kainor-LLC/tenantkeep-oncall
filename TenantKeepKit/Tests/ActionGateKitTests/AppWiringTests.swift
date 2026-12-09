@@ -406,8 +406,10 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(body(of: "func restoreSession() async {", in: app).contains("await refreshUpdateWaiting(from: auth)"))
 
         // The approval link is for the organization Finish updating signs in to: the
-        // customer's when the customer is what waits, otherwise the person's own.
-        XCTAssertTrue(app.contains("readConsentURL: root.updateWaiting == .thisCustomer ? root.consentURL(for: .read) : root.consentURL,"))
+        // customer's when the customer is what waits, otherwise the person's own. Neither
+        // under the organization's own app registrations (A5c item 2, run by the app's
+        // RegistrationChecksLeftoversTests).
+        XCTAssertTrue(app.contains("readConsentURL: root.updateWaiting == .thisCustomer ? root.consentURL(for: .read) : root.readApprovalURL,"))
         // A customer removed from the device leaves the list of those still waiting.
         XCTAssertTrue(body(of: "func forgetTenant(_ tenantId: String) {", in: app).contains("await auth.forgetReadRoute(for: tenantId)"))
     }
@@ -516,8 +518,11 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(restoring.contains("guard await manager.restoreSession() != nil else { return (nil, await manager.restoreProblem) }"))
         let forCheck = body(of: "nonisolated func restoredForCheck() async -> AlertsRunner.Restored {", in: runner)
         XCTAssertTrue(forCheck.contains("let (manager, problem) = await restoring()"))
-        XCTAssertTrue(forCheck.contains("if let manager { return .restored(manager) }"))
-        XCTAssertTrue(forCheck.contains("return .nobody(problem.map { AlertsRunner.probeOutcome(for: $0) })"))
+        XCTAssertTrue(forCheck.contains("return await Self.restored(manager, problem)"))
+        // The mapping itself is run by the app's RegistrationChecksLeftoversTests (A5c item 7).
+        let mapping = body(of: "static func restored(_ manager: (any AuthManaging)?, _ problem: AuthError?) -> AlertsRunner.Restored {", in: runner)
+        XCTAssertTrue(mapping.contains("if let manager { return .restored(manager) }"))
+        XCTAssertTrue(mapping.contains("return .nobody(problem.map { AlertsRunner.probeOutcome(for: $0) })"))
     }
 
     /// Fix 5a, this fix's third review, R3-1. Text, not proof: which manager is asked is run

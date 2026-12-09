@@ -231,6 +231,14 @@ struct ReadApprovalSheet: View {
                     Text("An Entra administrator approves them once for everyone in your organization. After that, the message at the top of the list goes away by itself.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    if notice.consentURL == nil {
+                        // No link: under the organization's own app registrations, whose
+                        // approval page would return to an address they do not list. Where its
+                        // administrator approves instead, as the sign-in screen says (A5c item 3).
+                        Text(SignInView.organizationApprovalLine)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                     if let url = notice.consentURL {
                         // The control the tour and the sign-in screen use: Microsoft's page,
                         // opened through the system.
