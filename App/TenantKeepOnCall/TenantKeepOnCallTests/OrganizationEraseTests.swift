@@ -81,12 +81,13 @@ final class OrganizationEraseTests: XCTestCase {
             entitlement: { steps.ran.append("entitlement"); return record.remove() },
             tenants: { steps.ran.append("tenants"); return true },
             preferences: { steps.ran.append("preferences"); return true },
+            feedback: { steps.ran.append("feedback"); return true },
             heldInMemory: { steps.ran.append("heldInMemory") },
             filesAndSettings: { steps.ran.append("filesAndSettings"); return true })
     }
 
     private let every = ["alertKey", "signIns", "revealMeter", "entitlement", "tenants", "preferences",
-                         "heldInMemory", "filesAndSettings"]
+                         "feedback", "heldInMemory", "filesAndSettings"]
 
     // MARK: - each of the three says whether its item is gone
 
@@ -143,7 +144,7 @@ final class OrganizationEraseTests: XCTestCase {
 
     /// The four the erase already counted still count, each on its own.
     func testEachOfTheOtherStepsFailingIsNotComplete() async {
-        for failing in ["signIns", "tenants", "preferences", "filesAndSettings"] {
+        for failing in ["signIns", "tenants", "preferences", "feedback", "filesAndSettings"] {
             let steps = Steps()
             var erase = erase(alerts: relay(MemoryRelayStateStore()), ledger: meter(InMemoryRevealLedgerStore()),
                               record: licence(InMemoryEntitlementStore()), steps: steps)
@@ -151,6 +152,7 @@ final class OrganizationEraseTests: XCTestCase {
             case "signIns": erase.signIns = { steps.ran.append("signIns"); return false }
             case "tenants": erase.tenants = { steps.ran.append("tenants"); return false }
             case "preferences": erase.preferences = { steps.ran.append("preferences"); return false }
+            case "feedback": erase.feedback = { steps.ran.append("feedback"); return false }
             default: erase.filesAndSettings = { steps.ran.append("filesAndSettings"); return false }
             }
             let complete = await erase.run()
@@ -209,6 +211,8 @@ final class WipeWithNoWindowTests: XCTestCase {
         let tenants = Cleared()
         let preferences = Cleared()
         let searches = MemorySavedSearchStore([SavedSearch(name: "Stale", scope: .devices, query: "LAPS")])
+        /// A feedback item of the test's own, never the app's.
+        let feedback = KeychainFeedbackStore(service: KeychainFeedbackStore.service + ".tests.wipe", account: UUID().uuidString)
         let folder: URL
         var signInsGone = true
         var filesGone = true
@@ -222,7 +226,11 @@ final class WipeWithNoWindowTests: XCTestCase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("WipeWithNoWindow." + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
-        return Box(Stores(folder: folder))
+        let box = Box(Stores(folder: folder))
+        let feedback = box.stores.feedback
+        addTeardownBlock { feedback.remove() }
+        try feedback.save(FeedbackKeychainRecord(requests: [], attestKeyId: "kept-key", attestKeyAttested: true))
+        return box
     }
 
     private func relay(_ store: any RelayStateStoring) -> RelayCoordinator {
@@ -246,7 +254,11 @@ final class WipeWithNoWindowTests: XCTestCase {
             tenants: box.stores.tenants, preferences: box.stores.preferences,
             shiftLog: log, searches: library,
             filesAndSettings: { box.stores.filesRan = true; settings(); return box.stores.filesGone },
-            tours: tours ?? TourWindows())
+            tours: tours ?? TourWindows(),
+            feedback: box.stores.feedback,
+            inbox: FeedbackInbox(store: box.stores.feedback, route: { .emailOnly(.notInThisBuild) },
+                                 makeSender: { FeedbackSender(base: $0, transport: F4Service(), attest: F4Attest(), store: box.stores.feedback) }),
+            feedbackGate: FeedbackCallGate())
     }
 
     /// The erase tells every window's tour once the settings are gone (L4): a window already
@@ -310,6 +322,10 @@ final class WipeWithNoWindowTests: XCTestCase {
         XCTAssertTrue(box.stores.record.cleared, "the licence record")
         XCTAssertTrue(box.stores.tenants.cleared, "the customer organizations")
         XCTAssertTrue(box.stores.preferences.cleared, "the notification choices and break-glass accounts")
+        var query = box.stores.feedback.baseQuery
+        query[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        XCTAssertEqual(SecItemCopyMatching(query as CFDictionary, &item), errSecItemNotFound, "the feedback item")
         let lines = await log.entries(tenantId: "tenant")
         XCTAssertTrue(lines.isEmpty, "the shift log")
         XCTAssertFalse(FileManager.default.fileExists(atPath: box.stores.folder.appendingPathComponent(FileShiftLog.fileName).path))
@@ -394,7 +410,7 @@ final class WipeWithNoWindowTests: XCTestCase {
                     withoutOne += 1
                     return OrganizationErase(alertKey: { true }, signIns: { true }, revealMeter: { true },
                                              entitlement: { true }, tenants: { true }, preferences: { true },
-                                             heldInMemory: {}, filesAndSettings: { true })
+                                             feedback: { true }, heldInMemory: {}, filesAndSettings: { true })
                 })
             XCTAssertEqual(complete, answer)
             XCTAssertEqual(asked, "person", "the window signed in as the person Intune names")
@@ -418,7 +434,7 @@ final class WipeWithNoWindowTests: XCTestCase {
                 withoutOne += 1
                 return OrganizationErase(alertKey: { true }, signIns: { true }, revealMeter: { true },
                                          entitlement: { true }, tenants: { true }, preferences: { true },
-                                         heldInMemory: {}, filesAndSettings: { true })
+                                         feedback: { true }, heldInMemory: {}, filesAndSettings: { true })
             })
         XCTAssertTrue(complete)
         XCTAssertEqual(erased, 1)

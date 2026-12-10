@@ -368,9 +368,12 @@ final class RegistrationChecksWiredTests: A4RootTestCase {
     func testTheSignInScreenOffersNoApprovalLinkUnderTheOrganizationsRegistrations() async throws {
         let own = await window(RegistrationSource(organization: try organization()))
         XCTAssertNil(own.root.readApprovalURL)
-        XCTAssertNotNil(own.root.consentURL, "the link the root builds is unchanged; the screens are not given it")
+        XCTAssertNil(own.root.signInApproval.link, "the sign-in screen is given no link")
+        XCTAssertEqual(own.root.signInApproval.organization, try organization())
         let kainors = await window(.kainor)
-        XCTAssertEqual(kainors.root.readApprovalURL, kainors.root.consentURL)
+        XCTAssertEqual(kainors.root.readApprovalURL, kainors.root.signInApproval.link)
+        XCTAssertEqual(kainors.root.signInApproval.link,
+                       AdminConsentLink.url(registration: .read, tenant: kainors.root.signedInTenantId, source: .kainor))
         XCTAssertNotNil(kainors.root.readApprovalURL)
         XCTAssertTrue(SignInView.organizationApprovalLine.contains("Entra admin center"))
         XCTAssertFalse(SignInView.organizationApprovalLine.contains("\u{2014}"))

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Security
 import AuthKit
 import AuthKitMSAL
 import CredentialKit
@@ -23,6 +24,7 @@ import UserNotifications
 import TenantPulseKit
 import SignInTriageKit
 import SavedSearchKit
+import WatchBridgeKit
 import OSLog
 
 // App root. Owns the one decision the rest of the app depends on: which data source
@@ -223,6 +225,10 @@ struct OrganizationErase {
     var tenants: @MainActor () -> Bool
     /// The notification choices with the break-glass accounts.
     var preferences: @MainActor () -> Bool
+    /// The seventh Keychain item, `com.kainor.tenantkeep.oncall.feedback`: the reply tokens
+    /// of requests sent from the managed app, and the App Attest key ID (F3b). No default, so
+    /// an erase cannot be built without saying what this step does.
+    var feedback: @MainActor () async -> Bool
     /// The shift log and saved searches as held in memory, so nothing writes itself back.
     var heldInMemory: @MainActor () async -> Void
     var filesAndSettings: @MainActor () -> Bool
@@ -235,6 +241,7 @@ struct OrganizationErase {
         if !entitlement() { complete = false }
         if !tenants() { complete = false }
         if !preferences() { complete = false }
+        if !(await feedback()) { complete = false }
         await heldInMemory()
         if !filesAndSettings() { complete = false }
         return complete
@@ -247,16 +254,18 @@ struct OrganizationErase {
         over(alerts: RelayCoordinator.shared, signIns: signIns, meter: RevealMeters.live, licence: Entitlements.live,
              tenants: TenantStores.live, preferences: AlertsRunner.preferencesStore, shiftLog: FileShiftLog.shared,
              searches: SavedSearchLibrary.shared, filesAndSettings: { AppProtection.eraseFilesAndSettings() },
-             tours: .shared)
+             tours: .shared, feedback: KeychainFeedbackStore(), inbox: .shared, feedbackGate: .shared)
     }
 
     /// The erase over the stores given, the app's own or a test's. `tours` is told once the
     /// settings are gone, so a window already signed out shows the tour at once (L4).
+    /// `feedback` is the seventh Keychain item, removed (F3b) once `feedbackGate` lets this step
+    /// in, and `inbox` the list on screen, read again from it.
     static func over(
         alerts: RelayCoordinator, signIns: @escaping @MainActor () async -> Bool, meter: RevealMeter,
         licence: EntitlementManager, tenants: any TenantStoring, preferences: any NotificationPreferencesStoring,
         shiftLog: FileShiftLog, searches: SavedSearchLibrary, filesAndSettings: @escaping @MainActor () -> Bool,
-        tours: TourWindows
+        tours: TourWindows, feedback: KeychainFeedbackStore, inbox: FeedbackInbox, feedbackGate: FeedbackCallGate
     ) -> OrganizationErase {
         OrganizationErase(
             // Instant alerts first: unregistering needs the sign-in that goes next.
@@ -266,11 +275,25 @@ struct OrganizationErase {
             // not be emptied, nor with no sign-in system to empty it.
             signIns: signIns,
             // The rest of the Keychain: the reveal count, the licence record, the customer
-            // organizations, and the notification choices with the break-glass accounts.
+            // organizations, the notification choices with the break-glass accounts, and the
+            // feedback item with its reply tokens.
             revealMeter: { meter.resetLedger() },
             entitlement: { licence.remove() },
             tenants: { (try? tenants.clear()) != nil },
             preferences: { (try? preferences.clear()) != nil },
+            // The feedback item waits its turn behind any call to the feedback service in
+            // flight: a send, a Notify me change or an attestation loaded the record before
+            // its call and saves it after the answer, so deleting first would let that save
+            // write the item back, reply tokens and key ID included. Then the list held in
+            // memory is read again from the item, now empty, so no request's reference or
+            // token stays on screen.
+            feedback: {
+                await feedbackGate.enter()
+                defer { feedbackGate.leave() }
+                let gone = feedback.erase()
+                inbox.reload()
+                return gone
+            },
             // What is held in memory over a file, so nothing writes itself back.
             heldInMemory: {
                 await shiftLog.clearAll()
@@ -283,6 +306,15 @@ struct OrganizationErase {
                 tours.settingsErased()
                 return complete
             })
+    }
+}
+
+extension KeychainFeedbackStore {
+    /// Removes the item, for an organization's erase (F3b), and says whether it is gone: true
+    /// when it was deleted or was not there.
+    func erase() -> Bool {
+        let status = SecItemDelete(baseQuery as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 }
 
@@ -759,14 +791,6 @@ final class AppRootModel {
         return nil
     }
 
-    var consentURL: URL? {
-        let tenant: String? = {
-            if case .live(let account) = mode { return account.tenantId }
-            return nil
-        }()
-        return AdminConsentLink.url(registration: .read, tenant: tenant, source: registrations)
-    }
-
     /// The link that approves one registration for the organization being worked in. None
     /// under the organization's own app registrations, as for every approval link a screen
     /// is given (`readApprovalURL`, A5c item 2).
@@ -1039,6 +1063,9 @@ final class AppRootModel {
             // tenant's shell on the old tenant's session, and keep it. A test holds the two
             // lines together.
             noteSessionAssigned(by: "switch tail", tenant: tenant)
+            // A kept Send Feedback draft does not follow the person into another organization
+            // (F3d item 2): a switch ends no session in the ledger, so it is let go here.
+            if now.tenantId.lowercased() != tenant.lowercased() { dropKeptFeedback() }
             liveSession = LiveSession(auth: session.auth, tenantId: tenant, home: session.home, sessionEnds: sessionEnds, ledger: ledger)
             operatingTenantId = tenant
             Task { await settleAllWriteRoutes() }
@@ -1142,6 +1169,17 @@ final class AppRootModel {
         defer { releaseRestoreWaiters() }
         defer { isRestoringSession = false }
         guard case .signedOut = mode, let auth else { return }
+        // An iPad window opened while a sign-out is finishing in another (L3 review, R2-2):
+        // its launch restore waits for it, so the window says "Signing out…" (the signed-out
+        // screen says so while one is finishing) and then finds nobody, rather than restoring
+        // the session being signed out, showing the app, and dropping to the sign-in screen
+        // a moment later. Only the window's first restore: a later one is a new session that
+        // a sign-out's tail leaves as it is (L3).
+        if !launchRestoreBegan {
+            launchRestoreBegan = true
+            await signOuts.waitForAll()
+            guard case .signedOut = mode else { return }
+        }
         // The organization's managed configuration changed while the app was not running,
         // or a change was refused before: the source wanted is put in use first, after every
         // cache is emptied, so nobody is restored through the app the organization left
@@ -1221,6 +1259,9 @@ final class AppRootModel {
     @ObservationIgnored private var restoreUnderWay = false
     @ObservationIgnored private var restoreWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var restoreCutShort = false
+    /// Whether this window's launch restore has begun: the first restore waits for a sign-out
+    /// finishing in another window, and no later one does (L3 review, R2-2).
+    @ObservationIgnored private var launchRestoreBegan = false
 
     /// The restore under way is over, or has gone live: the calls waiting on it go on.
     private func releaseRestoreWaiters() {
@@ -1313,6 +1354,12 @@ final class AppRootModel {
             // the session it began on, and its end removes every account. Once it has
             // finished, the manager acts as nobody, the window does not go live, and the
             // sign-in screen says the sign-in was overtaken (`goLive`, below).
+            //
+            // Not closed after this wait, on purpose (L3 review, R2-1): a Sign out tapped in
+            // another iPad window just after this point finds this sign-in's session as the
+            // process's, so the new sign-in goes live here and that sign-out then ends it, as
+            // it would end a session that began a moment before the tap. Waiting again before
+            // going live would only move the same moment later.
             await signOuts.waitForAll()
             // Microsoft's sign-in completed. Under a configuration other than the one the
             // record names, nothing has passed for it yet, so the record is cleared now: no
@@ -1325,6 +1372,10 @@ final class AppRootModel {
             let account = signedIn.account
             if let refusal = await refuseIfOutsidePin(account, auth: auth, justSignedIn: true) {
                 signInError = refusal
+                // No session starts, so the hand-over a session start makes is made here, as
+                // for a sign-in the registration checks refuse: whoever turned Instant alerts
+                // on here has them turned off with their own token (A5d item 2).
+                if let earlierToken = signedIn.earlierToken { await relay.turnOff(with: earlierToken) }
                 return
             }
             // Under the organization's own app registrations, the checks, before anything
@@ -1355,43 +1406,39 @@ final class AppRootModel {
             cameToFront()
             await relay.sessionStarted(for: account.id, earlierToken: signedIn.earlierToken)
         } catch let error as AuthError {
+            // What is recorded for each, consent, a decline, a cancel, another organization,
+            // an overtaken sign-in, and any other failure by what it was with the URL system's
+            // code kept for the sign-in, is decided in one place, `SignInDiagnostics
+            // .signInFailure` in DiagnosticsKit, which the Mac menu bar app records through as
+            // well (C10c item 2). Here, what the screen says.
             // Consent problems get a recovery path, not just an error (§8).
             if let state = ConsentDiagnostics.state(from: error) {
                 consentState = state
-                await recordSignInFailure(.consentRequired)  // mapped by ConsentDiagnostics
+                await recordSignInFailure(of: error)
             } else if await wasDeclined(error, by: auth) {
                 // An administrator declined on Microsoft's approval page. Said, with the
                 // approval link, rather than returned from as a cancel.
                 consentState = .declined
-                await recordSignInFailure(.consentRequired)
+                await recordSignInFailure(of: error)
             } else if case .userCancelled = error {
-                await recordSignInFailure(.userCancelled)
+                await recordSignInFailure(of: error)
                 return                      // user chose not to continue; not an error
             } else if case .tenantMismatch = error {
                 signInError = SignInFailureLine.differentOrganization
-                await recordSignInFailure(.tenantMismatch)
+                await recordSignInFailure(of: error)
             } else if case .noAccount = error {
                 // The sign-in finished after the session it was for had ended: another
                 // window signed out, or Microsoft ended the session, while it was open, and
                 // what it saved was removed again (`LateAnswer`). Not a lost connection.
                 await signInOvertaken(since: began)
-                await recordSignInFailure(.missingIdentifier)
+                await recordSignInFailure(of: error)
             } else {
                 signInError = SignInFailureLine.didNotComplete
-                // By what it was, as every other refusal of the sign-in is recorded: it was
-                // recorded as unknown (loop task 39). A failure of the sign-in library that
-                // came with the URL system's code, kept by the manager for this sign-in, is a
-                // transport error with that code (loop task 44).
-                let code = Self.urlErrorCode(for: error, kept: await auth.lastAuthFailure, from: [.signIn])
-                await recordSignInFailure(Self.outcome(for: error, urlErrorCode: code), urlErrorCode: code)
+                await recordSignInFailure(of: error)
             }
         } catch {
             signInError = SignInFailureLine.didNotComplete
-            // A cancelled task or the URL system's own error by what the app records them as
-            // everywhere, with the URL system's code: they were recorded as unknown (loop task
-            // 39). Anything else the app cannot name.
-            await recordSignInFailure(Self.outcome(ofSignInOrConnection: error) ?? .unknown,
-                                      urlErrorCode: DiagnosticEvent.urlErrorCode(of: error))
+            await recordSignInFailure(of: error)
         }
     }
 
@@ -1451,9 +1498,15 @@ final class AppRootModel {
     /// correlation ID and whether the broker was in the path, and nothing else, because
     /// `AuthFailureDetail` and `DiagnosticEvent` each refuse anything that is not a number,
     /// a bool, or a string of a fixed shape.
-    private func recordSignInFailure(_ outcome: DiagnosticOutcome, urlErrorCode: Int? = nil) async {
+    ///
+    /// What `error` is recorded as, with the URL system's code, is
+    /// `SignInDiagnostics.signInFailure(_:kept:)`'s (C10c item 2): by what it was, as every
+    /// refusal of the sign-in is (loop task 39), and a failure of the sign-in library that came
+    /// with the URL system's code, kept by the manager for this sign-in, as a transport error
+    /// with that code (loop task 44).
+    private func recordSignInFailure(of error: Error) async {
         let detail = await auth?.lastAuthFailure
-        await DiagnosticsRecorder.shared.record(SignInDiagnostics.event(.signIn, outcome, detail: detail, urlErrorCode: urlErrorCode))
+        await DiagnosticsRecorder.shared.record(SignInDiagnostics.signInFailureEvent(error, kept: detail))
     }
 
     func signOut() async {
@@ -1480,8 +1533,12 @@ final class AppRootModel {
             // deleted the real alert key and told no one (second review, R2-17).
             await relay.turnOffForSignOut()
             // Before the tokens go: Microsoft's SDK needs one to tell Intune the account left.
-            if let objectId = account.objectId {
-                await AppProtection.shared.signingOut(objectId: objectId)
+            // Only while no later session has begun (L3 review, R2-3): a session that ended
+            // meanwhile and was restored again, which happens only when the account's removal
+            // failed and left it cached, is that person signed in again, and is not this
+            // sign-out's to take out of Intune. Ended with nobody since, Intune is still told.
+            if let objectId = account.objectId, !(await laterSession(than: session, in: auth)) {
+                await signingOutOfAppProtection(objectId)
             }
             // The manager's sign-out removes every account from every registration. Only
             // while the session it is for is still the process's: one that ended meanwhile
@@ -1507,6 +1564,24 @@ final class AppRootModel {
         endSession()
     }
 
+    /// Whether `auth` acts as someone in a session that began after `session`, by the
+    /// process ledger's count.
+    private func laterSession(than session: Int, in auth: any AppSignIn) async -> Bool {
+        guard let now = await auth.currentSession else { return false }
+        return now.session != session
+    }
+
+    /// Tells Microsoft's SDK the account left, at sign-out.
+    private func signingOutOfAppProtection(_ objectId: String) async {
+        #if DEBUG
+        if let appProtectionSigningOutStandIn {
+            await appProtectionSigningOutStandIn(objectId)
+            return
+        }
+        #endif
+        await AppProtection.shared.signingOut(objectId: objectId)
+    }
+
     // MARK: - the organization's own app registrations (CUSTOM-APP-PLAN.md, A2 and A3)
 
     /// Where the configuration entered in the app is kept: the app's own UserDefaults. Read
@@ -1527,7 +1602,18 @@ final class AppRootModel {
     /// Whose app registrations this device signs in through now: the organization's own, or
     /// Kainor's. The one the sign-in manager reads for every request (`RegistrationsInUse`),
     /// named by every approval link and approval lookup here.
-    var registrations: RegistrationSource { registrationsInUse.source }
+    var registrations: RegistrationSource {
+        #if DEBUG
+        if let registrationsReadStandIn { return registrationsReadStandIn() }
+        #endif
+        return registrationsInUse.source
+    }
+
+    #if DEBUG
+    /// Each read of `registrations`, for a test that changes the answer from one read to the
+    /// next, to show a screen decides on one read (A5d item 6). Nil everywhere else.
+    @ObservationIgnored var registrationsReadStandIn: (() -> RegistrationSource)?
+    #endif
 
     /// Whose app registrations the configuration asks for: the managed configuration while
     /// any `signIn.` key is set, otherwise the configuration entered in the app, otherwise
@@ -1739,6 +1825,14 @@ final class AppRootModel {
         if let why = whyNotNobodyAndNothingUnderWay(duringOwnRestore: duringOwnRestore) {
             return .refused(why, signedOut: signedOut)
         }
+        // Adopted with nobody signed in under it. Under the organization's own app
+        // registrations, until a sign-in through them passes its checks, the
+        // background check finds nobody (`SessionAuth.forCheck` answers `noAccount`) and
+        // posts its usual notice that a sign-in is needed, once for each organization it
+        // watches, which it then pauses until the next sign-in with the app open. That is
+        // left as it is, on purpose (A5d item 5): nobody is signed in, the notice is true,
+        // and holding it until a sign-in was attempted would keep a check quiet that cannot
+        // run.
         if let why = commit() { return .refused(why, signedOut: signedOut) }
         registrationChanges += 1
         return .changed
@@ -1897,6 +1991,10 @@ final class AppRootModel {
     /// different things behind on screen. `forgetting` false keeps what is on disk, the
     /// saved searches, as a sign-in that has expired does.
     private func endSession(forgetting: Bool = true) {
+        // Leaving the demo ends no session in the ledger, which is what lets a kept Send
+        // Feedback draft go at every other session end (`UnansweredFeedback`), so it is let go
+        // here, with its token (F3d item 1).
+        if mode == .demo { dropKeptFeedback() }
         sessionCheck?.cancel()
         sessionCheck = nil
         isSigningOut = false
@@ -1962,6 +2060,13 @@ final class AppRootModel {
     /// the app on the simulator it runs in; the window's session still ends, as it does
     /// after a real erase. Nil everywhere else; not in a release build.
     @ObservationIgnored var eraseStandIn: (@MainActor () async -> Bool)?
+    /// The stores the erase runs over, in place of the app's own (`appsOwn`), given the
+    /// window's sign-in step: a test builds them with `OrganizationErase.over` on stores of
+    /// its own, so the window's erase itself runs (F3b). Nil everywhere else.
+    @ObservationIgnored var eraseStoresStandIn: ((@escaping @MainActor () async -> Bool) -> OrganizationErase)?
+    /// Microsoft's SDK told the account left at sign-out: a test stands in for it, and sees
+    /// whom it was told of. Nil everywhere else.
+    @ObservationIgnored var appProtectionSigningOutStandIn: (@MainActor (String) async -> Void)?
     /// And for whether the app is in front, which a test host always is.
     @ObservationIgnored var inFrontStandIn: (@MainActor () -> Bool)?
     /// How many of the session check's answers have come back to this window and been
@@ -2263,8 +2368,12 @@ final class AppRootModel {
     ///
     /// More than sign-out. Sign-out keeps what belongs to the install: the reveal count, the
     /// licence record, the list of customer organizations, notification choices, the shift
-    /// log. This keeps none of it: all six Keychain items, the alert key, every file the
-    /// app wrote and every setting but one, the record that Microsoft ended a session
+    /// log, and the person's own feedback requests. This keeps none of it: all seven Keychain
+    /// items (MSAL's token cache, the reveal meter, the entitlement record, the MSP tenant
+    /// list, the notification preferences with the break-glass accounts, the relay's alert
+    /// key reference, and the feedback item `com.kainor.tenantkeep.oncall.feedback`, whose
+    /// reply tokens are for requests sent from the managed app, F3b), every file the app
+    /// wrote and every setting but one, the record that Microsoft ended a session
     /// (`SessionEndRecord`), which names nobody and which the sign-in after an ended session
     /// is to read (fix 5b). Microsoft's SDK removes its own state and ends the enrolment
     /// itself, so it is not asked to here.
@@ -2276,6 +2385,11 @@ final class AppRootModel {
         #if DEBUG
         if let eraseStandIn {
             let complete = await eraseStandIn()
+            endSession()
+            return complete
+        }
+        if let eraseStoresStandIn {
+            let complete = await eraseStoresStandIn({ await self.auth?.forgetEveryone() == true }).run()
             endSession()
             return complete
         }
@@ -2448,8 +2562,71 @@ final class AppRootModel {
 
     /// The demo's switch. Nil is home, as in the live switcher.
     func switchDemoCustomer(to tenantId: String?) -> AuthError? {
-        demoCustomer = tenantId.flatMap(DemoCustomer.init(rawValue:)) ?? .contoso
+        let target = tenantId.flatMap(DemoCustomer.init(rawValue:)) ?? .contoso
+        // As a live switch does (F3d item 2).
+        if target != demoCustomer { dropKeptFeedback() }
+        demoCustomer = target
         return nil
+    }
+
+    // MARK: - the Apple Watch (L8 item 1)
+
+    /// What the wrist shows while the person signs out on the iPhone.
+    static let watchSigningOutLine = "TenantKeep is signing out on your iPhone."
+    /// What an approval or an activation from the wrist is answered with meanwhile.
+    static let watchSigningOutDecideMessage = "TenantKeep is signing out on your iPhone, so nothing was approved or denied."
+    static let watchSigningOutActivateMessage = "TenantKeep is signing out on your iPhone, so nothing was activated."
+
+    /// What the watch is given in a live window: the session's handlers, or, from the moment
+    /// sign-out ends the session's connection until the window has gone to the sign-in
+    /// screen, handlers that say a sign-out is under way and read and send nothing (L8, from
+    /// L1's review R2-1). The session's own would read on the ended connection, and the
+    /// wrist's first glance said its read was cut off and to update now, which could not
+    /// help. Nil out of a live session.
+    func liveWatchHandlers(activationEnabled: Bool) -> WatchConnector.Handlers? {
+        guard case .live = mode else { return nil }
+        if isSigningOut {
+            return WatchConnector.Handlers(
+                // No organization named, as signed out: the wrist keeps nothing of it.
+                glance: { WatchGlance(updatedAt: Date(), tenant: "", isDemo: false, problem: Self.watchSigningOutLine) },
+                decide: { _, _, _ in WatchReply(outcome: .failed, message: Self.watchSigningOutDecideMessage) },
+                activate: { _, _, _ in WatchReply(outcome: .failed, message: Self.watchSigningOutActivateMessage) })
+        }
+        guard let session = liveSession else { return nil }
+        return WatchHandlers.live(
+            graph: session.graph, privileged: session.privileged, tenant: operatingTenantLabel ?? "Your tenant",
+            approvals: session.approvals, tenantPulse: session.tenantPulse, security: session.security,
+            activationEnabled: activationEnabled)
+    }
+
+    // MARK: - Send Feedback (F3d)
+
+    /// The Send Feedback screen kept after a send with no answer, with its draft and token:
+    /// the app's one. A test gives its own.
+    @ObservationIgnored var feedbackShelf: UnansweredFeedback = .shared
+
+    /// Lets go of the Send Feedback screen kept on the shelf, with the person's text, email,
+    /// report and token, so the screen next opens empty.
+    private func dropKeptFeedback() {
+        if let kept = feedbackShelf.model { feedbackShelf.release(kept) }
+    }
+
+    /// Kainor's replies to the requests kept on this phone, asked for at launch and each time
+    /// the app comes back to the front: at most once a day, under My Requests' own rules
+    /// (`FeedbackInbox.refresh(.daily)`: never while the organization has turned feedback off,
+    /// with no service address, without App Attest, or with no request kept). Not in the demo,
+    /// which never shows the requests kept on the phone, and never from the background: the
+    /// launch asks only after the restore, which can wait on a sign-out, and the app may have
+    /// gone to the background by then. Its own task, so the launch does not wait on it.
+    func askForFeedbackReplies() {
+        guard mode != .demo, isInFront else { return }
+        let ask = askForFeedbackRepliesNow
+        Task { await ask() }
+    }
+
+    /// The ask itself: the app's inbox. A test stands in for it.
+    @ObservationIgnored var askForFeedbackRepliesNow: @MainActor () async -> Void = {
+        _ = await FeedbackInbox.shared.refresh(.daily)
     }
 
     // MARK: - a saved search across organizations (phase 5 step D)
@@ -2878,16 +3055,17 @@ final class AppRootModel {
                     access, justification: justification, ticketNumber: ticketNumber, duration: duration, policy: policy)
             }
             return .success(outcome)
-        } catch let error as PrivilegedAccessError {
-            await recordActivationFailure(error, access: access, urlErrorCode: capture.code)
-            return .failure(error)
-        } catch is CancellationError {
-            await recordActivationFailure(.cancelled, access: access, urlErrorCode: capture.code)
-            return .failure(.cancelled)
         } catch {
-            await recordActivationFailure(.transport, access: access,
-                                          urlErrorCode: capture.code ?? DiagnosticEvent.urlErrorCode(of: error))
-            return .failure(.transport)
+            // Recorded as `ActivationDiagnostics.event(forThrown:...)` decides, which the Mac
+            // menu bar app records through as well (C10c item 2): the module's own error as it
+            // is, a cancelled task as cut off, anything else as a transport error with the URL
+            // system's code.
+            await recordActivationFailure(error, access: access, capturedCode: capture.code)
+            switch error {
+            case let privileged as PrivilegedAccessError: return .failure(privileged)
+            case is CancellationError: return .failure(.cancelled)
+            default: return .failure(.transport)
+            }
         }
     }
 
@@ -2941,14 +3119,15 @@ final class AppRootModel {
     ///
     /// The role and the justification are NOT recorded. Which role somebody tried to
     /// activate and why is their business and their audit log's, not a support inbox's.
-    private func recordActivationFailure(_ error: PrivilegedAccessError, access: EligibleAccess, urlErrorCode: Int? = nil) async {
+    private func recordActivationFailure(_ error: Error, access: EligibleAccess, capturedCode: Int?) async {
         let detail = await auth?.lastAuthFailure
         // The outcome, Graph's status and code, the MSAL detail and the URL system's code,
         // the request's own or a sign-in's for the activation: `ActivationDiagnostics` in
-        // DiagnosticsKit (C10a). Which endpoint, so role and group failures are told apart at
-        // a glance; a template, so no group or tenant identifier rides along.
+        // DiagnosticsKit (C10a, C10c). Which endpoint, so role and group failures are told
+        // apart at a glance; a template, so no group or tenant identifier rides along.
+        // Not yet marked as demo: C10c-b has not added the demo mark to DiagnosticsKit (C10c item 3).
         await DiagnosticsRecorder.shared.record(ActivationDiagnostics.event(
-            for: error, activationPath: access.activationPath, detail: detail, urlErrorCode: urlErrorCode))
+            forThrown: error, activationPath: access.activationPath, detail: detail, capturedCode: capturedCode))
     }
 
     /// The Groups module's reads, asked for from the module: the directory, the
@@ -3156,6 +3335,8 @@ struct AppRootView: View {
                 await root.refreshEntitlementIfDue()
                 await root.handlePendingAlert()
                 openPendingFeedbackThread()
+                // Kainor's replies, at most once a day (F3d items 6 and 7).
+                root.askForFeedbackReplies()
             }
             .onChange(of: root.mode) { _, mode in
                 switch mode {
@@ -3189,6 +3370,9 @@ struct AppRootView: View {
             // services, not an ended one's (loop task 41).
             .modifier(FollowsLiveShell(root: root, changed: configureWatch))
             .onChange(of: root.demoCustomer) { _, _ in configureWatch() }
+            // Sign-out began or finished: the wrist says so, rather than reading on the
+            // session's ended connection (L8 item 1).
+            .onChange(of: root.isSigningOut) { _, _ in configureWatch() }
             .onChange(of: settings.privilegedActivationEnabled) { _, _ in configureWatch() }
             .modifier(SceneChanges(appLock: appLock, root: root, settings: settings))
             .modifier(ConfirmMethodProvider())
@@ -3268,14 +3452,7 @@ struct AppRootView: View {
             WatchConnector.shared.configure(WatchHandlers.demo(approvals: quiet ? demoQuietApprovals : demoApprovals,
                                                                privileged: quiet ? demoQuietPrivileged : demoPrivileged, quiet: quiet))
         case .live:
-            if let session = root.liveSession {
-                WatchConnector.shared.configure(WatchHandlers.live(
-                    graph: session.graph, privileged: session.privileged, tenant: root.operatingTenantLabel ?? "Your tenant",
-                    approvals: session.approvals, tenantPulse: session.tenantPulse, security: session.security,
-                    activationEnabled: settings.privilegedActivationEnabled))
-            } else {
-                WatchConnector.shared.configure(nil)
-            }
+            WatchConnector.shared.configure(root.liveWatchHandlers(activationEnabled: settings.privilegedActivationEnabled))
         default:
             WatchConnector.shared.configure(nil)
         }
@@ -3333,6 +3510,8 @@ struct AppRootView: View {
                                     : nil,
                                 fileVaultRevealEnabled: { AppSettings.macOSRevealIsOn() }
                             ),
+                            // Activate, where the live device screen offers it (C11).
+                            privilegedSheet: Self.demoActivateSheet(quiet ? demoQuietPrivileged : demoPrivileged),
                             makeActionsModel: AppSettings.shared.deviceActionsEffective
                                 ? { DeviceActionsModel(target: DeviceActionTarget(summary: device), provider: demoDeviceActions) }
                                 : nil
@@ -3364,7 +3543,9 @@ struct AppRootView: View {
                             return PersonGroupsModel(member: member, provider: demoGroupWrites,
                                                      policy: GroupWritePolicy(mode: policy.mode, prefix: policy.prefix ?? "HD-", administrativeUnit: policy.administrativeUnit))
                         }
-                        : nil
+                        : nil,
+                    // Activate, where the live person screen offers it (C11).
+                    privilegedSheet: Self.demoActivateSheet(quiet ? demoQuietPrivileged : demoPrivileged)
                 ),
                 groups: GroupsColumns(
                     makeDirectory: { GroupDirectoryModel(provider: demoGroupWrites) },
@@ -3613,6 +3794,20 @@ struct AppRootView: View {
                 // rather than showing a blank screen or substituting a data source.
                 ProgressView().task { await root.signOut() }
             }
+        }
+    }
+
+    /// Activate from a demo device or person (C11): the demo's Privileged Access screen as a
+    /// sheet, with the demo provider behind every closure, so nothing reaches Microsoft. Nil,
+    /// as in the live app, when the organization turned Privileged Access off.
+    static func demoActivateSheet(_ provider: DemoPrivilegedAccessProvider,
+                                  moduleOn: Bool = AppModule.privilegedAccess.isEnabled) -> (() -> PrivilegedAccessView)? {
+        guard moduleOn else { return nil }
+        return {
+            var sheet = PrivilegedAccessView.demo(provider)
+            // A sheet, not the module's column: it has its own Cancel and Done.
+            sheet.isEmbedded = false
+            return sheet
         }
     }
 
@@ -3910,6 +4105,8 @@ private struct SceneChanges: ViewModifier {
                     WatchConnector.shared.requestPush()
                     // Microsoft is asked whether the session still stands (CAE-PLAN.md).
                     root.cameToFront()
+                    // And Kainor's feedback service for replies, at most once a day (F3d).
+                    root.askForFeedbackReplies()
                 }
                 if phase == .background {
                     AlertsRunner.scheduleIfNeeded()

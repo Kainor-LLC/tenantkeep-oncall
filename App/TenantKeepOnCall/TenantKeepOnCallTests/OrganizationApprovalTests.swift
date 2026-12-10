@@ -150,7 +150,7 @@ final class OrganizationApprovalTests: XCTestCase {
         try await withAccessibility {
             let root = signedOutRoot()
             var opened: [URL] = []
-            let window = try host(SignInView(consentState: root.consentState, consentURL: root.consentURL) {}) {
+            let window = try host(SignInView(consentState: root.consentState, consentURL: root.signInApproval.link) {}) {
                 opened.append($0)
             }
             RunLoop.main.run(until: Date().addingTimeInterval(0.5))

@@ -381,6 +381,41 @@ final class RegistrationChecksLeftoversTests: A4RootTestCase {
         XCTAssertEqual(kainors.readApprovalURL, kainors.signInApproval.link)
     }
 
+    /// The source in use read twice with a different answer each time, as a change committed
+    /// between two reads would give (A5d item 6, from A5c's review R2-1): the organization and
+    /// the link still agree, because they come from one read. The earlier shape, the
+    /// organization from one read and the link from `readApprovalURL`'s own reads, gave the
+    /// organization's own with Kainor's link here.
+    func testTheSignInScreensOrganizationAndLinkComeFromOneRead() async throws {
+        let organization = try organization()
+        let ledger = SharedSessionLedger()
+        let root = await window(RegistrationSource(organization: organization), signIn: LeftoverSignIn(ledger: ledger),
+                                ledger: ledger, checked: RegistrationChecksPassed(defaults: nil))
+        let answers = [RegistrationSource(organization: organization), .kainor]
+        var reads = 0
+        root.registrationsReadStandIn = {
+            defer { reads += 1 }
+            return answers[reads % 2]
+        }
+        defer { root.registrationsReadStandIn = nil }
+
+        let first = root.signInApproval
+        XCTAssertEqual(reads, 1, "one read")
+        XCTAssertEqual(first.organization, organization)
+        XCTAssertNil(first.link, "the organization's own, and no link")
+
+        let second = root.signInApproval
+        XCTAssertEqual(reads, 2)
+        XCTAssertNil(second.organization)
+        XCTAssertEqual(second.link, AdminConsentLink.url(registration: .read, tenant: nil, source: .kainor),
+                       "Kainor's, and its link")
+
+        // The link the tour and the notice are given is the same one read.
+        reads = 0
+        XCTAssertNil(root.readApprovalURL)
+        XCTAssertEqual(reads, 1)
+    }
+
     /// Under the organization's own app registrations, with a consent problem to say, where
     /// its administrator grants consent is said once on the screen, not in the banner and the
     /// section below it both.

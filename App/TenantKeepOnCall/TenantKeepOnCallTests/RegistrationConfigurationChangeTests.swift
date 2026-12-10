@@ -291,9 +291,11 @@ final class RegistrationConfigurationChangeTests: XCTestCase {
         XCTAssertEqual(root.mode, .signedOut)
         XCTAssertEqual(store.load(), try organization())
         XCTAssertEqual(root.registrations, RegistrationSource(organization: try organization()))
-        let link = try XCTUnwrap(root.consentURL)
-        XCTAssertTrue(link.absoluteString.contains("client_id=" + readApp))
-        XCTAssertTrue(link.absoluteString.hasPrefix("https://login.microsoftonline.com/" + home + "/"))
+        // Every request, and the read approval Microsoft would show, now names the
+        // organization's read app at its own tenant.
+        let read = try XCTUnwrap(root.registrations.resolve(.read))
+        XCTAssertEqual(read.clientId, readApp)
+        XCTAssertEqual(read.authority.absoluteString, "https://login.microsoftonline.com/" + home)
 
         await root.signIn()
         XCTAssertEqual(process.happened.all, ["signOut", "forgetEveryone", "save", "signIn"])
