@@ -233,22 +233,10 @@ final class AppProtectionRegistrationTests: XCTestCase {
         XCTAssertTrue(AppProtection.isChangeOfRegistrations(marked: true, inUse: .kainor, wanted: .kainor))
     }
 
-    /// The confirmation screen's change runs marked, so its sign-out keeps the keys, and the
-    /// mark goes with it.
-    func testTheConfirmationMarksItsChangeWhileItRuns() async throws {
-        let organization = try OrganizationRegistration(tenant: tenant, readClientId: readApp, writeClientId: nil,
-                                                        appProtectionClientId: protectionApp, origin: .enteredInApp)
-        let before = AppProtection.shared.registrationChangesUnderWay
-        var markedDuring: Int?
-        let screen = RegistrationConfirmation(registration: organization) { _ in
-            markedDuring = AppProtection.shared.registrationChangesUnderWay
-            return .changed
-        }
-        let done = await screen.confirm()
-        XCTAssertTrue(done)
-        XCTAssertEqual(markedDuring, before + 1)
-        XCTAssertEqual(AppProtection.shared.registrationChangesUnderWay, before)
-    }
+    // The confirmation screen's change was marked here by a process-wide count until A6c
+    // item 3; the mark is now its window's own, and
+    // AppProtectionLeftoversTests.testOnlyTheWindowChangingMarksItsSignOut runs the
+    // confirmation's change through a window and sees its sign-out marked.
 
     // MARK: - entry and confirmation
 

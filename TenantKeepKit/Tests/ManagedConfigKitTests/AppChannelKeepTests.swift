@@ -205,4 +205,47 @@ final class AppChannelKeepTests: XCTestCase {
         XCTAssertNil(read.state)
         XCTAssertNil(AppChannelKeep.enrolling(nil))
     }
+
+    // MARK: - A6c item 1: kept keys do not lock, and a change made in the app ends the keeping
+
+    /// While a keeping is under way, everything held is only kept, so a policy delivers none of
+    /// it; with nothing kept, all of it is a policy's answer.
+    func testOnlyWhatAPolicyDeliversNowCountsAsDelivered() {
+        let kept = AppChannelKeep.beforeUnenrolment(
+            changeOfRegistrations: true, stored: policies([["signIn.tenantId": tenant, "signIn.readClientId": readApp]]))
+        XCTAssertEqual(kept.state, .untilEnrolment)
+        XCTAssertTrue(AppChannelKeep.delivered(kept.policies, state: .untilEnrolment).isEmpty)
+        XCTAssertTrue(AppChannelKeep.delivered(kept.policies, state: .untilAnswer).isEmpty)
+        same(AppChannelKeep.delivered(kept.policies, state: nil), kept.policies)
+
+        // Read as the registration setting reads it: the keys held set the registrations, and
+        // what is delivered sets none.
+        XCTAssertTrue(ManagedConfiguration.parse(device: nil, appPolicies: kept.policies).signIn.isPresent)
+        XCTAssertFalse(ManagedConfiguration.parse(
+            device: nil, appPolicies: AppChannelKeep.delivered(kept.policies, state: kept.state)).signIn.isPresent)
+    }
+
+    func testAChangeMadeInTheAppEndsAKeepingAndLeavesAnAnswerAlone() {
+        let kept = policies([["signIn.tenantId": tenant, "signIn.readClientId": readApp, "tenant.pin": tenant]])
+        for state in [AppChannelKeep.State.untilEnrolment, .untilAnswer] {
+            let ended = AppChannelKeep.endedByAChangeInApp(stored: kept, state: state)
+            XCTAssertTrue(ended.policies.isEmpty, "\(state)")
+            XCTAssertNil(ended.state, "\(state)")
+        }
+        let answered = policies([["signIn.tenantId": tenant, "signIn.readClientId": readApp, "appLock.required": true]])
+        let untouched = AppChannelKeep.endedByAChangeInApp(stored: answered, state: nil)
+        same(untouched.policies, answered)
+        XCTAssertNil(untouched.state)
+    }
+
+    func testTheStateIsReadFromTheDefaultsAndAnUnknownValueIsNone() throws {
+        let suite = "AppChannelKeepTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertNil(AppChannelKeep.state(in: defaults))
+        defaults.set(AppChannelKeep.State.untilAnswer.rawValue, forKey: AppChannelKeep.defaultsKey)
+        XCTAssertEqual(AppChannelKeep.state(in: defaults), .untilAnswer)
+        defaults.set("somethingElse", forKey: AppChannelKeep.defaultsKey)
+        XCTAssertNil(AppChannelKeep.state(in: defaults))
+    }
 }

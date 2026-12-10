@@ -38,9 +38,30 @@ final class ManagedConfigStore {
             appPolicies: ManagedConfiguration.storedAppPolicies(UserDefaults.standard.object(forKey: ManagedConfiguration.appChannelDefaultsKey)))
     }
 
-    /// What the organization's `signIn.` keys ask for now, as the sign-in side reads it (A3).
-    nonisolated static func managedSignIn() -> ManagedSignIn {
-        managedSignIn(from: read())
+    /// The same, from `defaults`. `deliveredOnly` leaves out what of the app channel is only
+    /// kept through an unenrolment (`AppChannelKeep.delivered`), so it reads what a policy
+    /// delivers now (A6c item 1).
+    nonisolated static func read(from defaults: UserDefaults, deliveredOnly: Bool = false) -> ManagedConfiguration {
+        let stored = ManagedConfiguration.storedAppPolicies(defaults.object(forKey: ManagedConfiguration.appChannelDefaultsKey))
+        return ManagedConfiguration.parse(
+            device: defaults.dictionary(forKey: ManagedConfiguration.userDefaultsKey),
+            appPolicies: deliveredOnly ? AppChannelKeep.delivered(stored, state: AppChannelKeep.state(in: defaults)) : stored)
+    }
+
+    /// What the organization's `signIn.` keys ask for now, as the sign-in side reads it (A3),
+    /// kept keys included: they are what the registrations are set by until they end.
+    nonisolated static func managedSignIn(in defaults: UserDefaults = .standard) -> ManagedSignIn {
+        managedSignIn(from: read(from: defaults))
+    }
+
+    /// True when the `signIn.` keys that set the registrations now are only kept through an
+    /// unenrolment (`AppChannelKeep`), and no policy delivers any now. Those do not lock the
+    /// setting, so a change made in the app can replace them and end the keeping (A6c item 1,
+    /// A6b R2-1's recommendation, taken 2026-12-09). Keys a managed devices policy delivers,
+    /// or the app channel's once its answer rules, lock it as before.
+    nonisolated static func signInOnlyKept(in defaults: UserDefaults = .standard) -> Bool {
+        managedSignIn(from: read(from: defaults)).locks
+            && !managedSignIn(from: read(from: defaults, deliveredOnly: true)).locks
     }
 
     /// The `signIn.` keys of `config`, checked again by AuthKit's own rules against the

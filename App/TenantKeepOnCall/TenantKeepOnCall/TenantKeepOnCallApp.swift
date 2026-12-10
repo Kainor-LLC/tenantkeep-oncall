@@ -1692,14 +1692,23 @@ final class AppRootModel {
     }
 
     /// Tells Microsoft's SDK the account left, at sign-out.
+    ///
+    /// The SDK is told whether this sign-out is part of a change of app registrations this
+    /// window is making, read from this window alone: a sign-out in another window while one
+    /// changes is an ordinary one, and keeps nothing (A6c item 3, A6b R1-6).
     private func signingOutOfAppProtection(_ objectId: String) async {
+        let changeOfRegistrations = isChangingRegistrations
         #if DEBUG
+        if let appProtectionMarkedSigningOutStandIn {
+            await appProtectionMarkedSigningOutStandIn(objectId, changeOfRegistrations)
+            return
+        }
         if let appProtectionSigningOutStandIn {
             await appProtectionSigningOutStandIn(objectId)
             return
         }
         #endif
-        await AppProtection.shared.signingOut(objectId: objectId)
+        await AppProtection.shared.signingOut(objectId: objectId, changeOfRegistrations: changeOfRegistrations)
     }
 
     // MARK: - the organization's own app registrations (CUSTOM-APP-PLAN.md, A2 and A3)
@@ -1743,9 +1752,16 @@ final class AppRootModel {
         .choosing(managed: managedSignIn(), entered: registrationStore.load())
     }
 
-    /// True while the organization's managed configuration sets any `signIn.` key: the
-    /// configuration entered in the app is not used and cannot be changed (A4 shows it).
-    var registrationLocked: Bool { managedSignIn().locks }
+    /// The app channel's `signIn.` keys kept through an unenrolment (`AppChannelKeep`):
+    /// whether they alone set the registrations now, and the end of their keeping, which a
+    /// change made in the app runs (A6c item 1). The app's own defaults; a test gives its own.
+    @ObservationIgnored var keptSignIn = KeptSignInKeys.standard
+
+    /// True while the organization's managed configuration sets any `signIn.` key that a
+    /// policy delivers now: the configuration entered in the app is not used and cannot be
+    /// changed (A4 shows it). Keys only kept through an unenrolment do not lock it (A6c item
+    /// 1), so wrong ones that came only in a managed apps policy can be replaced here.
+    var registrationLocked: Bool { managedSignIn().locks && !keptSignIn.onlyKept() }
 
     /// Puts `registration`, entered in the app, in place of the configuration kept on this
     /// device, or clears it with nil, so the next sign-in goes through it.
@@ -1757,8 +1773,11 @@ final class AppRootModel {
     /// signed out, when `registration` is what is kept already and in use.
     ///
     /// Refused, with nothing changed, while the organization's managed configuration sets
-    /// the `signIn.` keys (A3), and for a managed configuration, which is read from the
+    /// the `signIn.` keys (A3) through a policy that delivers them now
+    /// (`registrationLocked`), and for a managed configuration, which is read from the
     /// management channel and never kept. Otherwise refused as `changeRegistrations` says.
+    /// Made while keys only kept through an unenrolment set the registrations, it ends their
+    /// keeping (A6c item 1).
     /// Returns whether the configuration kept is now `registration`.
     @discardableResult
     func useOrganizationRegistration(_ registration: OrganizationRegistration?) async -> Bool {
@@ -1774,18 +1793,31 @@ final class AppRootModel {
         guard registration?.origin != .managedConfiguration, !registrationLocked else {
             return .refused(.managed, signedOut: false)
         }
-        if registrationStore.load() == registration, registrations == wantedRegistrations {
+        // Read before the change's own sign-out, which keeps whatever app channel keys are
+        // held then: after it, keys a policy delivered during the change look only kept too
+        // (A6c R1-1).
+        let onlyKeptBefore = keptSignIn.onlyKept()
+        let managedBefore = managedSignIn()
+        // With keys only kept setting the registrations, what is wanted is theirs until the
+        // change ends their keeping, so nothing is taken as made already.
+        if registrationStore.load() == registration, registrations == wantedRegistrations, !onlyKeptBefore {
             clearRegistrationRefusal()
             return .changed
         }
         let answer = await changeRegistrations(duringOwnRestore: false) {
-            // Managed keys that arrived during the change lock the setting: nothing is kept.
-            guard !self.registrationLocked else { return .managed }
+            // The keeping ends only for the very keys that were only kept before the change
+            // began. Managed keys that arrived during the change lock the setting, kept by
+            // the change's own sign-out or not: nothing is kept.
+            let endsKeeping = onlyKeptBefore && self.keptSignIn.onlyKept() && self.managedSignIn() == managedBefore
+            guard !self.managedSignIn().locks || endsKeeping else { return .managed }
             if let registration {
                 guard self.registrationStore.save(registration) else { return .notSaved }
             } else {
                 self.registrationStore.clear()
             }
+            // Keys only kept through an unenrolment set the registrations until now: their
+            // keeping ends, so the change made here is the one used (A6c item 1).
+            if endsKeeping { self.keptSignIn.end() }
             self.registrationsInUse.adopt(self.wantedRegistrations)
             return nil
         }.answer
@@ -2188,6 +2220,10 @@ final class AppRootModel {
     /// Microsoft's SDK told the account left at sign-out: a test stands in for it, and sees
     /// whom it was told of. Nil everywhere else.
     @ObservationIgnored var appProtectionSigningOutStandIn: (@MainActor (String) async -> Void)?
+    /// The same, also seeing whether the SDK was told the sign-out is part of this window's
+    /// change of app registrations (A6c item 3). Used before the one above when both are set.
+    /// Nil everywhere else.
+    @ObservationIgnored var appProtectionMarkedSigningOutStandIn: (@MainActor (String, Bool) async -> Void)?
     /// And for whether the app is in front, which a test host always is.
     @ObservationIgnored var inFrontStandIn: (@MainActor () -> Bool)?
     /// How many of the session check's answers have come back to this window and been
@@ -2393,7 +2429,9 @@ final class AppRootModel {
         if standing.erases {
             // Before the tokens go, as at sign-out. It needs a token the account may no
             // longer get, and gives up on its own after ten seconds.
-            if let objectId = account?.objectId { await AppProtection.shared.signingOut(objectId: objectId) }
+            if let objectId = account?.objectId {
+                await AppProtection.shared.signingOut(objectId: objectId, changeOfRegistrations: isChangingRegistrations)
+            }
             _ = await eraseForOrganization()
         } else {
             await auth?.dropSession()
@@ -2494,12 +2532,16 @@ final class AppRootModel {
     /// list, the notification preferences with the break-glass accounts, the relay's alert
     /// key reference, and the feedback item `com.kainor.tenantkeep.oncall.feedback`, whose
     /// reply tokens are for requests sent from the managed app, F3b), every file the app
-    /// wrote and every setting but one, the record that Microsoft ended a session
-    /// (`SessionEndRecord`), which names nobody and which the sign-in after an ended session
-    /// is to read (fix 5b), and, when the erase stopped waiting for a feedback call that was
-    /// out, a second: `feedback.eraseOwed` (`FeedbackEraseOwed`), one flag that names nobody,
-    /// so a late write of the feedback item is removed too (W2 item 7). Microsoft's SDK
-    /// removes its own state and ends the enrolment itself, so it is not asked to here.
+    /// wrote, and every setting of the app's own but one, or but two after a timed-out wait.
+    /// The one is always the record that Microsoft ended a session (`SessionEndRecord`),
+    /// which names nobody and which the sign-in after an ended session is to read (fix 5b).
+    /// The second, when the erase stopped waiting for a feedback call that was out, is
+    /// `feedback.eraseOwed` (`FeedbackEraseOwed`), one flag that names nobody, written after
+    /// the settings are erased so a late write of the feedback item is removed too (W2 item
+    /// 7), and itself removed once that later removal succeeds (`FeedbackAtLaunch` carries
+    /// it out at a launch with nobody signed in if the process ends first). Microsoft's SDK
+    /// removes its own state and ends the enrolment itself, so it is not asked to here, and
+    /// the settings it wrote are left alone (`AppProtection.isMicrosofts`).
     ///
     /// Nothing waits on a person. The one network call tells Kainor's alert service this
     /// phone has left, while a token can still say so, and gives up after eight seconds.
@@ -2563,17 +2605,19 @@ final class AppRootModel {
         guard (operatingTenantId ?? account.tenantId).caseInsensitiveCompare(account.tenantId) == .orderedSame else {
             return "Switch back to your own organization first. App protection comes from the organization you signed in to."
         }
+        // The words name the app the token comes from: the organization's own app protection
+        // app when its configuration names one, TenantKeep App Protection otherwise (A6c
+        // item 2, A6b R2-3).
+        let source = registrations
         do {
             _ = try await auth.token(scopes: AppRegistration.appProtection.serviceScopes, allowInteractive: true)
         } catch let error as AuthError {
             if case .differentAccount = error { return Self.differentAccountMessage }
-            if ConsentDiagnostics.state(from: error) != nil { return Self.approvalNeeded(.appProtection) }
-            if case .userCancelled = error {
-                return "Sign-in wasn't completed. If Microsoft said approval is needed: " + Self.approvalNeeded(.appProtection)
-            }
-            return "Couldn't sign in to TenantKeep App Protection. Check your connection and try again."
+            if ConsentDiagnostics.state(from: error) != nil { return AppProtectionWords.approvalNeeded(source) }
+            if case .userCancelled = error { return AppProtectionWords.cancelled(source) }
+            return AppProtectionWords.couldNotSignIn(source)
         } catch {
-            return "Couldn't sign in to TenantKeep App Protection. Check your connection and try again."
+            return AppProtectionWords.couldNotSignIn(source)
         }
         guard isSignedIn(as: account) else { return nil }
         AppProtection.shared.signedIn(objectId: objectId)

@@ -10,24 +10,35 @@ import Foundation
 // would turn back (A3 R2-1). So when the unenrolment is part of a change of app
 // registrations, those keys are kept in the app's UserDefaults where the app channel's
 // settings are, until the next enrolment's app configuration answers (then that answer
-// rules) or a selective wipe (which erases every setting, these with them). An ordinary
-// sign-out keeps nothing. No Keychain item and no permission: none of it is secret, and it
-// is the organization's own configuration as Intune delivered it.
+// rules), a selective wipe (which erases every setting, these with them) or a change of app
+// registrations made in the app (below). An ordinary sign-out keeps nothing. No Keychain
+// item and no permission: none of it is secret, and it is the organization's own
+// configuration as Intune delivered it.
 //
 // An answer read before the next enrolment is asked for is still the old enrolment's (an
 // unenrolment can outlast the ten seconds sign-out gives it), so it does not end the keeping:
-// only one read once the app has asked the SDK to enrol again does, and only an answer that
-// holds at least one of the organization's keys: an empty one is taken as not yet arrived.
-// So an organization that removes every key from its app configuration while keys are kept
-// leaves them kept until an ordinary sign-out or a selective wipe. An ordinary sign-out ends
-// a keeping whether or not the SDK still holds the account (A6b R1-1).
+// only a read once the app has asked the SDK to enrol again does, or once a sign-in has found
+// the account still enrolled through the app its token now comes from, when no enrolment is
+// asked for and the enrolment in force answers (`enrolling`, which the app calls for both).
+// Even then only an answer that holds at least one of the organization's keys ends it: an
+// empty one is taken as not yet arrived. So an organization that removes every key from its
+// app configuration while keys are kept leaves them kept until an ordinary sign-out, a
+// selective wipe or a change made in the app. An ordinary sign-out ends a keeping whether or
+// not the SDK still holds the account (A6b R1-1).
 //
-// A known dead end, left open for Connor (A6b R2-1): every end above needs a sign-in that
-// completes. Kept keys that nobody can sign in through (a wrong client ID sent only in a
-// managed apps policy, or a device policy changed while the app channel's old value is kept)
-// stay kept, and they lock the registration setting, so only reinstalling undoes them. Each
-// way out (kept keys not locking, a failed sign-in ending the keeping, a time limit) changes
-// a rule Connor set.
+// Keys that are only kept do not lock the registration setting (A6c item 1, A6b R2-1's
+// recommended way out, taken 2026-12-09): only keys a policy delivers now do (`delivered`).
+// So kept keys nobody can sign in through (a wrong client ID sent only in a managed apps
+// policy) can be replaced in the app, by Settings' way back (signed in or signed out) or a
+// link, and that change ends the keeping (`endedByAChangeInApp`): every key kept goes,
+// `tenant.pin` with the `signIn.` keys, as at an ordinary sign-out. The sign-in screen shows
+// the organization's note while kept keys are in use, not its typed entry. The app decides
+// "only kept" before the change's own sign-out, so keys a policy delivers while the change
+// runs, which that sign-out then keeps, still refuse it (A6c R1-1). Before this, every
+// end needed a sign-in that completes, and only reinstalling undid them. Still open, for
+// Connor: `signIn.` keys a managed devices policy delivers lock the setting as before, so a
+// device policy changed while the app channel's old value is kept (the two disagree, and
+// neither is used) still has no way out short of a sign-in through TenantKeep's apps.
 //
 // Not proved on a device: whether Microsoft's Intune App SDK sends the configuration again
 // after a re-enrolment. If it does not, the keys are read from a managed devices policy only
@@ -51,6 +62,26 @@ public enum AppChannelKeep {
     /// Beside `ManagedConfiguration.appChannelDefaultsKey`, where the kept keys themselves
     /// stay.
     public static let defaultsKey = "appProtection.managedConfiguration.keptThroughUnenrolment"
+
+    /// Where the keeping stands in `defaults`, nil when nothing is kept.
+    public static func state(in defaults: UserDefaults) -> State? {
+        defaults.string(forKey: defaultsKey).flatMap(State.init(rawValue:))
+    }
+
+    /// What of the app channel's policies held (`stored`) a policy delivers now: all of them
+    /// with nothing kept, none while a keeping is under way, when everything held is only kept
+    /// (`beforeUnenrolment` and `settle` hold nothing else then). Only what this answers locks
+    /// the registration setting (A6c item 1).
+    public static func delivered(_ stored: [[String: Any]], state: State?) -> [[String: Any]] {
+        state == nil ? stored : []
+    }
+
+    /// The registrations were changed in the app while the keys kept set them: the keeping
+    /// ends and what it held goes, so the change made is the one used (A6c item 1). With
+    /// nothing kept, what is held is a policy's answer, and stays.
+    public static func endedByAChangeInApp(stored: [[String: Any]], state: State?) -> (policies: [[String: Any]], state: State?) {
+        state == nil ? (stored, nil) : ([], nil)
+    }
 
     /// Whether `key` is one of those kept: a `signIn.` key, or `tenant.pin`.
     public static func isKept(_ key: String) -> Bool {

@@ -34,9 +34,10 @@ final class RegistrationConfirmation {
         guard !isWorking else { return false }
         isWorking = true
         refusal = nil
-        // Marked while it works, so the unenrolment its sign-out makes keeps the app channel's
-        // `signIn.` keys and `tenant.pin` (A6b, `AppChannelKeep`).
-        let answer = await AppProtection.shared.changingRegistrations { await change(registration) }
+        // The window's change marks its own sign-out (`AppRootModel.isChangingRegistrations`),
+        // so the unenrolment it makes keeps the app channel's `signIn.` keys and `tenant.pin`
+        // (A6b, `AppChannelKeep`; per window since A6c item 3).
+        let answer = await change(registration)
         isWorking = false
         refusal = answer.sentence
         isDone = answer == .changed

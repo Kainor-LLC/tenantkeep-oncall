@@ -90,6 +90,22 @@ nonisolated enum AppProtectionWords {
     }
 }
 
+/// The app channel's `signIn.` keys kept through an unenrolment (`AppChannelKeep`), as a
+/// change of app registrations made in the app reads and ends them (A6c item 1): whether
+/// they alone set the registrations now, so they do not lock the setting, and the end of
+/// their keeping. Over the app's own defaults; a test gives a suite of its own.
+struct KeptSignInKeys {
+    let onlyKept: () -> Bool
+    let end: () -> Void
+
+    init(defaults: UserDefaults) {
+        onlyKept = { ManagedConfigStore.signInOnlyKept(in: defaults) }
+        end = { AppProtection.endKeeping(in: defaults) }
+    }
+
+    static var standard: KeptSignInKeys { KeptSignInKeys(defaults: .standard) }
+}
+
 struct AppProtectionToken: Sendable {
     let accessToken: String
     let username: String
@@ -380,27 +396,31 @@ final class AppProtection {
         beforeEnrolment(in: defaults)
     }
 
-    /// Whether an unenrolment now is part of a change of app registrations: one the
-    /// confirmation screen or Settings' way back is making (`marked`), or one the
-    /// organization's configuration asks for, which signs out while the registrations wanted
-    /// are not yet the ones in use (`AppRootModel.settleRegistrations`).
+    /// Whether an unenrolment now is part of a change of app registrations: one the window
+    /// signing out is making (`marked`: the confirmation screen's, Settings' way back, or one
+    /// the organization's configuration asks for, each while its window's
+    /// `AppRootModel.isChangingRegistrations`), or one the organization's configuration asks
+    /// for, which signs out while the registrations wanted are not yet the ones in use
+    /// (`AppRootModel.settleRegistrations`).
     nonisolated static func isChangeOfRegistrations(marked: Bool, inUse: RegistrationSource, wanted: RegistrationSource) -> Bool {
         marked || inUse != wanted
     }
 
-    /// The same, read from the app's own stores, as the sign-in side reads them.
-    private func isChangeOfRegistrationsNow() -> Bool {
+    /// The same, with the registrations in use and wanted read from the app's own stores, as
+    /// the sign-in side reads them.
+    private func isChangeOfRegistrationsNow(marked: Bool) -> Bool {
         Self.isChangeOfRegistrations(
-            marked: registrationChangesUnderWay > 0, inUse: RegistrationsInUse.standard.source,
+            marked: marked, inUse: RegistrationsInUse.standard.source,
             wanted: .choosing(managed: ManagedConfigStore.managedSignIn(), entered: OrganizationRegistrationStore.standard.load()))
     }
 
-    /// Runs `change`, a change of app registrations entered in the app, marked as one, so
-    /// the unenrolment its sign-out makes keeps the app channel's keys.
+    /// Runs `change`. It marks nothing any more: since A6c item 3 (A6b R1-6) the mark is the
+    /// window's own (`AppRootModel.isChangingRegistrations`, passed to `signingOut`), so a
+    /// sign-out in a second window while one changes is not taken for a change. Kept only for
+    /// Settings' way back in RegistrationLinkRouter.swift, a file this change could not touch;
+    /// remove the two together.
     func changingRegistrations<T>(_ change: () async -> T) async -> T {
-        registrationChangesUnderWay += 1
-        defer { registrationChangesUnderWay -= 1 }
-        return await change()
+        await change()
     }
 
     /// At a sign-out, before the SDK is asked anything: settles what is kept, whatever the
@@ -413,11 +433,20 @@ final class AppProtection {
         return registered
     }
 
-    /// The changes `changingRegistrations` is running.
-    private(set) var registrationChangesUnderWay = 0
+    /// A change of app registrations made in the app while the `signIn.` keys that set them
+    /// are only kept (`ManagedConfigStore.signInOnlyKept`): the keeping ends, and what it held
+    /// goes, so the change is the one used (A6c item 1). Nothing changes with nothing kept.
+    nonisolated static func endKeeping(in defaults: UserDefaults) {
+        let key = ManagedConfiguration.appChannelDefaultsKey
+        let held = defaults.object(forKey: key)
+        let ended = AppChannelKeep.endedByAChangeInApp(stored: ManagedConfiguration.storedAppPolicies(held),
+                                                       state: keepState(in: defaults))
+        hold(ended.policies, held: held, in: defaults)
+        setKeepState(ended.state, in: defaults)
+    }
 
     private nonisolated static func keepState(in defaults: UserDefaults) -> AppChannelKeep.State? {
-        defaults.string(forKey: AppChannelKeep.defaultsKey).flatMap(AppChannelKeep.State.init(rawValue:))
+        AppChannelKeep.state(in: defaults)
     }
 
     private nonisolated static func setKeepState(_ state: AppChannelKeep.State?, in defaults: UserDefaults) {
@@ -494,7 +523,11 @@ final class AppProtection {
     ///
     /// Microsoft documents the call as blocking until its token arrives. Sign-out must not
     /// wait on Microsoft, so it is given ten seconds and then sign-out carries on.
-    func signingOut(objectId: String) async {
+    ///
+    /// `changeOfRegistrations` is true when the window signing out is making a change of app
+    /// registrations (`AppRootModel.isChangingRegistrations`): its own, and no other window's
+    /// (A6c item 3).
+    func signingOut(objectId: String, changeOfRegistrations: Bool) async {
         defer {
             state = .idle
             refresh()
@@ -504,7 +537,8 @@ final class AppProtection {
         // is not undone by their going (A6b). An ordinary sign-out keeps nothing, and ends a
         // keeping under way, before and whatever the SDK holds.
         guard Self.atSignOut(registered: Self.holds(IntuneMAMEnrollmentManager.instance().registeredAccountIds(), objectId),
-                             changeOfRegistrations: isChangeOfRegistrationsNow(), in: .standard) else { return }
+                             changeOfRegistrations: isChangeOfRegistrationsNow(marked: changeOfRegistrations),
+                             in: .standard) else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let finished = Locked(false)
             let finish: @Sendable () -> Void = {

@@ -352,18 +352,26 @@ struct AppRegistrationsSetting {
     /// The configuration wanted is not yet the one in use: it is put in use after a
     /// sign-out.
     let changeWaiting: Bool
-    /// Goes back to TenantKeep's registrations. Offered only for one saved in the app.
+    /// Goes back to TenantKeep's registrations. Offered for one saved in the app, and for
+    /// the organization's while only kept keys set them.
     var goBack: (() async -> RegistrationChangeAnswer)?
+    /// The `signIn.` keys that set the registrations are only kept through an unenrolment
+    /// (`ManagedConfigStore.signInOnlyKept`), and no policy delivers any now: they do not lock
+    /// the setting (A6c item 1).
+    let signInOnlyKept: Bool
 
     /// From the source in use, what the management channel says, and the source wanted, as
     /// the diagnostics report reads them, so the two cannot name different kinds.
+    /// `signInOnlyKept` is read from the app's own defaults unless given.
     init(inUse: RegistrationSource, managed: ManagedSignIn, wanted: RegistrationSource,
+         signInOnlyKept: Bool = ManagedConfigStore.signInOnlyKept(),
          goBack: (() async -> RegistrationChangeAnswer)?) {
         let report = DiagnosticRegistrations(inUse: inUse, managed: managed, wanted: wanted)
         kind = report.inUse
         organization = inUse.organization
         self.managed = managed
         changeWaiting = report.changeWaiting
+        self.signInOnlyKept = signInOnlyKept
         self.goBack = goBack
     }
 
@@ -376,10 +384,11 @@ struct AppRegistrationsSetting {
         }
     }
 
-    var isLocked: Bool { managed.locks }
+    var isLocked: Bool { managed.locks && !signInOnlyKept }
 
     /// Why the setting is locked, or nil when it is not.
     var lockReason: String? {
+        guard isLocked else { return nil }
         switch managed {
         case .absent:
             return nil
@@ -397,15 +406,22 @@ struct AppRegistrationsSetting {
         }
     }
 
-    /// The way back is offered for a configuration saved in the app, and never while the
-    /// organization manages the setting.
-    var offersWayBack: Bool { !isLocked && kind == .organizationsSaved && goBack != nil }
+    /// The way back is offered for a configuration saved in the app, and for the
+    /// organization's while only kept keys set it, and never while the organization's policy
+    /// manages the setting.
+    var offersWayBack: Bool {
+        !isLocked && goBack != nil && (kind == .organizationsSaved || (signInOnlyKept && kind == .organizationsManaged))
+    }
+
+    /// Said while only kept keys set the registrations (A6c item 1), or nil.
+    var keptLine: String? { signInOnlyKept ? Self.keptOnlyLine : nil }
 
     static let wayBackTitle = "Use TenantKeep's app registrations"
     static let wayBackQuestion = "Go back to TenantKeep's app registrations?"
     static let wayBackExplanation = "Anyone signed in to TenantKeep on this device is signed out and its sign-in records are emptied. The next sign-in goes through TenantKeep's apps, which your organization approves separately."
     static let wentBack = "The next sign-in uses TenantKeep's app registrations."
     static let changeWaitingLine = "Your organization changed this. The change is used once nobody is signed in."
+    static let keptOnlyLine = "Your organization's Intune app configuration set these before you were signed out, and TenantKeep keeps them until it can read that configuration again. Until then they can be changed here."
 }
 
 /// The Settings line for whose app registrations are in use, the lock, and the way back.
@@ -431,6 +447,11 @@ struct AppRegistrationsSection: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .accessibilityLabel("Locked. " + reason)
+            }
+            if let kept = setting.keptLine, !wentBack {
+                Text(kept)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
             if setting.changeWaiting, !wentBack {
                 Text(AppRegistrationsSetting.changeWaitingLine)
