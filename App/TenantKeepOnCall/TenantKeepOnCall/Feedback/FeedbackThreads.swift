@@ -310,7 +310,9 @@ extension FeedbackFailure {
 /// One call to the feedback service at a time in the process, in the order they asked. The
 /// service takes a key's assertions only in the order they were made, and Send Feedback and
 /// My Requests each hold a sender. Every read and write of the seventh Keychain item that
-/// could race a call goes through it too.
+/// could race a call goes through it too. One write also goes round it: a session end removes
+/// the kept send tokens at once, so a process ended straight after leaves none, and again
+/// through the gate once any call out is done (`UnansweredFeedback`, loop F3e).
 @MainActor
 final class FeedbackCallGate {
     nonisolated deinit {} // DeinitPathTests

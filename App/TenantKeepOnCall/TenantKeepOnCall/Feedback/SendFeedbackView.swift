@@ -132,6 +132,15 @@ final class SendFeedbackModel {
 
     var canSend: Bool { sendOffered && state != .sending && draft.canSend }
 
+    /// Another request kept unanswered beside this one, from another iPad window, while this
+    /// one is kept and not sending: the screen offers to open it (loop F3e). Nil otherwise.
+    var otherUnsent: SendFeedbackModel? {
+        guard state != .sending else { return nil }
+        return shelf?.other(than: self)
+    }
+
+    static let otherUnsentLine = "Another request you tried to send wasn't confirmed either. It's kept with its own reply token, so trying it again won't file it twice."
+
     func send() async {
         guard canSend, let sender else { return }
         state = .sending
@@ -205,7 +214,8 @@ final class SendFeedbackModel {
 /// is never written anywhere; the token is also kept in the seventh Keychain item, with only
 /// what tells a retry of the same request (`FeedbackKeychainRecord.pendingSends`, loop F3d).
 /// The screen opens the first one kept; a second, from another iPad window, waits behind it
-/// with its own token, and opens once the first is answered (loop F3d).
+/// with its own token, and opens once the first is answered (loop F3d). Until then each kept
+/// one's screen offers the other (`other(than:)`, loop F3e).
 ///
 /// Kept only for the session it was sent in: once a session ends in the process (a sign-out,
 /// an organization's erase, Microsoft ending the session, in any window or in a launch with
@@ -213,11 +223,23 @@ final class SendFeedbackModel {
 /// tokens kept in the Keychain item are removed, and the screen opens empty (review note
 /// R1-1 of F3c). Every sign-in manager ends its sessions in the process's one ledger, so this
 /// reads the ledger's count instead of being told by each of those paths. Leaving the demo
-/// ends no session in the ledger, so it does not let go.
+/// ends no session in the ledger, so the app tells the shelf itself (`demoLeft()`).
 @MainActor
 final class UnansweredFeedback {
     nonisolated deinit {} // DeinitPathTests
     static let shared = UnansweredFeedback(ledger: .process, store: KeychainFeedbackStore())
+
+    /// Makes the app's shelf, so it hears every session end in this launch, a background one
+    /// included, and removes a failed send's token kept for a relaunch even in a launch where
+    /// Send Feedback is never opened. Called at every launch, before any session can end in
+    /// it: today from `FeedbackPush.live()`, which `didFinishLaunching` reaches.
+    static func startListening() {
+        _ = shared
+        listening = true
+    }
+
+    /// Whether `startListening()` has run in this process.
+    private(set) static var listening = false
 
     private let ledger: SharedSessionLedger
     /// Where the tokens are kept across a relaunch, or nil (the tests' shelves that have none).
@@ -261,23 +283,49 @@ final class UnansweredFeedback {
         kept.removeAll { $0.model === model }
     }
 
+    /// Another model kept beside `model`, the next after it in the order they were kept, or
+    /// nil when `model` is not kept or is the only one: so a second window's draft can be
+    /// reached while the first stays unanswered (review note R1-5 of F3d-b).
+    func other(than model: SendFeedbackModel) -> SendFeedbackModel? {
+        letGoIfEnded()
+        guard kept.count > 1, let index = kept.firstIndex(where: { $0.model === model }) else { return nil }
+        return kept[(index + 1) % kept.count].model
+    }
+
+    /// The demo was left. It ends no session in the ledger, so the app says so here: every
+    /// model kept is let go, and the tokens kept in the Keychain item are removed, as at a
+    /// session end. A send made in the demo goes to Kainor's service as any other does, so its
+    /// token is kept too until then.
+    func demoLeft() {
+        kept.removeAll()
+        forgetKeptTokens()
+    }
+
     private func letGoIfEnded() {
         let ended = ledger.ended
         kept.removeAll { $0.session != ended }
     }
 
-    /// Removes the tokens kept in the Keychain item for a relaunch, after any call to the
-    /// service that is out, so a send that ends after the session cannot put one back.
+    /// Removes the tokens kept in the Keychain item for a relaunch. At once, so a process that
+    /// ends straight after the session (an erase, say) leaves none for the next launch: a
+    /// session end's notification is delivered before `endSession()` returns, so this write is
+    /// done by then (review note R1-2 of F3d-b). And again after any call to the service that
+    /// is out, which holds the item as it read it and can write a token back when it ends.
     private func forgetKeptTokens() {
         guard let store else { return }
+        Self.removePendingSends(from: store)
         let gate = gate
         Task { @MainActor in
             await gate.enter()
             defer { gate.leave() }
-            guard var record = try? store.load(), !record.pendingSends.isEmpty else { return }
-            record.pendingSends = []
-            try? store.save(record)
+            Self.removePendingSends(from: store)
         }
+    }
+
+    private static func removePendingSends(from store: any FeedbackRecordStoring) {
+        guard var record = try? store.load(), !record.pendingSends.isEmpty else { return }
+        record.pendingSends = []
+        try? store.save(record)
     }
 }
 
@@ -333,6 +381,7 @@ struct SendFeedbackView: View {
                 reportSection
                 if model.showsReplyEmail { emailSection }
                 sendSection
+                if let other = model.otherUnsent { otherUnsentSection(other) }
             }
             MyRequestsSection(inbox: inbox)
         }
@@ -466,6 +515,24 @@ struct SendFeedbackView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+        }
+    }
+
+    /// Another window's request kept unanswered beside this one, so it can be reached while
+    /// this one stays unanswered (loop F3e). This one stays kept as it is.
+    private func otherUnsentSection(_ other: SendFeedbackModel) -> some View {
+        Section {
+            Text(SendFeedbackModel.otherUnsentLine)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button {
+                model = other
+            } label: {
+                Label("Open the other request", systemImage: "tray.full")
+            }
+            .accessibilityHint("Shows the other request. This one stays kept, with its own reply token.")
+        } header: {
+            Text("Another Request Waiting")
         }
     }
 

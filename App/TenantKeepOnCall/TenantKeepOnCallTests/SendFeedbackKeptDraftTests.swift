@@ -318,8 +318,9 @@ final class SendFeedbackKeptDraftTests: XCTestCase {
         let record = try JSONDecoder().decode(FeedbackKeychainRecord.self, from: earlier)
         XCTAssertEqual(record.pendingSends, [])
         var kept = record
-        kept.keepPending(token: "t", draft: "d")
+        let draft = FeedbackDraft(kind: .bug, text: "d", report: nil, email: "")
+        kept.keepPending(token: "t", draft: draft)
         let back = try JSONDecoder().decode(FeedbackKeychainRecord.self, from: JSONEncoder().encode(kept))
-        XCTAssertEqual(back.pendingSends, [.init(token: "t", draft: "d")])
+        XCTAssertEqual(back.pendingSends, [.init(token: "t", draft: draft.retryMatch(token: "t"))])
     }
 }

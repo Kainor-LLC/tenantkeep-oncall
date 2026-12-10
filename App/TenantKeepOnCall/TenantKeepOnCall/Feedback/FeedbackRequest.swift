@@ -85,12 +85,20 @@ nonisolated struct FeedbackDraft: Equatable, Sendable {
 
     var canSend: Bool { !textIsEmpty && !textIsTooLong && emailIsAcceptable }
 
-    /// What makes a retry the same request, so it goes with the same reply token (loop F3d):
-    /// the SHA-256 of the kind, the text and the reply email as sent, never any of them. The
-    /// report is left out: a send can start before it has finished building, and it is built
-    /// again at each launch, so a retry would otherwise never match.
-    var sendIdentity: String {
-        let parts = (try? JSONEncoder().encode([kind.rawValue, text, sentEmail ?? ""])) ?? Data()
+    /// What tells a retry of the same request, so it goes with the same reply token (loop
+    /// F3d), salted with that token (loop F3e, decided by Connor 2026-12-09): the SHA-256 of
+    /// the token, the kind, the text with leading and trailing whitespace removed, and the
+    /// reply email trimmed and lowercased, never any of them. A retyped draft that differs
+    /// only in the whitespace around it, or the case of its email, matches; the same text
+    /// under another token gives another value, so one table of guessed texts cannot be
+    /// matched against every phone's item. The report is left out: a send can start before it
+    /// has finished building, and it is built again at each launch, so a retry would otherwise
+    /// never match. A hash kept by an earlier build was not salted, so it matches nothing and
+    /// the next send gets a new token.
+    func retryMatch(token: String) -> String {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let email = (sentEmail ?? "").lowercased()
+        let parts = (try? JSONEncoder().encode([token, kind.rawValue, text, email])) ?? Data()
         return SHA256.hash(data: parts).map { String(format: "%02x", $0) }.joined()
     }
 }

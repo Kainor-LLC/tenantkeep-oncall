@@ -152,11 +152,12 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
     /// A send that made a reply token and got no answer naming its reference (loop F3d,
     /// decided by Connor 2026-12-08), kept so that quitting between a dropped connection and
     /// the retry cannot file the request twice. Only the token and what tells a retry of the
-    /// same request (`FeedbackDraft.sendIdentity`, a SHA-256): never the text, the email or
-    /// the report.
+    /// same request (`FeedbackDraft.retryMatch(token:)`, a SHA-256 salted with that token,
+    /// loop F3e): never the text, the email or the report.
     struct PendingSend: Codable, Equatable, Sendable {
         var token: String
-        /// `FeedbackDraft.sendIdentity` of the request the token went with.
+        /// `FeedbackDraft.retryMatch(token:)` of the request the token went with, salted with
+        /// `token`. One kept by an earlier build was not salted and matches no draft.
         var draft: String
     }
 
@@ -200,16 +201,17 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         if !pendingSends.isEmpty { try container.encode(pendingSends, forKey: .pendingSends) }
     }
 
-    /// The token kept for a send of the request `draft` names, or nil.
-    func pendingToken(for draft: String) -> String? {
-        pendingSends.last { $0.draft == draft }?.token
+    /// The token kept for a send of `draft`, or nil: each entry's hash worked out again with
+    /// that entry's own token.
+    func pendingToken(for draft: FeedbackDraft) -> String? {
+        pendingSends.last { $0.draft == draft.retryMatch(token: $0.token) }?.token
     }
 
-    /// Keeps `token` as the one a retry of the request `draft` names sends, in place of any
-    /// earlier one for the same request.
-    mutating func keepPending(token: String, draft: String) {
-        pendingSends.removeAll { $0.draft == draft || $0.token == token }
-        pendingSends.append(PendingSend(token: token, draft: draft))
+    /// Keeps `token` as the one a retry of `draft` sends, in place of any earlier one for the
+    /// same request.
+    mutating func keepPending(token: String, draft: FeedbackDraft) {
+        pendingSends.removeAll { $0.token == token || $0.draft == draft.retryMatch(token: $0.token) }
+        pendingSends.append(PendingSend(token: token, draft: draft.retryMatch(token: token)))
         if pendingSends.count > Self.pendingLimit { pendingSends.removeFirst(pendingSends.count - Self.pendingLimit) }
     }
 

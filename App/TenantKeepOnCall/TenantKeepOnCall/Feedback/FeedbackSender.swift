@@ -132,11 +132,17 @@ final class FeedbackSender {
     private let gate: FeedbackCallGate
 
     /// The request of the last send that was not answered with a reference
-    /// (`FeedbackDraft.sendIdentity`), and the token it went with: any send that got as far as
-    /// making a token and then failed, a lost answer, a 429, a 400 or a refused attestation
-    /// alike. Also kept in the seventh Keychain item, so a relaunch keeps it (loop F3d); this
-    /// copy covers a launch whose Keychain write failed.
+    /// (`FeedbackDraft.retryMatch(token:)`), and the token it went with: any send that got as
+    /// far as making a token and then failed, a lost answer, a 429, a 400 or a refused
+    /// attestation alike. Also kept in the seventh Keychain item, so a relaunch keeps it (loop
+    /// F3d); this copy covers a launch whose Keychain write failed.
     private var pending: (draft: String, token: String)?
+
+    /// The token in memory, when `draft` is the request it went with.
+    private func pendingToken(for draft: FeedbackDraft) -> String? {
+        guard let pending, pending.draft == draft.retryMatch(token: pending.token) else { return nil }
+        return pending.token
+    }
 
     /// Whether the last send made a token and was not answered with a reference, so the
     /// token is kept for trying the same draft again. Any failure after the Keychain read,
@@ -195,9 +201,8 @@ final class FeedbackSender {
 
         // The same request again, whether or not its report has finished building since, and
         // after a relaunch too (loop F3d), goes with the same token.
-        let identity = draft.sendIdentity
-        var token = try (pending?.draft == identity ? pending?.token : nil) ?? record.pendingToken(for: identity) ?? newToken()
-        keepPending(token: token, draft: identity, record: &record)
+        var token = try pendingToken(for: draft) ?? record.pendingToken(for: draft) ?? newToken()
+        keepPending(token: token, draft: draft, record: &record)
         var keyRenewed = false
         var tokenRenewed = false
 
@@ -227,18 +232,18 @@ final class FeedbackSender {
                 guard !tokenRenewed else { throw Stop(failure: .service, http: 409) }
                 tokenRenewed = true
                 token = try newToken()
-                keepPending(token: token, draft: identity, record: &record)
+                keepPending(token: token, draft: draft, record: &record)
             default:
                 throw Self.stop(for: answer)
             }
         }
     }
 
-    /// Keeps `token` for a retry of the request `draft` names, in memory and in the Keychain
-    /// item before it is sent. A Keychain write that fails does not stop the send: the copy in
-    /// memory still covers this launch.
-    private func keepPending(token: String, draft: String, record: inout FeedbackKeychainRecord) {
-        pending = (draft, token)
+    /// Keeps `token` for a retry of `draft`, in memory and in the Keychain item before it is
+    /// sent. A Keychain write that fails does not stop the send: the copy in memory still
+    /// covers this launch.
+    private func keepPending(token: String, draft: FeedbackDraft, record: inout FeedbackKeychainRecord) {
+        pending = (draft.retryMatch(token: token), token)
         record.keepPending(token: token, draft: draft)
         try? store.save(record)
     }
