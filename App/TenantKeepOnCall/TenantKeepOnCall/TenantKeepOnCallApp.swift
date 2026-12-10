@@ -148,11 +148,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     /// iOS discarded scenes: an iPad window closed for good, now or while the app was not
     /// running. A Send Feedback draft kept in one of those windows is let go, with its token
-    /// (Z1, from F7e's review, R2-3). Whether SwiftUI's own delegate passes this on to this one
-    /// is not seen on a device (verify).
+    /// (Z1, from F7e's review, R2-3), on each window's own shelf, the one its view records its
+    /// scene into (`AppRootModel.scenesDiscarded`, Z3). Whether SwiftUI's own delegate passes
+    /// this on to this one is not seen on a device (verify).
     func application(_ application: UIApplication, didDiscardSceneSessions sceneSessions: Set<UISceneSession>) {
         let sessions = sceneSessions.map(\.persistentIdentifier)
-        Task { @MainActor in UnansweredFeedback.shared.scenesDiscarded(sessions) }
+        Task { @MainActor in AppRootModel.scenesDiscarded(sessions) }
     }
 
     func application(
@@ -2319,6 +2320,16 @@ final class AppRootModel {
         self.signIns = signIns ?? .process
     }
 
+    /// iOS discarded the scenes whose sessions are `sessions`: each root model's own
+    /// `feedbackShelf`, the one its view records its scene into, is told, once for each shelf
+    /// (Z3, from Z2's review, R1-5; until then the delegate told `UnansweredFeedback.shared`,
+    /// the same object in the app only because every root's shelf is that one). The shelf
+    /// remembers that a view recorded into it, so it is told even when the root model that
+    /// recorded is gone by then (Z3, review note R1-1).
+    static func scenesDiscarded(_ sessions: [String]) {
+        UnansweredFeedback.scenesDiscardedOnEveryShelf(sessions)
+    }
+
     #if DEBUG
     /// A window's root with a stand-in for the sign-in manager (`AppSignIn`), for the app's
     /// own tests. The app never calls it, and `prepare()` makes the sign-in library's own.
@@ -3575,8 +3586,9 @@ struct AppRootView: View {
                 found: { scene in
                     lockPresenter.attach(to: scene, model: appLock)
                     // Which scene this window's Send Feedback drafts belong to, so closing the
-                    // window for good lets go of them (Z1), on the root model's own shelf (Z2).
-                    root.feedbackShelf.window(root.feedbackWindow, inScene: scene.session.persistentIdentifier)
+                    // window for good lets go of them (Z1), on the root model's own shelf (Z2),
+                    // the root held weakly so the shelf drops it once it is gone (Z3).
+                    root.feedbackShelf.window(root.feedbackWindow, inScene: scene.session.persistentIdentifier, owner: root)
                 }))
             .task {
                 #if DEBUG

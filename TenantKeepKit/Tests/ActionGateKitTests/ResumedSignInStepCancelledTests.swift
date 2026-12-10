@@ -76,7 +76,7 @@ final class ResumedSignInStepCancelledTests: XCTestCase {
 
         XCTAssertEqual(outcome, .failed(.signInStepCancelled), "not cancelled, whose line says nothing was sent")
         guard case .failed(let failure) = outcome else { return XCTFail("not a failure") }
-        XCTAssertEqual(failure.description, "Cancelled. Microsoft asked for another sign-in step first, so the action wasn't carried out.")
+        XCTAssertEqual(failure.description, "Cancelled. A fresh sign-in step was needed first, so the action wasn't carried out.")
         XCTAssertFalse(failure.description.contains("Nothing was sent"))
         XCTAssertFalse(failure.mayHaveHappened, "Microsoft answered the first send with the sign-in step")
         XCTAssertNil(failure.sessionEndHeard, "no sign-in offered beside it")

@@ -263,8 +263,10 @@ final class UnansweredFeedback {
     private let gate: FeedbackCallGate
     /// Each kept model with the session and the window it was kept in: the window its screen
     /// was in at its send, fixed then, so a screen in another window that shows it later does
-    /// not take it over (loop F7e, review note R1-1).
-    private var kept: [(model: SendFeedbackModel, session: Int, window: ObjectIdentifier?)] = []
+    /// not take it over (loop F7e, review note R1-1). Once that window's root model is gone,
+    /// `scene` names the scene session it was in instead and `window` is nil, so an identity
+    /// used again by another root model does not name it (Z3, from Z2's review, R1-3).
+    private var kept: [(model: SendFeedbackModel, session: Int, window: ObjectIdentifier?, scene: String?)] = []
     private var observer: ObserverToken?
 
     init(ledger: SharedSessionLedger, store: (any FeedbackRecordStoring)? = nil, gate: FeedbackCallGate? = nil) {
@@ -293,8 +295,12 @@ final class UnansweredFeedback {
     /// Keeps `model`, behind any kept already. Kept already, it stays where it is.
     func keep(_ model: SendFeedbackModel) {
         letGoIfEnded()
+        // A gone root's drafts go under its scene first, so a new root given its identity that
+        // keeps one before its view records its scene is not filed under the gone root's scene
+        // (Z3, review note R1-2).
+        dropGoneWindows()
         guard !kept.contains(where: { $0.model === model }) else { return }
-        kept.append((model, ledger.ended, model.window))
+        kept.append((model, ledger.ended, model.window, nil))
     }
 
     /// Lets go of `model`, if it is kept.
@@ -328,12 +334,28 @@ final class UnansweredFeedback {
     /// a model kept by an earlier root model of the same scene session, before the scene was
     /// reconnected with a new one, is that window's too.
     func letGoOfEverything(in window: ObjectIdentifier? = nil) {
-        let scene = window.map(sameScene(as:))
+        dropGoneWindows()
+        let named = window.map { (windows: sameScene(as: $0), scenes: scenes(holding: $0)) }
         kept.removeAll { entry in
-            guard let scene, let named = entry.window else { return true }
-            return scene.contains(named)
+            guard let named else { return true }
+            if let scene = entry.scene { return named.scenes.contains(scene) }
+            guard let window = entry.window else { return true }
+            return named.windows.contains(window)
         }
         forgetKeptTokens(but: { [weak self] in self?.keptTokens ?? [] })
+    }
+
+    /// A window recorded in a scene: its root model, held weakly, when the app names it, so the
+    /// shelf can tell when it is gone (Z3). A window recorded by its identity alone (the tests'
+    /// that name none) is taken to stay.
+    private struct RecordedWindow {
+        weak var owner: AnyObject?
+        let tracked: Bool
+        init(owner: AnyObject?) {
+            self.owner = owner
+            tracked = owner != nil
+        }
+        var isGone: Bool { tracked && owner == nil }
     }
 
     /// Each scene, by its session's `persistentIdentifier`, with every window its Send
@@ -341,21 +363,62 @@ final class UnansweredFeedback {
     /// reconnected with a new root model keeps the earlier one's too, so its drafts follow the
     /// scene session, not the root model (Z2, from Z1's review, R1-2). Recorded when the
     /// window's view reaches its scene (`AppRootView`), so a scene discarded later can be told
-    /// apart from the others (Z1).
-    private var windows: [String: Set<ObjectIdentifier>] = [:]
+    /// apart from the others (Z1). A window whose root model is gone is dropped from its scene,
+    /// its drafts kept under the scene's name instead (`dropGoneWindows()`), so another root
+    /// model given the same identity later cannot let go of this scene's drafts (Z3, from Z2's
+    /// review, R1-3). A scene stays recorded with no window left, for those drafts.
+    private var windows: [String: [ObjectIdentifier: RecordedWindow]] = [:]
+
+    private struct WeakShelf { weak var shelf: UnansweredFeedback? }
+
+    /// Every shelf a window has recorded its scene into (`window(_:inScene:owner:)`), held
+    /// weakly: the shelves the app delegate tells of a discarded scene, whether or not the root
+    /// model that recorded it is still in memory (Z3, review note R1-1). A shelf no window
+    /// recorded into has no scene to let go of.
+    private static var recording: [WeakShelf] = []
+
+    /// Tells every shelf a window recorded its scene into that iOS discarded `sessions`.
+    static func scenesDiscardedOnEveryShelf(_ sessions: [String]) {
+        recording.removeAll { $0.shelf == nil }
+        for shelf in recording.compactMap(\.shelf) { shelf.scenesDiscarded(sessions) }
+    }
 
     /// The window `window` is shown in the scene whose session is `session`. An identity seen
     /// in another scene before is this one's now (a root model's memory used again by a new
-    /// one), so it is no longer counted as that scene's.
-    func window(_ window: ObjectIdentifier, inScene session: String) {
-        for other in windows.keys where other != session { windows[other]?.remove(window) }
-        windows[session, default: []].insert(window)
+    /// one), so it is no longer counted as that scene's. `owner` is the window's root model,
+    /// held weakly so the shelf drops the window when it is gone (Z3).
+    func window(_ window: ObjectIdentifier, inScene session: String, owner: AnyObject? = nil) {
+        Self.recording.removeAll { $0.shelf == nil || $0.shelf === self }
+        Self.recording.append(WeakShelf(shelf: self))
+        dropGoneWindows()
+        for other in windows.keys where other != session { windows[other]?[window] = nil }
+        windows[session, default: [:]][window] = RecordedWindow(owner: owner)
+    }
+
+    /// Drops every window whose root model is gone from its scene, and puts the drafts kept in
+    /// it under that scene's name, so they still go with the scene (Z2) and an identity used
+    /// again names none of them (Z3).
+    private func dropGoneWindows() {
+        for (session, scene) in windows {
+            for (identity, recorded) in scene where recorded.isGone {
+                windows[session]?[identity] = nil
+                for index in kept.indices where kept[index].scene == nil && kept[index].window == identity {
+                    kept[index].window = nil
+                    kept[index].scene = session
+                }
+            }
+        }
     }
 
     /// `window` with every other window recorded in the same scene session, or `window` alone
     /// when none was recorded.
     private func sameScene(as window: ObjectIdentifier) -> Set<ObjectIdentifier> {
-        windows.values.filter { $0.contains(window) }.reduce([window]) { $0.union($1) }
+        windows.values.filter { $0[window] != nil }.reduce([window]) { $0.union($1.keys) }
+    }
+
+    /// The scene sessions `window` is recorded in: one, or none.
+    private func scenes(holding window: ObjectIdentifier) -> Set<String> {
+        Set(windows.filter { $0.value[window] != nil }.keys)
     }
 
     /// iOS discarded the scenes whose sessions are `sessions` (an iPad window closed for good,
@@ -367,15 +430,21 @@ final class UnansweredFeedback {
     /// no window does (Z1, from F7e's review, R2-3; until then such a draft was let go only by a
     /// session end).
     func scenesDiscarded(_ sessions: [String]) {
+        dropGoneWindows()
         var gone: Set<ObjectIdentifier> = []
+        var goneScenes: Set<String> = []
         for session in sessions {
             guard let scene = windows.removeValue(forKey: session) else { continue }
-            gone.formUnion(scene)
+            gone.formUnion(scene.keys)
+            goneScenes.insert(session)
         }
         // The same identity still recorded for a scene that stays is that scene's: its drafts stay.
-        for staying in windows.values { gone.subtract(staying) }
-        guard !gone.isEmpty else { return }
-        kept.removeAll { $0.window.map(gone.contains) ?? false }
+        for staying in windows.values { gone.subtract(staying.keys) }
+        guard !goneScenes.isEmpty else { return }
+        kept.removeAll { entry in
+            if let scene = entry.scene { return goneScenes.contains(scene) }
+            return entry.window.map(gone.contains) ?? false
+        }
         forgetKeptTokens(but: { [weak self] in self?.keptTokens ?? [] })
     }
 

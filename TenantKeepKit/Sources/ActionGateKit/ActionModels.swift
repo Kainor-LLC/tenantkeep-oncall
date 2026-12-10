@@ -135,8 +135,9 @@ public enum ActionFailure: Sendable, Equatable {
     /// 2026-12-10; until then it said "Cancelled." alone). A resumed write stopped the same way
     /// is `signInStepCancelled` (Z2).
     case cancelled
-    /// A resumed write (`ActionRunner.resume`) stopped before it was sent again: the sign-in
-    /// step Microsoft asked for was closed, or its task cut off before the request left. The
+    /// A resumed write (`ActionRunner.resume`) stopped before it was sent again: the fresh
+    /// sign-in step (Microsoft's claims challenge, or TenantKeep's own after a plain 403) was
+    /// closed, or its task cut off before the request left. The
     /// first send did reach Microsoft, which answered with that sign-in step instead of
     /// carrying the action out, so "Nothing was sent" would not be true; the action was not
     /// carried out (Z2, from Z1's review, R1-7). Until then it was `cancelled`.
@@ -181,8 +182,10 @@ public enum ActionFailure: Sendable, Equatable {
         return nil
     }
 
-    /// What a resumed write stopped at its sign-in step says (`signInStepCancelled`).
-    public static let signInStepCancelledLine = "Cancelled. Microsoft asked for another sign-in step first, so the action wasn't carried out."
+    /// What a resumed write stopped at its sign-in step says (`signInStepCancelled`). It does not
+    /// say who asked for the step: Microsoft's claims challenge, or TenantKeep's own after a plain
+    /// 403 (the sign-in method wipe), so "a fresh sign-in step" is true for both (Z3, R1-2).
+    public static let signInStepCancelledLine = "Cancelled. A fresh sign-in step was needed first, so the action wasn't carried out."
 
     public var description: String {
         switch self {
