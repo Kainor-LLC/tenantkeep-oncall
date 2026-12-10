@@ -229,10 +229,12 @@ public struct GraphCallRecord: Sendable, Equatable {
     /// True when the call ended as `GraphError.cancelled` (`GraphCallRefusal.cancelled`).
     public var cancelled: Bool { refusal == .cancelled }
 
-    /// True when nothing of the call was sent to Graph: the sign-in refused the call's
-    /// token, or its request for one failed or was cancelled, or the call ended after it and
-    /// before its first send (`endedBeforeSending`, L7). The report's `sent=no`.
-    public var refusedBySignIn: Bool {
+    /// True when the call was never sent to Graph, whatever ended it: the sign-in refused
+    /// the call's token, or its request for one failed or was cancelled, or the call ended
+    /// after it and before its first send (`endedBeforeSending`, L7), its task cut off
+    /// included. The report's `sent=no`. It was `refusedBySignIn` until L2, when it already
+    /// covered calls the sign-in never refused.
+    public var neverSent: Bool {
         if endedBeforeSending { return true }
         switch refusal {
         case .consentRequired, .signInSessionEnded, .differentAccount, .signInFailed: return true
@@ -931,6 +933,10 @@ public final class GraphClient: Sendable {
                 // cancelled.
                 lastStatus = nil
                 lastRequestId = nil
+                // A task already cut off when its first send begins sends nothing: it ends
+                // here, recorded as never sent, as a cut-off at any earlier check is (L7
+                // review, R1-3). It went to the connection and was recorded as sent.
+                if !sentOnce, Task.isCancelled { throw Self.cutOff(request) }
                 // A retry follows an answer, so an earlier send went out whatever this one meets.
                 let sentBefore = sentOnce
                 sentOnce = true

@@ -185,7 +185,7 @@ private enum LegacyGraph {
             durationMs: record.durationMs,
             urlErrorCode: record.urlErrorCode,
             graphCallId: record.callId,
-            sentToGraph: record.refusedBySignIn ? false : nil)
+            sentToGraph: record.neverSent ? false : nil)
     }
 
     static func screenEvent(_ outcome: DiagnosticOutcome, endpointTemplate: String, durationMs: Int,
@@ -201,7 +201,7 @@ private enum LegacyGraph {
             urlErrorCode: call.map { $0.urlErrorCode } ?? urlErrorCode,
             outcomeOfGraphCall: call?.callId,
             outcomeOfOtherGraphCalls: call == nil ? [] : others.compactMap(\.callId),
-            sentToGraph: call?.refusedBySignIn == true ? false : nil)
+            sentToGraph: call?.neverSent == true ? false : nil)
     }
 
     static func call(behind outcome: DiagnosticOutcome, in watch: GraphCallWatch) -> GraphCallRecord? {

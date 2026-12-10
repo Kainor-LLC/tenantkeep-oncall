@@ -389,7 +389,7 @@ final class GraphCallRecordTests: XCTestCase {
         XCTAssertEqual(record?.urlErrorCode, -1005)
         XCTAssertNil(record?.httpStatus)
         XCTAssertEqual(record?.refusal, .signInFailed)
-        XCTAssertEqual(record?.refusedBySignIn, true)
+        XCTAssertEqual(record?.neverSent, true)
     }
 
     /// A token request that failed with no code noted has none, and the code one call's token
@@ -417,12 +417,12 @@ final class GraphCallRecordTests: XCTestCase {
     func testWhichRefusalsAreTheSignInsOwn() {
         let theSignIns: [GraphCallRefusal] = [.consentRequired, .signInSessionEnded, .differentAccount, .signInFailed]
         for refusal in theSignIns {
-            XCTAssertTrue(record(refusal).refusedBySignIn, "\(refusal)")
+            XCTAssertTrue(record(refusal).neverSent, "\(refusal)")
         }
         for refusal in [GraphCallRefusal.cancelled, .tokensSessionEnded] {
-            XCTAssertFalse(record(refusal).refusedBySignIn, "\(refusal)")
+            XCTAssertFalse(record(refusal).neverSent, "\(refusal)")
         }
-        XCTAssertFalse(record(nil).refusedBySignIn)
+        XCTAssertFalse(record(nil).neverSent)
     }
 
     // MARK: L6, the leftovers of C2's reviews
@@ -438,7 +438,7 @@ final class GraphCallRecordTests: XCTestCase {
         let prompt = kept.all.last
         XCTAssertEqual(prompt?.refusal, .cancelled)
         XCTAssertEqual(prompt?.endedBeforeSending, true)
-        XCTAssertEqual(prompt?.refusedBySignIn, true)
+        XCTAssertEqual(prompt?.neverSent, true)
 
         auth.failure = nil
         answer(.fail(.cancelled))
@@ -448,7 +448,7 @@ final class GraphCallRecordTests: XCTestCase {
         let send = kept.all.last
         XCTAssertEqual(send?.refusal, .cancelled)
         XCTAssertEqual(send?.endedBeforeSending, false)
-        XCTAssertEqual(send?.refusedBySignIn, false)
+        XCTAssertEqual(send?.neverSent, false)
     }
 
     // MARK: L7, from L6's review (R1-4 and R1-1)
@@ -475,7 +475,7 @@ final class GraphCallRecordTests: XCTestCase {
             let record = kept.all.last
             XCTAssertEqual(record?.refusal, refusal, name)
             XCTAssertEqual(record?.endedBeforeSending, true, name)
-            XCTAssertEqual(record?.refusedBySignIn, true, name)
+            XCTAssertEqual(record?.neverSent, true, name)
         }
 
         // A read held by its workload's 429 (Retry-After 60, longer than this client asks
@@ -497,7 +497,7 @@ final class GraphCallRecordTests: XCTestCase {
             XCTAssertEqual(CallRecordStub.sent, 0, name)
             XCTAssertEqual(kept.all.last?.refusal, .cancelled, name)
             XCTAssertEqual(kept.all.last?.endedBeforeSending, true, name)
-            XCTAssertEqual(kept.all.last?.refusedBySignIn, true, name)
+            XCTAssertEqual(kept.all.last?.neverSent, true, name)
         }
 
         // The connection ended after the token was handed out: it creates no request.
@@ -509,7 +509,7 @@ final class GraphCallRecordTests: XCTestCase {
         XCTAssertEqual(refused, .cancelled)
         XCTAssertEqual(CallRecordStub.sent, 0)
         XCTAssertEqual(kept.all.last?.endedBeforeSending, true)
-        XCTAssertEqual(kept.all.last?.refusedBySignIn, true)
+        XCTAssertEqual(kept.all.last?.neverSent, true)
     }
 
     /// A call refused before a retry was sent once: a 503 answered, then the connection ended
@@ -522,7 +522,23 @@ final class GraphCallRecordTests: XCTestCase {
         XCTAssertEqual(CallRecordStub.sent, 1)
         XCTAssertEqual(kept.all.last?.refusal, .cancelled)
         XCTAssertEqual(kept.all.last?.endedBeforeSending, false)
-        XCTAssertEqual(kept.all.last?.refusedBySignIn, false)
+        XCTAssertEqual(kept.all.last?.neverSent, false)
+    }
+
+    /// A task already cut off when its first send begins: the token was handed out, then the
+    /// task was cancelled before anything went to the connection. Nothing is sent and the
+    /// record says so; it said the call was sent (L7's review, R1-3).
+    func testATaskCutOffBeforeItsFirstSendIsRecordedAsNotSent() async {
+        auth.onToken = { withUnsafeCurrentTask { $0?.cancel() } }
+        let client = client()
+        let call = Task { await self.sendExpectingFailure(client) }
+        let thrown = await call.value
+        auth.onToken = nil
+        XCTAssertEqual(thrown, .cancelled)
+        XCTAssertEqual(CallRecordStub.sent, 0)
+        XCTAssertEqual(kept.all.last?.refusal, .cancelled)
+        XCTAssertEqual(kept.all.last?.endedBeforeSending, true)
+        XCTAssertEqual(kept.all.last?.neverSent, true)
     }
 
     /// A call made inside `unwatched` within a watch is kept aside by that watch, not among

@@ -233,9 +233,171 @@ public class CoverageTests
     [InlineData("call 0 20 7946 0958 today")]
     [InlineData("call 0044 (0)20 7946 0958 today")]
     [InlineData("call 0033 (0)1 23 45 67 89 today")]
+    [InlineData("row 0001 1 07700900123")]
     public void DocumentedMissesStillPass(string sample)
     {
         Assert.Empty(Body(sample));
+    }
+
+    /// <summary>
+    /// F1b's review, R6-2: an unbroken run of eighty digits starting with 00 took the national
+    /// phone rule more than a second, and twenty of them in one body ran it past its timeout,
+    /// so it reported check-timed-out and nothing else for the field. The rule now reads each
+    /// run of digits only to its sixteenth digit: a phone number after the runs is still
+    /// found, in its place, and nothing times out.
+    /// </summary>
+    [Fact]
+    public void LongRunsOfDigitsDoNotStallThePhoneRule()
+    {
+        var run = "id 00" + new string('0', 80) + " end. ";
+        var body = string.Concat(Enumerable.Repeat(run, 20)) + "call me on 07700 900123";
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var findings = Body(body);
+        watch.Stop();
+
+        Assert.DoesNotContain(findings, f => f.Kind == "check-timed-out");
+        var phone = Assert.Single(findings, f => f.Kind == "phone");
+        Assert.Equal(body.IndexOf("07700", StringComparison.Ordinal), phone.Index);
+        Assert.Equal("07700 900123".Length, phone.Length);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1), $"the check took {watch.Elapsed}");
+    }
+
+    /// <summary>
+    /// L2's review, R3-1: with a run of more than 16 digits the national phone rule is asked
+    /// for a match at every 0 and bracket, each with its own timeout. This body, under the
+    /// service's 20,000-character limit, kept the rule busy for about twelve seconds and came
+    /// back clean. The places now share one budget, so the field finishes near the rule's
+    /// timeout and says it could not finish, or finds nothing.
+    /// </summary>
+    [Fact]
+    public void ManyPlacesAfterALongRunShareOneTimeBudget()
+    {
+        var unit = "(00) " + string.Join("/", Enumerable.Repeat(new string('0', 16), 7)) + ": ";
+        var body = "id 123456789012345678 " + string.Concat(Enumerable.Repeat(unit, (19_897 - 22) / unit.Length));
+        Assert.True(body.Length <= 20_000);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var findings = Body(body);
+        watch.Stop();
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"the check took {watch.Elapsed}");
+        Assert.True(
+            findings.Any(f => f.Kind == "check-timed-out" && f.Label == "phone")
+                || !findings.Any(f => f.Kind == "phone"),
+            "a phone finding with no timeout");
+    }
+
+    /// <summary>
+    /// L2's review, R3-2, and the README's miss list: a number straight after a short number
+    /// that starts with 0 is missed, but caught when the text also holds a run of more than
+    /// 16 digits.
+    /// </summary>
+    [Fact]
+    public void AListedMissIsCaughtWhenTheTextHasALongRun()
+    {
+        Assert.DoesNotContain(Body("desk 01 020 7946 0958"), f => f.Kind == "phone");
+        Assert.Contains(Body("id 123456789012345678 desk 01 020 7946 0958"), f => f.Kind == "phone");
+    }
+
+    /// <summary>
+    /// The bound keeps the last digit of a long run, so a number straight after it and a . or
+    /// / is not read as starting at its 0, as before the bound (L2's review, R1-2).
+    /// </summary>
+    [Theory]
+    [InlineData("value 12164842865199730.05060470081 seen")]
+    [InlineData("value 12164842865199730/05060470081 seen")]
+    [InlineData("total 12345678901234567.0012345678901 units")]
+    [InlineData("value 12164842865199730.0506 047 0081 seen")]
+    public void ANumberStraightAfterALongRunAndADotOrSlashStillPasses(string text)
+    {
+        Assert.DoesNotContain(Body(text), f => f.Kind == "phone");
+    }
+
+    /// <summary>
+    /// L2's review, R2-1: a bound that kept the scan let a long run move where an earlier match
+    /// ended, and the scan then passed over a number it had caught before the bound. Each of
+    /// these blocked before any bound, and blocks again, at the same place.
+    /// </summary>
+    [Theory]
+    [InlineData("ref 012345678901234567.020 7946 0958 07700 900123", "07700 900123")]
+    [InlineData("ref 012345678901234567/020 7946 0958 07700 900123", "07700 900123")]
+    [InlineData("log 0162300543112010200602.020 7946 0958 07700900123", "07700900123")]
+    [InlineData("n 096000743000376205 07300943500900000 05060470081", "05060470081")]
+    [InlineData("ref 30227995080790004/0163 07700900123", "07700900123")]
+    public void ANumberAfterALongRunAndAnotherNumberIsStillCaught(string text, string number)
+    {
+        var phone = Assert.Single(Body(text), f => f.Kind == "phone");
+        Assert.Equal(text.IndexOf(number, StringComparison.Ordinal), phone.Index);
+        Assert.Equal(number.Length, phone.Length);
+    }
+
+    /// <summary>
+    /// L2's review, R2-1: the national phone rule on bounded text against the same rule's
+    /// plain scan of the text as it was, over generated text with runs short enough for the
+    /// plain scan to finish. Every number the plain scan keeps is kept at the same place; text
+    /// with no run of more than 16 digits gives exactly what it gave.
+    /// </summary>
+    [Fact]
+    public void TheBoundLosesNoNumberThePlainScanFound()
+    {
+        var random = new Random(20261210);
+        string Digits(int count, string start)
+        {
+            var digits = new System.Text.StringBuilder(start);
+            while (digits.Length < count)
+            {
+                digits.Append((char)('0' + random.Next(10)));
+            }
+            return digits.ToString();
+        }
+        string[] planted = ["07700 900123", "020 7946 0958", "07700900123", "0044 20 7946 0958", "(020) 7946 0958", "0033 1 23 45 67 89", "089/1234567"];
+        string[] between = [" ", " ", ".", "/", "-", ":", " (", ") ", " x ", ", ", "  "];
+        string Piece() => random.Next(8) switch
+        {
+            0 or 1 => Digits(17 + random.Next(8), random.Next(3) switch { 0 => "00", 1 => "0", _ => "" }),
+            2 or 3 => planted[random.Next(planted.Length)],
+            4 or 5 => Digits(1 + random.Next(5), random.Next(2) == 0 ? "0" : ""),
+            6 => Digits(6 + random.Next(10), "0"),
+            _ => random.Next(2) == 0 ? "ref" : "id",
+        };
+
+        var withLongRun = 0;
+        for (var n = 0; n < 6000; n++)
+        {
+            var text = new System.Text.StringBuilder(Piece());
+            var pieces = 2 + random.Next(6);
+            for (var p = 1; p < pieces; p++)
+            {
+                text.Append(between[random.Next(between.Length)]).Append(Piece());
+            }
+            var sample = text.ToString();
+            var before = Checker.NationalPhoneNumbers(sample, boundRuns: false);
+            var now = Checker.NationalPhoneNumbers(sample);
+            if (Checker.BoundDigitRuns(sample) == sample)
+            {
+                Assert.Equal(before, now);
+                continue;
+            }
+            withLongRun++;
+            foreach (var (index, _) in before)
+            {
+                Assert.True(now.Any(f => f.Index == index), $"lost the number at {index} in: {sample}");
+            }
+        }
+        Assert.True(withLongRun > 3000, $"only {withLongRun} samples had a long run");
+    }
+
+    [Fact]
+    public void DigitRunsAreBoundedForThePhoneRuleOneCharacterForOne()
+    {
+        var text = "a " + new string('1', 20) + " b 0123456789012345";
+        var bounded = Checker.BoundDigitRuns(text);
+        Assert.Equal(text.Length, bounded.Length);
+        Assert.Equal("a " + new string('1', 16) + "   1 b 0123456789012345", bounded);
+        Assert.Equal(new string('2', 16) + "  2", Checker.BoundDigitRuns(new string('2', 19)));
+        const string seventeen = "x 12345678901234567.";
+        Assert.Equal(seventeen, Checker.BoundDigitRuns(seventeen));
+        const string plain = "call 020 7946 0958";
+        Assert.Same(plain, Checker.BoundDigitRuns(plain));
     }
 
     /// <summary>

@@ -99,6 +99,63 @@ public sealed class ProgramTests : IDisposable
         Assert.Equal(Program.BadInput, Run(Input("t", "b"), "--patterns", "").Code);
     }
 
+    /// <summary>
+    /// F1's review: with --patterns twice only the last file was used, so a body that only the
+    /// first file's pattern matches came back clean. Each option is now refused when repeated.
+    /// </summary>
+    [Fact]
+    public void AnOptionGivenTwiceExitsTwo()
+    {
+        var first = WriteFile("first.tsv", "Stand-in one\twoodgrove\n");
+        var second = WriteFile("second.tsv", "Stand-in two\tnorthwind\n");
+        var (code, output) = Run(Input("Pin tenants", "We bank with Woodgrove."), "--patterns", first, "--patterns", second);
+        Assert.Equal(Program.BadInput, code);
+        using (var json = JsonDocument.Parse(output))
+        {
+            Assert.True(json.RootElement.TryGetProperty("error", out _));
+        }
+        var input = WriteFile("input.json", Input("Pin tenants", "Let me pin tenants."));
+        Assert.Equal(Program.BadInput, Run("", "--input", input, "--input", input).Code);
+    }
+
+    /// <summary>
+    /// F1's review: a string holding a lone surrogate escape made the tool crash (exit 134)
+    /// with an unhandled exception. It is bad input, exit 2, and the message quotes nothing.
+    /// </summary>
+    [Theory]
+    [InlineData("title")]
+    [InlineData("body")]
+    [InlineData("replyEmail")]
+    public void ALoneSurrogateExitsTwo(string key)
+    {
+        var lone = "a" + (char)92 + "ud800b";
+        var fields = new Dictionary<string, string> { ["title"] = "\"t\"", ["body"] = "\"b\"", ["replyEmail"] = "null" };
+        fields[key] = "\"" + lone + "\"";
+        var stdin = "{" + string.Join(",", fields.Select(f => "\"" + f.Key + "\":" + f.Value)) + "}";
+        var (code, output) = Run(stdin);
+        Assert.Equal(Program.BadInput, code);
+        using var json = JsonDocument.Parse(output);
+        Assert.True(json.RootElement.TryGetProperty("error", out _));
+    }
+
+    /// <summary>A lone surrogate in a key name, beside a valid title and body, is bad input too, not a crash.</summary>
+    [Fact]
+    public void ALoneSurrogateInAKeyNameExitsTwo()
+    {
+        var lone = "a" + (char)92 + "ud800b";
+        var (code, output) = Run("{\"" + lone + "\":\"x\",\"title\":\"t\",\"body\":\"b\"}");
+        Assert.Equal(Program.BadInput, code);
+        using var json = JsonDocument.Parse(output);
+        Assert.True(json.RootElement.TryGetProperty("error", out _));
+    }
+
+    /// <summary>The README says key names are matched exactly: a key in another case is not read, so the title and body are missing.</summary>
+    [Fact]
+    public void KeysAreCaseSensitive()
+    {
+        Assert.Equal(Program.BadInput, Run("{\"Title\":\"t\",\"Body\":\"b\"}").Code);
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("# only a comment\n\n   \n")]

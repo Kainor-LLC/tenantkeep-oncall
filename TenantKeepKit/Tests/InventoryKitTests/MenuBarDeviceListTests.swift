@@ -627,28 +627,35 @@ final class MenuBarSignInFailureOneDecisionTests: XCTestCase {
     func testTheLinkIsOfferedExactlyWhenTheLineIsAboutAnApprovalThatOffersOne() {
         let signInDecline = AuthFailureDetail(step: .signIn, aadErrorCode: "AADSTS65004", oauthError: "access_denied")
         let otherStep = AuthFailureDetail(step: .tokenSilent, aadErrorCode: "AADSTS65004")
-        let cases: [(Error, AuthFailureDetail?)] = [
-            (AuthError.consentRequired, nil),
-            (AuthError.underlying("AADSTS65001: not consented"), nil),
-            (AuthError.underlying("AADSTS65004: declined"), nil),
-            (AuthError.underlying("Authorization_RequestDenied"), nil),
-            (AuthError.userCancelled, signInDecline),
-            (AuthError.userCancelled, otherStep),
-            (AuthError.underlying("MSAL error -50000"), signInDecline),
-            (AuthError.underlying("MSAL error -50000"), otherStep),
-            (AuthError.tenantMismatch, nil),
-            (AuthError.noAccount, nil),
-            (AuthError.interactionRequired, nil),
-            (URLError(.notConnectedToInternet), nil),
+        // Each case with what it must come to, not only that `after()` agrees with
+        // `macFailure` (L4's review, R2-3): the consent state, the line and whether the
+        // approval link is offered. A nil line says nothing at all.
+        let approval = SignInFailureLine.macConsent(.organizationApprovalRequired)
+        let declined = SignInFailureLine.macConsent(.declined)
+        let role = SignInFailureLine.macConsent(.roleMissing)
+        let didNotComplete = SignInFailureLine.didNotComplete
+        let cases: [(Error, AuthFailureDetail?, ConsentState?, String?, Bool)] = [
+            (AuthError.consentRequired, nil, .organizationApprovalRequired, approval, true),
+            (AuthError.underlying("AADSTS65001: not consented"), nil, .organizationApprovalRequired, approval, true),
+            (AuthError.underlying("AADSTS65004: declined"), nil, .declined, declined, true),
+            (AuthError.underlying("Authorization_RequestDenied"), nil, .roleMissing, role, false),
+            (AuthError.userCancelled, signInDecline, .declined, declined, true),
+            (AuthError.userCancelled, otherStep, nil, nil, false),
+            (AuthError.underlying("MSAL error -50000"), signInDecline, .declined, declined, true),
+            (AuthError.underlying("MSAL error -50000"), otherStep, nil, didNotComplete, false),
+            (AuthError.tenantMismatch, nil, nil, SignInFailureLine.differentOrganization, false),
+            (AuthError.noAccount, nil, nil, SignInFailureLine.overtaken(on: .mac), false),
+            (AuthError.interactionRequired, nil, nil, didNotComplete, false),
+            (URLError(.notConnectedToInternet), nil, nil, didNotComplete, false),
         ]
-        for (error, kept) in cases {
+        for (error, kept, consent, line, offersLink) in cases {
             let decided = SignInFailureLine.macFailure(for: error, kept: kept)
             let shown = MenuBarSignInFailure.after(error, kept: kept, source: .kainor)
-            XCTAssertEqual(shown?.line, decided?.line, "\(error)")
+            XCTAssertEqual(decided?.consent, consent, "\(error)")
+            XCTAssertEqual(decided?.line, line, "\(error)")
+            XCTAssertEqual(shown?.line, line, "\(error)")
             XCTAssertEqual(shown?.line, SignInFailureLine.mac(for: error, kept: kept), "\(error)")
-            if let state = decided?.consent {
-                XCTAssertEqual(decided?.line, SignInFailureLine.macConsent(state), "\(error)")
-            }
+            XCTAssertEqual(shown?.approvalLink, offersLink ? AdminConsentLink.url(registration: .read, source: .kainor) : nil, "\(error)")
             XCTAssertEqual(shown?.approvalLink != nil, decided?.consent?.actionLabel != nil, "\(error)")
         }
     }

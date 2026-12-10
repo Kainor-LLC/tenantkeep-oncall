@@ -286,7 +286,8 @@ final class SignOutTeardownTests: XCTestCase {
         return root
     }
 
-    /// The live shell on screen, as on an iPhone, opened at the device list.
+    /// The live shell on screen in a regular-width window the size of an iPad's split view,
+    /// not an iPhone's, opened at the device list.
     private func host(_ root: AppRootModel) throws -> Seen {
         let seen = Seen()
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)

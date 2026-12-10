@@ -709,8 +709,14 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(activate.contains("check: { await session.beforeWrite() })"))
         XCTAssertFalse(activate.contains("await activate("), "never sends itself again")
         XCTAssertTrue(body(of: "private func start() async {", in: mac).contains("await session.restored(heard: await auth.lastSessionStanding)"))
-        XCTAssertTrue(firstStatement(of: "func signOut() async {", in: mac).hasPrefix("if mode == .live, let auth, let account { try? await auth.signOut(account: account) }"),
+        // What the sign-out does with a session let go of meanwhile is run by
+        // TenantKeepMacTests (MacModelWiringTests, L3's review, R1-4); this reads the rest.
+        let signOut = body(of: "func signOut() async {", in: mac)
+        XCTAssertEqual(firstStatement(of: "func signOut() async {", in: mac), "let started = generation")
+        XCTAssertTrue(signOut.contains("if mode == .live, let account { await signOutThroughManager(account) }"),
                       "Leave demo does not sign out through the manager (R4-4)")
+        XCTAssertTrue(body(of: "private func signOutThroughManager(_ account: AdminAccount) async {", in: mac)
+            .contains("try? await auth?.signOut(account: account)"))
         let forget = body(of: "private func forgetSession() {", in: mac)
         XCTAssertTrue(forget.contains("signInOffers = [:]") && forget.contains("signInNotes = [:]"), "a new session starts every offer afresh (R4-3)")
         XCTAssertTrue(body(of: "private func endForMicrosoft() async {", in: mac).contains("forgetSession()"))

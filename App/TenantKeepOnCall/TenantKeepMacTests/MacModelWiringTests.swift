@@ -181,6 +181,43 @@ final class MacModelWiringTests: XCTestCase {
         await assertRefused(live)
     }
 
+    // L3's review, R1-4: Microsoft ends the session while the sign-in manager is signing it
+    // out. The session was forgotten then; the sign-out does not forget again, so what began
+    // since (here the demo) is left as it is, as the iPhone leaves a session begun meanwhile.
+    func testASignOutAfterMicrosoftEndedTheSessionLeavesWhatBeganSince() async {
+        let (model, live) = liveModel()
+        var signedOut: [String] = []
+        model.signOutStandIn = { account in
+            signedOut.append(account.username)
+            await model.endForMicrosoftForTests()
+            XCTAssertEqual(model.mode, .signedOut)
+            model.enterDemo()
+        }
+
+        await model.signOut()
+
+        XCTAssertEqual(signedOut, ["admin@example.com"], "the sign-in manager was asked to sign the person out")
+        XCTAssertEqual(model.mode, .demo, "the sign-out forgot the demo that began after Microsoft's end")
+        XCTAssertEqual(model.account?.username, "demo@demo.example")
+        await assertRefused(live)
+        model.signOutStandIn = nil
+        await model.signOut()
+    }
+
+    // The same sign-out with nothing heard meanwhile forgets the session, through the stand-in.
+    func testASignOutWithNothingHeardMeanwhileForgetsTheSession() async {
+        let (model, live) = liveModel()
+        var asked = 0
+        model.signOutStandIn = { _ in asked += 1 }
+
+        await model.signOut()
+
+        XCTAssertEqual(asked, 1)
+        XCTAssertEqual(model.mode, .signedOut)
+        XCTAssertNil(model.account)
+        await assertRefused(live)
+    }
+
     func testTheDemoInPlaceOfALiveSessionEndsItsConnection() async {
         let (model, live) = liveModel()
 

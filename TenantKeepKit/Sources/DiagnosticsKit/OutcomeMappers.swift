@@ -153,7 +153,7 @@ public enum GraphDiagnostics {
             durationMs: record.durationMs,
             urlErrorCode: record.urlErrorCode,
             graphCallId: record.callId,
-            sentToGraph: record.refusedBySignIn ? false : nil)
+            sentToGraph: record.neverSent ? false : nil)
     }
 
     /// A module screen's line for one read: the read's outcome, as the screen names it.
@@ -182,7 +182,7 @@ public enum GraphDiagnostics {
             urlErrorCode: call.map { $0.urlErrorCode } ?? urlErrorCode,
             outcomeOfGraphCall: call?.callId,
             outcomeOfOtherGraphCalls: call == nil ? [] : others.compactMap(\.callId),
-            sentToGraph: call?.refusedBySignIn == true ? false : nil)
+            sentToGraph: call?.neverSent == true ? false : nil)
     }
 
     /// The call a screen's failed read is the outcome of, from the watch around the read.

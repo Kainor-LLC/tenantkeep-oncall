@@ -464,7 +464,7 @@ broken workstation is never shown a licensing dialog.
 ### 7.7 Precedence with StoreKit
 
 Individual Pro and MSP Pro are In-App Purchases, entitled by StoreKit on the device. They do
-**not** involve this endpoint. Enterprise and MSP org are sold directly and keyed to a
+**not** involve this endpoint. Org Pro and Org MSP are sold directly and keyed to a
 tenant, and those are what this endpoint is for.
 
 ```

@@ -43,7 +43,7 @@ public enum SubscriptionProduct: String, CaseIterable, Sendable {
     ///
     ///   * MSP is a strict SUPERSET of Pro, everything Pro grants plus tenant switching. In
     ///     separate groups a customer could hold Pro *and* MSP simultaneously and pay
-    ///     $19.99 + $49.99 for overlapping benefits. One group makes that impossible
+    ///     for both, for overlapping benefits. One group makes that impossible
     ///     structurally rather than relying on anyone noticing.
     ///   * Separate groups would also mean a **second 30-day free trial**, 60 days free by
     ///     taking the Pro trial, cancelling, then taking the MSP one.

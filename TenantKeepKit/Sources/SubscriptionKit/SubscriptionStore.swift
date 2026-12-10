@@ -251,7 +251,7 @@ public struct SubscriptionOffer: Identifiable, Sendable {
     public let displayName: String
     /// Apple's localized price, already in the viewer's currency.
     public let displayPrice: String
-    /// "month" or "year", for the "$1.99 / month" line.
+    /// "month" or "year", for the "per month" line under the price.
     public let periodLabel: String
     /// Set when this Apple ID is eligible for the free trial, so the UI never advertises a
     /// trial to somebody who has already used theirs.

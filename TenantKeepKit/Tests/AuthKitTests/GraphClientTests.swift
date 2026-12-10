@@ -1110,6 +1110,10 @@ final class GraphClientTests: XCTestCase {
         XCTAssertEqual(StubProtocol.requests.count, 1, "the read waiting out the hold is not sent")
         XCTAssertEqual(records.all.last?.refusal, .tokensSessionEnded)
         XCTAssertNil(records.all.last?.httpStatus)
+        // Microsoft's end found after the wait, before the first send: never sent, the
+        // report's sent=no (L7's review, R1-6).
+        XCTAssertEqual(records.all.last?.endedBeforeSending, true)
+        XCTAssertEqual(records.all.last?.neverSent, true)
     }
 
     /// The ledger moved with no answer from Microsoft kept for the session (a sign-out or an

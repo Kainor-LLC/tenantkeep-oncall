@@ -353,6 +353,16 @@ final class MacModel {
     /// session of their own.
     @ObservationIgnored var checksSession: URLSession?
 
+    /// TenantKeepMacTests only: what a live session's sign-out runs in place of the sign-in
+    /// manager's sign-out.
+    @ObservationIgnored var signOutStandIn: (@MainActor (AdminAccount) async -> Void)?
+
+    /// TenantKeepMacTests only: Microsoft's end of the session, as the session check acts on
+    /// it.
+    func endForMicrosoftForTests() async {
+        await endForMicrosoft()
+    }
+
     /// TenantKeepMacTests only: what the launch's restore asks in place of the sign-in manager.
     @ObservationIgnored var restoreStandIn: (any MacRestoreSource)?
 
@@ -669,8 +679,23 @@ final class MacModel {
         // Leave demo used to sign out here too, and the manager's sign-out removes every
         // account, so a real sign-in left cached by a restore that found no network was lost
         // (fix 4's last review, R4-4).
-        if mode == .live, let auth, let account { try? await auth.signOut(account: account) }
+        let started = generation
+        if mode == .live, let account { await signOutThroughManager(account) }
+        // The session was let go of while the sign-in manager signed it out: Microsoft's end
+        // of it, heard meanwhile, another sign-out or the erase already forgot it, and what
+        // began since (a sign-in, the demo) is not this sign-out's to forget. As the iPhone
+        // leaves a session that began during its sign-out (L3's review, R1-4).
+        guard generation == started else { return }
         forgetSession()
+    }
+
+    /// The sign-in manager's sign-out of `account`, or in TenantKeepMacTests the test's
+    /// stand-in.
+    private func signOutThroughManager(_ account: AdminAccount) async {
+        #if DEBUG
+        if let signOutStandIn { await signOutStandIn(account); return }
+        #endif
+        try? await auth?.signOut(account: account)
     }
 
     /// Puts `registration`, entered on this Mac, in place of the configuration kept here, or
@@ -808,6 +833,11 @@ final class MacModel {
     }
 
     func enterDemo() {
+        // Only from signed out: the menu offers Try the demo there alone (MacMenuView), so a
+        // live session's device cache was already emptied and `generation` already moved on
+        // by `forgetSession()`. Over a live session (only TenantKeepMacTests do that) this
+        // ends the session's connection through `live = nil` and does neither (L4's review,
+        // R2-3).
         // Not while a sign-in is under way: its checks can take a while, and a pass would then
         // go live over the demo (A7 R2-4).
         guard !busy else { return }

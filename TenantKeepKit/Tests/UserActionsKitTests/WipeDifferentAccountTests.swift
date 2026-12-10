@@ -6,9 +6,10 @@ import PrivilegedAccessKit
 
 // Loop task 43b, item 7: the sign-in method wipe whose resumed sign-in answers for another
 // account comes back as that refusal (`ActionFailure.differentAccount`), not as cancelled:
-// the screen says Microsoft answered for a different account where it said "Cancelled.", or,
-// part way, named only what was not removed. The change stops there; nothing after it is
-// asked for or sent.
+// the screen says Microsoft answered for a different account where it said "Cancelled.".
+// The change stops there; nothing after it is asked for or sent. Since C8 (a3af1d6) a
+// resumed sign-in that answers for another account always stops the wipe at once, so there
+// is no part-way outcome for it to name.
 
 /// Interactive token requests answer for another account; silent ones get a token.
 private final class OtherAccountWhenInteractive: AuthManaging, @unchecked Sendable {

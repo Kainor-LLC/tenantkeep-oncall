@@ -55,7 +55,7 @@ final class SwitchTailTests: XCTestCase {
         await manager.set("customer-a")
         built.holdNext = true
         let first = Task { await tail(tails, manager: manager, built: built) }
-        for _ in 0 ..< 1000 where built.held == nil { await Task.yield() }
+        await waitFor { built.held != nil }
         XCTAssertNotNil(built.held, "the first tail started")
 
         // Meanwhile a tapped alert's switch to customer B commits, and its tail starts.
@@ -80,7 +80,7 @@ final class SwitchTailTests: XCTestCase {
         await manager.set("customer-a")
         built.holdNext = true
         let first = Task { await tail(tails, manager: manager, built: built) }
-        for _ in 0 ..< 1000 where built.held == nil { await Task.yield() }
+        await waitFor { built.held != nil }
 
         await manager.set("home")
         let home = Task { await tail(tails, manager: manager, built: built) }

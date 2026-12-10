@@ -55,7 +55,10 @@ public static class Checker
     /// and the run may have up to seven groups (00 33 1 23 45 67 89). After a single 0 a group
     /// is still two digits or more.
     /// </summary>
-    private static readonly Regex PhoneNational = R(@"(?<![\w+-]|[0-9][./])(?:(?:\(00[0-9]{0,3}\) ?|00[0-9]{0,3})(?:[ ./-]?[0-9]{2,10}|[ ./-][0-9]){1,7}|(?:\(0[0-9]{1,4}\) ?|0[0-9]{1,4})(?:[ ./-]?[0-9]{2,10}){1,5})(?![\w:-]|[./]?[0-9])", C);
+    private const string PhoneNationalPattern = @"(?<![\w+-]|[0-9][./])(?:(?:\(00[0-9]{0,3}\) ?|00[0-9]{0,3})(?:[ ./-]?[0-9]{2,10}|[ ./-][0-9]){1,7}|(?:\(0[0-9]{1,4}\) ?|0[0-9]{1,4})(?:[ ./-]?[0-9]{2,10}){1,5})(?![\w:-]|[./]?[0-9])";
+    private static readonly Regex PhoneNational = R(PhoneNationalPattern, C);
+    /// <summary>The same rule, held to start where it is asked to (see NationalPhoneCandidates).</summary>
+    private static readonly Regex PhoneNationalAt = R(@"\G" + PhoneNationalPattern, C);
     private static readonly Regex WindowsDefaultName = R(@"\b(?i:DESKTOP|LAPTOP|WORKSTATION|WIN|PC|NB|WS)-(?:[A-Z0-9]{4,15}|(?=[A-Za-z]*[0-9])[A-Za-z0-9]{4,15})\b", C);
     private static readonly Regex PcSuffixName = R(@"\b[A-Z0-9][A-Z0-9-]{0,13}-PC\b", I);
     private static readonly Regex PrefixedName = R(@"\b[A-Z]{2,8}-(?=[A-Z]*[0-9])[A-Z0-9]{6,15}\b", I);
@@ -167,11 +170,11 @@ public static class Checker
                 Masking.Mask(original.Substring(index, length))));
         }
 
-        void Each(string kind, Regex regex, Func<Match, bool>? keep = null, string? label = null)
+        void Each(string kind, Regex regex, Func<Match, bool>? keep = null, string? label = null, Func<IEnumerable<Match>>? matches = null)
         {
             try
             {
-                foreach (Match m in regex.Matches(text))
+                foreach (Match m in matches?.Invoke() ?? regex.Matches(text))
                 {
                     if (m.Length > 0 && (keep == null || keep(m)))
                     {
@@ -196,7 +199,7 @@ public static class Checker
         Each("mac-address", Mac);
         Each("phone", PhoneNorthAmerica);
         Each("phone", PhoneInternational, m => m.Value.Count(char.IsAsciiDigit) >= 8);
-        Each("phone", PhoneNational, m => IsNationalNumber(m.Value));
+        Each("phone", PhoneNational, m => IsNationalNumber(m.Value), matches: () => NationalPhoneCandidates(text));
         Each("device-name", WindowsDefaultName);
         Each("device-name", PcSuffixName, m => !IsGenericPc(m.Value));
         Each("device-name", PrefixedName);
@@ -384,6 +387,121 @@ public static class Checker
         }
         var es = word.EndsWith("es", StringComparison.OrdinalIgnoreCase);
         return !NotNames.Contains(word[..^1]) && !(es && NotNames.Contains(word[..^2]));
+    }
+
+    /// <summary>The longest run of digits the national phone rule reads whole.</summary>
+    public const int LongestDigitRunForPhone = 16;
+
+    /// <summary>
+    /// The text the national phone rule reads when the text has a run of more than 16 digits:
+    /// every such run keeps its first 16 and its last digit, and the digits between become
+    /// spaces, one character for one, so places stay the same. Without the bound, one unbroken
+    /// run of eighty digits starting with 00 took the rule more than a second, near its
+    /// timeout, as it tried every way of cutting the run into groups (F1b's review, R6-2). The
+    /// last digit is kept so that the rule's check of the two characters before a number reads
+    /// what it read before (L2's review, R1-2); a lone digit cannot start a number, which needs
+    /// a 0 and another digit, or a bracket. NationalPhoneCandidates says why reading this text
+    /// loses no number. A run of 32 digits or more, standing alone, still blocks as a hex run.
+    /// </summary>
+    public static string BoundDigitRuns(string text)
+    {
+        char[]? bounded = null;
+        var run = 0;
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (char.IsAsciiDigit(text[i]))
+            {
+                run++;
+                if (run > LongestDigitRunForPhone)
+                {
+                    bounded ??= text.ToCharArray();
+                    bounded[i] = ' ';
+                }
+                continue;
+            }
+            if (run > LongestDigitRunForPhone)
+            {
+                bounded![i - 1] = text[i - 1];
+            }
+            run = 0;
+        }
+        if (run > LongestDigitRunForPhone)
+        {
+            bounded![^1] = text[^1];
+        }
+        return bounded == null ? text : new string(bounded);
+    }
+
+    /// <summary>
+    /// The national phone rule's candidates. With no run of more than 16 digits this is the
+    /// rule's own scan of the text, unchanged. With one, the rule reads BoundDigitRuns(text)
+    /// and is asked for its match at every 0 and every opening bracket, not only where the
+    /// scan would go on after the match before (L2's review, R2-1). The scan cannot be kept
+    /// there: a bounded run changes where an earlier match ends, and so where the scan looks
+    /// next, and a number it found before could be passed over.
+    ///
+    /// Why a number found before is still found at its place: the scan's match at a place is
+    /// the rule's first way through from there, so take a kept match M from the unbounded text
+    /// at place s. Every way through that reads the same characters in both texts goes the
+    /// same way in both. One that reads a changed character has taken in the whole sixteen
+    /// digits before it, and so every group of digits from s up to that run; if M reads no
+    /// changed character it ends before that run, and a longer match whose groups start with
+    /// M's is kept too, since IsNationalNumber looks only at the groups from the start. If M
+    /// does read one, it is kept for the groups before its first long run (that run alone is
+    /// more than fifteen digits), and the first way through the bounded text either ends
+    /// before that run, after all those groups, or takes in its first sixteen digits and ends
+    /// at the space after them. Either way the match at s is kept. Matches at places the scan
+    /// skipped can add findings, which only blocks more: text with a long run can now block
+    /// where it passed before, or give a second finding inside the first. A finding that takes
+    /// in a long run ends at its sixteenth digit.
+    ///
+    /// Each place is a match of its own, and the rule's timeout holds for one match, so the
+    /// places share one budget of the same length for the whole text (L2's review, R3-1): once
+    /// it is spent, the next place throws the timeout, and the field reports check-timed-out
+    /// as for any rule that could not finish. The field's phone rule then stops within that
+    /// budget and one more place's own timeout.
+    /// </summary>
+    private static IEnumerable<Match> NationalPhoneCandidates(string text)
+    {
+        var bounded = BoundDigitRuns(text);
+        if (string.Equals(bounded, text, StringComparison.Ordinal))
+        {
+            foreach (Match m in PhoneNational.Matches(text))
+            {
+                yield return m;
+            }
+            yield break;
+        }
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < bounded.Length; i++)
+        {
+            if (bounded[i] is '0' or '(')
+            {
+                if (watch.Elapsed >= Timeout)
+                {
+                    throw new RegexMatchTimeoutException(bounded, PhoneNationalPattern, Timeout);
+                }
+                var m = PhoneNationalAt.Match(bounded, i);
+                if (m.Success)
+                {
+                    yield return m;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Where the national phone rule finds a number, as places and lengths: through
+    /// NationalPhoneCandidates, or, with boundRuns false, through the rule's plain scan of the
+    /// whole text as it was before any bound. The second is for the tests that compare them.
+    /// </summary>
+    public static IReadOnlyList<(int Index, int Length)> NationalPhoneNumbers(string text, bool boundRuns = true)
+    {
+        var candidates = boundRuns ? NationalPhoneCandidates(text) : PhoneNational.Matches(text);
+        return candidates
+            .Where(m => m.Length > 0 && IsNationalNumber(m.Value))
+            .Select(m => (m.Index, m.Length))
+            .ToList();
     }
 
     /// <summary>

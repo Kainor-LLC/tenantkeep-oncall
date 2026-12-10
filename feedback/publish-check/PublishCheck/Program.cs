@@ -34,10 +34,20 @@ public static class Program
         {
             switch (args[i])
             {
+                // Each option once: given twice, only the last was used, so a check could pass
+                // with the private patterns of one file and not the other's.
                 case "--input" when i + 1 < args.Length:
+                    if (inputPath != null)
+                    {
+                        return Fail(stdout, "--input is given more than once.");
+                    }
                     inputPath = args[++i];
                     break;
                 case "--patterns" when i + 1 < args.Length:
+                    if (patternsPath != null)
+                    {
+                        return Fail(stdout, "--patterns is given more than once.");
+                    }
                     patternsPath = args[++i];
                     break;
                 default:
@@ -115,7 +125,16 @@ public static class Program
             var names = new HashSet<string>(StringComparer.Ordinal);
             foreach (var property in root.EnumerateObject())
             {
-                if (!names.Add(property.Name))
+                string name;
+                try
+                {
+                    name = property.Name;
+                }
+                catch (InvalidOperationException)
+                {
+                    throw new FormatException("A key name is not valid text.");
+                }
+                if (!names.Add(name))
                 {
                     throw new FormatException("The input gives a key more than once.");
                 }
@@ -133,7 +152,7 @@ public static class Program
                 {
                     throw new FormatException("replyEmail must be a string or null.");
                 }
-                replyEmail = reply.GetString();
+                replyEmail = ReadString(reply, "replyEmail");
                 if (!string.IsNullOrWhiteSpace(replyEmail) && !IsPlainAddress(replyEmail.Trim()))
                 {
                     throw new FormatException("replyEmail is not an email address.");
@@ -157,7 +176,20 @@ public static class Program
         {
             throw new FormatException($"The input needs \"{name}\" as a string.");
         }
-        return value.GetString()!;
+        return ReadString(value, name);
+    }
+
+    /// <summary>A string that is not valid UTF-16, such as a lone surrogate, is bad input, not a crash.</summary>
+    private static string ReadString(JsonElement value, string name)
+    {
+        try
+        {
+            return value.GetString()!;
+        }
+        catch (InvalidOperationException)
+        {
+            throw new FormatException($"\"{name}\" is not valid text.");
+        }
     }
 
     private static int Fail(TextWriter stdout, string message)

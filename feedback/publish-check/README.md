@@ -94,10 +94,15 @@ public. What it cannot see:
   also a range or a count in ordinary text. A national number with a hyphen and a single
   digit straight after it (`020 7946 0958-9`) is not caught either, nor one straight after a
   short number that starts with 0 and only a space (`desk 01 020 7946 0958`, `at 09:05 020
-  7946 0958`; with a colon or a word between, as in `line 01: 020 7946 0958`, it is caught).
+  7946 0958`; with a colon or a word between, as in `line 01: 020 7946 0958`, it is caught),
+  nor one straight after a number that starts with 00 and then a single digit, with only
+  spaces, hyphens, dots or slashes between (`row 0001 1 07700900123`, `0007-1 07700900123`).
   After a single 0 a group of one digit ends the number (`0800 1 111 111`, `0 20 7946 0958`),
   and a trunk zero in brackets after 00 does too (`0044 (0)20 7946 0958`; with `+` it is
-  caught)
+  caught). When the same text also holds a run of more than 16 digits, the rule looks for a
+  number at every 0 and opening bracket, and some of these misses are then caught
+  (`desk 01 020 7946 0958` is). Past two seconds in such a text the check stops and says it
+  could not finish, which blocks
 - a BitLocker key whose groups are split by more than eight characters, or by a character
   not listed above
 - look-alike characters other than full-width ones (Cyrillic letters, mathematical letters)
@@ -157,7 +162,12 @@ dotnet run --project feedback/publish-check/PublishCheck -- --input candidate.js
 ```
 
 The input must be one JSON object with each key once: the workflow publishes exactly the
-strings that were checked, and a key given twice could make those differ.
+strings that were checked, and a key given twice could make those differ. Key names are
+case-sensitive and read exactly as written above. A key in another case (`Title`, `Body`)
+is not read: on its own, the input is refused for want of `title` or `body`; beside the
+right key, it is ignored and not checked. The workflow must read the keys the same way. A key or a value that is not
+valid text, such as one holding a lone surrogate escape (`\ud800`), is refused as bad input. Each
+option may be given once; `--input` or `--patterns` given twice is refused.
 
 The result is JSON on standard output: `clean`, `privatePatterns` (how many patterns from
 the private file were applied, 0 when none was given), and `findings`, each with its `kind`, the

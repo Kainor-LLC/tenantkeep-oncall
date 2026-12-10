@@ -113,9 +113,10 @@ private final class HearsTheEndOnceTheOtherIsRefused: AuthManaging, @unchecked S
             return true
         }
         guard hears else { return "token" }
-        for _ in 0..<1000 where !refused.isSet {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        // Fails the test with a reason at its deadline, rather than hearing the end anyway
+        // with the other read not yet refused (T6's review, R1-1).
+        let refused = self.refused
+        await waitFor(within: .seconds(5)) { refused.isSet }
         throw AuthError.sessionEnded(.home)
     }
     func signIn() async throws -> AdminAccount { throw AuthError.noAccount }

@@ -347,6 +347,20 @@ public sealed class FeedbackHandlerTests
         Assert.EndsWith(longCharacter + "…", title);
     }
 
+    // F2's review, R2-2: a first line under 80 characters but over 200 UTF-16 units is cut by
+    // the units rule alone, so this fails without that rule.
+    [Fact]
+    public void AFirstLineOfFewCharactersButManyUnitsIsCutAt200Units()
+    {
+        var longCharacter = "e" + new string((char)0x0301, 9);
+        var thirty = string.Concat(Enumerable.Repeat(longCharacter, 30));
+
+        var title = FeedbackRequest.Title(new SendRequest(FeedbackKind.Bug, thirty, null, null, Token));
+
+        Assert.Equal("Bug: " + string.Concat(Enumerable.Repeat(longCharacter, 19)) + "…", title);
+        Assert.True(title.Length <= 256, $"title is {title.Length} UTF-16 units");
+    }
+
     [Fact]
     public void ATitleIsTheFirstLineCutToEightyCharacters()
     {

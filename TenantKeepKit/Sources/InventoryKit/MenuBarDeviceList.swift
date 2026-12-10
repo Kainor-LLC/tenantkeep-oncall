@@ -60,9 +60,12 @@ public final class MenuBarDeviceList {
 
     /// The session this list belongs to has ended, on a sign-out, Microsoft's end of the
     /// session, or the erase: the inventory's cache is emptied, as
-    /// `DeviceInventoryProviding.reset()` says it must be, and the list forgets what it
-    /// showed. Returns once the cache is empty. As on the iPhone, where `LiveSession`'s end
-    /// is followed by the inventory's reset (C1).
+    /// `DeviceInventoryProviding.reset()` says it must be, and the list's own copy is
+    /// cleared. Returns once the cache is empty. A read already in flight may still put
+    /// pages back into the list's copy after this, but nothing of it reaches the screen (the
+    /// Mac lets go of this list and checks its session count before showing a page), and the
+    /// inventory's cache stays empty (it drops a page that arrives after its reset). As
+    /// on the iPhone, where `LiveSession`'s end is followed by the inventory's reset (C1).
     public func endSession() async {
         devices = []
         unfinished = false

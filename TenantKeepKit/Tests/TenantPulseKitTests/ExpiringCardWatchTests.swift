@@ -68,6 +68,27 @@ private final class EndsAt: AuthManaging, @unchecked Sendable {
     func signOut(account: AdminAccount) async throws {}
 }
 
+/// A token for the app registrations' read, as from MSAL's cache; the first request for
+/// `scope` hears Microsoft's end; every other finds nobody signed in.
+private final class CachedThenEndsAt: AuthManaging, @unchecked Sendable {
+    private let lock = NSLock()
+    private var told = false
+    let scope: String
+    init(_ scope: String) { self.scope = scope }
+    var currentAccount: AdminAccount? { get async { nil } }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        if scopes.contains(TenantPulseScopes.applications) { return "token" }
+        let hears = lock.withLock {
+            guard !told, scopes.contains(scope) else { return false }
+            told = true
+            return true
+        }
+        throw hears ? AuthError.sessionEnded(.home) : AuthError.noAccount
+    }
+    func signIn() async throws -> AdminAccount { throw AuthError.noAccount }
+    func signOut(account: AdminAccount) async throws {}
+}
+
 private final class Seen: @unchecked Sendable {
     private let lock = NSLock()
     private var list: [GraphCallRecord] = []
@@ -164,7 +185,43 @@ final class ExpiringCardWatchTests: XCTestCase {
         XCTAssertEqual(named?.call.callId, heard.first?.callId, "the extra that heard the end")
         XCTAssertEqual(Set(([named?.call] + (named?.others ?? [])).compactMap { $0?.callId }),
                        Set(seen.all.compactMap(\.callId)), "every call the end refused, under one line")
-        XCTAssertTrue(seen.all.allSatisfy { $0.refusedBySignIn }, "none was sent")
+        XCTAssertTrue(seen.all.allSatisfy { $0.neverSent }, "none was sent")
+    }
+
+    /// Today's behaviour, pinned on purpose (L7's review, R1-2). The registrations' token
+    /// comes from the cache and their read is answered, and an Intune extra's token request
+    /// is the one that hears Microsoft's end. The Expiring card loads, so it carries no end,
+    /// and `expiringItems()` throws nothing; an extra's end is turned into the card's only
+    /// when the card fails. Service Health, read next, finds nobody signed in and says
+    /// consent required, not that the session ended. On the iPhone screen
+    /// (`TenantPulseModel`, in TenantPulseView.swift) the other cards then say consent
+    /// required until the next load, which reads the window's end and corrects them. Making
+    /// the end heard here reach the whole screen needs that view, so this pins the
+    /// package's part of it instead. Whether MSAL can serve one scope from its cache while
+    /// another hears the end on a real device is not known.
+    func testAnExtraThatHearsTheEndBesideALoadedCardLeavesTheOtherCardsSayingConsent() async throws {
+        ExpiringStub.lock.withLock {
+            ExpiringStub.replies = [
+                "/v1.0" + TenantPulseService.applicationsPath: .init(status: 200, requestId: Self.registrationsId, body: #"{"value":[]}"#),
+            ]
+        }
+        let seen = Seen()
+        let graph = GraphClient(auth: CachedThenEndsAt(TenantPulseScopes.deviceConfig), session: ExpiringStub.session(),
+                                retryPolicy: .none, observer: { seen.add($0) }, tracer: GraphResponseTracer(),
+                                sleep: { _ in })
+        let service = TenantPulseService(graph: graph)
+
+        let items = try await service.expiringItems()
+        XCTAssertEqual(items, [], "the card loads with the registrations' answer")
+        XCTAssertEqual(seen.all.filter { $0.refusal == .signInSessionEnded }.count, 1, "one extra heard the end")
+
+        do {
+            _ = try await service.health()
+            XCTFail("Service Health found nobody signed in and still read")
+        } catch {
+            XCTAssertEqual(error as? TenantPulseError, .consentRequired,
+                           "today the next card says consent required, not the end")
+        }
     }
 
     /// Every extra answers and the registrations answer: the card loads, and the watch

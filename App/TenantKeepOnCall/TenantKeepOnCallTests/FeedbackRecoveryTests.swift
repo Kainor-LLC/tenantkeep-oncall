@@ -147,9 +147,9 @@ final class FeedbackRecoveryTests: XCTestCase {
         recovery.code = "123456"
 
         let finding = Task { await recovery.find() }
-        while !service.finishOut { await Task.yield() }
+        await waitFor { service.finishOut }
         let oldRead = Task { await inbox.refresh(.opened) }
-        while !inbox.reading { await Task.yield() }
+        await waitFor { inbox.reading }
         service.release()
         await finding.value
         await oldRead.value
