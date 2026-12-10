@@ -46,6 +46,7 @@
 		87CA0001305200010000002D /* RelayKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000002C /* RelayKit */; };
 		87CA0001305200010000002F /* SavedSearchKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA0001305200010000002E /* SavedSearchKit */; };
 		87CA00013052000100000036 /* FeedbackKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000035 /* FeedbackKit */; };
+		87CA00013052000100000038 /* FeedbackKit in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000037 /* FeedbackKit */; };
 		87CA00013052000100000032 /* IntuneMAMSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 87CA00013052000100000031 /* IntuneMAMSwift */; };
 /* End PBXBuildFile section */
 
@@ -269,6 +270,7 @@
 				87CA00013052000100000027 /* PrivilegedAccessKit in Frameworks */,
 				87CA00013052000100000028 /* TenantPulseKit in Frameworks */,
 				87CA00013052000100000034 /* DiagnosticsKit in Frameworks */,
+				87CA00013052000100000038 /* FeedbackKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -462,6 +464,7 @@
 				87CA00013052000100000022 /* PrivilegedAccessKit */,
 				87CA00013052000100000023 /* TenantPulseKit */,
 				87CA00013052000100000033 /* DiagnosticsKit */,
+				87CA00013052000100000037 /* FeedbackKit */,
 			);
 			productName = TenantKeepMac;
 			productReference = 87518996309052DA006C9B7C /* TenantKeepMac.app */;
@@ -1564,6 +1567,11 @@
 			productName = SavedSearchKit;
 		};
 		87CA00013052000100000035 /* FeedbackKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
+			productName = FeedbackKit;
+		};
+		87CA00013052000100000037 /* FeedbackKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 8734CC5E302FB69A0056D699 /* XCLocalSwiftPackageReference "../../TenantKeepKit" */;
 			productName = FeedbackKit;

@@ -2,6 +2,7 @@ import AppKit
 import AuthKit
 import AuthKitMSAL
 import DiagnosticsKit
+import FeedbackKit
 import InventoryKit
 import PrivilegedAccessKit
 import TenantPulseKit
@@ -52,8 +53,13 @@ final class MacModel {
         /// organization's own app registrations, the iPhone app's keys, with the same clash
         /// rule against this Mac's `tenant.pin` (A3). Absent unless one of them is forced.
         var signIn: ManagedSignIn = .absent
+        /// `feedback.disabled`, the iPhone app's own key: Send Feedback offers email only, as
+        /// the iPhone's does (F6b). On the Mac it is email only anyway (`MacFeedback`), so the
+        /// key changes which reason the window gives.
+        var feedbackDisabled = false
 
         static let disabledKey = "menuBar.disabled"
+        static let feedbackDisabledKey = "feedback.disabled"
         static let tenantPinKey = "tenant.pin"
         static let modulesDisabledKey = "modules.disabled"
         static let signInKeys = (tenantId: "signIn.tenantId", read: "signIn.readClientId", write: "signIn.writeClientId")
@@ -62,12 +68,8 @@ final class MacModel {
 
         /// `value` returns a key's value only when the organization forced it.
         init(forced value: (String) -> Any?) {
-            switch value(Self.disabledKey) {
-            case let flag as Bool:     disabled = flag
-            case let text as String:   disabled = ["true", "yes", "1"].contains(text.trimmingCharacters(in: .whitespaces).lowercased())
-            case let number as NSNumber: disabled = number.boolValue
-            default:                   disabled = false
-            }
+            disabled = Self.flag(value(Self.disabledKey))
+            feedbackDisabled = Self.flag(value(Self.feedbackDisabledKey))
             if let pin = (value(Self.tenantPinKey) as? String)?.trimmingCharacters(in: .whitespaces).lowercased(),
                UUID(uuidString: pin) != nil {
                 tenantPin = pin
@@ -87,6 +89,17 @@ final class MacModel {
             }
             signIn = .reading(tenantId: text(Self.signInKeys.tenantId), readClientId: text(Self.signInKeys.read),
                               writeClientId: text(Self.signInKeys.write), tenantPin: tenantPin)
+        }
+
+        /// A forced true or false: a Bool, a number, or the text true, yes or 1. Anything else
+        /// is false, so a key that cannot be read takes nothing away.
+        static func flag(_ raw: Any?) -> Bool {
+            switch raw {
+            case let flag as Bool:     return flag
+            case let text as String:   return ["true", "yes", "1"].contains(text.trimmingCharacters(in: .whitespaces).lowercased())
+            case let number as NSNumber: return number.boolValue
+            default:                   return false
+            }
         }
 
         static let privilegedAccessOffMessage = "Your organization has turned off Privileged Access in TenantKeep."
@@ -363,6 +376,17 @@ final class MacModel {
         await endForMicrosoft()
     }
 
+    /// TenantKeepMacTests only: the erase of a disabled or deleted account, as the session
+    /// check runs it, emptying the settings in the suite `eraseSettingsForTests` names in
+    /// place of this Mac's own, which a test must never touch.
+    func eraseForTests() async {
+        precondition(eraseSettingsForTests != nil, "a test's erase empties its own settings, never this Mac's")
+        await erase()
+    }
+
+    /// TenantKeepMacTests only: the settings an erase empties in place of this app's own.
+    @ObservationIgnored var eraseSettingsForTests: String?
+
     /// TenantKeepMacTests only: what the launch's restore asks in place of the sign-in manager.
     @ObservationIgnored var restoreStandIn: (any MacRestoreSource)?
 
@@ -391,6 +415,10 @@ final class MacModel {
     /// memory, never on disk, gone when the app quits (C10b, `MacDiagnostics`). A test gives
     /// its own.
     @ObservationIgnored var diagnostics = DiagnosticsRecorder.shared
+
+    /// The Mac's feedback Keychain item, `com.kainor.tenantkeep.menubar.feedback`, which an
+    /// erase removes (F6b, `MacFeedback`). A test gives its own.
+    @ObservationIgnored var feedbackItem: any MacFeedbackItem = KeychainFeedbackStore.menuBar
 
     /// What the menu says when the launch's restore is held back because the organization's
     /// app registrations had not passed the checks at the last sign-in.
@@ -798,11 +826,15 @@ final class MacModel {
     /// as the phone's erase does. Every sign-in on every registration and the sign-in
     /// cache's Keychain group (`forgetEveryone`); every setting this app keeps but the
     /// record that Microsoft ended a session, which names nobody and which the next sign-in
-    /// reads (`SessionEndRecord`); and what is in memory.
+    /// reads (`SessionEndRecord`); the feedback item, as the phone's erase removes its own
+    /// (F6b); and what is in memory.
     private func erase() async {
         _ = await auth?.forgetEveryone()
-        let defaults = UserDefaults.standard
-        let domain = Bundle.main.bundleIdentifier ?? "com.kainor.tenantkeep.menubar"
+        // Nothing on the Mac writes it today, since Send Feedback here is email only
+        // (`MacFeedback`), so this removes an item a later build may have kept. Nothing to
+        // wait for: no call to the feedback service is ever out from the Mac.
+        _ = feedbackItem.erase()
+        let (defaults, domain) = settingsToErase()
         for key in (defaults.persistentDomain(forName: domain) ?? [:]).keys where !SessionEndRecord.outlastsAnErase(key) {
             defaults.removeObject(forKey: key)
         }
@@ -811,6 +843,15 @@ final class MacModel {
         registrationsInUse.readAgain()
         URLCache.shared.removeAllCachedResponses()
         forgetSession()
+    }
+
+    /// The settings an erase empties: this app's own, or in TenantKeepMacTests the suite the
+    /// test names (`eraseSettingsForTests`).
+    private func settingsToErase() -> (UserDefaults, String) {
+        #if DEBUG
+        if let suite = eraseSettingsForTests, let own = UserDefaults(suiteName: suite) { return (own, suite) }
+        #endif
+        return (.standard, Bundle.main.bundleIdentifier ?? "com.kainor.tenantkeep.menubar")
     }
 
     /// Hears every session that ends in the process: the session check's, any read's whose

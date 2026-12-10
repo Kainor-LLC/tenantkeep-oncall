@@ -90,6 +90,10 @@ struct MacMenuView: View {
                     Task { diagnosticsNote = await model.emailDiagnosticReport() }
                 }
                 .accessibilityHint("Opens your mail app with the report, addressed to " + DiagnosticReportText.supportAddress + ".")
+                // A bug, a feature request, a question or a security problem, by email from
+                // a window of its own (F6b, `MacFeedback`).
+                Button("Send Feedback…") { MacFeedbackWindow.show(app: model) }
+                    .accessibilityHint("Opens a window to write to Kainor. It goes by email from your mail app.")
             }
             .buttonStyle(.borderless)
             .font(.caption)
