@@ -2,8 +2,8 @@ import SwiftUI
 import AuthKit
 
 // Typed entry of an organization's own app registrations, from the sign-in screen's "Use
-// your organization's own app registration" (CUSTOM-APP-PLAN.md, A4). Three fields: the
-// tenant, the read app and the write app, which is optional. Each is checked by the rules
+// your organization's own app registration" (CUSTOM-APP-PLAN.md, A4). Four fields: the
+// tenant, the read app, and the write app and the app protection app (A6b), both optional. Each is checked by the rules
 // a configuration from a link or from Intune passes (`OrganizationRegistration`, A1), and a
 // field that fails says why under itself. Continue opens the confirmation screen; nothing is
 // saved here.
@@ -13,16 +13,19 @@ struct RegistrationEntry: Equatable {
     var tenant = ""
     var readClientId = ""
     var writeClientId = ""
+    var appProtectionClientId = ""
 
     enum Field: Equatable {
-        case tenant, read, write
+        case tenant, read, write, appProtection
     }
 
     /// The configuration typed, entered in the app, or the first field that fails.
     func check() -> Result<OrganizationRegistration, OrganizationRegistration.Problem> {
         do {
             return .success(try OrganizationRegistration(tenant: tenant, readClientId: readClientId,
-                                                         writeClientId: writeClientId, origin: .enteredInApp))
+                                                         writeClientId: writeClientId,
+                                                         appProtectionClientId: appProtectionClientId,
+                                                         origin: .enteredInApp))
         } catch let problem as OrganizationRegistration.Problem {
             return .failure(problem)
         } catch {
@@ -30,12 +33,16 @@ struct RegistrationEntry: Equatable {
         }
     }
 
+    /// The app protection app's footer.
+    static let appProtectionFooter = "Optional. The app Intune app protection uses, holding only DeviceManagementManagedApps.ReadWrite on Microsoft Mobile Application Management. Without one, app protection uses TenantKeep App Protection."
+
     /// The field a problem is in, so its sentence is shown under that field.
     static func field(of problem: OrganizationRegistration.Problem) -> Field {
         switch problem {
         case .tenantMissing, .tenantNotRecognized: .tenant
         case .readClientIdMissing, .readClientIdNotGUID: .read
         case .writeClientIdNotGUID, .writeClientIdSameAsRead: .write
+        case .appProtectionClientIdNotGUID, .appProtectionClientIdSameAsAnother: .appProtection
         }
     }
 
@@ -54,6 +61,10 @@ struct RegistrationEntry: Equatable {
             "The write app's ID isn't an Application (client) ID. Copy it from the app's Overview page in the Entra admin center, or leave it empty."
         case .writeClientIdSameAsRead:
             "The write app must be a different app from the read app, so that the read sign-in can't make changes."
+        case .appProtectionClientIdNotGUID:
+            "The app protection app's ID isn't an Application (client) ID. Copy it from the app's Overview page in the Entra admin center, or leave it empty."
+        case .appProtectionClientIdSameAsAnother:
+            "The app protection app must be a different app from the read app and the write app."
         }
     }
 }
@@ -80,6 +91,8 @@ struct RegistrationEntryView: View {
                   footer: "Required. The app that holds TenantKeep's read permissions.")
             field(.write, title: "Write App", prompt: "Optional", text: $entry.writeClientId,
                   footer: "Optional. The app that holds the permissions for the changes you turn on. Without one, changes stay off.")
+            field(.appProtection, title: "App Protection App", prompt: "Optional", text: $entry.appProtectionClientId,
+                  footer: RegistrationEntry.appProtectionFooter)
         }
         .navigationTitle("Your Organization's Apps")
         .navigationBarTitleDisplayMode(.inline)

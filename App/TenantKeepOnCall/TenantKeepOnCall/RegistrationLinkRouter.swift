@@ -53,6 +53,7 @@ enum RegistrationScreen: Identifiable, Equatable {
         case .entry: "entry"
         case .confirm(let registration):
             "confirm " + registration.tenant + " " + registration.readClientId + " " + (registration.writeClientId ?? "")
+                + " " + (registration.appProtectionClientId ?? "")
         }
     }
 }
@@ -103,7 +104,9 @@ enum RegistrationLinkNotice: Equatable, Identifiable {
             return "This isn't a TenantKeep app registration link, or part of it is missing or repeated." + unchanged
                 + " Ask for the link again, or enter the IDs on the sign-in screen."
         case .unknownParameter:
-            return "This link has a part TenantKeep doesn't recognize, so it wasn't used." + unchanged
+            // Only when the parts TenantKeep reads can't be used on their own: beside ones
+            // that can, a part it doesn't know is ignored (A6b, A6 R1-4).
+            return "This link has a part TenantKeep doesn't recognize, and the parts it reads (tenant, read, write and protection) can't be used on their own, so it wasn't used." + unchanged
                 + " Make the link again with the setup script or on tenantkeep.app."
         case .invalid(let problem):
             return "This link can't be used. " + RegistrationEntry.sentence(for: problem) + unchanged
@@ -152,7 +155,10 @@ extension AppRootModel {
             inUse: registrationsShown, managed: managed,
             wanted: .choosing(managed: managed, entered: registrationStore.load()),
             goBack: { [weak self] in
-                await self?.changeOrganizationRegistration(nil) ?? .refused(.unavailable, signedOut: false)
+                // Marked as a change of app registrations, as the confirmation screen's (A6b).
+                await AppProtection.shared.changingRegistrations {
+                    await self?.changeOrganizationRegistration(nil) ?? .refused(.unavailable, signedOut: false)
+                }
             })
     }
 }

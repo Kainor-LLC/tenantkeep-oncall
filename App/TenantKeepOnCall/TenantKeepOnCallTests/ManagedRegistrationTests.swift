@@ -60,21 +60,33 @@ final class ManagedRegistrationTests: XCTestCase {
         }
     }
 
-    /// Keys from Intune's app channel never reach the sign-in side (R1-1): the sign-out that
-    /// applies a change unenrols the account, which empties that channel, so a change it
-    /// started would end in the source it began with, at the cost of a sign-out each time
-    /// the policy arrived. With nothing read from it, its arriving and leaving change nothing.
-    func testTheAppChannelsKeysDoNotReachTheSignInSide() throws {
+    /// Keys from Intune's app channel reach the sign-in side (A6b, decided by Connor
+    /// 2026-12-09). A3 R1-1 kept them out because the sign-out that applies a change unenrols
+    /// the account and empties that channel; the app now keeps them through that unenrolment
+    /// (`AppChannelKeep`, AppProtectionRegistrationTests), so the change they ask for holds.
+    func testTheAppChannelsKeysReachTheSignInSide() throws {
         let appKeys: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": readApp]
-        XCTAssertEqual(ManagedConfigStore.managedSignIn(from: ManagedConfiguration.parse(device: nil, appChannel: appKeys)), .absent)
+        let expected = ManagedSignIn.configured(try OrganizationRegistration(tenant: tenant, readClientId: readApp, writeClientId: nil,
+                                                                              origin: .managedConfiguration))
+        XCTAssertEqual(ManagedConfigStore.managedSignIn(from: ManagedConfiguration.parse(device: nil, appChannel: appKeys)), expected)
         XCTAssertEqual(ManagedConfigStore.managedSignIn(from: ManagedConfiguration.parse(
-            device: nil, appPolicies: ManagedConfiguration.appChannelPolicies([appKeys]))), .absent)
+            device: nil, appPolicies: ManagedConfiguration.appChannelPolicies([appKeys]))), expected)
+        XCTAssertTrue(expected.locks)
 
-        // Beside the device channel's keys, they neither change nor unsettle them.
+        // Beside the device channel's keys: the same values agree, different ones are refused
+        // and neither applies, as for two policies.
+        XCTAssertEqual(ManagedConfigStore.managedSignIn(from: ManagedConfiguration.parse(device: appKeys, appChannel: appKeys)), expected)
         let device: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": writeApp]
         XCTAssertEqual(ManagedConfigStore.managedSignIn(from: ManagedConfiguration.parse(device: device, appChannel: appKeys)),
-                       .configured(try OrganizationRegistration(tenant: tenant, readClientId: writeApp, writeClientId: nil,
-                                                                origin: .managedConfiguration)))
+                       .refused(.settingsDisagree))
+    }
+
+    /// A `tenant.pin` and `signIn.` keys both from the app channel are checked against each
+    /// other on the sign-in side.
+    func testTheAppChannelsPinIsCheckedAgainstItsOwnKeysOnTheSignInSide() {
+        let config = ManagedConfiguration.parse(device: nil, appChannel: ["signIn.tenantId": otherTenant, "signIn.readClientId": readApp,
+                                                                         "tenant.pin": tenant])
+        XCTAssertEqual(ManagedConfigStore.managedSignIn(from: config), .refused(.clashesWithTenantPin))
     }
 
     func testThePinFromAnotherChannelIsCheckedOnTheSignInSide() {

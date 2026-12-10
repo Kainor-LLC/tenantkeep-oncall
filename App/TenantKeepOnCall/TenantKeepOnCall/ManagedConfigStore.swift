@@ -52,6 +52,7 @@ final class ManagedConfigStore {
         guard signIn.isPresent else { return .absent }
         if signIn.refusal == .settingsDisagree { return .refused(.settingsDisagree) }
         return .reading(tenantId: signIn.tenantId, readClientId: signIn.readClientId,
-                        writeClientId: signIn.writeClientId, tenantPin: config.tenantPin)
+                        writeClientId: signIn.writeClientId, appProtectionClientId: signIn.appProtectionClientId,
+                        tenantPin: config.tenantPin)
     }
 }

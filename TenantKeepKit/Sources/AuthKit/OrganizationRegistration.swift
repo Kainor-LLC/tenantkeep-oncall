@@ -8,6 +8,12 @@ import Foundation
 // live in the organization's own tenant, so a sign-in through them goes to that tenant's
 // authority and never to `organizations` or `common`.
 //
+// A third, optional (decided by Connor 2026-12-09, A6b): an app protection app, which holds
+// Microsoft Mobile Application Management's one permission and nothing else, for Intune app
+// protection's enrolment. Without one, enrolment goes through Kainor's TenantKeep App
+// Protection, as before. The read app is never used for it: enrolment needs a permission that
+// writes, which the read app may not hold.
+//
 // This file is the value and its validation, and where one entered in the app is kept.
 // Which client ID each registration then uses is `RegistrationSource`. None of it is
 // secret: a client ID and a tenant ID are in every authorization request by design.
@@ -39,6 +45,12 @@ public struct OrganizationRegistration: Sendable, Equatable, Hashable {
         /// The write app is the read app. The read sign-in must not be able to write, so
         /// the two are always different registrations.
         case writeClientIdSameAsRead
+        /// The app protection app's client ID is not a GUID.
+        case appProtectionClientIdNotGUID
+        /// The app protection app is the read app or the write app. It holds one permission
+        /// that the read app may not hold and the write app does not need, so it is always a
+        /// registration of its own.
+        case appProtectionClientIdSameAsAnother
     }
 
     /// The organization's tenant ID (lowercase GUID) or a domain name (lowercase).
@@ -48,11 +60,15 @@ public struct OrganizationRegistration: Sendable, Equatable, Hashable {
     /// The write app's client ID, lowercase. Nil when the organization has no write app,
     /// and then no write switch can sign in.
     public let writeClientId: String?
+    /// The app protection app's client ID, lowercase. Nil when the organization has none, and
+    /// then Intune app protection enrols through Kainor's TenantKeep App Protection.
+    public let appProtectionClientId: String?
     public let origin: Origin
 
-    /// Validates and normalizes each field: trimmed and lowercased. A write client ID that
-    /// is empty or only spaces counts as none given, since the field is optional.
-    public init(tenant: String, readClientId: String, writeClientId: String?, origin: Origin) throws {
+    /// Validates and normalizes each field: trimmed and lowercased. A write or app protection
+    /// client ID that is empty or only spaces counts as none given, since both are optional.
+    public init(tenant: String, readClientId: String, writeClientId: String?,
+                appProtectionClientId: String? = nil, origin: Origin) throws {
         let tenant = Self.normalized(tenant)
         guard !tenant.isEmpty else { throw Problem.tenantMissing }
         guard TenantPin.isCanonicalGUID(tenant) || Self.isDomain(tenant) else { throw Problem.tenantNotRecognized }
@@ -67,9 +83,16 @@ public struct OrganizationRegistration: Sendable, Equatable, Hashable {
             guard write != read else { throw Problem.writeClientIdSameAsRead }
         }
 
+        let protection = appProtectionClientId.map(Self.normalized).flatMap { $0.isEmpty ? nil : $0 }
+        if let protection {
+            guard TenantPin.isCanonicalGUID(protection) else { throw Problem.appProtectionClientIdNotGUID }
+            guard protection != read, protection != write else { throw Problem.appProtectionClientIdSameAsAnother }
+        }
+
         self.tenant = tenant
         self.readClientId = read
         self.writeClientId = write
+        self.appProtectionClientId = protection
         self.origin = origin
     }
 
@@ -113,7 +136,7 @@ public struct OrganizationRegistration: Sendable, Equatable, Hashable {
 /// in through: the `signIn.` keys of Intune app configuration on the phone, or the same keys
 /// as managed preferences on the Mac (A3).
 ///
-/// Any of the three keys present locks the setting, whether or not they can be used: the
+/// Any of the four keys present locks the setting, whether or not they can be used: the
 /// configuration entered in the app is then not used and cannot be changed. Keys that cannot
 /// be used give Kainor's registrations (`RegistrationSource.choosing`).
 public enum ManagedSignIn: Sendable, Equatable {
@@ -142,13 +165,18 @@ public enum ManagedSignIn: Sendable, Equatable {
     /// configuration entered in the app is and then against `tenantPin`, the organization's
     /// own pin (a lowercase tenant ID), when it has one. A value of another type than text
     /// arrives as its description, which never passes as a GUID or a domain.
+    /// `appProtectionClientId` is `signIn.appProtectionClientId` (A6b).
     public static func reading(tenantId: String?, readClientId: String?, writeClientId: String?,
-                               tenantPin: String?) -> ManagedSignIn {
-        guard tenantId != nil || readClientId != nil || writeClientId != nil else { return .absent }
+                               appProtectionClientId: String? = nil, tenantPin: String?) -> ManagedSignIn {
+        guard tenantId != nil || readClientId != nil || writeClientId != nil || appProtectionClientId != nil else {
+            return .absent
+        }
         let organization: OrganizationRegistration
         do {
             organization = try OrganizationRegistration(tenant: tenantId ?? "", readClientId: readClientId ?? "",
-                                                        writeClientId: writeClientId, origin: .managedConfiguration)
+                                                        writeClientId: writeClientId,
+                                                        appProtectionClientId: appProtectionClientId,
+                                                        origin: .managedConfiguration)
         } catch let problem as OrganizationRegistration.Problem {
             return .refused(.invalid(problem))
         } catch {
@@ -194,24 +222,28 @@ public struct OrganizationRegistrationStore: OrganizationRegistrationStoring, @u
     /// Keeps nothing.
     public static let none = OrganizationRegistrationStore(defaults: nil)
 
+    /// `appProtectionClientId` is optional, so a record kept before A6b still reads.
     private struct Kept: Codable {
         var tenant: String
         var readClientId: String
         var writeClientId: String?
+        var appProtectionClientId: String?
     }
 
     public func load() -> OrganizationRegistration? {
         guard let data = defaults?.data(forKey: Self.key),
               let kept = try? JSONDecoder().decode(Kept.self, from: data) else { return nil }
         return try? OrganizationRegistration(tenant: kept.tenant, readClientId: kept.readClientId,
-                                             writeClientId: kept.writeClientId, origin: .enteredInApp)
+                                             writeClientId: kept.writeClientId,
+                                             appProtectionClientId: kept.appProtectionClientId, origin: .enteredInApp)
     }
 
     @discardableResult
     public func save(_ registration: OrganizationRegistration) -> Bool {
         guard let defaults, registration.origin == .enteredInApp else { return false }
         let kept = Kept(tenant: registration.tenant, readClientId: registration.readClientId,
-                        writeClientId: registration.writeClientId)
+                        writeClientId: registration.writeClientId,
+                        appProtectionClientId: registration.appProtectionClientId)
         guard let data = try? JSONEncoder().encode(kept) else { return false }
         defaults.set(data, forKey: Self.key)
         return true

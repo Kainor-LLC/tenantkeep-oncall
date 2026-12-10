@@ -83,8 +83,10 @@ public struct ManagedConfiguration: Sendable, Equatable {
     /// the two name different tenants the device channel's pin is used, and where they name
     /// a different administrative unit or prefix group changes are off; each clash is
     /// reported. A bad value in one channel is reported and leaves the other's good one.
-    /// The `signIn.` keys are the exception: they are read from the device channel only, and
-    /// listed as not used when the app channel sets them.
+    /// The `signIn.` keys are not combined: they go together, and where the two channels set
+    /// them differently none of them is used. The app channel's, with its `tenant.pin`, are
+    /// kept through the unenrolment a change of app registrations makes (`AppChannelKeep`,
+    /// A6b).
     public static func parse(device: [String: Any]?, appChannel: [String: Any]?) -> ManagedConfiguration {
         settled(combine(device: parse(device, from: .device), app: parse(appChannel, from: .app)))
     }
@@ -139,21 +141,13 @@ public struct ManagedConfiguration: Sendable, Equatable {
                            "feedback.disabled"] + SignInSettings.keys
 
     static func parse(_ dictionary: [String: Any]?, from channel: Channel) -> ManagedConfiguration {
-        var dictionary = dictionary
-        var notRead: [String] = []
-        if channel == .app {
-            // The `signIn.` keys are read from the managed devices policy only, until app
-            // protection's own part of the custom app is built (A6). Intune's app channel
-            // reaches the app only while someone is enrolled, and the sign-out that applies
-            // a change unenrols them, so keys from it would vanish in the very sign-out that
-            // was to apply them (A3 R1-1). Listed, so the setting is not silently ignored.
-            for key in SignInSettings.keys where dictionary?[key] != nil {
-                dictionary?[key] = nil
-                notRead.append(key + ": read from a managed devices policy only, so it is not used")
-            }
-        }
+        // The `signIn.` keys are read from both channels (A6b, decided by Connor 2026-12-09).
+        // Intune's app channel reaches the app only while someone is enrolled, and the
+        // sign-out that applies a change unenrols them, so keys from it would vanish in the
+        // very sign-out that was to apply them (A3 R1-1); the app keeps them, with
+        // `tenant.pin`, through that unenrolment (`AppChannelKeep`).
         var config = parseKeys(dictionary)
-        config.problems = (config.problems + notRead).map { $0 + " (" + channel.label + ")" }
+        config.problems = config.problems.map { $0 + " (" + channel.label + ")" }
         return config
     }
 
@@ -245,7 +239,7 @@ public struct ManagedConfiguration: Sendable, Equatable {
             applied.insert("groupWrite.scope")
         }
 
-        // The three `signIn.` keys go together: where two sources set them differently, or
+        // The four `signIn.` keys go together: where two sources set them differently, or
         // one sets them and another sets others, nothing custom applies (`settled`).
         let signIns = sources.map(\.signIn).filter(\.isPresent)
         if let first = signIns.first {
@@ -293,6 +287,8 @@ public struct ManagedConfiguration: Sendable, Equatable {
         case .readClientIdNotGUID:    return "signIn.readClientId: expected an application (client) ID (a GUID)" + outcome
         case .writeClientIdNotGUID:   return "signIn.writeClientId: expected an application (client) ID (a GUID)" + outcome
         case .writeClientIdSameAsRead: return "signIn.writeClientId: the same app as signIn.readClientId" + outcome
+        case .appProtectionClientIdNotGUID: return "signIn.appProtectionClientId: expected an application (client) ID (a GUID)" + outcome
+        case .appProtectionClientIdSameAsAnother: return "signIn.appProtectionClientId: the same app as signIn.readClientId or signIn.writeClientId" + outcome
         case .clashesWithTenantPin:   return "signIn.tenantId: not the tenant ID in tenant.pin" + outcome
         case .settingsDisagree:       return "signIn: two policies set different values" + outcome
         }
@@ -456,16 +452,17 @@ public struct ManagedConfiguration: Sendable, Equatable {
         }
 
         // The organization's own app registrations. Each value is kept as given, trimmed and
-        // lowercased, and the three are checked together when the configuration is settled,
+        // lowercased, and the four are checked together when the configuration is settled,
         // since whether one is missing depends on the others.
         for key in SignInSettings.keys {
             guard let raw = dictionary[key] else { continue }
             config.signIn.isPresent = true
             let value = SignInSettings.text(raw)
             switch key {
-            case "signIn.tenantId":     config.signIn.tenantId = value
-            case "signIn.readClientId": config.signIn.readClientId = value
-            default:                    config.signIn.writeClientId = value
+            case "signIn.tenantId":      config.signIn.tenantId = value
+            case "signIn.readClientId":  config.signIn.readClientId = value
+            case "signIn.writeClientId": config.signIn.writeClientId = value
+            default:                     config.signIn.appProtectionClientId = value
             }
         }
         if config.signIn.isPresent {
@@ -511,7 +508,7 @@ public struct ManagedConfiguration: Sendable, Equatable {
             case "feedback.disabled":
                 lines.append(feedbackDisabled ? "Feedback by email only" : "Feedback from the app allowed")
             case "signIn.tenantId":
-                // One line for the three keys. When they cannot be used the problem says why.
+                // One line for the four keys. When they cannot be used the problem says why.
                 if signIn.isUsable { lines.append("Signs in through your organization's own app registrations") }
             default:
                 break
@@ -589,9 +586,11 @@ public struct ManagedConfiguration: Sendable, Equatable {
 
 /// The `signIn.` keys: the organization's own app registrations, from Intune app
 /// configuration. `signIn.tenantId` (a tenant ID or a domain name), `signIn.readClientId`
-/// (required) and `signIn.writeClientId` (optional).
+/// (required), `signIn.writeClientId` (optional) and `signIn.appProtectionClientId` (optional,
+/// A6b: the app Intune app protection enrols through, Kainor's TenantKeep App Protection when
+/// it is not set).
 ///
-/// Any of the three present locks the setting in the app, usable or not (`isPresent`). They
+/// Any of the four present locks the setting in the app, usable or not (`isPresent`). They
 /// are refused by kind when one is missing or malformed, when the tenant is not the one in
 /// `tenant.pin`, and when two policies set them differently; then nothing custom applies and
 /// TenantKeep's own registrations are used. The checks are the same as the app's own for a
@@ -599,7 +598,7 @@ public struct ManagedConfiguration: Sendable, Equatable {
 /// checks the values again before anything signs in.
 public struct SignInSettings: Sendable, Equatable {
 
-    public static let keys = ["signIn.tenantId", "signIn.readClientId", "signIn.writeClientId"]
+    public static let keys = ["signIn.tenantId", "signIn.readClientId", "signIn.writeClientId", "signIn.appProtectionClientId"]
 
     /// Why the keys are not used, one case per kind, in the order they are checked.
     public enum Refusal: String, Sendable, Equatable, CaseIterable {
@@ -609,6 +608,9 @@ public struct SignInSettings: Sendable, Equatable {
         case readClientIdNotGUID
         case writeClientIdNotGUID
         case writeClientIdSameAsRead
+        case appProtectionClientIdNotGUID
+        /// The app protection app is the read app or the write app.
+        case appProtectionClientIdSameAsAnother
         /// `signIn.tenantId` is not the tenant ID in `tenant.pin`. A domain name cannot be
         /// compared with a pin on the device, so with a pin set the tenant must be its ID.
         case clashesWithTenantPin
@@ -621,7 +623,8 @@ public struct SignInSettings: Sendable, Equatable {
     public internal(set) var tenantId: String?
     public internal(set) var readClientId: String?
     public internal(set) var writeClientId: String?
-    /// True when any of the three keys is set, usable or not: the setting is then the
+    public internal(set) var appProtectionClientId: String?
+    /// True when any of the four keys is set, usable or not: the setting is then the
     /// organization's, and what was entered in the app is not used.
     public internal(set) var isPresent = false
     /// Why they are not used, once the configuration is settled. Nil when they are, or when
@@ -647,6 +650,10 @@ public struct SignInSettings: Sendable, Equatable {
             guard Self.isGUID(write) else { return .writeClientIdNotGUID }
             guard write != read else { return .writeClientIdSameAsRead }
         }
+        if let protection = appProtectionClientId, !protection.isEmpty {
+            guard Self.isGUID(protection) else { return .appProtectionClientIdNotGUID }
+            guard protection != read, protection != writeClientId else { return .appProtectionClientIdSameAsAnother }
+        }
         return nil
     }
 
@@ -655,12 +662,14 @@ public struct SignInSettings: Sendable, Equatable {
         switch key {
         case "signIn.tenantId":     return tenantId.map { Self.isGUID($0) || Self.isDomain($0) } ?? false
         case "signIn.readClientId": return readClientId.map(Self.isGUID) ?? false
-        default:                    return writeClientId.map { $0.isEmpty || Self.isGUID($0) } ?? false
+        case "signIn.writeClientId": return writeClientId.map { $0.isEmpty || Self.isGUID($0) } ?? false
+        default:                    return appProtectionClientId.map { $0.isEmpty || Self.isGUID($0) } ?? false
         }
     }
 
     func sameValues(as other: SignInSettings) -> Bool {
         tenantId == other.tenantId && readClientId == other.readClientId && writeClientId == other.writeClientId
+            && appProtectionClientId == other.appProtectionClientId
     }
 
     /// Text trimmed and lowercased; anything else as its description.

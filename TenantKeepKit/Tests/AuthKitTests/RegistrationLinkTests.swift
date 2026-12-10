@@ -49,10 +49,12 @@ final class RegistrationLinkTests: XCTestCase {
         XCTAssertEqual(try result.get().tenant, "contoso.com")
     }
 
-    func testAnUnknownParameterIsRefusedNotIgnored() throws {
-        XCTAssertEqual(try parsed("tenantkeep-oncall://registration?tenant=" + tenant + "&read=" + readApp + "&authority=common"),
+    /// A part this does not know is refused when the known ones cannot be used on their own
+    /// (A6b; beside ones that can, it is ignored: AppProtectionRegistrationTests).
+    func testAnUnknownParameterBesideUnusableKnownOnesIsRefused() throws {
+        XCTAssertEqual(try parsed("tenantkeep-oncall://registration?tenant=" + tenant + "&authority=common"),
                        .failure(.unknownParameter))
-        XCTAssertEqual(try parsed("tenantkeep-oncall://registration?tenant=" + tenant + "&read=" + readApp + "&redirect=x"),
+        XCTAssertEqual(try parsed("tenantkeep-oncall://registration?tenant=" + tenant + "&read=nope&redirect=x"),
                        .failure(.unknownParameter))
     }
 

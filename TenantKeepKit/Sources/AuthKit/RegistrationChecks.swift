@@ -36,6 +36,18 @@ import Foundation
 //   * `GET /organization`: `Directory.Read.All` covers it (Microsoft's least privileged is
 //     `User.Read`, which the read registration does not hold). Only read when the tenant was
 //     given as a domain.
+//   * `GET /servicePrincipals/{id}/oauth2PermissionGrants`: Microsoft names
+//     `Directory.Read.All` the least privileged delegated permission (its page "List a
+//     service principal's oauth2PermissionGrants", read 2026-12-09; the signed-in person also
+//     needs a directory role that can read it, Directory Readers or Global Reader at least).
+//     Only read when the configuration names an app protection app (A6b).
+//
+// The app protection app (A6b), when there is one, is checked as the read and write apps
+// are, for who owns it, and against its own allow-list: the delegated permissions granted to
+// it in the organization must be Microsoft Mobile Application Management's one
+// (`AppRegistration.appProtection.serviceScopes`) and nothing else, nothing on Microsoft
+// Graph. Its grants are read, not its token: nobody has signed in through it yet at this
+// point, and the check is to stop a sign-in through it, not to follow one.
 //
 // GraphClient throws a token request's tenant mismatch (the sign-in library's §3.3 guard) as
 // `transport(status: -1)`, the same as a dropped connection (A5 R1-5). It can reach these
@@ -46,8 +58,16 @@ import Foundation
 public enum OrganizationApp: String, Sendable, Equatable, CaseIterable {
     case read
     case write
+    /// The app protection app (A6b).
+    case appProtection
 
-    var name: String { self == .read ? "read app" : "write app" }
+    var name: String {
+        switch self {
+        case .read: return "read app"
+        case .write: return "write app"
+        case .appProtection: return "app protection app"
+        }
+    }
 }
 
 /// Why a check's read gave no answer. Every one of them refuses the configuration, except a
@@ -117,6 +137,12 @@ public enum RegistrationRefusal: Sendable, Equatable {
     case notOwned(OrganizationApp)
     /// Who owns the app could not be read.
     case ownerUnreadable(OrganizationApp, RegistrationCheckReadFailure)
+    /// The organization granted its app protection app permissions other than Microsoft
+    /// Mobile Application Management's one (`RegistrationChecks.allowedOnAppProtectionApp`),
+    /// as Microsoft spelled them, each once, in the order the grants listed them (A6b).
+    case notAllowedOnAppProtectionApp([String])
+    /// What the app protection app was granted could not be read (A6b).
+    case appProtectionGrantsUnreadable(RegistrationCheckReadFailure)
 
     /// For the diagnostics report: what kind of refusal it was, with no client ID, tenant ID,
     /// domain or permission in it.
@@ -130,6 +156,8 @@ public enum RegistrationRefusal: Sendable, Equatable {
         case .tenantUnconfirmed(let failure): return "tenantUnconfirmed." + failure.rawValue
         case .notOwned(let app): return "notOwned." + app.rawValue
         case .ownerUnreadable(let app, let failure): return "ownerUnreadable." + app.rawValue + "." + failure.rawValue
+        case .notAllowedOnAppProtectionApp: return "notAllowedOnAppProtectionApp"
+        case .appProtectionGrantsUnreadable(let failure): return "appProtectionGrantsUnreadable." + failure.rawValue
         }
     }
 
@@ -158,6 +186,27 @@ public enum RegistrationRefusal: Sendable, Equatable {
             return "The " + app.name + " isn't owned by your organization, so TenantKeep won't sign in through it. Use an app registration created in your own tenant."
         case .ownerUnreadable(let app, let failure):
             return Self.ownerUnreadableLine(app, failure)
+        case .notAllowedOnAppProtectionApp(let scopes):
+            return "Your organization's app protection app holds permissions TenantKeep doesn't ask it for: " + ReadPermissionCheck.list(scopes)
+                + ". It may hold only DeviceManagementManagedApps.ReadWrite on Microsoft Mobile Application Management. Remove the others, then sign in again."
+        case .appProtectionGrantsUnreadable(let failure):
+            return Self.grantsUnreadableLine(failure)
+        }
+    }
+
+    private static func grantsUnreadableLine(_ failure: RegistrationCheckReadFailure) -> String {
+        let check = "TenantKeep's check of what your organization's app protection app holds"
+        switch failure {
+        case .noPermission:
+            return "TenantKeep couldn't check what the app protection app holds, because the read app doesn't hold Directory.Read.All. Grant it to the read app, then sign in again."
+        case .forbidden:
+            return "Microsoft refused " + check + ", " + notUsed + ". The read app needs Directory.Read.All, and your account must be able to read app registrations."
+        case .cutOff:
+            return check + " was cut off, " + notUsedYet + ". Sign in again."
+        case .unreachable:
+            return "TenantKeep couldn't reach Microsoft to check what the app protection app holds, " + notUsedYet + ". Try again when you're connected."
+        case .notFound, .unexpectedAnswer:
+            return "Microsoft's answer to " + check + " couldn't be read, " + notUsed + "."
         }
     }
 
@@ -259,7 +308,7 @@ public struct RegistrationChecks: Sendable {
     /// when it has one.
     public static func atEntry(_ organization: OrganizationRegistration, tenantPin: String?) -> RegistrationRefusal? {
         let kainors = Set(AppRegistration.allCases.map { $0.clientId.lowercased() })
-        let ids = [organization.readClientId] + (organization.writeClientId.map { [$0] } ?? [])
+        let ids = [organization.readClientId] + [organization.writeClientId, organization.appProtectionClientId].compactMap { $0 }
         if ids.contains(where: { kainors.contains($0.lowercased()) }) { return .kainorsOwnRegistration }
         if let pin = tenantPin?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !pin.isEmpty,
            organization.tenant != pin {
@@ -314,16 +363,53 @@ public struct RegistrationChecks: Sendable {
         if let refusal = await ownerCheck(organization.readClientId, app: .read, tid: tid, granted: granted) {
             return .refused(refusal)
         }
-        guard let write = organization.writeClientId else { return .passed(writeAppNotSetUp: false) }
-        switch await ownerCheck(write, app: .write, tid: tid, granted: granted) {
-        case nil:
-            return .passed(writeAppNotSetUp: false)
-        case .ownerUnreadable(.write, .notFound)?:
-            // No service principal for the write app in the organization yet (A5 R1-2).
-            return .passed(writeAppNotSetUp: true)
-        case let refusal?:
+        var writeAppNotSetUp = false
+        if let write = organization.writeClientId {
+            switch await ownerCheck(write, app: .write, tid: tid, granted: granted) {
+            case nil:
+                break
+            case .ownerUnreadable(.write, .notFound)?:
+                // No service principal for the write app in the organization yet (A5 R1-2).
+                writeAppNotSetUp = true
+            case let refusal?:
+                return .refused(refusal)
+            }
+        }
+        if let protection = organization.appProtectionClientId,
+           let refusal = await appProtectionCheck(protection, tid: tid, granted: granted) {
+            // Unlike the write app, an app protection app Microsoft has no record of is refused
+            // with the rest: nothing would hold its enrolment back until a later sign-in.
             return .refused(refusal)
         }
+        return .passed(writeAppNotSetUp: writeAppNotSetUp)
+    }
+
+    /// What the organization's app protection app may be granted: Microsoft Mobile
+    /// Application Management's one permission, the one TenantKeep App Protection holds
+    /// (`AppRegistration.appProtection.serviceScopes`), and nothing else (decided by Connor
+    /// 2026-12-09, A6b). Normalized as `ReadPermissionCheck` compares them.
+    public static let allowedOnAppProtectionApp: Set<String> = Set(
+        AppRegistration.appProtection.serviceScopes.compactMap { $0.split(separator: "/").last.map(String.init) }
+            .map(ReadPermissionCheck.normalize))
+
+    /// The permissions in `grants` outside `allowedOnAppProtectionApp`, as Microsoft spelled
+    /// them, each once, in order. A grant on any service but Microsoft Mobile Application
+    /// Management (`mamResource`, its service principal's object ID in the organization, nil
+    /// when it has none) is outside whatever it names.
+    static func notAllowedOnAppProtectionApp(_ grants: [(resource: String?, scope: String?)], mamResource: String?) -> [String] {
+        var found: [String] = []
+        var seen: Set<String> = []
+        for grant in grants {
+            let onMAM = mamResource != nil && grant.resource?.lowercased() == mamResource?.lowercased()
+            for scope in split([grant.scope ?? ""]) {
+                let key = ReadPermissionCheck.normalize(scope)
+                if onMAM, allowedOnAppProtectionApp.contains(key) { continue }
+                // The same name on another service is another permission.
+                guard seen.insert((onMAM ? "mam " : "other ") + key).inserted else { continue }
+                found.append(scope)
+            }
+        }
+        return found
     }
 
     /// What the organization's read app may hold (decided by Connor 2026-12-09): the read
@@ -371,34 +457,115 @@ public struct RegistrationChecks: Sendable {
     }
 
     private struct Principal: Decodable {
+        let id: String?
         let appOwnerOrganizationId: String?
     }
 
     private func ownerCheck(_ clientId: String, app: OrganizationApp, tid: String, granted: [String]) async -> RegistrationRefusal? {
+        if case .refused(let refusal) = await ownerRead(clientId, app: app, tid: tid, granted: granted, withObjectId: false) {
+            return refusal
+        }
+        return nil
+    }
+
+    private enum OwnerRead {
+        case refused(RegistrationRefusal)
+        /// Owned by the organization. `objectId` is the service principal's object ID when it
+        /// was asked for, nil otherwise.
+        case owned(objectId: String?)
+    }
+
+    /// Who owns `clientId`'s service principal in the organization, and, when `withObjectId`,
+    /// its object ID as well, for a read under it (the app protection app's grants, A6b).
+    private func ownerRead(_ clientId: String, app: OrganizationApp, tid: String, granted: [String], withObjectId: Bool) async -> OwnerRead {
         let scope: String
         if Self.holds(Self.applicationRead, in: granted) {
             scope = Self.applicationRead
         } else if Self.holds(Self.directoryRead, in: granted) {
             scope = Self.directoryRead
         } else {
-            return .ownerUnreadable(app, .noPermission)
+            return .refused(.ownerUnreadable(app, .noPermission))
         }
         // `clientId` is a validated lowercase GUID (`OrganizationRegistration`), so it needs
         // no escaping inside the quotes. The template keeps it out of the diagnostics report.
         let request = GraphRequest(
             path: "/servicePrincipals(appId='" + clientId + "')",
             template: "/servicePrincipals(appId={appId})",
-            query: [URLQueryItem(name: "$select", value: "appOwnerOrganizationId")],
+            query: [URLQueryItem(name: "$select", value: withObjectId ? "id,appOwnerOrganizationId" : "appOwnerOrganizationId")],
             scopes: [scope])
         let principal: Principal
         do {
             principal = try await graph.decode(Principal.self, from: request)
         } catch {
-            if auth.sawTenantMismatch { return .tenantMismatch }
-            return .ownerUnreadable(app, RegistrationCheckReadFailure.from(error))
+            if auth.sawTenantMismatch { return .refused(.tenantMismatch) }
+            return .refused(.ownerUnreadable(app, RegistrationCheckReadFailure.from(error)))
         }
         let owner = principal.appOwnerOrganizationId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return owner == tid ? nil : .notOwned(app)
+        guard owner == tid else { return .refused(.notOwned(app)) }
+        return .owned(objectId: principal.id)
+    }
+
+    private struct Grant: Decodable, Sendable {
+        let resourceId: String?
+        let scope: String?
+    }
+
+    private struct PrincipalId: Decodable {
+        let id: String?
+    }
+
+    /// The app protection app (A6b): owned by the organization, then what the organization
+    /// granted it, against `allowedOnAppProtectionApp`. Every read through the read app, with
+    /// the permissions it already holds.
+    private func appProtectionCheck(_ clientId: String, tid: String, granted: [String]) async -> RegistrationRefusal? {
+        let objectId: String?
+        switch await ownerRead(clientId, app: .appProtection, tid: tid, granted: granted, withObjectId: true) {
+        case .refused(let refusal): return refusal
+        case .owned(let id): objectId = id
+        }
+        guard Self.holds(Self.directoryRead, in: granted) else { return .appProtectionGrantsUnreadable(.noPermission) }
+        // The grants are read under the service principal's object ID, as `ApprovalProbe`
+        // reads them. Only a GUID goes into the address; anything else is an answer that
+        // could not be read.
+        guard let principal = objectId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              let parsed = UUID(uuidString: principal), parsed.uuidString.lowercased() == principal else {
+            return .appProtectionGrantsUnreadable(.unexpectedAnswer)
+        }
+        let grantsRequest = GraphRequest(
+            path: "/servicePrincipals/" + principal + "/oauth2PermissionGrants",
+            template: "/servicePrincipals/{id}/oauth2PermissionGrants",
+            query: [URLQueryItem(name: "$select", value: "resourceId,scope")],
+            scopes: [Self.directoryRead])
+        let grants: GraphCollection<Grant>
+        do {
+            grants = try await graph.collection(Grant.self, from: grantsRequest)
+        } catch {
+            if auth.sawTenantMismatch { return .tenantMismatch }
+            return .appProtectionGrantsUnreadable(RegistrationCheckReadFailure.from(error))
+        }
+        // Grants past the last page read are grants not seen: a refusal, never a pass.
+        guard !grants.truncated else { return .appProtectionGrantsUnreadable(.unexpectedAnswer) }
+        guard grants.items.contains(where: { !Self.split([$0.scope ?? ""]).isEmpty }) else { return nil }
+
+        // Which of the grants are on Microsoft Mobile Application Management: a grant names
+        // its service by the service principal's object ID in the organization.
+        let mamRequest = GraphRequest(
+            path: "/servicePrincipals(appId='" + AppRegistration.appManagementAppId + "')",
+            template: "/servicePrincipals(appId={appId})",
+            query: [URLQueryItem(name: "$select", value: "id")],
+            scopes: [Self.directoryRead])
+        let mamResource: String?
+        do {
+            mamResource = try await graph.decode(PrincipalId.self, from: mamRequest).id
+        } catch GraphError.notFound {
+            // No such service in the organization: every grant is on something else.
+            mamResource = nil
+        } catch {
+            if auth.sawTenantMismatch { return .tenantMismatch }
+            return .appProtectionGrantsUnreadable(RegistrationCheckReadFailure.from(error))
+        }
+        let outside = Self.notAllowedOnAppProtectionApp(grants.items.map { ($0.resourceId, $0.scope) }, mamResource: mamResource)
+        return outside.isEmpty ? nil : .notAllowedOnAppProtectionApp(outside)
     }
 
     private struct Organizations: Decodable {
@@ -530,10 +697,13 @@ public final class RegistrationChecksPassed: @unchecked Sendable {
     private var memory: Kept?
     static let key = "organizationRegistration.checked"
 
+    /// `appProtectionClientId` is optional, so a pass kept before A6b still reads, for a
+    /// configuration with no app protection app.
     private struct Kept: Codable, Equatable {
         var tenant: String
         var readClientId: String
         var writeClientId: String?
+        var appProtectionClientId: String?
         var writeAppSetUp: Bool
     }
 
@@ -548,7 +718,8 @@ public final class RegistrationChecksPassed: @unchecked Sendable {
     /// service principal yet, or it has no write app.
     public func record(_ organization: OrganizationRegistration, writeAppSetUp: Bool) {
         let kept = Kept(tenant: organization.tenant, readClientId: organization.readClientId,
-                        writeClientId: organization.writeClientId, writeAppSetUp: writeAppSetUp)
+                        writeClientId: organization.writeClientId,
+                        appProtectionClientId: organization.appProtectionClientId, writeAppSetUp: writeAppSetUp)
         lock.withLock {
             guard let defaults else { memory = kept; return }
             if let data = try? JSONEncoder().encode(kept) { defaults.set(data, forKey: Self.key) }
@@ -572,7 +743,8 @@ public final class RegistrationChecksPassed: @unchecked Sendable {
                 kept = memory
             }
             guard let kept, kept.tenant == organization.tenant, kept.readClientId == organization.readClientId,
-                  kept.writeClientId == organization.writeClientId else { return nil }
+                  kept.writeClientId == organization.writeClientId,
+                  kept.appProtectionClientId == organization.appProtectionClientId else { return nil }
             return kept
         }
     }

@@ -14,11 +14,13 @@ import Foundation
 // So this follows that one decision instead of making a second one. The SDK is told the
 // client ID and authority the token comes from, and nothing else: with TenantKeep App
 // Protection at Kainor's authority it is told nothing, and Info.plist's values stand,
-// exactly as before 2.2. The choice of registration is `RegistrationSource`'s. Today it keeps
-// TenantKeep App Protection under an organization's own registrations as well, because the
-// one permission enrolment needs, `DeviceManagementManagedApps.ReadWrite` on Microsoft's
-// Mobile Application Management service, is not a read, and the organization's read app is
-// held to reads (A5). Moving it to an organization's app is Connor's decision (A6 report).
+// exactly as before 2.2. The choice of registration is `RegistrationSource`'s: the
+// organization's own app protection app, at its tenant, when its configuration names one
+// (`OrganizationRegistration.appProtectionClientId`, decided by Connor 2026-12-09, A6b), and
+// TenantKeep App Protection otherwise. Never the organization's read app: the one permission
+// enrolment needs, `DeviceManagementManagedApps.ReadWrite` on Microsoft's Mobile Application
+// Management service, is not a read, and the read app is held to reads (A5). A change of app
+// unenrols first, with no wipe (`startsOver`).
 //
 // The redirect is never overridden: it is built from the bundle ID
 // (`msauth.com.kainor.tenantkeep.oncall://auth`), the same for every registration, and

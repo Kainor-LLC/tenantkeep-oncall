@@ -34,7 +34,9 @@ final class RegistrationConfirmation {
         guard !isWorking else { return false }
         isWorking = true
         refusal = nil
-        let answer = await change(registration)
+        // Marked while it works, so the unenrolment its sign-out makes keeps the app channel's
+        // `signIn.` keys and `tenant.pin` (A6b, `AppChannelKeep`).
+        let answer = await AppProtection.shared.changingRegistrations { await change(registration) }
         isWorking = false
         refusal = answer.sentence
         isDone = answer == .changed
@@ -43,13 +45,24 @@ final class RegistrationConfirmation {
 
     /// The rows shown, each in full: nothing shortened, so the person can compare every
     /// character with what their organization created.
+    /// The app protection app (A6b) has a row only when the configuration names one: without
+    /// one, app protection enrols through TenantKeep App Protection as before, which
+    /// `whatHappensToAppProtection` says.
     var rows: [(label: String, value: String)] {
         [("Tenant", registration.tenant),
          ("Read app", registration.readClientId),
          ("Write app", registration.writeClientId ?? Self.noWriteApp)]
+            + (registration.appProtectionClientId.map { [("App protection app", $0)] } ?? [])
     }
 
     static let noWriteApp = "None. Changes stay off."
+
+    /// What happens to Intune app protection when the person confirms (A6b).
+    var whatHappensToAppProtection: String {
+        registration.appProtectionClientId == nil
+            ? "Intune app protection, if your organization uses it, goes on through TenantKeep App Protection."
+            : "Intune app protection, if your organization uses it, enrols again through your organization's app protection app."
+    }
 
     /// What happens when the person confirms.
     static let whatHappens = [
@@ -94,7 +107,7 @@ struct RegistrationConfirmationView: View {
                 Text("App Registrations")
             }
             Section {
-                ForEach(RegistrationConfirmation.whatHappens, id: \.self) { line in
+                ForEach(RegistrationConfirmation.whatHappens + [model.whatHappensToAppProtection], id: \.self) { line in
                     Label(line, systemImage: "arrow.right.circle")
                         .font(.callout)
                 }

@@ -5,8 +5,8 @@ import Foundation
 // With no organization configuration it is Kainor's, exactly as before this file existed:
 // `AppRegistration.clientId` at the multi-tenant `common` authority. With an organization's
 // own configuration (`OrganizationRegistration`) it is the organization's read app for
-// `.read`, its write app for every write registration, and the organization's own tenant as
-// the authority.
+// `.read`, its write app for every write registration, its app protection app, when it names
+// one, for `.appProtection` (A6b), and the organization's own tenant as the authority.
 //
 // This is the one place either is decided. `MSALAuthManager` builds each MSAL client from
 // `resolve`, client ID and authority both, and asks `RegistrationsInUse` for the source again
@@ -82,10 +82,14 @@ public struct RegistrationSource: Sendable, Equatable {
             // Kainor's TenantKeep Alerts registration and need its approval.
             return ResolvedRegistration(clientId: registration.clientId, tenant: nil)
         case .appProtection:
-            // Stays Kainor's (the plan's section 1): Microsoft's Intune App SDK is configured
-            // with TenantKeep App Protection's client ID in Info.plist. Whether the SDK can be
-            // pointed at the organization's read app instead is settled in A6.
-            return ResolvedRegistration(clientId: registration.clientId, tenant: nil)
+            // The organization's app protection app at its own tenant when it named one
+            // (decided by Connor 2026-12-09, A6b), and Kainor's TenantKeep App Protection
+            // otherwise, as Info.plist names it. Never the read app: enrolment needs a
+            // permission that writes. `AppProtectionEnrolment` tells the SDK the same app.
+            guard let protection = organization.appProtectionClientId else {
+                return ResolvedRegistration(clientId: registration.clientId, tenant: nil)
+            }
+            return ResolvedRegistration(clientId: protection, tenant: organization.tenant)
         }
     }
 
@@ -167,10 +171,12 @@ public final class RegistrationsInUse: @unchecked Sendable {
 
     public static let standard = RegistrationsInUse(defaults: .standard)
 
+    /// `appProtectionClientId` is optional, so a record kept before A6b still reads.
     private struct Kept: Codable {
         var tenant: String
         var readClientId: String
         var writeClientId: String?
+        var appProtectionClientId: String?
         var origin: String
     }
 
@@ -195,7 +201,9 @@ public final class RegistrationsInUse: @unchecked Sendable {
                 return
             }
             let kept = Kept(tenant: organization.tenant, readClientId: organization.readClientId,
-                            writeClientId: organization.writeClientId, origin: organization.origin.rawValue)
+                            writeClientId: organization.writeClientId,
+                            appProtectionClientId: organization.appProtectionClientId,
+                            origin: organization.origin.rawValue)
             if let data = try? JSONEncoder().encode(kept) { defaults.set(data, forKey: Self.key) }
         }
     }
@@ -216,7 +224,9 @@ public final class RegistrationsInUse: @unchecked Sendable {
               let kept = try? JSONDecoder().decode(Kept.self, from: data),
               let origin = OrganizationRegistration.Origin(rawValue: kept.origin),
               let organization = try? OrganizationRegistration(tenant: kept.tenant, readClientId: kept.readClientId,
-                                                               writeClientId: kept.writeClientId, origin: origin)
+                                                               writeClientId: kept.writeClientId,
+                                                               appProtectionClientId: kept.appProtectionClientId,
+                                                               origin: origin)
         else { return .kainor }
         return RegistrationSource(organization: organization)
     }

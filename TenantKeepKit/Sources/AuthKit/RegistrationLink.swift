@@ -5,9 +5,13 @@ import Foundation
 // as text and as a QR code of the same text, scanned with the iPhone's Camera app or tapped
 // in an email or message.
 //
-//     tenantkeep-oncall://registration?tenant=<GUID or domain>&read=<client ID>&write=<client ID>
+//     tenantkeep-oncall://registration?tenant=<GUID or domain>&read=<client ID>&write=<client ID>&protection=<client ID>
 //
-// `write` may be left out. Nothing else may be in it: a part this does not know is refused,
+// `write` and `protection` (the app protection app, A6b) may be left out. These four are the
+// parts this reads (`knownParameters`). A part it does not know is ignored only when the known
+// ones are complete and valid on their own (A6 R1-4): Microsoft's Intune App SDK can add query
+// parameters of its own to a link a managed app opens under a policy, and that link must still
+// be read. When the known ones are not complete and valid, a part it does not know is refused,
 // not ignored, so a link made for a later version, or altered, is never half applied.
 //
 // Parsing is all this does. A parsed link is never saved here: the app shows it on the
@@ -28,17 +32,23 @@ public enum RegistrationLink {
     /// The one kind of link the scheme carries today.
     public static let host = "registration"
 
-    /// The query parameters a link may carry, and nothing else.
+    /// The query parameters a link is read for. Any other is ignored when these are complete
+    /// and valid, and refused otherwise.
     public static let tenantParameter = "tenant"
     public static let readParameter = "read"
     public static let writeParameter = "write"
+    /// The organization's app protection app (A6b), optional.
+    public static let protectionParameter = "protection"
+    /// Every parameter a link may carry.
+    public static let knownParameters = [tenantParameter, readParameter, writeParameter, protectionParameter]
 
     /// Why a link was not used.
     public enum Problem: Error, Sendable, Equatable {
         /// Not a link this app's scheme carries for app registrations: another host, a path,
         /// a fragment, a port or credentials, or a parameter given twice.
         case malformed
-        /// A parameter other than `tenant`, `read` and `write`.
+        /// A parameter other than `tenant`, `read`, `write` and `protection`, in a link whose
+        /// known parameters are not complete and valid on their own.
         case unknownParameter
         /// The values are there but do not pass the rules a configuration typed in the app
         /// passes (`OrganizationRegistration.Problem`), by the first field that fails.
@@ -53,7 +63,12 @@ public enum RegistrationLink {
     }
 
     /// The configuration a link carries, entered in the app, or why it cannot be used.
-    public static func parse(_ url: URL) -> Result<OrganizationRegistration, Problem> {
+    ///
+    /// `refusingUnknownParameters` refuses a part this does not know whatever the known ones
+    /// hold. The Mac menu bar app passes it: it runs no Intune App SDK, so nothing adds parts
+    /// to a link pasted there, and it keeps the reading it had before A6b until A7.
+    public static func parse(_ url: URL,
+                             refusingUnknownParameters: Bool = false) -> Result<OrganizationRegistration, Problem> {
         guard isRegistrationScheme(url),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.host?.lowercased() == host,
@@ -63,10 +78,13 @@ public enum RegistrationLink {
         else { return .failure(.malformed) }
 
         var values: [String: String] = [:]
+        var hasUnknown = false
         for item in components.queryItems ?? [] {
             let name = item.name.lowercased()
-            guard [tenantParameter, readParameter, writeParameter].contains(name) else {
-                return .failure(.unknownParameter)
+            guard knownParameters.contains(name) else {
+                if refusingUnknownParameters { return .failure(.unknownParameter) }
+                hasUnknown = true
+                continue
             }
             guard values[name] == nil else { return .failure(.malformed) }
             values[name] = item.value ?? ""
@@ -76,9 +94,12 @@ public enum RegistrationLink {
             return .success(try OrganizationRegistration(tenant: values[tenantParameter] ?? "",
                                                          readClientId: values[readParameter] ?? "",
                                                          writeClientId: values[writeParameter],
+                                                         appProtectionClientId: values[protectionParameter],
                                                          origin: .enteredInApp))
         } catch let problem as OrganizationRegistration.Problem {
-            return .failure(.invalid(problem))
+            // A part this does not know, beside known ones that cannot be used on their own,
+            // may be what the link needed: a link from a later version is refused as one.
+            return .failure(hasUnknown ? .unknownParameter : .invalid(problem))
         } catch {
             return .failure(.malformed)
         }

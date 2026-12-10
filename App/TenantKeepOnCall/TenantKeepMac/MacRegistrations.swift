@@ -239,7 +239,9 @@ final class MacRegistrationFlow {
             problem = Problem(field: .link, sentence: Self.notALinkLine)
             return
         }
-        switch RegistrationLink.parse(url) {
+        // The Mac runs no Intune App SDK, so no policy adds parts to a pasted link: a part it
+        // does not know is refused here as before A6b (the Mac's reading is A7's).
+        switch RegistrationLink.parse(url, refusingUnknownParameters: true) {
         case .success(let registration):
             proceed(registration)
         case .failure(.malformed):
@@ -330,6 +332,9 @@ final class MacRegistrationFlow {
         case .tenantMissing, .tenantNotRecognized: .tenant
         case .readClientIdMissing, .readClientIdNotGUID: .read
         case .writeClientIdNotGUID, .writeClientIdSameAsRead: .write
+        // Typed entry on the Mac has no app protection field, so these come from a link only
+        // (A6b; the Mac does not enrol in app protection).
+        case .appProtectionClientIdNotGUID, .appProtectionClientIdSameAsAnother: .link
         }
     }
 
@@ -348,6 +353,10 @@ final class MacRegistrationFlow {
             "The write app's ID isn't an Application (client) ID. Copy it from the app's Overview page in the Entra admin center, or leave it empty."
         case .writeClientIdSameAsRead:
             "The write app must be a different app from the read app, so that the read sign-in can't make changes."
+        case .appProtectionClientIdNotGUID:
+            "The app protection app's ID isn't an Application (client) ID. Copy it from the app's Overview page in the Entra admin center, or leave it empty."
+        case .appProtectionClientIdSameAsAnother:
+            "The app protection app must be a different app from the read app and the write app."
         }
     }
 }

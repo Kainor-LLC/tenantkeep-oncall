@@ -21,8 +21,9 @@ import IntuneMAMSwift
 //
 // The SDK never signs in. It asks this file for a token (`getAccessToken`), and the token
 // comes from the app's own sign-in manager through the TenantKeep App Protection
-// registration, which holds that one permission and nothing on Microsoft Graph. With no
-// token to give, the SDK is told so and enrols nobody.
+// registration, or the organization's own app protection app when its configuration names
+// one (A6b), which holds that one permission and nothing on Microsoft Graph. With no token
+// to give, the SDK is told so and enrols nobody.
 
 /// What the app shows about protection for the signed-in account.
 enum AppProtectionState: Equatable, Sendable {
@@ -44,6 +45,50 @@ enum AppProtectionState: Equatable, Sendable {
 
 /// Gives the SDK a token for Microsoft's Mobile Application Management service, or nil.
 typealias AppProtectionTokenSource = @Sendable (_ objectId: String, _ resource: String) async -> AppProtectionToken?
+
+/// What the app says about turning app protection on, naming the app the token comes from:
+/// Kainor's TenantKeep App Protection, approved at tenantkeep.app/consent, or the
+/// organization's own app protection app when its configuration names one (A6b R1-3), which
+/// its administrators approve in their own tenant and which tenantkeep.app/consent does not
+/// reach. `source` is the registrations in use, as `RegistrationSource.resolve` reads them.
+nonisolated enum AppProtectionWords {
+
+    static func usesOrganizationsApp(_ source: RegistrationSource) -> Bool {
+        source.organization?.appProtectionClientId != nil
+    }
+
+    /// The Settings footer before a policy applies.
+    static func footer(_ source: RegistrationSource) -> String {
+        let app = usesOrganizationsApp(source)
+            ? "your organization's own app protection app, which an Entra administrator in your organization approves"
+            : AppRegistration.appProtection.displayName + ", which your organization approves separately"
+        return "For organizations that protect apps with Microsoft Intune. Turning this on signs you in to "
+            + app + ", and asks Intune whether a policy applies to you. With no policy, nothing changes."
+    }
+
+    /// The footer for the registrations in use now.
+    static var footerNow: String { footer(RegistrationsInUse.standard.source) }
+
+    /// Microsoft says the app is not approved.
+    static func approvalNeeded(_ source: RegistrationSource) -> String {
+        guard usesOrganizationsApp(source) else {
+            return "Your organization hasn't approved " + AppRegistration.appProtection.displayName
+                + ". An Entra administrator can approve it at tenantkeep.app/consent."
+        }
+        return "Your organization hasn't approved its own app protection app. An Entra administrator in your organization can approve it in the Microsoft Entra admin center."
+    }
+
+    /// The person closed Microsoft's sign-in.
+    static func cancelled(_ source: RegistrationSource) -> String {
+        "Sign-in wasn't completed. If Microsoft said approval is needed: " + approvalNeeded(source)
+    }
+
+    /// Any other failure to get the token.
+    static func couldNotSignIn(_ source: RegistrationSource) -> String {
+        let app = usesOrganizationsApp(source) ? "your organization's app protection app" : AppRegistration.appProtection.displayName
+        return "Couldn't sign in to " + app + ". Check your connection and try again."
+    }
+}
 
 struct AppProtectionToken: Sendable {
     let accessToken: String
@@ -257,36 +302,135 @@ final class AppProtection {
             if detail == .none { Task { await RelayCoordinator.shared.turnOffForSignOut() } }
         }
 
-        let defaults = UserDefaults.standard
-        let key = ManagedConfiguration.appChannelDefaultsKey
-        var fromAppChannel: [[String: Any]] = []
+        // What the SDK holds for the account enrolled now: nil when nobody is enrolled or the
+        // account has no configuration, which ends nothing kept through an unenrolment.
+        var answer: [[String: Any]]?
         var arrived: Set<String> = []
+        // For the device pass (A6b R1-2): whether the SDK had no configuration, an empty one,
+        // or how many policies. A count, never the contents.
+        var answered = "none"
         if let enrolled {
             let policies = IntuneMAMAppConfigManager.instance().appConfig(forAccountId: enrolled).fullData?.map { policy in
                 Dictionary(uniqueKeysWithValues: policy.compactMap { key, value in (key as? String).map { ($0, value) } })
             }
             for policy in policies ?? [] { arrived.formUnion(policy.keys) }
-            fromAppChannel = ManagedConfiguration.appChannelPolicies(policies)
-        }
-        let seen = "policy " + (managed ? "in force" : "none") + ", notifications " + detail.rawValue
-            + ", configuration keys kept " + ManagedConfiguration.keptKeyNames(fromAppChannel).joined(separator: " ")
-            + ", arrived " + arrived.sorted().joined(separator: " ")
-        if seen != lastSeen {
-            lastSeen = seen
-            Bridge.trace(seen)
+            answer = policies.map { ManagedConfiguration.appChannelPolicies($0) }
+            if let policies { answered = "\(policies.count) policies" }
         }
         // Each policy is kept on its own, so ManagedConfigStore combines them to the stricter
         // value. An earlier build kept one dictionary here; it is replaced on this first read.
-        let held = defaults.object(forKey: key)
-        if fromAppChannel.isEmpty {
-            if held != nil { defaults.removeObject(forKey: key) }
-        } else if !((held as? NSArray)?.isEqual(to: fromAppChannel) ?? false) {
-            defaults.set(fromAppChannel, forKey: key)
+        let fromAppChannel = Self.storeAppChannel(answer: answer, in: .standard)
+        let seen = "policy " + (managed ? "in force" : "none") + ", notifications " + detail.rawValue
+            + ", configuration keys kept " + ManagedConfiguration.keptKeyNames(fromAppChannel).joined(separator: " ")
+            + ", arrived " + arrived.sorted().joined(separator: " ")
+            + ", configuration answer " + answered + ", keeping " + (Self.keepState(in: .standard)?.rawValue ?? "none")
+        if seen != lastSeen {
+            lastSeen = seen
+            Bridge.trace(seen)
         }
 
         if managed != policyInForce {
             policyInForce = managed
             WatchConnector.shared.requestPush(force: true)
+        }
+    }
+
+    // MARK: - the app channel's keys through a change of app registrations (A6b)
+
+    /// Puts what the SDK answered (`answer`, nil for no answer) where `ManagedConfigStore`
+    /// reads the app channel, keeping the app channel's `signIn.` keys and `tenant.pin`
+    /// through the unenrolment of a change of app registrations (`AppChannelKeep`). Writes
+    /// only what changed, so a read that finds nothing new posts no change of settings.
+    /// Returns what is held now.
+    @discardableResult
+    nonisolated static func storeAppChannel(answer: [[String: Any]]?, in defaults: UserDefaults) -> [[String: Any]] {
+        let key = ManagedConfiguration.appChannelDefaultsKey
+        let held = defaults.object(forKey: key)
+        let settled = AppChannelKeep.settle(answer: answer, stored: ManagedConfiguration.storedAppPolicies(held),
+                                            state: keepState(in: defaults))
+        hold(settled.policies, held: held, in: defaults)
+        setKeepState(settled.state, in: defaults)
+        return settled.policies
+    }
+
+    /// Before the SDK is asked to unenrol: a change of app registrations keeps the app
+    /// channel's `signIn.` keys and `tenant.pin` until the next enrolment answers; anything
+    /// else (an ordinary sign-out) keeps nothing.
+    nonisolated static func beforeUnenrolment(changeOfRegistrations: Bool, in defaults: UserDefaults) {
+        let key = ManagedConfiguration.appChannelDefaultsKey
+        let held = defaults.object(forKey: key)
+        let kept = AppChannelKeep.beforeUnenrolment(changeOfRegistrations: changeOfRegistrations,
+                                                    stored: ManagedConfiguration.storedAppPolicies(held))
+        hold(kept.policies, held: held, in: defaults)
+        setKeepState(kept.state, in: defaults)
+    }
+
+    /// Before the SDK is asked to enrol someone: what is kept now waits for that answer.
+    nonisolated static func beforeEnrolment(in defaults: UserDefaults) {
+        setKeepState(AppChannelKeep.enrolling(keepState(in: defaults)), in: defaults)
+    }
+
+    /// Signed in with the account still enrolled through the app the token now comes from:
+    /// no enrolment will be asked for, so a keeping under way waits for the answer of the
+    /// enrolment in force, which the SDK refreshes by itself. Without this, a keeping left
+    /// waiting for an enrolment (a change's unenrolment that outlasted its ten seconds or did
+    /// not complete) would keep the organization's other app-channel keys trimmed away for
+    /// as long as the person stays signed in (A6b R2-2).
+    nonisolated static func stillEnrolled(in defaults: UserDefaults) {
+        beforeEnrolment(in: defaults)
+    }
+
+    /// Whether an unenrolment now is part of a change of app registrations: one the
+    /// confirmation screen or Settings' way back is making (`marked`), or one the
+    /// organization's configuration asks for, which signs out while the registrations wanted
+    /// are not yet the ones in use (`AppRootModel.settleRegistrations`).
+    nonisolated static func isChangeOfRegistrations(marked: Bool, inUse: RegistrationSource, wanted: RegistrationSource) -> Bool {
+        marked || inUse != wanted
+    }
+
+    /// The same, read from the app's own stores, as the sign-in side reads them.
+    private func isChangeOfRegistrationsNow() -> Bool {
+        Self.isChangeOfRegistrations(
+            marked: registrationChangesUnderWay > 0, inUse: RegistrationsInUse.standard.source,
+            wanted: .choosing(managed: ManagedConfigStore.managedSignIn(), entered: OrganizationRegistrationStore.standard.load()))
+    }
+
+    /// Runs `change`, a change of app registrations entered in the app, marked as one, so
+    /// the unenrolment its sign-out makes keeps the app channel's keys.
+    func changingRegistrations<T>(_ change: () async -> T) async -> T {
+        registrationChangesUnderWay += 1
+        defer { registrationChangesUnderWay -= 1 }
+        return await change()
+    }
+
+    /// At a sign-out, before the SDK is asked anything: settles what is kept, whatever the
+    /// SDK holds, and says whether to ask it to unenrol (`registered`). An ordinary sign-out
+    /// ends a keeping under way even when the SDK no longer holds the account, as after a
+    /// change whose next sign-in got no token for app protection (A6b R1-1), so one sign-out
+    /// has one outcome whatever the SDK's state.
+    nonisolated static func atSignOut(registered: Bool, changeOfRegistrations: Bool, in defaults: UserDefaults) -> Bool {
+        beforeUnenrolment(changeOfRegistrations: changeOfRegistrations, in: defaults)
+        return registered
+    }
+
+    /// The changes `changingRegistrations` is running.
+    private(set) var registrationChangesUnderWay = 0
+
+    private nonisolated static func keepState(in defaults: UserDefaults) -> AppChannelKeep.State? {
+        defaults.string(forKey: AppChannelKeep.defaultsKey).flatMap(AppChannelKeep.State.init(rawValue:))
+    }
+
+    private nonisolated static func setKeepState(_ state: AppChannelKeep.State?, in defaults: UserDefaults) {
+        guard keepState(in: defaults) != state else { return }
+        if let state { defaults.set(state.rawValue, forKey: AppChannelKeep.defaultsKey) } else { defaults.removeObject(forKey: AppChannelKeep.defaultsKey) }
+    }
+
+    private nonisolated static func hold(_ policies: [[String: Any]], held: Any?, in defaults: UserDefaults) {
+        let key = ManagedConfiguration.appChannelDefaultsKey
+        if policies.isEmpty {
+            if held != nil { defaults.removeObject(forKey: key) }
+        } else if !((held as? NSArray)?.isEqual(to: policies) ?? false) {
+            defaults.set(policies, forKey: key)
         }
     }
 
@@ -318,6 +462,7 @@ final class AppProtection {
         if enrolled, !startsOver {
             // Intune already answered for this person; the SDK refreshes that by itself.
             state = isManaged(objectId: objectId) ? .managed : .notTargeted
+            Self.stillEnrolled(in: .standard)
             refresh()
             return
         }
@@ -325,13 +470,17 @@ final class AppProtection {
         if startsOver || Self.holds(manager.registeredAccountIds(), objectId) {
             // Known but never enrolled: the SDK would try again once a day. Start over, so
             // the token it could not get last time is asked for now. Or enrolled through
-            // another app than the one the token now comes from.
+            // another app than the one the token now comes from: a change of app
+            // registrations, so the app channel's `signIn.` keys and `tenant.pin` are kept
+            // through it (A6b).
+            if startsOver { Self.beforeUnenrolment(changeOfRegistrations: true, in: .standard) }
             manager.deRegisterAndUnenrollAccountId(objectId, withWipe: false)
         }
         // After any unenrolment, which clears the overrides, and before the enrolment. Nil
         // clears one, and Info.plist's value stands.
         IntuneMAMSettings.aadClientIdOverride = enrolment.clientIdOverride
         IntuneMAMSettings.aadAuthorityUriOverride = enrolment.authorityOverride
+        Self.beforeEnrolment(in: .standard)
         manager.registerAndEnrollAccountId(objectId)
     }
 
@@ -350,7 +499,12 @@ final class AppProtection {
             state = .idle
             refresh()
         }
-        guard Self.holds(IntuneMAMEnrollmentManager.instance().registeredAccountIds(), objectId) else { return }
+        // A sign-out that is part of a change of app registrations keeps the app channel's
+        // `signIn.` keys and `tenant.pin` through the unenrolment, so the change they ask for
+        // is not undone by their going (A6b). An ordinary sign-out keeps nothing, and ends a
+        // keeping under way, before and whatever the SDK holds.
+        guard Self.atSignOut(registered: Self.holds(IntuneMAMEnrollmentManager.instance().registeredAccountIds(), objectId),
+                             changeOfRegistrations: isChangeOfRegistrationsNow(), in: .standard) else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let finished = Locked(false)
             let finish: @Sendable () -> Void = {
@@ -413,7 +567,7 @@ private nonisolated final class Bridge: NSObject, IntuneMAMEnrollmentDelegate, I
                 answer.tenantId = token.tenantId
             } else {
                 answer.error = NSError(domain: "com.kainor.tenantkeep.oncall.appProtection", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "No sign-in for the TenantKeep App Protection registration."
+                    NSLocalizedDescriptionKey: "No sign-in for the app protection registration."
                 ])
             }
             completion(answer)

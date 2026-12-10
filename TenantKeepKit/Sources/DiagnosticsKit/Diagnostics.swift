@@ -403,6 +403,8 @@ public struct DiagnosticRegistrations: Sendable, Codable, Equatable {
         case readAppNotGUID
         case writeAppNotGUID
         case writeAppSameAsRead
+        case appProtectionAppNotGUID
+        case appProtectionAppSameAsAnother
         case clashWithTenantPin
         case policiesDisagree
     }
@@ -435,6 +437,8 @@ public struct DiagnosticRegistrations: Sendable, Codable, Equatable {
             case .invalid(.readClientIdNotGUID): managedRefused = .readAppNotGUID
             case .invalid(.writeClientIdNotGUID): managedRefused = .writeAppNotGUID
             case .invalid(.writeClientIdSameAsRead): managedRefused = .writeAppSameAsRead
+            case .invalid(.appProtectionClientIdNotGUID): managedRefused = .appProtectionAppNotGUID
+            case .invalid(.appProtectionClientIdSameAsAnother): managedRefused = .appProtectionAppSameAsAnother
             case .clashesWithTenantPin: managedRefused = .clashWithTenantPin
             case .settingsDisagree: managedRefused = .policiesDisagree
             }
@@ -461,6 +465,8 @@ public struct DiagnosticRegistrations: Sendable, Codable, Equatable {
             case .readAppNotGUID: why = "read app not a GUID"
             case .writeAppNotGUID: why = "write app not a GUID"
             case .writeAppSameAsRead: why = "write app is the read app"
+            case .appProtectionAppNotGUID: why = "app protection app not a GUID"
+            case .appProtectionAppSameAsAnother: why = "app protection app is the read or write app"
             case .clashWithTenantPin: why = "clash with tenant pin"
             case .policiesDisagree: why = "policies disagree"
             }

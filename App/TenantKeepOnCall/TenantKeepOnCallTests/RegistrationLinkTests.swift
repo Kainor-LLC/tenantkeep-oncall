@@ -108,6 +108,29 @@ final class RegistrationLinkTests: A4RootTestCase {
         XCTAssertEqual(window.root.answer(toLink: RegistrationLink.parse(malformed)), .notice(.malformed))
     }
 
+    /// A6 R1-4: a link a managed app opens under a policy may carry query parameters the
+    /// sending app added. Beside a complete, valid link they are ignored and the same
+    /// confirmation opens, through either scheme; beside an incomplete one the notice says
+    /// which parts TenantKeep reads.
+    func testALinkWithPartsAManagedAppAddedStillOpensTheConfirmation() async throws {
+        let window = try await makeWindow(live: false)
+        let query = "registration?tenant=" + a4Home + "&read=" + a4ReadApp + "&write=" + a4WriteApp + "&oid=abc&sourceApp=outlook"
+        var toMSAL = 0
+        var answers: [RegistrationLinkAnswer?] = []
+        for scheme in [RegistrationLink.scheme, RegistrationLink.intuneScheme] {
+            let url = try XCTUnwrap(URL(string: scheme + "://" + query))
+            XCTAssertTrue(RegistrationLinkRouter.open(url, signInLibrary: { _ in toMSAL += 1; return true },
+                                                      registrationLink: { answers.append(window.root.answer(toLink: $0)) }))
+        }
+        XCTAssertEqual(toMSAL, 0)
+        XCTAssertEqual(answers, [.confirm(try organization()), .confirm(try organization())])
+        XCTAssertNil(window.store.load(), "opening a link saves nothing")
+
+        let incomplete = link("tenant=" + a4Home + "&oid=abc")
+        XCTAssertEqual(window.root.answer(toLink: RegistrationLink.parse(incomplete)), .notice(.unknownParameter))
+        XCTAssertTrue(RegistrationLinkNotice.unknownParameter.message.contains("(tenant, read, write and protection)"))
+    }
+
     // MARK: - what a window answers
 
     func testSignedOutAGoodLinkOpensTheConfirmationAndSavesNothing() async throws {
@@ -132,7 +155,7 @@ final class RegistrationLinkTests: A4RootTestCase {
         let window = try await makeWindow(live: false)
         let cases: [(URL, RegistrationLinkNotice)] = [
             (URL(string: "tenantkeep-oncall://elsewhere?tenant=" + a4Home)!, .malformed),
-            (link("tenant=" + a4Home + "&read=" + a4ReadApp + "&extra=1"), .unknownParameter),
+            (link("tenant=" + a4Home + "&extra=1"), .unknownParameter),
             (link("tenant=" + a4Home + "&read=nope"), .invalid(.readClientIdNotGUID)),
         ]
         for (url, notice) in cases {

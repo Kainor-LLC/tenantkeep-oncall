@@ -140,12 +140,7 @@ struct SettingsGeneralPage: View {
                 Your organization's Intune app protection policy applies to TenantKeep on \
                 this device. It can require a PIN, limit copying out of the app, and remove \
                 what the app holds.
-                """ : """
-                For organizations that protect apps with Microsoft Intune. Turning this on \
-                signs you in to TenantKeep App Protection, which your organization approves \
-                separately, and asks Intune whether a policy applies to you. With no policy, \
-                nothing changes.
-                """)
+                """ : AppProtectionWords.footerNow)
         }
     }
 

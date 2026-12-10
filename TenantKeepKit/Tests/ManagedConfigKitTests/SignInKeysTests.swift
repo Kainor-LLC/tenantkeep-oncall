@@ -3,7 +3,8 @@ import XCTest
 
 // A3 (CUSTOM-APP-PLAN.md, The Design 2 and 3): the `signIn.` keys, the organization's own app
 // registrations from Intune app configuration. Read by value, refused by kind, clashing with
-// `tenant.pin`, and read from the managed devices policy only (A3 R1-1).
+// `tenant.pin`, and, since A6b, read from both channels (A3 R1-1 is answered by keeping the
+// app channel's through a change of app registrations, `AppChannelKeep`).
 
 final class SignInKeysTests: XCTestCase {
 
@@ -147,25 +148,33 @@ final class SignInKeysTests: XCTestCase {
 
     // MARK: - two channels and several policies
 
-    /// The `signIn.` keys are read from the managed devices policy only (A3 R1-1). Intune's
-    /// app channel reaches the app only while someone is enrolled, and the sign-out that
-    /// applies a change unenrols them, so keys from it would be gone before they applied.
-    func testTheAppChannelsSignInKeysAreNotUsedAndAreListed() {
+    /// The `signIn.` keys are read from the app channel too (A6b, decided by Connor
+    /// 2026-12-09): the app keeps them through the unenrolment a change of app registrations
+    /// makes (`AppChannelKeep`), so they no longer vanish before they apply (A3 R1-1).
+    func testTheAppChannelsSignInKeysAreUsed() {
         let policies = ManagedConfiguration.appChannelPolicies([["signIn.tenantId": tenant, "signIn.readClientId": readApp]])
-        XCTAssertEqual(policies.count, 1, "the signIn. family is kept from the app channel, so it can be listed")
+        XCTAssertEqual(policies.count, 1)
         let config = ManagedConfiguration.parse(device: nil, appPolicies: policies)
-        XCTAssertFalse(config.signIn.isPresent, "nothing locks and nothing custom applies")
-        XCTAssertNil(config.signIn.refusal)
-        XCTAssertEqual(config.appliedKeys, [])
-        XCTAssertEqual(config.problems, [
-            "signIn.tenantId: read from a managed devices policy only, so it is not used (managed apps policy)",
-            "signIn.readClientId: read from a managed devices policy only, so it is not used (managed apps policy)",
-        ])
-        XCTAssertTrue(config.reportLines.isEmpty, "no refusal by kind: the keys were never read")
+        XCTAssertTrue(config.signIn.isPresent)
+        XCTAssertTrue(config.signIn.isUsable)
+        XCTAssertEqual(config.signIn.tenantId, tenant)
+        XCTAssertEqual(config.signIn.readClientId, readApp)
+        XCTAssertEqual(config.appliedKeys, ["signIn.tenantId", "signIn.readClientId"])
+        XCTAssertEqual(config.problems, [])
+        XCTAssertTrue(config.reportLines.isEmpty)
 
         let single = ManagedConfiguration.parse(device: nil, appChannel: keys(tenantId: tenant, read: readApp, write: writeApp))
-        XCTAssertFalse(single.signIn.isPresent)
-        XCTAssertEqual(single.problems.count, 3)
+        XCTAssertTrue(single.signIn.isUsable)
+        XCTAssertEqual(single.signIn.writeClientId, writeApp)
+        XCTAssertEqual(single.problems, [])
+    }
+
+    /// A malformed key from the app channel is refused by kind, as from the device channel.
+    func testTheAppChannelsSignInKeysAreRefusedByKind() {
+        let config = ManagedConfiguration.parse(device: nil, appChannel: keys(tenantId: tenant, read: "not-a-guid"))
+        XCTAssertTrue(config.signIn.isPresent, "present, so it locks")
+        XCTAssertEqual(config.signIn.refusal, .readClientIdNotGUID)
+        XCTAssertFalse(config.signIn.isUsable)
     }
 
     func testTheDeviceChannelAloneIsEnough() {
@@ -176,20 +185,32 @@ final class SignInKeysTests: XCTestCase {
         XCTAssertEqual(config.problems, [])
     }
 
-    /// What the app channel sets never changes or unsettles the device channel's keys.
-    func testTheDeviceChannelsKeysAreUsedWhateverTheAppChannelSets() {
+    /// Where the two channels set the keys differently, none of them is used, as for two
+    /// policies (A6b): one channel cannot quietly override the other's registrations.
+    func testTwoChannelsThatDisagreeUseNeither() {
         let config = ManagedConfiguration.parse(device: keys(tenantId: tenant, read: readApp),
                                                 appChannel: keys(tenantId: otherTenant, read: writeApp))
-        XCTAssertTrue(config.signIn.isUsable)
-        XCTAssertEqual(config.signIn.tenantId, tenant)
-        XCTAssertEqual(config.signIn.readClientId, readApp)
-        XCTAssertTrue(config.reportLines.isEmpty)
-        XCTAssertEqual(config.problems.filter { $0.hasPrefix("signIn") }.count, 2, "the app channel's two keys, listed as not used")
+        XCTAssertTrue(config.signIn.isPresent)
+        XCTAssertEqual(config.signIn.refusal, .settingsDisagree)
+        XCTAssertFalse(config.signIn.isUsable)
+        XCTAssertEqual(config.problems.filter { $0.hasPrefix("signIn") },
+                       ["signIn: two policies set different values, so TenantKeep's own app registrations are used"])
+
+        let same = ManagedConfiguration.parse(device: keys(tenantId: tenant, read: readApp),
+                                              appChannel: keys(tenantId: tenant, read: readApp))
+        XCTAssertTrue(same.signIn.isUsable)
+        XCTAssertEqual(same.problems, [])
     }
 
-    // The rule for two sources that set the keys differently stays for when the app
-    // channel's keys are read (A6). Today only the device channel sets them, so the rule is
-    // checked on sources as parsed, before the app channel's keys are taken out.
+    /// A `tenant.pin` from the app channel is checked against the app channel's own tenant.
+    func testTheAppChannelsPinIsCheckedAgainstItsOwnSignInKeys() {
+        var both = keys(tenantId: otherTenant, read: readApp)
+        both["tenant.pin"] = tenant
+        let config = ManagedConfiguration.parse(device: nil, appChannel: both)
+        XCTAssertEqual(config.signIn.refusal, .clashesWithTenantPin)
+    }
+
+    // The rule for two sources that set the keys differently, checked on sources as parsed.
 
     private func combined(_ sources: [String: Any]...) -> ManagedConfiguration {
         ManagedConfiguration.settled(ManagedConfiguration.combine(sources.map { ManagedConfiguration.parseKeys($0) }) { key, _ in
