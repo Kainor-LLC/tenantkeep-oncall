@@ -775,6 +775,12 @@ public actor DemoUserActionsProvider: UserActionsProviding {
 
     public func checkRoles(_ kind: UserActionKind, on target: UserActionTarget) async -> ActionOutcome? { nil }
 
+    /// This provider, refusing an action as the live gate does while none of its roles is
+    /// active in `roles`, the demo customer's own eligible access. The same in-memory log.
+    public nonisolated func checkingRoles(in roles: DemoPrivilegedAccessProvider) -> DemoRoleCheckedUserActions {
+        DemoRoleCheckedUserActions(base: self, roles: roles)
+    }
+
     public func logOffGate(_ kind: UserActionKind, on target: UserActionTarget, outcome: ActionOutcome) async {
         await record(kind.title, target)
     }
@@ -798,4 +804,53 @@ public actor DemoUserActionsProvider: UserActionsProviding {
     }
 
     public var shiftLog: any ShiftLogging { log }
+}
+
+/// Demo user actions under a demo customer's roles: an action whose roles are eligible
+/// there and none active comes back `.needsActivation`, at the confirmation and again
+/// before the demo send, as `ActionRunner` does live; once one is activated in the demo it
+/// goes through. Nothing here reaches Microsoft: both parts are demo providers.
+public struct DemoRoleCheckedUserActions: UserActionsProviding {
+    public let base: DemoUserActionsProvider
+    public let roles: DemoPrivilegedAccessProvider
+
+    public func run(_ kind: UserActionKind, on target: UserActionTarget) async -> ActionOutcome {
+        if let gate = await checkRoles(kind, on: target) { return gate }
+        return await base.run(kind, on: target)
+    }
+
+    public func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
+        await base.resume(kind, on: target, satisfying: challenge, confirmedAt: confirmedAt)
+    }
+
+    public func methods(of target: UserActionTarget) async throws -> [AuthenticationMethodRef] {
+        try await base.methods(of: target)
+    }
+
+    public func authenticationWipe(_ target: UserActionTarget, satisfying challenge: ClaimsChallenge?, confirmedAt: Date) async -> AuthenticationWipeResult {
+        if let gate = await checkRoles(.authenticationWipe, on: target) {
+            return AuthenticationWipeResult(outcome: gate)
+        }
+        return await base.authenticationWipe(target, satisfying: challenge, confirmedAt: confirmedAt)
+    }
+
+    public func checkRoles(_ kind: UserActionKind, on target: UserActionTarget) async -> ActionOutcome? {
+        await roles.roleCheck(kind.requiredRoles).map { .needsActivation(eligible: $0) }
+    }
+
+    public func logOffGate(_ kind: UserActionKind, on target: UserActionTarget, outcome: ActionOutcome) async {
+        await base.logOffGate(kind, on: target, outcome: outcome)
+    }
+
+    public func lastLogEntry(userId: String) async -> ShiftLogEntry? {
+        await base.lastLogEntry(userId: userId)
+    }
+
+    public func devices(of target: UserActionTarget) async throws -> [UserDevice] {
+        try await base.devices(of: target)
+    }
+
+    public func snapshot(of target: UserActionTarget) async -> PersonSnapshot {
+        await base.snapshot(of: target)
+    }
 }

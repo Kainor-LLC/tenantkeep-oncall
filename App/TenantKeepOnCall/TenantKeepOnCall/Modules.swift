@@ -229,7 +229,8 @@ struct PeopleColumns {
     /// The selected person's groups; nil when group changes are off.
     var makeGroups: ((GroupMember) -> PersonGroupsModel)? = nil
     /// The PIM activation sheet behind "Activate your role" in Actions and the leaver
-    /// checklist, as on the device screen. Nil when Privileged Access is off, and in demo.
+    /// checklist, as on the device screen. Nil when Privileged Access is off. In demo data
+    /// the shell fills it with the demo column's screen (`ModuleShell.withDemoActivation`).
     var privilegedSheet: (() -> PrivilegedAccessView)? = nil
 }
 
@@ -281,7 +282,8 @@ struct CredentialsColumns {
     var tenantSwitcher: (() -> TenantSwitcherView)? = nil
     var onAppearRefresh: (() async -> Void)? = nil
     var tenantBanner: (label: String, isAwayFromHome: Bool)? = nil
-    let detailBuilder: (ManagedDeviceSummary) -> DeviceDetailView
+    /// A `var` so the demo shell can give the device screen its Activate sheet.
+    var detailBuilder: (ManagedDeviceSummary) -> DeviceDetailView
 }
 
 struct ModuleShell: View {
@@ -295,8 +297,9 @@ struct ModuleShell: View {
     private let tenantPulse: TenantPulseColumns
     private let security: SecurityColumns
     private let settingsBuilder: () -> SettingsView
-    /// The privileged access column. Nil in demo, where there is no account to activate
-    /// anything for, and the column says so.
+    /// The privileged access column. In demo data it is the demo provider's screen, which
+    /// also becomes a demo device's and person's Activate sheet (`withDemoActivation`). Nil
+    /// gives the column's "Needs a signed-in account".
     private let privilegedColumn: (() -> PrivilegedAccessView)?
     @StateModel private var approvalsModel: ApprovalsModel
     /// The Activate column's form, kept across module and tab switches.
@@ -429,13 +432,15 @@ struct ModuleShell: View {
         _pendingSearch = pendingSearch
         self.isDemo = isDemo
         self.isPro = isPro
+        let (credentials, signInTriage) = Self.withDemoActivation(
+            credentials, signInTriage, isDemo: isDemo, column: privilegedColumn)
         self.credentials = credentials
         self.signInTriage = signInTriage
         self.groups = groups
         self.conditionalAccess = conditionalAccess
         self.tenantPulse = tenantPulse
         self.security = security
-        self.settingsBuilder = settingsBuilder
+        self.settingsBuilder = Self.withDemoActivation(settings: settingsBuilder, isDemo: isDemo, column: privilegedColumn)
         self.privilegedColumn = privilegedColumn
         _listModel = StateModel(wrappedValue: credentials.makeListModel())
         _policyModel = StateModel(wrappedValue: conditionalAccess.makeListModel())
@@ -447,6 +452,58 @@ struct ModuleShell: View {
         _digestModel = StateModel(wrappedValue: security.makeDigestModel())
         _approvalsModel = StateModel(wrappedValue: makeApprovals())
         _selectedModule = State(initialValue: AppModule.lastUsed)
+    }
+
+    /// In demo data, a device's screen and a person's actions get the demo column's own
+    /// Activate screen as their sheet, so "Activate your role" is offered where the live app
+    /// offers it: after a role refusal, with role activation switched on, unless the
+    /// organization turned Privileged Access off. The column is the demo provider's
+    /// (`PrivilegedAccessView.demo`), which holds no sign-in and sends nothing, and the sheet
+    /// shares its in-memory activations. The refusal that draws the button comes from the
+    /// demo action providers checking that same provider's roles
+    /// (`DemoDeviceActionsProvider.checkingRoles(in:)` and the user actions' one). The root
+    /// does not pass those in yet: that wiring in `TenantKeepOnCallApp.swift` is W1 item 7's,
+    /// and until it lands the demo shows no refusal and so no button. Outside demo the root
+    /// gives the live sheet and this changes nothing; a sheet the caller already gave is kept.
+    static func withDemoActivation(
+        _ credentials: CredentialsColumns,
+        _ people: PeopleColumns,
+        isDemo: Bool,
+        column: (() -> PrivilegedAccessView)?
+    ) -> (CredentialsColumns, PeopleColumns) {
+        guard isDemo, let column else { return (credentials, people) }
+        var credentials = credentials
+        var people = people
+        let builder = credentials.detailBuilder
+        credentials.detailBuilder = { device in
+            var view = builder(device)
+            if view.privilegedSheet == nil, AppModule.privilegedAccess.isEnabled {
+                view.privilegedSheet = { column().asSheet(deviceName: device.deviceName) }
+            }
+            return view
+        }
+        if people.privilegedSheet == nil, AppModule.privilegedAccess.isEnabled {
+            people.privilegedSheet = { column().asSheet(deviceName: nil) }
+        }
+        return (credentials, people)
+    }
+
+    /// In demo data, Settings' "Activate a role now" opens the demo column's own screen, as
+    /// the live Settings opens the live one once role activation is on. Outside demo, or
+    /// with a sheet the caller already gave, the builder is returned untouched.
+    static func withDemoActivation(
+        settings builder: @escaping () -> SettingsView,
+        isDemo: Bool,
+        column: (() -> PrivilegedAccessView)?
+    ) -> () -> SettingsView {
+        guard isDemo, let column else { return builder }
+        return {
+            var view = builder()
+            if view.privilegedSheet == nil, AppModule.privilegedAccess.isEnabled {
+                view.privilegedSheet = { column().asSheet(deviceName: nil) }
+            }
+            return view
+        }
     }
 
     var body: some View {

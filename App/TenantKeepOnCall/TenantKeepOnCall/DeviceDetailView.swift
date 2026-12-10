@@ -1358,7 +1358,8 @@ struct DeviceDetailView: View {
     @Environment(\.confirmMethod) private var confirm
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    /// Opens the PIM activation sheet. Nil in demo and wherever PIM does not apply.
+    /// Opens the PIM activation sheet. Nil wherever PIM does not apply. In demo data the
+    /// shell gives the demo column's screen (`ModuleShell.withDemoActivation`).
     var privilegedSheet: (() -> PrivilegedAccessView)? = nil
     /// The device actions, built by the root when the Settings toggle is on. Nil means the
     /// section explains how to turn them on.

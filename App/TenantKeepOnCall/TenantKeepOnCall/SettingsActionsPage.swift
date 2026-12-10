@@ -13,7 +13,8 @@ struct SettingsActionsPage: View {
     var requestUserActionsConsent: (() async -> String?)? = nil
     /// Requests consent for the group membership scopes. Nil in demo.
     var requestGroupWritesConsent: (() async -> String?)? = nil
-    /// Requests consent for the PIM activation scopes. Nil in demo.
+    /// Requests consent for the PIM activation scopes. Nil in demo, and when the
+    /// organization turned Privileged Access off.
     var requestPrivilegedConsent: (() async -> String?)? = nil
     /// Opens the activation sheet, injected so Settings need not know about Graph.
     var privilegedSheet: (() -> PrivilegedAccessView)? = nil
@@ -314,7 +315,7 @@ struct SettingsActionsPage: View {
     /// permission has not been granted just produces a failure the user cannot act on.
     @ViewBuilder
     private var privilegedAccessSection: some View {
-        if requestPrivilegedConsent != nil {
+        if offersRoleActivation {
             Section {
                 Toggle("Allow role activation", isOn: Binding(
                     get: { settings.privilegedActivationEnabled },
@@ -359,25 +360,39 @@ struct SettingsActionsPage: View {
         }
     }
 
+    /// Whether the role activation switch is shown. With an account, when the root gives the
+    /// permission request, which it does only while the organization has Privileged Access
+    /// on. In demo data, which asks for no permission, by the same switch, so the switch
+    /// works as the other actions' switches do there and a demo device or person offers
+    /// Activate where the live app does.
+    var offersRoleActivation: Bool {
+        requestPrivilegedConsent != nil || (isDemo && AppModule.privilegedAccess.isEnabled)
+    }
+
     private func enablePrivilegedActivation() async {
         privilegedConsentError = nil
-        guard let requestPrivilegedConsent else { return }
-
-        if isDemo {
-            settings.privilegedActivationEnabled = true
-            privilegedConsentError = "Demo mode: no permission was actually requested."
-            return
-        }
-
         isRequestingPrivilegedConsent = true
         defer { isRequestingPrivilegedConsent = false }
+        privilegedConsentError = await Self.enablePrivilegedActivation(
+            settings: settings, isDemo: isDemo, request: requestPrivilegedConsent)
+    }
 
-        if let error = await requestPrivilegedConsent() {
-            settings.privilegedActivationEnabled = false
-            privilegedConsentError = error
-        } else {
+    /// Turns role activation on, asking for its permission first with an account. Returns
+    /// the line to show under the switch, or nil. Demo data asks for nothing and says so.
+    static func enablePrivilegedActivation(
+        settings: AppSettings, isDemo: Bool, request: (() async -> String?)?
+    ) async -> String? {
+        if isDemo {
             settings.privilegedActivationEnabled = true
+            return "Demo mode: no permission was actually requested."
         }
+        guard let request else { return nil }
+        if let error = await request() {
+            settings.privilegedActivationEnabled = false
+            return error
+        }
+        settings.privilegedActivationEnabled = true
+        return nil
     }
 
     // MARK: - macOS

@@ -232,14 +232,15 @@ final class ActivationEntryTests: XCTestCase {
     }
 
     /// Activates `button` as VoiceOver would, reads the sheet it presents, and closes it.
-    private func sheetWords(after button: NSObject, in window: UIWindow) async throws -> [String] {
+    private func sheetWords(after button: NSObject, in window: UIWindow,
+                            showing: String = "Access activated") async throws -> [String] {
         let root = try XCTUnwrap(window.rootViewController)
         XCTAssertTrue(button.accessibilityActivate(), "the button takes the tap")
         // Left alone while the sheet comes up, as a person would. Polled from the tap, this
         // test passed with review R1-1's stale first sheet in place; the reason was not
         // pinned down, so the waits stay.
         try? await Task.sleep(for: .milliseconds(1500))
-        await settle { root.presentedViewController.map { labels($0.view).contains("Access activated") } ?? false }
+        await settle { root.presentedViewController.map { labels($0.view).contains(showing) } ?? false }
         let presented = try XCTUnwrap(root.presentedViewController, "the sheet is up")
         let read = labels(try XCTUnwrap(presented.view))
         await withCheckedContinuation { done in presented.dismiss(animated: false) { done.resume() } }
@@ -363,6 +364,162 @@ final class ActivationEntryTests: XCTestCase {
                 let read = try await sheetWords(after: button, in: window)
                 XCTAssertTrue(read.contains(ActivationEntry.settings.activatedFooter), "\(read)")
                 XCTAssertFalse(read.contains { $0.contains("Go back") || $0.contains("reveal") }, "\(read)")
+            }
+        }
+    }
+
+    // MARK: - demo data (C11 item 2)
+
+    /// A clock a test moves, for the demo provider's sense of now.
+    private final class DemoClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = Date()
+        var now: Date { lock.withLock { value } }
+        func advance(_ seconds: TimeInterval) { lock.withLock { value += seconds } }
+    }
+
+    private let demoTarget = DeviceActionTarget(managedDeviceId: "md-1", deviceName: "LT-FIELD-207", platform: .windows,
+                                                ownerType: "company", hasEntraIdentity: true)
+    private let demoPerson = UserActionTarget(userId: "u1", userPrincipalName: "jane@contoso.example", displayName: "Jane")
+
+    /// The demo shell's device screen and person sheet, as `ModuleShell` builds them, over
+    /// the demo column for `provider`, with a device whose actions are `actions`.
+    private func demoShell(_ provider: DemoPrivilegedAccessProvider, actions: DeviceActionsModel?)
+        -> (device: (ManagedDeviceSummary) -> DeviceDetailView, person: (() -> PrivilegedAccessView)?) {
+        let makeActions: (() -> DeviceActionsModel)? = actions.map { model in { model } }
+        let (credentials, people) = ModuleShell.withDemoActivation(
+            CredentialsColumns(
+                makeListModel: { DeviceListModel(inventory: DemoInventoryProvider(latency: .zero)) },
+                detailBuilder: { device in
+                    DeviceDetailView(model: DeviceDetailModel(device: device,
+                                                              provider: DemoLapsProvider(platform: .windows, latency: .milliseconds(1)),
+                                                              bitLocker: DemoBitLockerService(), isDemo: true),
+                                     makeActionsModel: makeActions)
+                }),
+            PeopleColumns(makeModel: { SignInTriageModel(provider: DemoSignInTriageProvider()) },
+                          makeDirectory: { PeopleDirectoryModel(provider: DemoSignInTriageProvider()) }),
+            isDemo: true,
+            column: { PrivilegedAccessView.demo(provider) })
+        return (credentials.detailBuilder, people.privilegedSheet)
+    }
+
+    /// Activates the demo access called `label` through `sheet`'s own closures, with what its
+    /// demo policy asks for.
+    private func activate(_ label: String, through sheet: PrivilegedAccessView) async throws {
+        let access = try XCTUnwrap(DemoPrivilegedAccessProvider.samples().first { $0.label == label })
+        let policy = await sheet.policy(access)
+        guard case .success(.activated) = await sheet.activate(access, "On-call work", "CHG-1042", "PT1H", policy) else {
+            return XCTFail("\(label) did not activate in the demo")
+        }
+    }
+
+    /// A demo device, with the demo providers the shell is given: while the demo's Intune
+    /// Administrator is active the action goes through, as it would live. Once that has
+    /// ended, the action is refused for a role, nothing is logged, and "Activate your role"
+    /// opens the demo screen; activating Intune Administrator there lets the action through.
+    func testADemoDeviceOffersActivateOnceItsRoleHasEnded() async throws {
+        try await withActivationOn {
+            try await withAccessibility {
+                let clock = DemoClock()
+                let roles = DemoPrivilegedAccessProvider(latency: .zero, now: { clock.now })
+                let demoActions = DemoDeviceActionsProvider(latency: .zero)
+                let provider = demoActions.checkingRoles(in: roles)
+                let actions = DeviceActionsModel(target: demoTarget, provider: provider, authenticate: { _ in .authenticated })
+
+                await actions.run(.sync, confirmedAt: Date())
+                XCTAssertTrue(actions.eligibleForActivation.isEmpty, "Intune Administrator is active at the start")
+                let first = await demoActions.lastLogEntry(managedDeviceId: demoTarget.managedDeviceId)
+                XCTAssertNotNil(first, "the demo action went through")
+
+                clock.advance(3 * 3600)
+                await actions.run(.sync, confirmedAt: Date())
+                XCTAssertEqual(Set(actions.eligibleForActivation.map(\.label)), ["Intune Administrator", "Global Administrator"])
+                let refused = await demoActions.lastLogEntry(managedDeviceId: demoTarget.managedDeviceId)
+                XCTAssertEqual(refused?.at, first?.at, "a refused action logs nothing")
+
+                let screen = demoShell(roles, actions: actions).device(DemoInventoryProvider.fleet[0])
+                let window = try hostCaller(screen)
+                await settle { (try? buttons("Activate your role", in: window).count) == 1 }
+                let button = try XCTUnwrap(try buttons("Activate your role", in: window).first)
+                let read = try await sheetWords(after: button, in: window, showing: PrivilegedAccessView.demoActivateFooter)
+                XCTAssertTrue(read.contains { $0.hasPrefix("Intune Administrator, ") }, "\(read)")
+                XCTAssertTrue(read.contains(PrivilegedAccessView.demoActivateFooter), "\(read)")
+                XCTAssertFalse(read.contains(PrivilegedAccessView.activateFooter), "\(read)")
+
+                try await activate("Intune Administrator", through: try XCTUnwrap(screen.privilegedSheet)())
+                await actions.run(.sync, confirmedAt: Date())
+                XCTAssertTrue(actions.eligibleForActivation.isEmpty, "the activated role lets it through")
+                let after = await demoActions.lastLogEntry(managedDeviceId: demoTarget.managedDeviceId)
+                XCTAssertNotEqual(after?.at, first?.at, "the action went through once activated")
+            }
+        }
+    }
+
+    /// A demo person, with the demo providers the shell is given: the demo's Global
+    /// Administrator is eligible and not active, so an action is refused for it and the page
+    /// offers "Activate your role", which opens the demo screen; once Global Administrator
+    /// is activated there the action goes through. The sign-in method wipe is held the same
+    /// way, and nothing held is logged.
+    func testADemoPersonOffersActivateUntilTheRoleIsActive() async throws {
+        try await withActivationOn {
+            try await withAccessibility {
+                let roles = DemoPrivilegedAccessProvider(latency: .zero)
+                let demoUsers = DemoUserActionsProvider(latency: .zero)
+                let provider = demoUsers.checkingRoles(in: roles)
+                let model = UserActionsModel(target: demoPerson, provider: provider,
+                                             tapIssuer: DemoTemporaryAccessPassService(), authenticate: { _ in .authenticated })
+                model.tapped(.revokeSessions)
+                await settle { !model.eligibleForActivation.isEmpty }
+                XCTAssertEqual(model.eligibleForActivation.map(\.label), ["Global Administrator"])
+                guard case .needsActivation = await provider.run(.revokeSessions, on: demoPerson) else {
+                    return XCTFail("the demo send is held too")
+                }
+                let wipe = await provider.authenticationWipe(demoPerson, satisfying: nil, confirmedAt: Date())
+                guard case .needsActivation? = wipe.outcome else { return XCTFail("the wipe is held: \(wipe)") }
+                XCTAssertTrue(wipe.removed.isEmpty)
+                let held = await demoUsers.lastLogEntry(userId: demoPerson.userId)
+                XCTAssertNil(held, "nothing held is logged")
+
+                let sheet = try XCTUnwrap(demoShell(roles, actions: nil).person, "the demo person has a sheet")
+                let window = try hostCaller(PersonActionsPage(make: { model }, mode: .actions, makeDeviceActions: nil,
+                                                              privilegedSheet: sheet))
+                await settle { (try? buttons("Activate your role", in: window).count) == 1 }
+                let button = try XCTUnwrap(try buttons("Activate your role", in: window).first)
+                let read = try await sheetWords(after: button, in: window, showing: PrivilegedAccessView.demoActivateFooter)
+                XCTAssertTrue(read.contains { $0.hasPrefix("Global Administrator, ") }, "\(read)")
+                XCTAssertFalse(read.contains(PrivilegedAccessView.activateFooter), "\(read)")
+
+                try await activate("Global Administrator", through: sheet())
+                let check = await provider.checkRoles(.revokeSessions, on: demoPerson)
+                XCTAssertNil(check, "the activated role lets it through")
+                guard case .requested = await provider.run(.revokeSessions, on: demoPerson) else {
+                    return XCTFail("the demo action did not go through once activated")
+                }
+                let logged = await demoUsers.lastLogEntry(userId: demoPerson.userId)
+                XCTAssertNotNil(logged)
+            }
+        }
+    }
+
+    /// Demo Settings with "Allow role activation" on: the Settings the shell gives carries
+    /// the demo sheet, and "Activate a role now" opens the demo screen (review R1-2).
+    func testDemoSettingsOffersActivateARoleNow() async throws {
+        try await withActivationOn {
+            try await withAccessibility {
+                let roles = DemoPrivilegedAccessProvider(latency: .zero)
+                let settings = ModuleShell.withDemoActivation(
+                    settings: { SettingsView(settings: AppSettings.shared, requestDeviceActionsConsent: { nil }, isDemo: true, tenantId: nil) },
+                    isDemo: true, column: { PrivilegedAccessView.demo(roles) })()
+                let sheet = try XCTUnwrap(settings.privilegedSheet, "demo Settings has the demo sheet")
+                let window = try hostCaller(SettingsActionsPage(
+                    settings: AppSettings.shared, isDemo: true,
+                    requestDeviceActionsConsent: { XCTFail("no consent"); return nil },
+                    privilegedSheet: sheet))
+                await settle { (try? buttons("Activate a role now", in: window).count) == 1 }
+                let button = try XCTUnwrap(try buttons("Activate a role now", in: window).first)
+                let read = try await sheetWords(after: button, in: window, showing: PrivilegedAccessView.demoActivateFooter)
+                XCTAssertTrue(read.contains { $0.hasPrefix("Global Administrator, ") }, "\(read)")
+                XCTAssertFalse(read.contains(PrivilegedAccessView.activateFooter), "\(read)")
             }
         }
     }

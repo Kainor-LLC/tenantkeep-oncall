@@ -4,7 +4,12 @@ import AuthKit
 import ApprovalsKit
 import ManagedConfigKit
 import PrivilegedAccessKit
+import InventoryKit
+import CredentialKit
+import SignInTriageKit
 import WatchBridgeKit
+import DeviceActionsKit
+import UserActionsKit
 @testable import TenantKeepOnCall
 
 // Privileged Access, Activate, in demo data (V2.1-PLAN.md, item 14). Until 2.1 the demo
@@ -154,6 +159,11 @@ final class DemoActivateTests: XCTestCase {
             XCTAssertTrue(demoRead.contains(PrivilegedAccessView.demoActivateFooter), "\(demoRead)")
             XCTAssertFalse(demoRead.contains(PrivilegedAccessView.activateFooter), "\(demoRead)")
             XCTAssertTrue(demoRead.contains { $0.contains("This is demo data, so there is no sign-in prompt.") }, "\(demoRead)")
+            // The Reason footer, drawn, is the demo's (C11 item 1).
+            let policy = DemoPrivilegedAccessProvider.samplePolicy(
+                for: try XCTUnwrap(DemoPrivilegedAccessProvider.samples().first { $0.label == "Global Administrator" }))
+            XCTAssertTrue(demoRead.contains(PrivilegedAccessView.reasonFooter(policy, isDemo: true)), "\(demoRead)")
+            XCTAssertFalse(demoRead.contains { $0.contains("Your organization") || $0.hasPrefix("The reason is recorded") }, "\(demoRead)")
             XCTAssertFalse(demoRead.contains { $0.contains("expect a sign-in prompt") }, "\(demoRead)")
 
             var live = demo
@@ -162,7 +172,192 @@ final class DemoActivateTests: XCTestCase {
             XCTAssertTrue(liveRead.contains(PrivilegedAccessView.activateFooter), "\(liveRead)")
             XCTAssertFalse(liveRead.contains(PrivilegedAccessView.demoActivateFooter), "\(liveRead)")
             XCTAssertTrue(liveRead.contains { $0.contains("expect a sign-in prompt") }, "\(liveRead)")
+            XCTAssertTrue(liveRead.contains(PrivilegedAccessView.reasonFooter(policy, isDemo: false)), "\(liveRead)")
+            XCTAssertFalse(liveRead.contains { $0.hasPrefix("Demo mode:") }, "\(liveRead)")
         }
+    }
+
+    // MARK: - demo words (C11 item 1)
+
+    /// Every sample policy's Reason footer in demo says it is demo and names no organization;
+    /// for a real account the words are the live ones, unchanged.
+    func testTheReasonFooterUsesDemoWordsInDemo() throws {
+        for access in DemoPrivilegedAccessProvider.samples() + DemoPrivilegedAccessProvider.samples(quiet: true) {
+            let policy = DemoPrivilegedAccessProvider.samplePolicy(for: access)
+            let demo = PrivilegedAccessView.reasonFooter(policy, isDemo: true)
+            XCTAssertTrue(demo.hasPrefix("Demo mode: nothing is sent, so the reason is not recorded anywhere."), demo)
+            XCTAssertFalse(demo.contains("Your organization"), demo)
+            XCTAssertFalse(demo.contains("expect a sign-in prompt"), demo)
+            XCTAssertNotEqual(demo, PrivilegedAccessView.reasonFooter(policy, isDemo: false))
+        }
+        let intune = try XCTUnwrap(DemoPrivilegedAccessProvider.samples().first { $0.label == "Intune Administrator" })
+        let policy = DemoPrivilegedAccessProvider.samplePolicy(for: intune)
+        XCTAssertEqual(PrivilegedAccessView.reasonFooter(policy, isDemo: true),
+                       "Demo mode: nothing is sent, so the reason is not recorded anywhere. With a real account it goes in your organization's own audit log alongside the activation. The demo policy requires one. The demo policy also requires a ticket number. The longest the demo policy permits is " + ActivationPolicy.label(hours: 4) + ".")
+        XCTAssertEqual(PrivilegedAccessView.reasonFooter(policy, isDemo: false),
+                       "The reason is recorded in your organization's own audit log alongside the activation. Your organization requires one. Your organization also requires a ticket number. The longest it permits is " + ActivationPolicy.label(hours: 4) + ".")
+    }
+
+    /// Activate on demo access that is already active: the drawn explanation is the demo's,
+    /// whichever way the sheet was opened; with a real account, each way in keeps its words.
+    func testAlreadyActiveUsesDemoWordsInDemo() async throws {
+        try await withAccessibility {
+            let provider = DemoPrivilegedAccessProvider(latency: .zero)
+            let demo = PrivilegedAccessView.demo(provider)
+            for entry in ActivationEntry.allCases {
+                let state = ActivateFormState()
+                await state.load(reads(demo), defaultJustification: "On-call work")
+                let intune = try XCTUnwrap(state.eligible.first { $0.label == "Intune Administrator" })
+                state.selected = intune
+                await state.loadPolicy(for: intune, using: demo.policy)
+                state.ticket = "CHG-1042"
+                await state.activate(using: demo.activate)
+                XCTAssertEqual(state.failure?.isAlreadyActive, true)
+
+                let read = try drawn(demo.opened(from: entry).holding(state))
+                XCTAssertTrue(read.contains(PrivilegedAccessView.demoAlreadyActiveExplanation), "\(entry): \(read)")
+                XCTAssertFalse(read.contains(entry.alreadyActiveExplanation), "\(entry): \(read)")
+
+                var live = demo
+                live.isDemo = false
+                let liveRead = try drawn(live.opened(from: entry).holding(state))
+                XCTAssertTrue(liveRead.contains(entry.alreadyActiveExplanation), "\(entry): \(liveRead)")
+                XCTAssertFalse(liveRead.contains(PrivilegedAccessView.demoAlreadyActiveExplanation), "\(entry): \(liveRead)")
+            }
+        }
+    }
+
+    // MARK: - Activate from a demo device or person (C11 item 2)
+
+    private func demoDeviceScreen(_ device: ManagedDeviceSummary) -> DeviceDetailView {
+        DeviceDetailView(model: DeviceDetailModel(
+            device: device, provider: DemoLapsProvider(platform: device.platform, latency: .zero),
+            bitLocker: DemoBitLockerService(), isDemo: true))
+    }
+
+    private func demoPeople() -> PeopleColumns {
+        PeopleColumns(makeModel: { SignInTriageModel(provider: DemoSignInTriageProvider()) },
+                      makeDirectory: { PeopleDirectoryModel(provider: DemoSignInTriageProvider()) })
+    }
+
+    private func demoCredentials() -> CredentialsColumns {
+        CredentialsColumns(makeListModel: { DeviceListModel(inventory: DemoInventoryProvider(latency: .zero)) },
+                           detailBuilder: { self.demoDeviceScreen($0) })
+    }
+
+    /// The demo shell gives a demo device and a person the demo column's own screen as a
+    /// sheet: demo, no sign-in, the device named in the reason, and an activation that lands
+    /// in the same in-memory list the module column and the watch read.
+    func testTheDemoShellGivesADeviceAndAPersonTheDemoSheet() async throws {
+        let provider = DemoPrivilegedAccessProvider(latency: .zero)
+        let (credentials, people) = ModuleShell.withDemoActivation(
+            demoCredentials(), demoPeople(), isDemo: true, column: { PrivilegedAccessView.demo(provider) })
+        let device = DemoInventoryProvider.fleet[0]
+
+        let deviceSheet = try XCTUnwrap(credentials.detailBuilder(device).privilegedSheet, "the device screen has a sheet")()
+        let personSheet = try XCTUnwrap(people.privilegedSheet, "a person's actions have a sheet")()
+        for sheet in [deviceSheet, personSheet] {
+            XCTAssertTrue(sheet.isDemo)
+            XCTAssertFalse(sheet.isEmbedded, "a sheet, with its own Done")
+            XCTAssertNil(sheet.requestConsent)
+            XCTAssertNil(sheet.signInAfterEnd)
+            XCTAssertNil(sheet.state, "a sheet keeps its own form, not the column's")
+        }
+        XCTAssertEqual(deviceSheet.deviceName, device.deviceName)
+        XCTAssertNil(personSheet.deviceName)
+
+        let cda = try XCTUnwrap(DemoPrivilegedAccessProvider.samples().first { $0.label == "Cloud Device Administrator" })
+        guard case .success(.activated) = await deviceSheet.activate(cda, "Device will not enroll", nil, "PT1H", .unknown) else {
+            return XCTFail("the device's demo sheet did not activate")
+        }
+        let ops = try XCTUnwrap(DemoPrivilegedAccessProvider.samples().first { $0.label == "Ops On-Call (PIM)" })
+        guard case .success(.activated) = await personSheet.activate(ops, "Covering the rota", nil, "PT1H", .unknown) else {
+            return XCTFail("the person's demo sheet did not activate")
+        }
+        let active = await provider.activeAccess().map { $0.name }
+        XCTAssertTrue(active.contains("Cloud Device Administrator"), "\(active)")
+        XCTAssertTrue(active.contains("Ops On-Call (PIM)"), "\(active)")
+    }
+
+    /// Outside demo the shell changes nothing: the root's sheets, or none, as given.
+    func testOutsideDemoTheShellAddsNoSheet() throws {
+        let (credentials, people) = ModuleShell.withDemoActivation(
+            demoCredentials(), demoPeople(), isDemo: false,
+            column: { PrivilegedAccessView.demo(DemoPrivilegedAccessProvider(latency: .zero)) })
+        XCTAssertNil(credentials.detailBuilder(DemoInventoryProvider.fleet[0]).privilegedSheet)
+        XCTAssertNil(people.privilegedSheet)
+        let settings = ModuleShell.withDemoActivation(
+            settings: demoSettings, isDemo: false,
+            column: { PrivilegedAccessView.demo(DemoPrivilegedAccessProvider(latency: .zero)) })
+        XCTAssertNil(settings().privilegedSheet)
+    }
+
+    private func demoSettings() -> SettingsView {
+        SettingsView(settings: AppSettings.shared, requestDeviceActionsConsent: { nil }, isDemo: true, tenantId: nil)
+    }
+
+    /// The second sample customer has only Helpdesk Administrator, which no action needs, so
+    /// nothing is refused there: the live gate also lets Microsoft decide when nothing it
+    /// needs is eligible.
+    func testTheQuietDemoCustomerRefusesNothing() async {
+        let roles = DemoPrivilegedAccessProvider(latency: .zero, quiet: true)
+        let device = DemoDeviceActionsProvider(latency: .zero).checkingRoles(in: roles)
+        let users = DemoUserActionsProvider(latency: .zero).checkingRoles(in: roles)
+        let target = DeviceActionTarget(managedDeviceId: "md-1", deviceName: "LT-FIELD-207", platform: .windows,
+                                        ownerType: "company", hasEntraIdentity: true)
+        let person = UserActionTarget(userId: "u1", userPrincipalName: "jane@contoso.example", displayName: "Jane")
+        for kind in DeviceActionKind.allCases {
+            let check = await device.checkRoles(kind, on: target)
+            XCTAssertNil(check, "\(kind)")
+        }
+        for kind in UserActionKind.allCases {
+            let check = await users.checkRoles(kind, on: person)
+            XCTAssertNil(check, "\(kind)")
+        }
+    }
+
+    /// The organization's switch holds in demo as it does live: Privileged Access off, no
+    /// sheet on a device or a person, and no role activation switch in Settings.
+    func testTheDemoShellObeysPrivilegedAccessOff() async throws {
+        UserDefaults.standard.set(["modules.disabled": ["privilegedAccess"]], forKey: ManagedConfiguration.userDefaultsKey)
+        await waitFor(within: .seconds(4)) { !AppModule.privilegedAccess.isEnabled }
+        XCTAssertFalse(AppModule.privilegedAccess.isEnabled)
+        let (credentials, people) = ModuleShell.withDemoActivation(
+            demoCredentials(), demoPeople(), isDemo: true,
+            column: { PrivilegedAccessView.demo(DemoPrivilegedAccessProvider(latency: .zero)) })
+        XCTAssertNil(credentials.detailBuilder(DemoInventoryProvider.fleet[0]).privilegedSheet)
+        XCTAssertNil(people.privilegedSheet)
+        let settings = ModuleShell.withDemoActivation(
+            settings: demoSettings, isDemo: true,
+            column: { PrivilegedAccessView.demo(DemoPrivilegedAccessProvider(latency: .zero)) })
+        XCTAssertNil(settings().privilegedSheet)
+        let page = SettingsActionsPage(settings: AppSettings.shared, isDemo: true, requestDeviceActionsConsent: { nil })
+        XCTAssertFalse(page.offersRoleActivation)
+    }
+
+    /// Settings in demo shows the role activation switch, which turns on without asking
+    /// Microsoft for anything and says so, as the other actions' switches do there. With an
+    /// account the switch is shown only when the root gives the permission request.
+    func testTheDemoSwitchIsShownAndAsksForNothing() async throws {
+        let was = AppSettings.shared.privilegedActivationEnabled
+        defer { AppSettings.shared.privilegedActivationEnabled = was }
+        AppSettings.shared.privilegedActivationEnabled = false
+
+        let demoPage = SettingsActionsPage(settings: AppSettings.shared, isDemo: true, requestDeviceActionsConsent: { nil })
+        XCTAssertTrue(demoPage.offersRoleActivation)
+        let livePage = SettingsActionsPage(settings: AppSettings.shared, isDemo: false, requestDeviceActionsConsent: { nil })
+        XCTAssertFalse(livePage.offersRoleActivation)
+
+        let line = await SettingsActionsPage.enablePrivilegedActivation(
+            settings: AppSettings.shared, isDemo: true, request: { XCTFail("demo asks for nothing"); return nil })
+        XCTAssertEqual(line, "Demo mode: no permission was actually requested.")
+        XCTAssertTrue(AppSettings.shared.privilegedActivationEnabled)
+
+        AppSettings.shared.privilegedActivationEnabled = false
+        let refused = await SettingsActionsPage.enablePrivilegedActivation(
+            settings: AppSettings.shared, isDemo: false, request: { "Refused." })
+        XCTAssertEqual(refused, "Refused.")
+        XCTAssertFalse(AppSettings.shared.privilegedActivationEnabled)
     }
 
     /// After a demo activation, the outcome says nothing was sent.

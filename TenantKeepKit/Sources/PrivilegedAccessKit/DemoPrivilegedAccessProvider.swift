@@ -160,6 +160,25 @@ public actor DemoPrivilegedAccessProvider: PrivilegedAccessProviding {
             .sorted { $0.endsAt < $1.endsAt }
     }
 
+    // MARK: - the write gate's role check
+
+    /// The demo's answer to the role check the live write gate makes before a write
+    /// (`ActionRunner`): nil when one of `requiredRoleTemplateIds` is active in this demo
+    /// customer now, or when none is eligible here (the live gate then lets Microsoft
+    /// decide); otherwise the eligible demo roles that would allow it, so the demo device
+    /// and person screens offer "Activate your role" where the live app would. Reads the
+    /// in-memory list only.
+    public func roleCheck(_ requiredRoleTemplateIds: [String]) -> [EligibleAccess]? {
+        let required = Set(requiredRoleTemplateIds.map { $0.lowercased() })
+        let moment = now()
+        let roles = Self.samples(quiet: quiet).filter { access in
+            guard case .directoryRole(let roleDefinitionId, _) = access.kind else { return false }
+            return required.contains(roleDefinitionId.lowercased())
+        }
+        if roles.contains(where: { (active[$0.id] ?? .distantPast) > moment }) { return nil }
+        return roles.isEmpty ? nil : roles
+    }
+
     /// Seconds in the ISO 8601 durations PIM uses: `PT3H`, `PT30M`, `P1D`.
     static func seconds(_ iso: String) -> TimeInterval? {
         if let minutes = Self.number(iso, "^PT([0-9]{1,4})M$") { return TimeInterval(minutes * 60) }

@@ -512,4 +512,42 @@ public actor DemoDeviceActionsProvider: DeviceActionsProviding {
     }
 
     public var shiftLog: any ShiftLogging { log }
+
+    /// This provider, refusing an action as the live gate does while none of its roles is
+    /// active in `roles`, the demo customer's own eligible access. The same in-memory log.
+    public nonisolated func checkingRoles(in roles: DemoPrivilegedAccessProvider) -> DemoRoleCheckedDeviceActions {
+        DemoRoleCheckedDeviceActions(base: self, roles: roles)
+    }
+}
+
+/// Demo device actions under a demo customer's roles: an action whose roles are eligible
+/// there and none active comes back `.needsActivation`, before the confirmation and again
+/// before the demo send, as `ActionRunner` does live; once one is activated in the demo it
+/// goes through. Nothing here reaches Microsoft: both parts are demo providers.
+public struct DemoRoleCheckedDeviceActions: DeviceActionsProviding {
+    public let base: DemoDeviceActionsProvider
+    public let roles: DemoPrivilegedAccessProvider
+
+    public func record(managedDeviceId: String) async throws -> DeviceRecord {
+        try await base.record(managedDeviceId: managedDeviceId)
+    }
+
+    public func run(_ kind: DeviceActionKind, on target: DeviceActionTarget) async -> ActionOutcome {
+        if let gate = await checkRoles(kind, on: target) { return gate }
+        return await base.run(kind, on: target)
+    }
+
+    public func resume(_ kind: DeviceActionKind, on target: DeviceActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
+        await base.resume(kind, on: target, satisfying: challenge, confirmedAt: confirmedAt)
+    }
+
+    public func lastLogEntry(managedDeviceId: String) async -> ShiftLogEntry? {
+        await base.lastLogEntry(managedDeviceId: managedDeviceId)
+    }
+
+    public func checkRoles(_ kind: DeviceActionKind, on target: DeviceActionTarget) async -> ActionOutcome? {
+        guard kind.unavailableReason(for: target) == nil else { return nil }
+        return await roles.roleCheck(kind.action(for: target).requiredRoleTemplateIds)
+            .map { .needsActivation(eligible: $0) }
+    }
 }

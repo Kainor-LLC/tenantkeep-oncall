@@ -23,8 +23,9 @@ struct PrivilegedAccessView: View {
 
     /// Device the user was trying to read, for a useful prefilled justification. The
     /// justification lands in the CUSTOMER's own audit log, so naming the device makes their
-    /// log more useful, not less private.
-    let deviceName: String?
+    /// log more useful, not less private. A `var` so the demo shell can open its column as a
+    /// device's sheet (`asSheet(deviceName:)`).
+    var deviceName: String?
     let loadEligible: () async -> Result<[EligibleAccess], PrivilegedAccessError>
     /// The access, justification, ticket, duration, and the policy already read for it,
     /// which the activation uses rather than reading it again.
@@ -73,6 +74,17 @@ struct PrivilegedAccessView: View {
     func holding(_ state: ActivateFormState) -> PrivilegedAccessView {
         var copy = self
         copy.state = state
+        return copy
+    }
+
+    /// This view as a sheet rather than a column, for the device or person it is opened
+    /// from: the demo shell's way to give a demo device and person the demo column's own
+    /// screen, with the same provider and closures, so it sends nothing.
+    func asSheet(deviceName: String?) -> PrivilegedAccessView {
+        var copy = self
+        copy.isEmbedded = false
+        copy.deviceName = deviceName
+        copy.state = nil
         return copy
     }
 
@@ -186,17 +198,26 @@ struct PrivilegedAccessView: View {
     /// Says what the tenant actually requires, once its policy has been read, rather than
     /// hedging about what tenants generally require.
     private var reasonFooter: String {
-        var parts = ["The reason is recorded in your organization's own audit log alongside the activation."]
-        if s.activePolicy.justificationRequired {
-            parts.append("Your organization requires one.")
+        Self.reasonFooter(s.activePolicy, isDemo: isDemo)
+    }
+
+    /// Under Reason, for the policy read. In demo data nothing is sent, so nothing reaches an
+    /// audit log and no organization's rules apply: the demo's own words, not the live ones.
+    static func reasonFooter(_ policy: ActivationPolicy, isDemo: Bool) -> String {
+        var parts = [isDemo
+            ? "Demo mode: nothing is sent, so the reason is not recorded anywhere. With a real account it goes in your organization's own audit log alongside the activation."
+            : "The reason is recorded in your organization's own audit log alongside the activation."]
+        if policy.justificationRequired {
+            parts.append(isDemo ? "The demo policy requires one." : "Your organization requires one.")
         }
-        if s.activePolicy.ticketRequired {
-            parts.append("Your organization also requires a ticket number.")
+        if policy.ticketRequired {
+            parts.append(isDemo ? "The demo policy also requires a ticket number." : "Your organization also requires a ticket number.")
         }
-        if let maximum = s.activePolicy.maximumDuration, let hours = ActivationPolicy.hours(maximum) {
-            parts.append("The longest it permits is \(ActivationPolicy.label(hours: hours)).")
+        if let maximum = policy.maximumDuration, let hours = ActivationPolicy.hours(maximum) {
+            parts.append((isDemo ? "The longest the demo policy permits is " : "The longest it permits is ")
+                         + ActivationPolicy.label(hours: hours) + ".")
         }
-        if s.activePolicy.authenticationContextClaim != nil {
+        if policy.authenticationContextClaim != nil {
             parts.append(isDemo
                 ? "It also requires you to verify your identity. This is demo data, so there is no sign-in prompt."
                 : "It also requires you to verify your identity, so expect a sign-in prompt.")
@@ -402,6 +423,10 @@ struct PrivilegedAccessView: View {
     /// Under "Access activated" in demo data.
     static let demoActivatedFooter = DemoPrivilegedAccessProvider.nothingSentLine + " The access shows as active in the demo until the time above, and nothing in any organization changed."
 
+    /// Under "Already active" in demo data, in place of the live words, which send the
+    /// person back to a reveal or an action that a role refused.
+    static let demoAlreadyActiveExplanation = "Demo mode: that access is already active in the demo, so there is nothing to do, and nothing was sent to Microsoft."
+
     /// Microsoft's own status word, shown only when there is one.
     ///
     /// Safe to display: it is a fixed Graph enumeration like `PendingScheduleCreation`, not
@@ -418,7 +443,9 @@ struct PrivilegedAccessView: View {
     private func failureSection(_ problem: PrivilegedFailure) -> some View {
         Section {
             Text(problem.title).font(.subheadline.weight(.semibold))
-            Text(problem.isAlreadyActive ? entry.alreadyActiveExplanation : problem.explanation)
+            Text(problem.isAlreadyActive
+                 ? (isDemo ? Self.demoAlreadyActiveExplanation : entry.alreadyActiveExplanation)
+                 : problem.explanation)
                 .font(.footnote).foregroundStyle(.secondary)
 
             // Recoverable right here rather than by sending the user to Settings. Consent is
@@ -472,7 +499,9 @@ struct PrivilegedAccessView: View {
     /// Administrator and taps Activate, for the screenshot of a demo activation. The demo
     /// provider's closures are the only ones this runs with.
     private func activateForScreenshot() async {
-        guard isDemo, ScreenshotRoute.requestedInDemo == "privileged-active", s.outcome == nil else { return }
+        // The module column only: a demo device's or person's sheet is the same screen and
+        // must not activate by itself when opened.
+        guard isDemo, isEmbedded, ScreenshotRoute.requestedInDemo == "privileged-active", s.outcome == nil else { return }
         guard let access = s.eligible.first(where: { $0.label == "Cloud Device Administrator" }) ?? s.eligible.first else { return }
         s.selected = access
         await s.loadPolicy(for: access, using: policy)
