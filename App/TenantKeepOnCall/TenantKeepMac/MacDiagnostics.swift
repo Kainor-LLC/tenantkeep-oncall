@@ -134,6 +134,15 @@ nonisolated enum MacDiagnostics {
             .tokenSilent, SignInDiagnostics.outcome(for: auth, urlErrorCode: code), detail: detail, urlErrorCode: code)
     }
 
+    /// Whether a read's failure, recorded as `outcome`, has the cause a failed session line in
+    /// the same read already records: a transport failure (no network, Microsoft not reached,
+    /// or the token request's own failure, which Graph's client throws as one), or no token to
+    /// send (`consentRequired`: consent or interaction required, or nobody signed in). A
+    /// refusal or a failure Microsoft answered with is the read's own (A6d item 5, C10d R1-1).
+    static func sharesTheSessionLinesCause(_ outcome: DiagnosticOutcome) -> Bool {
+        outcome == .transportError || outcome == .consentRequired
+    }
+
     /// The session check's answer, recorded when it was anything but a session that still
     /// stands (`SignInDiagnostics.outcome(forSessionStanding:)`), and handed on unchanged.
     static func recordingSessionCheck(_ check: @escaping @Sendable () async -> SessionStanding,

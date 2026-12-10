@@ -238,6 +238,119 @@ final class AppChannelKeepTests: XCTestCase {
         XCTAssertNil(untouched.state)
     }
 
+    // MARK: - A6d: delivered keys win over kept ones
+
+    /// A managed devices policy that sets the kept `signIn.` keys to other values ends the
+    /// keeping: the kept keys are not read beside it, so its own are used, not refused as two
+    /// policies that disagree.
+    func testDeviceSignInKeysThatDisagreeWinOverKeptOnes() {
+        let kept = AppChannelKeep.beforeUnenrolment(
+            changeOfRegistrations: true,
+            stored: policies([["signIn.tenantId": tenant, "signIn.readClientId": readApp, "tenant.pin": tenant]]))
+        let device: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": writeApp]
+        XCTAssertEqual(ManagedConfiguration.parse(device: device, appPolicies: kept.policies).signIn.refusal, .settingsDisagree,
+                       "read together, neither is used")
+        for state in [AppChannelKeep.State.untilEnrolment, .untilAnswer] {
+            XCTAssertTrue(AppChannelKeep.deliveredDisagrees(device: device, stored: kept.policies, state: state, besideDisagreement: nil), "\(state)")
+            let inForce = AppChannelKeep.inForce(device: device, stored: kept.policies, state: state, besideDisagreement: nil)
+            XCTAssertTrue(inForce.isEmpty, "\(state)")
+            let read = ManagedConfiguration.parse(device: device, appPolicies: inForce)
+            XCTAssertTrue(read.signIn.isUsable, "\(state)")
+            XCTAssertEqual(read.signIn.readClientId, writeApp, "the delivered keys are the ones read")
+        }
+    }
+
+    /// A delivered `tenant.pin` for another tenant than the kept one ends the keeping too.
+    func testADevicePinThatDisagreesWinsOverAKeptOne() {
+        let kept = policies([["tenant.pin": tenant, "signIn.tenantId": tenant, "signIn.readClientId": readApp]])
+        XCTAssertTrue(AppChannelKeep.deliveredDisagrees(device: ["tenant.pin": otherTenant], stored: kept, state: .untilEnrolment, besideDisagreement: nil))
+        XCTAssertFalse(AppChannelKeep.deliveredDisagrees(device: ["tenant.pin": tenant], stored: kept, state: .untilEnrolment, besideDisagreement: nil))
+    }
+
+    /// R1-3: a delivered `signIn.tenantId` that a kept `tenant.pin` refuses ends the keeping,
+    /// so the delivered keys are used, not refused by the kept pin. Until A6d R1-3 the kept pin
+    /// went on refusing them (A3 R2-1).
+    func testADeviceSignInTenantThatAKeptPinRefusesWins() {
+        let pinAlone = policies([["tenant.pin": tenant]])
+        let otherSignIn: [String: Any] = ["signIn.tenantId": otherTenant, "signIn.readClientId": readApp]
+        XCTAssertEqual(ManagedConfiguration.parse(device: otherSignIn, appPolicies: pinAlone).signIn.refusal, .clashesWithTenantPin,
+                       "read together, the kept pin refuses the delivered keys")
+        XCTAssertTrue(AppChannelKeep.deliveredDisagrees(device: otherSignIn, stored: pinAlone, state: .untilEnrolment, besideDisagreement: nil))
+        let read = ManagedConfiguration.parse(
+            device: otherSignIn,
+            appPolicies: AppChannelKeep.inForce(device: otherSignIn, stored: pinAlone, state: .untilEnrolment, besideDisagreement: nil))
+        XCTAssertTrue(read.signIn.isUsable)
+        XCTAssertNil(read.tenantPin, "the kept pin is not read beside them")
+        // The same tenant agrees, and stays kept.
+        let sameSignIn: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": readApp]
+        XCTAssertFalse(AppChannelKeep.deliveredDisagrees(device: sameSignIn, stored: pinAlone, state: .untilEnrolment, besideDisagreement: nil))
+    }
+
+    /// R1-3: a delivered `tenant.pin` that refuses a kept `signIn.tenantId` ends the keeping, so
+    /// the kept keys do not come back into use if the device policy later drops its pin.
+    func testADevicePinThatRefusesAKeptSignInTenantWins() {
+        let keptSignIn = policies([["signIn.tenantId": otherTenant, "signIn.readClientId": readApp]])
+        let pin: [String: Any] = ["tenant.pin": tenant]
+        XCTAssertEqual(ManagedConfiguration.parse(device: pin, appPolicies: keptSignIn).signIn.refusal, .clashesWithTenantPin)
+        XCTAssertTrue(AppChannelKeep.deliveredDisagrees(device: pin, stored: keptSignIn, state: .untilAnswer, besideDisagreement: nil))
+        XCTAssertTrue(AppChannelKeep.inForce(device: pin, stored: keptSignIn, state: .untilAnswer, besideDisagreement: nil).isEmpty)
+        let samePin: [String: Any] = ["tenant.pin": otherTenant]
+        XCTAssertFalse(AppChannelKeep.deliveredDisagrees(device: samePin, stored: keptSignIn, state: .untilAnswer, besideDisagreement: nil))
+    }
+
+    /// Delivered keys that agree, or that set other keys only, leave the keeping alone. With
+    /// nothing kept, what is held is an answer and is always read.
+    func testAgreementOtherKeysAndNothingKeptLeaveTheKeepingAlone() {
+        let keys: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": readApp]
+        let kept = policies([keys])
+        for device: [String: Any]? in [nil, [:], keys, ["appLock.required": true], ["tenant.pin": tenant]] {
+            XCTAssertFalse(AppChannelKeep.deliveredDisagrees(device: device, stored: kept, state: .untilEnrolment, besideDisagreement: nil),
+                           "\(String(describing: device))")
+            same(AppChannelKeep.inForce(device: device, stored: kept, state: .untilEnrolment, besideDisagreement: nil), kept)
+        }
+        let disagreeing: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": writeApp]
+        XCTAssertFalse(AppChannelKeep.deliveredDisagrees(device: disagreeing, stored: kept, state: nil, besideDisagreement: nil), "an answer is not kept")
+        same(AppChannelKeep.inForce(device: disagreeing, stored: kept, state: nil, besideDisagreement: nil), kept)
+    }
+
+    /// R1-1: keys kept while the device policy already disagreed with them go on counting as
+    /// that disagreement: what is recorded when the keeping begins is the device policy's kept
+    /// keys, and while it still delivers those, the two are read together and refused as
+    /// before. When the policy changes, the disagreement is a new one and the delivered keys win.
+    func testKeysKeptBesideADisagreementGoOnCountingAsIt() {
+        let device: [String: Any] = ["signIn.tenantId": tenant, "signIn.readClientId": writeApp, "appLock.required": true]
+        let kept = AppChannelKeep.beforeUnenrolment(
+            changeOfRegistrations: true, stored: policies([["signIn.tenantId": tenant, "signIn.readClientId": readApp]])).policies
+        let beside = AppChannelKeep.besideDisagreement(device: device, kept: kept)
+        XCTAssertEqual(beside.map(NSDictionary.init(dictionary:)),
+                       NSDictionary(dictionary: ["signIn.tenantId": tenant, "signIn.readClientId": writeApp]),
+                       "only the kept keys are recorded")
+        for state in [AppChannelKeep.State.untilEnrolment, .untilAnswer] {
+            XCTAssertFalse(AppChannelKeep.deliveredDisagrees(device: device, stored: kept, state: state, besideDisagreement: beside))
+            let read = ManagedConfiguration.parse(
+                device: device, appPolicies: AppChannelKeep.inForce(device: device, stored: kept, state: state, besideDisagreement: beside))
+            XCTAssertEqual(read.signIn.refusal, .settingsDisagree, "as it was before the keeping")
+        }
+        // The device policy changes: a disagreement that arises now ends the keeping.
+        let changed: [String: Any] = ["signIn.tenantId": otherTenant, "signIn.readClientId": writeApp]
+        XCTAssertTrue(AppChannelKeep.deliveredDisagrees(device: changed, stored: kept, state: .untilEnrolment, besideDisagreement: beside))
+        // Nothing is recorded where the device policy agreed, set none of the keys, or was absent.
+        XCTAssertNil(AppChannelKeep.besideDisagreement(device: ["signIn.tenantId": tenant, "signIn.readClientId": readApp], kept: kept))
+        XCTAssertNil(AppChannelKeep.besideDisagreement(device: ["appLock.required": true], kept: kept))
+        XCTAssertNil(AppChannelKeep.besideDisagreement(device: nil, kept: kept))
+        XCTAssertNil(AppChannelKeep.besideDisagreement(device: device, kept: []))
+    }
+
+    /// The app channel's own delivered keys already win: an answer that holds any key ends a
+    /// keeping that waits for it, whatever was kept.
+    func testTheAppChannelsAnswerWinsOverKeptKeys() {
+        let kept = policies([["signIn.tenantId": tenant, "signIn.readClientId": readApp, "tenant.pin": tenant]])
+        let answer = policies([["signIn.tenantId": otherTenant, "signIn.readClientId": writeApp]])
+        let settled = AppChannelKeep.settle(answer: answer, stored: kept, state: .untilAnswer)
+        same(settled.policies, answer)
+        XCTAssertNil(settled.state)
+    }
+
     func testTheStateIsReadFromTheDefaultsAndAnUnknownValueIsNone() throws {
         let suite = "AppChannelKeepTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

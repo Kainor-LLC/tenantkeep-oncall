@@ -323,8 +323,10 @@ final class DiagnosticReportShapeTests: XCTestCase {
         XCTAssertLessThan(all.lastIndex { $0.hasPrefix("[F") }!, all.firstIndex { $0.hasPrefix("[S") }!)
 
         XCTAssertTrue(all.contains("[!] Trimmed for email: showing 30 of 30 failures and 10 of 30 successes, newest first. Use Share full report for the complete list."))
-        // The header's counts stay the true ones, and the summary is untouched.
-        XCTAssertTrue(trimmed.contains("== Recent events: 30 failures of max 200, 30 successes of max 200 =="))
+        // The heading counts what the body carries (C10d R1-4); the trimmed line above says
+        // how many there were, and the summary is untouched.
+        XCTAssertTrue(trimmed.contains("== Recent events: 30 failures of max 200, 10 successes of max 200 =="), trimmed)
+        XCTAssertFalse(trimmed.contains("30 successes of max 200"), trimmed)
         XCTAssertTrue(trimmed.contains("[G1] 30x  graphRead  throttled"))
         // What the app adds after the events is kept, at the end.
         XCTAssertTrue(trimmed.hasSuffix("\n\nLast sign-in or token failure\n  auth=silent  msal=-50002"))

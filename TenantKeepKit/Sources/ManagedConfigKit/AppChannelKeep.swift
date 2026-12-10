@@ -35,10 +35,25 @@ import Foundation
 // the organization's note while kept keys are in use, not its typed entry. The app decides
 // "only kept" before the change's own sign-out, so keys a policy delivers while the change
 // runs, which that sign-out then keeps, still refuse it (A6c R1-1). Before this, every
-// end needed a sign-in that completes, and only reinstalling undid them. Still open, for
-// Connor: `signIn.` keys a managed devices policy delivers lock the setting as before, so a
-// device policy changed while the app channel's old value is kept (the two disagree, and
-// neither is used) still has no way out short of a sign-in through TenantKeep's apps.
+// end needed a sign-in that completes, and only reinstalling undid them.
+//
+// Keys a policy delivers now win over keys only kept (A6d, taken on the standing word
+// 2026-12-10). The app channel's own answer already rules once it arrives (`settle`). A
+// managed devices policy that sets a kept key to another value (`deliveredDisagrees`: the
+// `signIn.` keys to other values, `tenant.pin` to another tenant, a `signIn.tenantId` a kept
+// pin refuses, or a pin that refuses a kept `signIn.tenantId`) ends the keeping: the kept
+// keys are not read beside it (`inForce`), and the app removes them as it would at an
+// ordinary sign-out. Before this, the two disagreed, neither was used, and the device
+// policy's keys still locked the setting, with no way out short of a sign-in through
+// TenantKeep's apps. A device policy that sets the same values, or other keys only, leaves
+// the keeping as it was. Until A6d R1-3 a device `signIn.tenantId` beside a kept
+// `tenant.pin` alone was left refused by that pin (A3 R2-1); now the delivered key wins.
+//
+// Only a disagreement that arises with keys only kept ends a keeping. Keys that were kept
+// while the device policy already disagreed with them (both delivered, neither used) go on
+// counting as that disagreement (`besideDisagreementKey`), so the registrations wanted do
+// not flip at each answer and each change's sign-out (A6d R1-1). There is no rule that the
+// device channel beats the app channel while both are delivered.
 //
 // Not proved on a device: whether Microsoft's Intune App SDK sends the configuration again
 // after a re-enrolment. If it does not, the keys are read from a managed devices policy only
@@ -81,6 +96,83 @@ public enum AppChannelKeep {
     /// nothing kept, what is held is a policy's answer, and stays.
     public static func endedByAChangeInApp(stored: [[String: Any]], state: State?) -> (policies: [[String: Any]], state: State?) {
         state == nil ? (stored, nil) : ([], nil)
+    }
+
+    /// Beside `defaultsKey`: the managed devices policy's kept keys (`signIn.` and
+    /// `tenant.pin`) as they stood when the keeping began, recorded only when they already
+    /// disagreed with what was kept then (`besideDisagreement(device:kept:)`). Absent otherwise.
+    public static let besideDisagreementKey = "appProtection.managedConfiguration.keptBesideDisagreement"
+
+    /// What `besideDisagreementKey` holds in `defaults`, nil when nothing is recorded.
+    public static func besideDisagreement(in defaults: UserDefaults) -> [String: Any]? {
+        defaults.dictionary(forKey: besideDisagreementKey)
+    }
+
+    /// Whether a managed devices policy's dictionary (`device`) and the app channel's
+    /// policies held (`stored`) set the kept keys differently: both set the `signIn.` keys, to
+    /// other values (or the policies held disagree among themselves); both set `tenant.pin`,
+    /// to other tenants; or one sets `signIn.tenantId` and the other a `tenant.pin` that
+    /// refuses it (A6d R1-3). False for keys only one of the two sets otherwise.
+    static func disagree(device: [String: Any], stored: [[String: Any]]) -> Bool {
+        let delivered = ManagedConfiguration.parse(device, from: .device)
+        let kept = ManagedConfiguration.parseAppPolicies(stored)
+        if delivered.signIn.isPresent, kept.signIn.isPresent,
+           kept.signIn.disagree || !delivered.signIn.sameValues(as: kept.signIn) {
+            return true
+        }
+        let keptPins = stored.compactMap { policy in
+            ManagedConfiguration.parse(policy.filter { $0.key != ManagedConfiguration.defaultMarker }, from: .app).tenantPin
+        }
+        if let pin = delivered.tenantPin {
+            if keptPins.contains(where: { $0 != pin }) { return true }
+            // A delivered pin that refuses a kept `signIn.tenantId`, compared as
+            // `ManagedConfiguration` settles the two.
+            if kept.signIn.isPresent, let tenant = kept.signIn.tenantId, tenant != pin { return true }
+        }
+        // A delivered `signIn.tenantId` that a kept pin refuses.
+        if delivered.signIn.isPresent, let tenant = delivered.signIn.tenantId, keptPins.contains(where: { $0 != tenant }) {
+            return true
+        }
+        return false
+    }
+
+    /// When a keeping begins (`kept`, what is kept): the managed devices policy's kept keys,
+    /// to record under `besideDisagreementKey`, when that policy already disagrees with what
+    /// is kept; nil when it agrees, sets none of them, or there is none.
+    public static func besideDisagreement(device: [String: Any]?, kept: [[String: Any]]) -> [String: Any]? {
+        guard let device, !kept.isEmpty, disagree(device: device, stored: kept) else { return nil }
+        return device.filter { isKept($0.key) }
+    }
+
+    /// Whether a managed devices policy's dictionary (`device`) disagrees with what is only
+    /// kept (`stored`, while `state` says a keeping is under way), in any of the ways
+    /// `disagree(device:stored:)` names. Then the delivered keys win and the keeping ends (A6d).
+    /// False with nothing kept.
+    ///
+    /// `besideDisagreement` is what was recorded when the keeping began
+    /// (`besideDisagreementKey`): keys that were kept while that policy already disagreed with
+    /// them go on counting as the disagreement they were, so while the policy's kept keys are
+    /// still those, this is false and the two are read together, refused as before, and
+    /// TenantKeep's registrations stay in use (A6d R1-1, taken by the main session 2026-12-10).
+    /// Otherwise each answer of the app channel and each marked sign-out would flip the
+    /// registrations wanted and sign the person out again. A disagreement that arises with
+    /// keys only kept (the policy changed since, or did not disagree then) ends the keeping.
+    public static func deliveredDisagrees(device: [String: Any]?, stored: [[String: Any]], state: State?,
+                                          besideDisagreement: [String: Any]?) -> Bool {
+        guard state != nil, let device, !stored.isEmpty, disagree(device: device, stored: stored) else { return false }
+        if let besideDisagreement,
+           NSDictionary(dictionary: device.filter { isKept($0.key) }).isEqual(to: besideDisagreement) {
+            return false
+        }
+        return true
+    }
+
+    /// What of the app channel's policies held (`stored`) is read beside the managed devices
+    /// policy's dictionary (`device`): all of them, unless they are only kept and a delivered
+    /// key disagrees with them (`deliveredDisagrees`), when none is (A6d).
+    public static func inForce(device: [String: Any]?, stored: [[String: Any]], state: State?,
+                               besideDisagreement: [String: Any]?) -> [[String: Any]] {
+        deliveredDisagrees(device: device, stored: stored, state: state, besideDisagreement: besideDisagreement) ? [] : stored
     }
 
     /// Whether `key` is one of those kept: a `signIn.` key, or `tenant.pin`.

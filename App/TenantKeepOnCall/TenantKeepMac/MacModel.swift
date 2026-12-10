@@ -359,7 +359,10 @@ final class MacModel {
         await settleActivationRoute()
     }
 
-    /// TenantKeepMacTests only: what `signIn()` asks in place of the sign-in manager.
+    /// TenantKeepMacTests only: what `signIn()` asks in place of the sign-in manager, and what
+    /// the session line's token request asks (`sessionTokenSource()`, so a test runs
+    /// `checkSession()`, the status read and Refresh themselves), and whose kept failure the
+    /// report reads (`lastAuthFailureForReport()`).
     @ObservationIgnored var signInStandIn: (any MacSignInSource)?
 
     /// TenantKeepMacTests only: where the registration checks' reads are sent, in place of a
@@ -811,6 +814,9 @@ final class MacModel {
         // An offer of Sign in again belongs to the person it was made for.
         signInOffers = [:]
         signInNotes = [:]
+        // An open Send Feedback window goes with the session, its text and report with it, as
+        // the iPhone's does (A6d item 10, F6b R1-5). The erase comes here too.
+        MacFeedbackWindow.close(openedFrom: self)
     }
 
     /// Microsoft ended the session (fix 6): as on the phone, the person's sign-in is removed
@@ -846,10 +852,19 @@ final class MacModel {
     }
 
     /// The settings an erase empties: this app's own, or in TenantKeepMacTests the suite the
-    /// test names (`eraseSettingsForTests`).
+    /// test names (`eraseSettingsForTests`). The test seams are in Debug builds only, and a
+    /// test's erase never falls through to this Mac's own settings: a suite that cannot be
+    /// opened, or none named while the process hosts the tests, stops the run there (A6d
+    /// item 9, F6b R1-3).
     private func settingsToErase() -> (UserDefaults, String) {
         #if DEBUG
-        if let suite = eraseSettingsForTests, let own = UserDefaults(suiteName: suite) { return (own, suite) }
+        if let suite = eraseSettingsForTests {
+            guard let own = UserDefaults(suiteName: suite) else {
+                preconditionFailure("the suite a test named for its erase could not be opened")
+            }
+            return (own, suite)
+        }
+        precondition(!Self.hostsTests, "a test's erase empties its own settings, never this Mac's")
         #endif
         return (.standard, Bundle.main.bundleIdentifier ?? "com.kainor.tenantkeep.menubar")
     }
@@ -951,12 +966,14 @@ final class MacModel {
     /// Service health is not read while Tenant Pulse's Sign in again is open, which reads it
     /// itself once the sign-in ends (`MenuBarStatusRead`, L2 R1-2).
     ///
-    /// One diagnostic line for each status read (C10d, C10c-b's review R3-1): when the session
-    /// line's token request failed and was recorded, service health's failure in the same
-    /// read is not recorded beside it. Offline, both fail for the one reason, and a pair at
-    /// every read would never fold, so an awake, offline Mac would push its older failures out
-    /// of the report. Service health's answer is still shown in the menu, and its success is
-    /// still recorded.
+    /// One diagnostic line for each status read when both fail for one reason (C10d, C10c-b's
+    /// review R3-1): when the session line's token request failed and was recorded, service
+    /// health's failure in the same read is not recorded beside it if it is itself a token or
+    /// transport failure (`MacDiagnostics.sharesTheSessionLinesCause`, A6d item 5). Offline,
+    /// both fail for the one reason, and a pair at every read would never fold, so an awake,
+    /// offline Mac would push its older failures out of the report. A failure of service
+    /// health's own (Microsoft refusing or failing the read) is still recorded beside it.
+    /// Service health's answer is still shown in the menu, and its success is still recorded.
     func refreshStatus() async {
         statusCheckedAt = Date()
         await applyPolicy()
@@ -965,7 +982,7 @@ final class MacModel {
         await MenuBarStatusRead.run(
             checkSession: { sessionFailureRecorded = await checkSession() },
             pulseSignInOpen: { offer(.pulse).isSigningIn },
-            readPulse: { await loadPulse(recordingFailure: !sessionFailureRecorded) })
+            readPulse: { await loadPulse(afterSessionFailure: sessionFailureRecorded) })
     }
 
     /// The menu opened. Signed in, Microsoft is asked whether the session still stands, at
@@ -990,12 +1007,15 @@ final class MacModel {
         }
     }
 
+    /// Refresh, and the read after a sign-in or restore. The session line and service health
+    /// record one line between them when both fail for one reason, as the status read does
+    /// (`refreshStatus`, A6d item 6). The devices and the roles record their own.
     func refreshAll() async {
         statusCheckedAt = Date()
-        await checkSession()
+        let sessionFailureRecorded = await checkSession()
         async let a: Void = devicesWanted ? loadDevices() : ()
         async let b: Void = loadRoles()
-        async let c: Void = loadPulse()
+        async let c: Void = loadPulse(afterSessionFailure: sessionFailureRecorded)
         _ = await (a, b, c)
     }
 
@@ -1012,8 +1032,9 @@ final class MacModel {
     /// fails. A refused refresh heard here ends the session in the sign-in manager, and the
     /// menu acts on it as on the check's (`sessionEndedInProcess`).
     ///
-    /// True when its request failed and the failure was recorded, which the status read uses
-    /// to record one line for the whole check (`refreshStatus`, C10d).
+    /// True when its request failed and the failure was recorded, which the status read and
+    /// Refresh use to leave out service health's failure when it has the same cause
+    /// (`refreshStatus`, `refreshAll`, C10d, A6d items 5 and 6).
     @discardableResult
     func checkSession() async -> Bool {
         guard mode == .live, let source = sessionTokenSource() else { return false }
@@ -1028,12 +1049,15 @@ final class MacModel {
         // A failure is recorded for the diagnostic report, as the sign-in's refusals and the
         // connection's errors are recorded everywhere (C10b), with what the sign-in manager
         // noted for this request alone (`MacDiagnostics.sessionTokenFailure`, C10c). A success
-        // is not: this runs at every status read, and its lines would push the other successes
-        // out of the report. A Mac left awake and offline records this failure at every
-        // status read, and nothing else for that read (`refreshStatus`), so the run is one
-        // kind of failure in a row: the report lists it as one line with its count and first
-        // and last time, and once the failures ring is full the ring folds it the same way
-        // before it lets an older, different failure go (C10c, C10d).
+        // is not: this runs at every status read and every Refresh, and its lines would push
+        // the other successes out of the report, so a read whose token answers (from the
+        // cache, or from Microsoft) records nothing here, and that read's line is service
+        // health's. A Mac left awake and offline records this failure at every status read,
+        // and service health's failure, a transport failure too, is left out beside it
+        // (`refreshStatus`), so the run is one kind of failure in a row: the report lists it
+        // as one line with its count and first and last time, and once the failures ring is
+        // full the ring folds it the same way before it lets an older, different failure go
+        // (C10c, C10d, A6d).
         guard let failed else { return false }
         await diagnostics.record(MacDiagnostics.sessionTokenEvent(for: failed.error, noted: failed.noted))
         return true
@@ -1257,9 +1281,11 @@ final class MacModel {
             check: { await session.beforeWrite() })
     }
 
-    /// Reads service health. `recordingFailure: false` is the status read's, when the
-    /// session line's failure is already that read's one diagnostic line (`refreshStatus`).
-    func loadPulse(recordingFailure: Bool = true) async {
+    /// Reads service health. `afterSessionFailure` is true for the status read and Refresh
+    /// when the session line's failure was already recorded in the same read: a failure here
+    /// that is itself a token or transport failure is then not recorded beside it
+    /// (`MacDiagnostics.sharesTheSessionLinesCause`, A6d item 5). Any other is.
+    func loadPulse(afterSessionFailure: Bool = false) async {
         guard let pulse else { return }
         let started = generation
         let demo = mode == .demo
@@ -1278,8 +1304,9 @@ final class MacModel {
             // another read here heard the end (W1).
             pulseError = readFailed(.pulse, error)
                 ?? MenuBarPulseLine.describe(error, endHeard: session.flatMap { $0.record.endHeard(since: $0.ledger) })
-            if recordingFailure {
-                await recordPulseRead(TenantPulseDiagnostics.outcome(for: error), began: began,
+            let outcome = TenantPulseDiagnostics.outcome(for: error)
+            if !(afterSessionFailure && MacDiagnostics.sharesTheSessionLinesCause(outcome)) {
+                await recordPulseRead(outcome, began: began,
                                       urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), demo: demo)
             }
         }

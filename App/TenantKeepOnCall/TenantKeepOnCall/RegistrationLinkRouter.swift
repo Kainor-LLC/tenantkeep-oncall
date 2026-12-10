@@ -147,18 +147,19 @@ extension AppRootModel {
 
     /// Settings' line for whose app registrations are in use, read as the diagnostics report
     /// reads them, with the way back to TenantKeep's (A4). Nil in demo mode, which never
-    /// reaches the configuration.
+    /// reaches the configuration. Whether the keys that set them are only kept is read from
+    /// this window's own reading (`keptSignIn`), as `registrationLocked` reads it (A6d item 2).
+    /// The way back is this window's change, which marks its own sign-out
+    /// (`isChangingRegistrations`).
     func appRegistrationsSetting() -> AppRegistrationsSetting? {
         if case .demo = mode { return nil }
         let managed = managedSignIn()
         return AppRegistrationsSetting(
             inUse: registrationsShown, managed: managed,
             wanted: .choosing(managed: managed, entered: registrationStore.load()),
+            signInOnlyKept: keptSignIn.onlyKept(),
             goBack: { [weak self] in
-                // Marked as a change of app registrations, as the confirmation screen's (A6b).
-                await AppProtection.shared.changingRegistrations {
-                    await self?.changeOrganizationRegistration(nil) ?? .refused(.unavailable, signedOut: false)
-                }
+                await self?.changeOrganizationRegistration(nil) ?? .refused(.unavailable, signedOut: false)
             })
     }
 }

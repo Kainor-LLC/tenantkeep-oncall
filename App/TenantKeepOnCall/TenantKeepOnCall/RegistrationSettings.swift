@@ -362,9 +362,9 @@ struct AppRegistrationsSetting {
 
     /// From the source in use, what the management channel says, and the source wanted, as
     /// the diagnostics report reads them, so the two cannot name different kinds.
-    /// `signInOnlyKept` is read from the app's own defaults unless given.
+    /// `signInOnlyKept` is the window's own reading (`AppRootModel.keptSignIn`, A6d item 2).
     init(inUse: RegistrationSource, managed: ManagedSignIn, wanted: RegistrationSource,
-         signInOnlyKept: Bool = ManagedConfigStore.signInOnlyKept(),
+         signInOnlyKept: Bool,
          goBack: (() async -> RegistrationChangeAnswer)?) {
         let report = DiagnosticRegistrations(inUse: inUse, managed: managed, wanted: wanted)
         kind = report.inUse
@@ -413,8 +413,11 @@ struct AppRegistrationsSetting {
         !isLocked && goBack != nil && (kind == .organizationsSaved || (signInOnlyKept && kind == .organizationsManaged))
     }
 
-    /// Said while only kept keys set the registrations (A6c item 1), or nil.
-    var keptLine: String? { signInOnlyKept ? Self.keptOnlyLine : nil }
+    /// Said while only kept keys set the registrations (A6c item 1), or nil. Not while a
+    /// change is still waiting (A6d item 3): the line says the kept keys are in use until the
+    /// configuration is read again, and while a change waits they are not the ones in use, so
+    /// only `changeWaitingLine` is said then.
+    var keptLine: String? { signInOnlyKept && !changeWaiting ? Self.keptOnlyLine : nil }
 
     static let wayBackTitle = "Use TenantKeep's app registrations"
     static let wayBackQuestion = "Go back to TenantKeep's app registrations?"

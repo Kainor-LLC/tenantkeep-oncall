@@ -223,15 +223,13 @@ final class AppProtectionRegistrationTests: XCTestCase {
 
     // MARK: - what counts as a change
 
-    func testAChangeIsMarkedOrIsTheConfigurationWantedNotInUse() throws {
-        let organization = try OrganizationRegistration(tenant: tenant, readClientId: readApp, writeClientId: nil, origin: .enteredInApp)
-        let theirs = RegistrationSource(organization: organization)
-        XCTAssertFalse(AppProtection.isChangeOfRegistrations(marked: false, inUse: .kainor, wanted: .kainor))
-        XCTAssertFalse(AppProtection.isChangeOfRegistrations(marked: false, inUse: theirs, wanted: theirs))
-        XCTAssertTrue(AppProtection.isChangeOfRegistrations(marked: false, inUse: .kainor, wanted: theirs))
-        XCTAssertTrue(AppProtection.isChangeOfRegistrations(marked: false, inUse: theirs, wanted: .kainor))
-        XCTAssertTrue(AppProtection.isChangeOfRegistrations(marked: true, inUse: .kainor, wanted: .kainor))
-    }
+    // Until A6d a sign-out counted as a change of app registrations when it was marked or
+    // when the registrations wanted were not the ones in use, read for the whole process
+    // (`AppProtection.isChangeOfRegistrations`, removed). Since A6d the window's own mark
+    // alone decides, passed on unchanged inside `AppProtection.signingOut`, which no test
+    // reaches because it asks Microsoft's SDK in the same call (A6d R1-2).
+    // AppProtectionLeftoversTests.testAnOrdinarySignOutWhileAManagedChangeWaitsKeepsNothing runs
+    // the window's side only: an ordinary sign-out while a managed change waits is not marked.
 
     // The confirmation screen's change was marked here by a process-wide count until A6c
     // item 3; the mark is now its window's own, and

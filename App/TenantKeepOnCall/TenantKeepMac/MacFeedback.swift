@@ -187,12 +187,18 @@ extension MacModel {
     }
 }
 
-/// The one Send Feedback window. Its request goes with it when it closes. Not run by any
-/// test: a window on screen.
+/// The one Send Feedback window. Its request goes with it when it closes, and it closes when
+/// the session of the menu it was opened from ends (`MacModel.forgetSession()`: a sign-out,
+/// Microsoft's end of the session, an erase), as the iPhone's does (A6d item 10).
 @MainActor
 enum MacFeedbackWindow {
     private static var window: NSWindow?
     private static var closing: NSObjectProtocol?
+    /// The menu's model the window was opened from.
+    private static weak var owner: MacModel?
+
+    /// Whether the window is open.
+    static var isOpen: Bool { window != nil }
 
     static func show(app: MacModel) {
         if let window {
@@ -200,6 +206,7 @@ enum MacFeedbackWindow {
             window.makeKeyAndOrderFront(nil)
             return
         }
+        owner = app
         let view = MacSendFeedbackView(model: app.makeFeedbackModel(), buildReport: { [weak app] in
             await app?.diagnosticReport() ?? ""
         })
@@ -209,15 +216,26 @@ enum MacFeedbackWindow {
         made.setContentSize(NSSize(width: 520, height: 640))
         made.center()
         closing = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: made, queue: .main) { _ in
-            MainActor.assumeIsolated {
-                if let closing { NotificationCenter.default.removeObserver(closing) }
-                closing = nil
-                window = nil
-            }
+            MainActor.assumeIsolated { forget() }
         }
         window = made
         NSApp.activate()
         made.makeKeyAndOrderFront(nil)
+    }
+
+    /// Closes the window if it was opened from `app`'s menu: what was typed and the report go
+    /// with it. A window opened from another model is left open.
+    static func close(openedFrom app: MacModel) {
+        guard let open = window, owner === app else { return }
+        forget()
+        open.close()
+    }
+
+    private static func forget() {
+        if let closing { NotificationCenter.default.removeObserver(closing) }
+        closing = nil
+        window = nil
+        owner = nil
     }
 }
 

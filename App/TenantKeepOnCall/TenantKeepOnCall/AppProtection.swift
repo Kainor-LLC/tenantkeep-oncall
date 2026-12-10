@@ -335,7 +335,9 @@ final class AppProtection {
         }
         // Each policy is kept on its own, so ManagedConfigStore combines them to the stricter
         // value. An earlier build kept one dictionary here; it is replaced on this first read.
-        let fromAppChannel = Self.storeAppChannel(answer: answer, in: .standard)
+        var fromAppChannel = Self.storeAppChannel(answer: answer, in: .standard)
+        // A managed devices policy that disagrees with keys only kept ends their keeping (A6d).
+        if ManagedConfigStore.endKeepingWhereDeliveredDisagrees(in: .standard) { fromAppChannel = [] }
         let seen = "policy " + (managed ? "in force" : "none") + ", notifications " + detail.rawValue
             + ", configuration keys kept " + ManagedConfiguration.keptKeyNames(fromAppChannel).joined(separator: " ")
             + ", arrived " + arrived.sorted().joined(separator: " ")
@@ -371,7 +373,9 @@ final class AppProtection {
 
     /// Before the SDK is asked to unenrol: a change of app registrations keeps the app
     /// channel's `signIn.` keys and `tenant.pin` until the next enrolment answers; anything
-    /// else (an ordinary sign-out) keeps nothing.
+    /// else (an ordinary sign-out) keeps nothing. When a managed devices policy already
+    /// disagrees with what is kept, its kept keys are recorded beside it, so that disagreement
+    /// goes on counting as it was and does not end the keeping (A6d R1-1).
     nonisolated static func beforeUnenrolment(changeOfRegistrations: Bool, in defaults: UserDefaults) {
         let key = ManagedConfiguration.appChannelDefaultsKey
         let held = defaults.object(forKey: key)
@@ -379,6 +383,10 @@ final class AppProtection {
                                                     stored: ManagedConfiguration.storedAppPolicies(held))
         hold(kept.policies, held: held, in: defaults)
         setKeepState(kept.state, in: defaults)
+        if kept.state != nil {
+            setBesideDisagreement(AppChannelKeep.besideDisagreement(
+                device: defaults.dictionary(forKey: ManagedConfiguration.userDefaultsKey), kept: kept.policies), in: defaults)
+        }
     }
 
     /// Before the SDK is asked to enrol someone: what is kept now waits for that answer.
@@ -396,33 +404,6 @@ final class AppProtection {
         beforeEnrolment(in: defaults)
     }
 
-    /// Whether an unenrolment now is part of a change of app registrations: one the window
-    /// signing out is making (`marked`: the confirmation screen's, Settings' way back, or one
-    /// the organization's configuration asks for, each while its window's
-    /// `AppRootModel.isChangingRegistrations`), or one the organization's configuration asks
-    /// for, which signs out while the registrations wanted are not yet the ones in use
-    /// (`AppRootModel.settleRegistrations`).
-    nonisolated static func isChangeOfRegistrations(marked: Bool, inUse: RegistrationSource, wanted: RegistrationSource) -> Bool {
-        marked || inUse != wanted
-    }
-
-    /// The same, with the registrations in use and wanted read from the app's own stores, as
-    /// the sign-in side reads them.
-    private func isChangeOfRegistrationsNow(marked: Bool) -> Bool {
-        Self.isChangeOfRegistrations(
-            marked: marked, inUse: RegistrationsInUse.standard.source,
-            wanted: .choosing(managed: ManagedConfigStore.managedSignIn(), entered: OrganizationRegistrationStore.standard.load()))
-    }
-
-    /// Runs `change`. It marks nothing any more: since A6c item 3 (A6b R1-6) the mark is the
-    /// window's own (`AppRootModel.isChangingRegistrations`, passed to `signingOut`), so a
-    /// sign-out in a second window while one changes is not taken for a change. Kept only for
-    /// Settings' way back in RegistrationLinkRouter.swift, a file this change could not touch;
-    /// remove the two together.
-    func changingRegistrations<T>(_ change: () async -> T) async -> T {
-        await change()
-    }
-
     /// At a sign-out, before the SDK is asked anything: settles what is kept, whatever the
     /// SDK holds, and says whether to ask it to unenrol (`registered`). An ordinary sign-out
     /// ends a keeping under way even when the SDK no longer holds the account, as after a
@@ -435,7 +416,9 @@ final class AppProtection {
 
     /// A change of app registrations made in the app while the `signIn.` keys that set them
     /// are only kept (`ManagedConfigStore.signInOnlyKept`): the keeping ends, and what it held
-    /// goes, so the change is the one used (A6c item 1). Nothing changes with nothing kept.
+    /// goes, so the change is the one used (A6c item 1). The same end when a managed devices
+    /// policy disagrees with what is kept (`ManagedConfigStore.endKeepingWhereDeliveredDisagrees`,
+    /// A6d). Nothing changes with nothing kept.
     nonisolated static func endKeeping(in defaults: UserDefaults) {
         let key = ManagedConfiguration.appChannelDefaultsKey
         let held = defaults.object(forKey: key)
@@ -449,9 +432,22 @@ final class AppProtection {
         AppChannelKeep.state(in: defaults)
     }
 
+    /// What was recorded beside a keeping goes with it, whichever way it ends.
     private nonisolated static func setKeepState(_ state: AppChannelKeep.State?, in defaults: UserDefaults) {
+        if state == nil { setBesideDisagreement(nil, in: defaults) }
         guard keepState(in: defaults) != state else { return }
         if let state { defaults.set(state.rawValue, forKey: AppChannelKeep.defaultsKey) } else { defaults.removeObject(forKey: AppChannelKeep.defaultsKey) }
+    }
+
+    /// Writes only what changed, as `hold` does.
+    private nonisolated static func setBesideDisagreement(_ device: [String: Any]?, in defaults: UserDefaults) {
+        let key = AppChannelKeep.besideDisagreementKey
+        let held = defaults.dictionary(forKey: key)
+        if let device {
+            if held.map({ NSDictionary(dictionary: $0).isEqual(to: device) }) != true { defaults.set(device, forKey: key) }
+        } else if held != nil {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     private nonisolated static func hold(_ policies: [[String: Any]], held: Any?, in defaults: UserDefaults) {
@@ -526,7 +522,11 @@ final class AppProtection {
     ///
     /// `changeOfRegistrations` is true when the window signing out is making a change of app
     /// registrations (`AppRootModel.isChangingRegistrations`): its own, and no other window's
-    /// (A6c item 3).
+    /// (A6c item 3). That mark alone decides. A change the organization's configuration asks
+    /// for is made by a window's `settleRegistrations`, which marks its own sign-out, so the
+    /// registrations wanted not yet being the ones in use no longer counts on its own: an
+    /// ordinary sign-out while a refused managed change waits keeps nothing (A6d, taken on
+    /// the standing word 2026-12-10). Until A6d it counted, read for the whole process.
     func signingOut(objectId: String, changeOfRegistrations: Bool) async {
         defer {
             state = .idle
@@ -537,7 +537,7 @@ final class AppProtection {
         // is not undone by their going (A6b). An ordinary sign-out keeps nothing, and ends a
         // keeping under way, before and whatever the SDK holds.
         guard Self.atSignOut(registered: Self.holds(IntuneMAMEnrollmentManager.instance().registeredAccountIds(), objectId),
-                             changeOfRegistrations: isChangeOfRegistrationsNow(marked: changeOfRegistrations),
+                             changeOfRegistrations: changeOfRegistrations,
                              in: .standard) else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let finished = Locked(false)

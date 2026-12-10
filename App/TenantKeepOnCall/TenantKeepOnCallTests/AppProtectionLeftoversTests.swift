@@ -21,9 +21,9 @@ import RelayKit
 // around Microsoft's SDK, and over a stand-in whose person has an object ID for items 2 and 3
 // and for item 1 in a live window (R1-1), since only such a person reaches the SDK at sign-out. What no test reaches: the SDK itself
 // (`AppProtection.signingOut` with a real enrolment, which is where the mark is turned into
-// a keeping), `AppRegistrationsSection` drawing the setting and its new line, and
-// `appRegistrationsSetting()` reading the kept keys from the app's own defaults, which a test
-// does not write.
+// a keeping), and `AppRegistrationsSection` drawing the setting and its new line. Since A6d
+// `appRegistrationsSetting()` reads the kept keys through the window's own `keptSignIn`, which
+// RegistrationLeftoversA6dTests runs.
 
 @MainActor
 final class AppProtectionLeftoversTests: A4RootTestCase {
@@ -177,12 +177,9 @@ final class AppProtectionLeftoversTests: A4RootTestCase {
 
     // MARK: - 3. the keeping that follows from the change mark
 
-    /// A marked sign-out keeps the keys; an unmarked one with the registrations wanted already
-    /// in use keeps nothing.
+    /// A marked sign-out keeps the keys; an unmarked one keeps nothing.
     func testTheMarkDecidesWhetherTheKeysAreKept() throws {
         AppProtection.storeAppChannel(answer: ManagedConfiguration.appChannelPolicies([keys]), in: defaults)
-        let theirs = RegistrationSource(organization: try managedOrganization())
-        XCTAssertFalse(AppProtection.isChangeOfRegistrations(marked: false, inUse: theirs, wanted: theirs))
         _ = AppProtection.atSignOut(registered: true, changeOfRegistrations: false, in: defaults)
         XCTAssertNil(keepState)
         _ = AppProtection.atSignOut(registered: true, changeOfRegistrations: true, in: defaults)
@@ -351,6 +348,104 @@ final class AppProtectionChangeMarkTests: XCTestCase {
         XCTAssertTrue(done, screen.refusal ?? "")
         XCTAssertEqual(changing.root.registrations, RegistrationSource(organization: entered))
         XCTAssertEqual(told["changing"], [true])
+    }
+
+    /// An ordinary sign-out while a change the organization's configuration asks for waits
+    /// (the registrations wanted are not the ones in use) is not marked, and keeps nothing
+    /// through the unenrolment (A6d, taken on the standing word 2026-12-10).
+    ///
+    /// What this runs: the window's sign-out, and that the mark it hands on is false while the
+    /// registrations wanted are not the ones in use. What it does not run: the changed line
+    /// itself. The mark used to be widened inside `AppProtection.signingOut` (with the
+    /// registrations wanted not in use, read for the whole process), and that function asks
+    /// Microsoft's SDK which accounts it holds in the same call, so a test replaces all of it
+    /// with the stand-in below, which keeps from the mark as handed on. Putting the old widening
+    /// back into `signingOut` would leave this test passing. No test reaches that line (A6d R1-2).
+    func testAnOrdinarySignOutWhileAManagedChangeWaitsKeepsNothing() async throws {
+        let suite = "AppProtectionChangeMarkTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        let keys: [String: Any] = ["signIn.tenantId": a4Home, "signIn.readClientId": a4ReadApp]
+        AppProtection.storeAppChannel(answer: ManagedConfiguration.appChannelPolicies([keys]), in: defaults)
+
+        let ledger = SharedSessionLedger()
+        let window = await a6cRoot(.kainor, signIn: A6cSignIn(ledger: ledger), ledger: ledger, in: self)
+        XCTAssertEqual(window.root.mode, .live(a6cPerson))
+        // The organization's keys arrived after the restore: the change they ask for waits.
+        window.root.managedSignIn = { ManagedConfigStore.managedSignIn(in: defaults) }
+        XCTAssertNotEqual(window.root.registrations, window.root.wantedRegistrations)
+        var told: [Bool] = []
+        window.root.appProtectionMarkedSigningOutStandIn = { _, change in
+            told.append(change)
+            _ = AppProtection.atSignOut(registered: true, changeOfRegistrations: change, in: defaults)
+            // The unenrolment leaves the SDK with no answer.
+            AppProtection.storeAppChannel(answer: nil, in: defaults)
+        }
+
+        await window.root.signOut()
+
+        XCTAssertEqual(window.root.mode, .signedOut)
+        XCTAssertEqual(told, [false])
+        XCTAssertNil(defaults.string(forKey: AppChannelKeep.defaultsKey), "nothing is kept")
+        XCTAssertNil(defaults.object(forKey: ManagedConfiguration.appChannelDefaultsKey))
+    }
+
+    /// A6d R1-1: a managed devices policy and the app channel deliver different `signIn.` keys.
+    /// Neither is used, so TenantKeep's registrations are wanted, and the change to them signs
+    /// the person out once. That sign-out keeps the app channel's keys, which already disagreed
+    /// with the device policy's: they go on counting as that disagreement, so the registrations
+    /// wanted do not flip to the device policy's, and the enrolment's answer that follows
+    /// asks for no change either. Before the fix, the sign-out made the device policy's wanted
+    /// again, and each enrolment's answer signed the person out once more.
+    func testKeysKeptBesideADeviceDisagreementDoNotFlipTheRegistrations() async throws {
+        let suite = "AppProtectionChangeMarkTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        let deviceKeys: [String: Any] = ["signIn.tenantId": a4Home, "signIn.readClientId": a4WriteApp]
+        let appKeys: [String: Any] = ["signIn.tenantId": a4Home, "signIn.readClientId": a4ReadApp]
+        let devices = RegistrationSource(organization: try OrganizationRegistration(
+            tenant: a4Home, readClientId: a4WriteApp, writeClientId: nil, origin: .enteredInApp))
+
+        // Signed in through the device policy's registrations.
+        let ledger = SharedSessionLedger()
+        let window = await a6cRoot(devices, signIn: A6cSignIn(ledger: ledger), ledger: ledger, in: self)
+        XCTAssertEqual(window.root.mode, .live(a6cPerson))
+        var told: [Bool] = []
+        window.root.appProtectionMarkedSigningOutStandIn = { _, change in
+            told.append(change)
+            _ = AppProtection.atSignOut(registered: true, changeOfRegistrations: change, in: defaults)
+            // The unenrolment leaves the SDK with no answer.
+            AppProtection.storeAppChannel(answer: nil, in: defaults)
+        }
+        window.root.managedSignIn = { ManagedConfigStore.managedSignIn(in: defaults) }
+
+        // Both delivered: the device policy's keys, and the app channel's answer.
+        defaults.set(deviceKeys, forKey: ManagedConfiguration.userDefaultsKey)
+        AppProtection.storeAppChannel(answer: ManagedConfiguration.appChannelPolicies([appKeys]), in: defaults)
+        XCTAssertEqual(ManagedConfigStore.managedSignIn(in: defaults), .refused(.settingsDisagree))
+        XCTAssertEqual(window.root.wantedRegistrations, .kainor)
+
+        // The change to TenantKeep's signs out once, marked, and keeps the app channel's keys.
+        let settled = await window.root.settleRegistrations()
+        XCTAssertTrue(settled)
+        XCTAssertEqual(told, [true])
+        XCTAssertEqual(defaults.string(forKey: AppChannelKeep.defaultsKey), AppChannelKeep.State.untilEnrolment.rawValue)
+        XCTAssertNotNil(defaults.dictionary(forKey: AppChannelKeep.besideDisagreementKey))
+        XCTAssertFalse(ManagedConfigStore.endKeepingWhereDeliveredDisagrees(in: defaults), "the store's observer ends nothing")
+        XCTAssertEqual(ManagedConfigStore.managedSignIn(in: defaults), .refused(.settingsDisagree), "only kept, the same as delivered")
+        XCTAssertEqual(window.root.wantedRegistrations, .kainor)
+        XCTAssertEqual(window.root.registrations, .kainor, "the change made is the one it asked for")
+
+        // The next enrolment answers with the same keys: nothing to change, nobody signed out.
+        AppProtection.beforeEnrolment(in: defaults)
+        XCTAssertEqual(ManagedConfigStore.managedSignIn(in: defaults), .refused(.settingsDisagree))
+        AppProtection.storeAppChannel(answer: ManagedConfiguration.appChannelPolicies([appKeys]), in: defaults)
+        XCTAssertNil(defaults.string(forKey: AppChannelKeep.defaultsKey), "the answer rules")
+        XCTAssertNil(defaults.dictionary(forKey: AppChannelKeep.besideDisagreementKey), "what was recorded goes with the keeping")
+        XCTAssertEqual(window.root.wantedRegistrations, .kainor)
+        let settledAgain = await window.root.settleRegistrations()
+        XCTAssertTrue(settledAgain)
+        XCTAssertEqual(told, [true], "no second sign-out")
     }
 
     func testAnOrdinarySignOutIsNotMarked() async throws {

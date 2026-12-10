@@ -351,7 +351,9 @@ final class MacRegistrationTests: XCTestCase {
         flow.continueWithLink()
         XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: .link, sentence: MacRegistrationFlow.notALinkLine))
 
-        flow.link = "tenantkeep-oncall://registration?tenant=" + tenant + "&read=" + readApp + "&extra=1"
+        // A part TenantKeep doesn't know, beside known parts that can't be used on their own
+        // (A6d item 4, the iPhone's rule).
+        flow.link = "tenantkeep-oncall://registration?tenant=" + tenant + "&extra=1"
         flow.continueWithLink()
         XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: .link, sentence: MacRegistrationFlow.unknownPartLine))
 
@@ -363,6 +365,33 @@ final class MacRegistrationTests: XCTestCase {
         flow.continueWithLink()
         XCTAssertEqual(flow.problem, MacRegistrationFlow.Problem(field: nil, sentence: RegistrationRefusal.kainorsOwnRegistration.line))
         XCTAssertEqual(flow.screen, .entry)
+    }
+
+    /// A6d item 4: the iPhone's rule for a part TenantKeep doesn't know, ignored beside known
+    /// parts that can be used on their own; and `protection=` shown on the confirmation step.
+    func testAPastedLinkIsReadByTheIPhonesRulesAndShowsItsAppProtectionApp() async throws {
+        let (model, store) = await signedOutModel()
+        let flow = MacRegistrationFlow(model: model)
+        flow.openEntry()
+        flow.link = "tenantkeep-oncall://registration?tenant=" + tenant + "&read=" + readApp + "&extra=1"
+
+        flow.continueWithLink()
+
+        XCTAssertNil(flow.problem)
+        XCTAssertEqual(flow.screen, .confirm(try entered()), "a part it does not know is ignored")
+
+        let protectionApp = "cccccccc-0000-4000-8000-000000000003"
+        flow.back()
+        flow.link = "tenantkeep-oncall://registration?tenant=" + tenant + "&read=" + readApp + "&protection=" + protectionApp
+        flow.continueWithLink()
+        guard case .confirm(let registration) = flow.screen else { return XCTFail("\(String(describing: flow.screen))") }
+        XCTAssertEqual(registration.appProtectionClientId, protectionApp)
+        XCTAssertEqual(MacRegistrationFlow.rows(registration).map(\.label), ["Tenant", "Read app", "Write app", "App protection app"])
+        XCTAssertEqual(MacRegistrationFlow.rows(registration).last?.value, protectionApp)
+        XCTAssertEqual(MacRegistrationFlow.appProtectionLine(registration), MacRegistrationFlow.notUsedHereLine)
+        XCTAssertNil(MacRegistrationFlow.appProtectionLine(try entered()))
+        XCTAssertEqual(MacRegistrationFlow.rows(try entered()).count, 3, "no row without one")
+        XCTAssertNil(store.kept)
     }
 
     // MARK: - confirm and cancel

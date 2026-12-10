@@ -112,6 +112,10 @@ struct MacRegistrationPanel: View {
                 }
                 .accessibilityElement(children: .combine)
             }
+            if let protection = MacRegistrationFlow.appProtectionLine(registration) {
+                Text(protection).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Text("When You Confirm").font(.caption.weight(.semibold))
             ForEach(MacRegistrationFlow.whatHappens, id: \.self) { line in
                 Label(line, systemImage: "arrow.right.circle").font(.caption)

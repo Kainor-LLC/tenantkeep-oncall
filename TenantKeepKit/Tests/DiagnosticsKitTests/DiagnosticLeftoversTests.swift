@@ -196,9 +196,11 @@ final class DiagnosticLeftoversTests: XCTestCase {
         for i in 0..<10 { many.append(try at(t0.addingTimeInterval(Double(200 + i)), offline())) }
         let body = DiagnosticReportText.trimmedForEmail(await report(many, folding: true), eventLimit: 40)
         XCTAssertEqual(lines(body).filter { $0.hasPrefix("[F") }.count, 40)
-        // 40 entries kept: the run of 10 and 39 others, 49 failures of the 55 the heading counts
-        // in the 46 lines of the full list.
-        XCTAssertTrue(body.contains("== Recent events: 55 failures in 46 lines of max 250"), body)
+        // 40 entries kept: the run of 10 and 39 others, 49 failures of the 55 the full report's
+        // heading counts in its 46 lines. The body's heading counts what the body carries
+        // (C10d R1-4), and the trimmed line how many there were.
+        XCTAssertTrue(body.contains("== Recent events: 49 failures in 40 lines of max 250, 0 successes of max 250 =="), body)
+        XCTAssertFalse(body.contains("55 failures in 46 lines"), body)
         XCTAssertTrue(body.contains("[!] Trimmed for email: showing 49 of 55 failures and 0 of 0 successes"), body)
         XCTAssertTrue(lines(body).first { $0.hasPrefix("[F1] ") }?.contains(", 10 times  tokenSilent") ?? false, body)
     }

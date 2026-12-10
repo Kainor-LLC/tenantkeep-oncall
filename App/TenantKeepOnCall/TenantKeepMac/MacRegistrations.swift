@@ -13,7 +13,9 @@ import AuthKit
 // The link's URL scheme, `tenantkeep-oncall`, is not registered by this app: the iPhone and
 // iPad app, which owns it, runs on Apple silicon Macs too, and two apps on one Mac claiming
 // one scheme leave macOS to choose which opens a link. So a link reaches the Mac by being
-// pasted, and ends at the same confirmation step.
+// pasted, and ends at the same confirmation step, read by the iPhone's rules: a part it does
+// not know is ignored beside known parts that can be used on their own, and the app
+// protection app a link names is shown and saved, though the Mac does not enrol (A6d item 4).
 
 /// The A5 checks after a sign-in through the organization's read app, through their public
 /// entry point (`RegistrationChecks.afterSignIn`), as the iPhone runs them.
@@ -239,9 +241,10 @@ final class MacRegistrationFlow {
             problem = Problem(field: .link, sentence: Self.notALinkLine)
             return
         }
-        // The Mac runs no Intune App SDK, so no policy adds parts to a pasted link: a part it
-        // does not know is refused here as before A6b (the Mac's reading is A7's).
-        switch RegistrationLink.parse(url, refusingUnknownParameters: true) {
+        // The iPhone's rule for a part it does not know (A6b, A6 R1-4): ignored beside known
+        // parts that can be used on their own, refused otherwise, so a link the iPhone takes
+        // is taken here too (A6d item 4).
+        switch RegistrationLink.parse(url) {
         case .success(let registration):
             proceed(registration)
         case .failure(.malformed):
@@ -305,14 +308,22 @@ final class MacRegistrationFlow {
     }
 
     /// The rows the confirmation step shows, each in full, so every character can be compared
-    /// with what the organization created.
+    /// with what the organization created. The app protection app has a row when a pasted
+    /// link names one (`protection=`), as on the iPhone (A6d item 4).
     static func rows(_ registration: OrganizationRegistration) -> [(label: String, value: String)] {
         [("Tenant", registration.tenant),
          ("Read app", registration.readClientId),
          ("Write app", registration.writeClientId ?? noWriteApp)]
+            + (registration.appProtectionClientId.map { [("App protection app", $0)] } ?? [])
+    }
+
+    /// Said under the rows when the configuration names an app protection app, or nil.
+    static func appProtectionLine(_ registration: OrganizationRegistration) -> String? {
+        registration.appProtectionClientId == nil ? nil : notUsedHereLine
     }
 
     static let noWriteApp = "None. Roles can't be activated here."
+    static let notUsedHereLine = "This Mac doesn't use Intune app protection, so the app protection app is saved with the others but not signed in to here."
     static let whatHappens = [
         "Anyone signed in to TenantKeep Menu Bar on this Mac is signed out.",
         "TenantKeep empties its sign-in records on this Mac.",
@@ -324,7 +335,7 @@ final class MacRegistrationFlow {
     static let savedLine = "Saved. The next sign-in goes through your organization's app registrations."
     static let wentBackLine = "The next sign-in uses TenantKeep's app registrations."
     static let notALinkLine = "That isn't a TenantKeep registration link. It starts with tenantkeep-oncall://registration."
-    static let unknownPartLine = "That link has a part TenantKeep doesn't know, so it isn't used. Make the link again from your organization's setup."
+    static let unknownPartLine = "That link has a part TenantKeep doesn't recognize, and the parts it reads (tenant, read, write and protection) can't be used on their own, so it isn't used. Make the link again from your organization's setup."
 
     /// The field a problem is in.
     static func field(of problem: OrganizationRegistration.Problem) -> Field {

@@ -233,4 +233,36 @@ final class MacFeedbackTests: XCTestCase {
         XCTAssertEqual(item.erased, 1)
         XCTAssertNil(UserDefaults(suiteName: suite)!.object(forKey: "someSetting"), "the erase ran on the test's settings")
     }
+
+    // MARK: the window goes with the session (A6d item 10, F6b R1-5)
+
+    /// The real window, opened from the menu's model and closed by its session's end: a
+    /// sign-out (Leave demo here) and an erase. A window opened from another model stays.
+    func testASignOutClosesTheSendFeedbackWindowOpenedFromThatMenu() async {
+        let model = demoModel()
+        addTeardownBlock { @MainActor in MacFeedbackWindow.close(openedFrom: model) }
+        MacFeedbackWindow.show(app: model)
+        XCTAssertTrue(MacFeedbackWindow.isOpen)
+
+        await demoModel().signOut()
+        XCTAssertTrue(MacFeedbackWindow.isOpen, "another menu's sign-out leaves it open")
+
+        await model.signOut()
+        XCTAssertFalse(MacFeedbackWindow.isOpen, "its text and report went with it")
+    }
+
+    func testAnEraseClosesTheSendFeedbackWindow() async {
+        let model = demoModel()
+        model.feedbackItem = CountingFeedbackItem()
+        let suite = "MacFeedbackTests-" + UUID().uuidString
+        defer { UserDefaults(suiteName: suite)!.removePersistentDomain(forName: suite) }
+        model.eraseSettingsForTests = suite
+        addTeardownBlock { @MainActor in MacFeedbackWindow.close(openedFrom: model) }
+        MacFeedbackWindow.show(app: model)
+        XCTAssertTrue(MacFeedbackWindow.isOpen)
+
+        await model.eraseForTests()
+
+        XCTAssertFalse(MacFeedbackWindow.isOpen)
+    }
 }

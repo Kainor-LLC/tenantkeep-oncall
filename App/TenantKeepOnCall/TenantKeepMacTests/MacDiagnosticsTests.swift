@@ -661,6 +661,44 @@ final class MacDiagnosticsTests: XCTestCase {
         await model.signOut()
     }
 
+    /// A6d item 5 (C10d R1-1): service health's failure is left out beside the session
+    /// line's only when it is itself a token or transport failure. Here the session line's
+    /// token request fails offline while service health's read reaches Graph and gets a 500:
+    /// both are recorded.
+    func testServiceHealthsOwnFailureIsRecordedBesideTheSessionLines() async {
+        let (model, _) = liveModel(auth: TokenAuth())
+        model.signInStandIn = OfflineSignIn()
+
+        await model.refreshStatus()
+
+        let recorded = await events(model)
+        XCTAssertEqual(recorded.count, 2, "\(recorded)")
+        XCTAssertTrue(recorded.contains { $0.operation == .tokenSilent && $0.outcome == .transportError })
+        XCTAssertEqual(recorded.filter { $0.endpointTemplate == "/v1.0/admin/serviceAnnouncement" }.map(\.outcome), [.serviceUnavailable])
+        XCTAssertTrue(MacDiagnostics.sharesTheSessionLinesCause(.transportError))
+        XCTAssertTrue(MacDiagnostics.sharesTheSessionLinesCause(.consentRequired))
+        XCTAssertFalse(MacDiagnostics.sharesTheSessionLinesCause(.serviceUnavailable))
+        XCTAssertFalse(MacDiagnostics.sharesTheSessionLinesCause(.notAuthorized))
+        await model.signOut()
+    }
+
+    /// A6d item 6 (C10d R1-2): Refresh, offline, records the session line's failure and not
+    /// service health's beside it, as the status read does.
+    func testAnOfflineRefreshRecordsOneLineForTheSessionAndServiceHealth() async {
+        let offline = OfflineSignIn()
+        let (model, _) = liveModel(auth: offline)
+        model.signInStandIn = offline
+
+        for _ in 0..<20 { await model.refreshAll() }
+
+        XCTAssertNotNil(model.pulseError, "service health's failure is still shown")
+        let recorded = await events(model)
+        XCTAssertEqual(recorded.filter { $0.operation == .tokenSilent }.count, 20)
+        XCTAssertFalse(recorded.contains { $0.endpointTemplate == "/v1.0/admin/serviceAnnouncement" },
+                       "service health's failure was recorded beside the session line's")
+        await model.signOut()
+    }
+
     // MARK: - demo marked (C10c, R1-5)
 
     func testDemoReadsAndActivationsAreMarkedAsDemo() async {

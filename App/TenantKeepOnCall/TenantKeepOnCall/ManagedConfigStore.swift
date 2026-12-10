@@ -21,11 +21,15 @@ final class ManagedConfigStore {
     @ObservationIgnored private var cancellable: AnyCancellable?
 
     private init() {
+        Self.endKeepingWhereDeliveredDisagrees(in: .standard)
         config = Self.read()
         cancellable = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
+                // A managed devices policy arrives as a change of the defaults: one that
+                // disagrees with keys only kept ends their keeping here (A6d).
+                Self.endKeepingWhereDeliveredDisagrees(in: .standard)
                 let fresh = Self.read()
                 if fresh != self.config { self.config = fresh }
             }
@@ -33,9 +37,10 @@ final class ManagedConfigStore {
 
     /// Readable off the main actor too, for the background notification run.
     nonisolated static func read() -> ManagedConfiguration {
-        ManagedConfiguration.parse(
-            device: UserDefaults.standard.dictionary(forKey: ManagedConfiguration.userDefaultsKey),
-            appPolicies: ManagedConfiguration.storedAppPolicies(UserDefaults.standard.object(forKey: ManagedConfiguration.appChannelDefaultsKey)))
+        parse(device: UserDefaults.standard.dictionary(forKey: ManagedConfiguration.userDefaultsKey),
+              appPolicies: ManagedConfiguration.storedAppPolicies(UserDefaults.standard.object(forKey: ManagedConfiguration.appChannelDefaultsKey)),
+              keeping: AppChannelKeep.state(in: .standard),
+              besideDisagreement: AppChannelKeep.besideDisagreement(in: .standard))
     }
 
     /// The same, from `defaults`. `deliveredOnly` leaves out what of the app channel is only
@@ -43,9 +48,39 @@ final class ManagedConfigStore {
     /// delivers now (A6c item 1).
     nonisolated static func read(from defaults: UserDefaults, deliveredOnly: Bool = false) -> ManagedConfiguration {
         let stored = ManagedConfiguration.storedAppPolicies(defaults.object(forKey: ManagedConfiguration.appChannelDefaultsKey))
-        return ManagedConfiguration.parse(
-            device: defaults.dictionary(forKey: ManagedConfiguration.userDefaultsKey),
-            appPolicies: deliveredOnly ? AppChannelKeep.delivered(stored, state: AppChannelKeep.state(in: defaults)) : stored)
+        let state = AppChannelKeep.state(in: defaults)
+        return parse(device: defaults.dictionary(forKey: ManagedConfiguration.userDefaultsKey),
+                     appPolicies: deliveredOnly ? AppChannelKeep.delivered(stored, state: state) : stored,
+                     keeping: state,
+                     besideDisagreement: AppChannelKeep.besideDisagreement(in: defaults))
+    }
+
+    /// Both channels, with keys only kept through an unenrolment left out when a managed
+    /// devices policy sets one of them to another value (`AppChannelKeep.inForce`): delivered
+    /// keys win, from the moment they arrive, before `endKeepingWhereDeliveredDisagrees` has
+    /// removed the kept ones (A6d). Keys kept while that policy already disagreed with them
+    /// (`besideDisagreement`) are read beside it as before (A6d R1-1).
+    private nonisolated static func parse(device: [String: Any]?, appPolicies: [[String: Any]],
+                                          keeping state: AppChannelKeep.State?,
+                                          besideDisagreement: [String: Any]?) -> ManagedConfiguration {
+        ManagedConfiguration.parse(device: device,
+                                   appPolicies: AppChannelKeep.inForce(device: device, stored: appPolicies, state: state,
+                                                                       besideDisagreement: besideDisagreement))
+    }
+
+    /// Ends a keeping (`AppChannelKeep`) that a managed devices policy now disagrees with: the
+    /// kept keys go, as at an ordinary sign-out, so they do not come back if that policy later
+    /// drops its own (A6d, delivered keys win). Returns whether it ended one. Run when the store
+    /// starts, at every change of the app's defaults, which is how iOS delivers that policy, and
+    /// at each read of what Microsoft's SDK holds (`AppProtection.refresh`).
+    @discardableResult
+    nonisolated static func endKeepingWhereDeliveredDisagrees(in defaults: UserDefaults) -> Bool {
+        let stored = ManagedConfiguration.storedAppPolicies(defaults.object(forKey: ManagedConfiguration.appChannelDefaultsKey))
+        guard AppChannelKeep.deliveredDisagrees(device: defaults.dictionary(forKey: ManagedConfiguration.userDefaultsKey),
+                                                stored: stored, state: AppChannelKeep.state(in: defaults),
+                                                besideDisagreement: AppChannelKeep.besideDisagreement(in: defaults)) else { return false }
+        AppProtection.endKeeping(in: defaults)
+        return true
     }
 
     /// What the organization's `signIn.` keys ask for now, as the sign-in side reads it (A3),

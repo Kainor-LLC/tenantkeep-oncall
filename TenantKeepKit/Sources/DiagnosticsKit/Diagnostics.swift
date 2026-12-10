@@ -724,11 +724,7 @@ public actor DiagnosticsRecorder {
     /// ring's size, which also bounds the lines: a ring keeps at most that many entries, and
     /// the list never has more lines than the ring has entries.
     private static func held(_ listed: [DiagnosticReportText.Entry], _ word: String, _ capacity: Int) -> String {
-        let events = listed.reduce(0) { $0 + $1.count }
-        let lineWord = listed.count == 1 ? "line" : "lines"
-        return events == listed.count
-            ? "\(events) \(word) of max \(capacity)"
-            : "\(events) \(word) in \(listed.count) \(lineWord) of max \(capacity)"
+        DiagnosticReportText.held(events: listed.reduce(0) { $0 + $1.count }, lines: listed.count, word, capacity)
     }
 
     /// One list's lines, newest first, each marked `[F1]` or `[S1]` with the client's call
@@ -1010,6 +1006,32 @@ public enum DiagnosticReportText {
         return out.joined(separator: "\n")
     }
 
+    /// One list's words in the "Recent events" heading: "3 failures of max 150" when each
+    /// event is a line of its own, "213 failures in 2 lines of max 150" when the events are
+    /// listed in fewer lines (`DiagnosticsRecorder.buildReport`, and the trimmed email's
+    /// heading, `trimmedForEmail`).
+    static func held(events: Int, lines: Int, _ word: String, _ capacity: Int) -> String {
+        let lineWord = lines == 1 ? "line" : "lines"
+        return events == lines
+            ? "\(events) \(word) of max \(capacity)"
+            : "\(events) \(word) in \(lines) \(lineWord) of max \(capacity)"
+    }
+
+    /// The "Recent events" heading of a trimmed email body, counting what the body carries:
+    /// the events kept and the lines they are in, each list under its ring's size as the full
+    /// report's heading gives it (C10d R1-4). The trimmed line below it says how many there
+    /// were in all. The heading as it was when its sizes cannot be read.
+    static func trimmedHeading(_ full: String, failures: (events: Int, lines: Int),
+                               successes: (events: Int, lines: Int)) -> String {
+        let capacities = full.components(separatedBy: " of max ").dropFirst().compactMap { rest in
+            Int(rest.prefix { $0.isNumber })
+        }
+        guard capacities.count == 2 else { return full }
+        return "\(heading) Recent events: "
+            + held(events: failures.events, lines: failures.lines, "failures", capacities[0]) + ", "
+            + held(events: successes.events, lines: successes.lines, "successes", capacities[1]) + " \(heading)"
+    }
+
     /// The number of events an event line stands for: the count of a folded run
     /// (`DiagnosticEvent.foldedLine`, "[F1] <first> to <last>, 212 times  ..."), otherwise one.
     static func foldedCount(of line: String) -> Int {
@@ -1025,6 +1047,8 @@ public enum DiagnosticReportText {
     /// Trims a report to `eventLimit` entries (a folded run is one), failures before
     /// successes and each newest first, and says plainly what it left out, counted in events
     /// as the heading counts them, so nobody reading it assumes they have the whole picture.
+    /// The "Recent events" heading counts the events and lines the trimmed body carries
+    /// (`trimmedHeading`); the trimmed line says how many the full report holds.
     /// The header, the summary and anything after the events (the app adds the last sign-in
     /// failure and configuration clashes there) are kept whole.
     /// `fullReportAction` is named in that line, as in `emailBody`.
@@ -1066,11 +1090,15 @@ public enum DiagnosticReportText {
         let keptFailures = failureLines.prefix(limit)
         let keptSuccesses = successLines.prefix(limit - keptFailures.count)
 
-        var out = Array(lines[...eventsHeaderIndex])
         // Counted in events, as the heading counts them: a folded entry is its count (C10c R1-2).
         func events(_ entries: some Sequence<[String]>) -> Int {
             entries.reduce(0) { $0 + foldedCount(of: $1[0]) }
         }
+        var out = Array(lines[..<eventsHeaderIndex])
+        // The heading counts what this body carries, not the full report's list (C10d R1-4).
+        out.append(trimmedHeading(lines[eventsHeaderIndex],
+                                  failures: (events(keptFailures), keptFailures.count),
+                                  successes: (events(keptSuccesses), keptSuccesses.count)))
         out.append("[!] Trimmed for email: showing \(events(keptFailures)) of \(events(failureLines)) failures and \(events(keptSuccesses)) of \(events(successLines)) successes, newest first. Use \(fullReportAction) for the complete list.")
         if !keptFailures.isEmpty {
             out.append(failuresHeading)
