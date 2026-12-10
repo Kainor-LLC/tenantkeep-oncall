@@ -550,8 +550,38 @@ Describe 'New-TenantKeepCustomApp.ps1' {
             Get-ScopeNames $made[0] | Should -Be @('DeviceManagementManagedApps.ReadWrite')
             @($global:FakeGraph.Changes | Where-Object Kind -EQ 'Principal') | Should -HaveCount 2
             $out | Should -Match ([regex]::Escape("App protection app ID:  $($script:WriteId)"))
-            $out | Should -Match 'does not take the app protection app''s ID yet'
-            ($out -split "`n" | ForEach-Object TrimEnd | Where-Object { $_.StartsWith('tenantkeep-oncall://') }) | Should -Be @("tenantkeep-oncall://registration?tenant=$($script:Tenant)&read=$($script:ReadId)")
+            $out | Should -Not -Match 'does not take'
+            Get-Link $out | Should -Be @("tenantkeep-oncall://registration?tenant=$($script:Tenant)&read=$($script:ReadId)&protection=$($script:WriteId)")
+            $xml = @('<dict>', '  <key>signIn.tenantId</key>', "  <string>$($script:Tenant)</string>",
+                '  <key>signIn.readClientId</key>', "  <string>$($script:ReadId)</string>",
+                '  <key>signIn.appProtectionClientId</key>', "  <string>$($script:WriteId)</string>", '</dict>') -join "`n"
+            ($out -replace "`r", '') | Should -BeLike "*$xml*"
+            $out | Should -Not -Match 'signIn\.writeClientId'
+        }
+
+        It 'with all three apps, the link names each in the order the app reads them, fits a QR code, and the XML holds all four keys' {
+            $protectionId = '22222222-0000-0000-0000-000000000003'
+            $out = Invoke-Custom -WriteApp -AppProtectionApp -Apply
+            $link = "$($script:FixtureLink)&protection=$protectionId"
+            Get-Link $out | Should -Be @($link)
+            $printed = Get-PrintedQr $out
+            . $script:Script
+            $printed | Should -Be @(New-QrMatrix $link)
+            $printed.Count | Should -Be 57
+            $xml = @('<dict>', '  <key>signIn.tenantId</key>', "  <string>$($script:Tenant)</string>",
+                '  <key>signIn.readClientId</key>', "  <string>$($script:ReadId)</string>",
+                '  <key>signIn.writeClientId</key>', "  <string>$($script:WriteId)</string>",
+                '  <key>signIn.appProtectionClientId</key>', "  <string>$protectionId</string>", '</dict>') -join "`n"
+            ($out -replace "`r", '') | Should -BeLike "*$xml*"
+            $out | Should -Not -Match 'not complete|declined'
+        }
+
+        It 'declined at the prompt: the app protection app is named as declined and left out of the link and the XML' {
+            $run = Invoke-CustomConfirm @('Yes', 'No') @{ AppProtectionApp = $true; Apply = $true }
+            $run.Error | Should -BeNullOrEmpty
+            $run.Out | Should -Match 'The app protection app was declined at the prompt and not created, so it is not in the link'
+            Get-Link $run.Out | Should -Be @($script:ReadOnlyLink)
+            $run.Out | Should -Not -Match 'signIn\.appProtectionClientId'
         }
 
         It 'stops before creating anything in a tenant without Intune' {
@@ -624,6 +654,38 @@ Describe 'New-TenantKeepCustomApp.ps1' {
             $run.Out | Should -Match ([regex]::Escape("Created, with its service principal: 'TenantKeep On-Call Read', client ID $($script:ReadId)."))
             Get-Link $run.Out | Should -Be @($script:ReadOnlyLink)
             $run.Out | Should -Not -Match 'signIn\.writeClientId'
+        }
+
+        It 'the app protection app''s service principal fails: says to create it by hand and what to add, not to delete and run again, and the link holds the read and write apps' {
+            $protectionId = '22222222-0000-0000-0000-000000000003'
+            $global:FakeGraph.FailPrincipal = 'TenantKeep On-Call App Protection'
+            $run = Invoke-CustomCaught -WriteApp -AppProtectionApp -Apply
+            "$($run.Error)" | Should -BeLike "*The service principal for 'TenantKeep On-Call App Protection' could not be created: Stand-in: network drop. See above*"
+            $run.Out | Should -Match ([regex]::Escape("Stopped. 'TenantKeep On-Call App Protection' was created, client ID $protectionId, but its service principal was not, so TenantKeep cannot use it yet. It is not in the link or configuration below. Create its service principal by hand (Entra admin center, App registrations, the app, Overview, Create Service Principal) and grant it admin consent, then add &protection=$protectionId to the end of the link, and the key signIn.appProtectionClientId with the string $protectionId to the configuration."))
+            $run.Out | Should -Not -Match 'To get the link with it, delete'
+            $run.Out | Should -Match ([regex]::Escape("Created, with its service principal: 'TenantKeep On-Call Read', client ID $($script:ReadId)."))
+            $run.Out | Should -Match ([regex]::Escape("Created, with its service principal: 'TenantKeep On-Call Write', client ID $($script:WriteId)."))
+            $run.Out | Should -Match 'The app protection app is not complete, so it is not in the link'
+            Get-Link $run.Out | Should -Be @($script:FixtureLink)
+            Get-PrintedQr $run.Out | Should -Be $script:FixtureRows
+            ($run.Out -replace "`r", '') | Should -Not -BeLike '*<key>signIn.appProtectionClientId</key>*'
+        }
+
+        It 'the app protection app''s creation fails: says how to create it by hand and what to add, and the link holds the read and write apps' {
+            $global:FakeGraph.FailApp = 'TenantKeep On-Call App Protection'
+            $run = Invoke-CustomCaught -WriteApp -AppProtectionApp -Apply
+            "$($run.Error)" | Should -BeLike "*'TenantKeep On-Call App Protection' could not be created: Stand-in: Request_Throttled. See above*"
+            $run.Out | Should -Match ([regex]::Escape("Stopped. 'TenantKeep On-Call App Protection' was not created."))
+            $run.Out | Should -Match ([regex]::Escape("To add it without deleting the apps created before it and running this script again, create it by hand in the Entra admin center: App registrations, New registration, single tenant; Authentication, Add a platform, iOS / macOS, bundle ID com.kainor.tenantkeep.oncall, which gives the redirect $($script:Ios), and Allow public client flows; API permissions, remove User.Read on Microsoft Graph, which the Entra admin center gives every new registration and TenantKeep refuses on this app, add Microsoft Mobile Application Management, delegated DeviceManagementManagedApps.ReadWrite, and only then Grant admin consent. Then add &protection= and its client ID to the end of the link, and the key signIn.appProtectionClientId with its client ID as a string to the configuration."))
+            $run.Out | Should -Match ([regex]::Escape("Created, with its service principal: 'TenantKeep On-Call Write', client ID $($script:WriteId)."))
+            Get-Link $run.Out | Should -Be @($script:FixtureLink)
+            ($run.Out -replace "`r", '') | Should -Not -BeLike '*<key>signIn.appProtectionClientId</key>*'
+        }
+
+        It 'the write app''s creation fails: gives no by-hand line for the app protection app' {
+            $global:FakeGraph.FailApp = 'TenantKeep On-Call Write'
+            $run = Invoke-CustomCaught -WriteApp -AppProtectionApp -Apply
+            $run.Out | Should -Not -Match 'To add it without deleting'
         }
 
         It 'a consent request fails: it is not sent again, the other apps go on, everything is printed, and the run ends in an error naming the app' {

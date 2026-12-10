@@ -469,6 +469,61 @@
     </table>
     </div>
 
+    <h3 id="own-app-registrations">Your Own App Registrations</h3>
+    <p>An organization that will not approve an app registration a vendor owns can have TenantKeep
+    On-Call sign in through registrations it creates, owns and can audit or delete, in its own
+    tenant, in place of the ones above. Nothing else changes: the app still uses delegated
+    permissions only, signs in as you, and sends nothing more to Kainor than it does through ours.
+    It signs in at your tenant's own sign-in address rather than Microsoft's shared one, which
+    single-tenant registrations need.</p>
+    <ul>
+      <li><strong>A read app, required.</strong> Every sign-in and every read goes through it. It may
+      hold the read-only app's permissions, listed under <code>read</code> in
+      <a href="/app-registrations.json">app-registrations.json</a> (which include
+      <code>Application.Read.All</code> and <code>Directory.Read.All</code>, used at sign-in to check
+      who owns your apps), <code>User.Read</code>, which the Entra admin center gives every new
+      registration and the app never asks for, and the sign-in scopes <code>openid</code>,
+      <code>profile</code>, <code>offline_access</code> and <code>email</code>. It may leave out what
+      you will not use: a missing read permission is named after sign-in, as above. If it holds
+      anything else, sign-in stops and names what it holds that it should not, so the read sign-in
+      cannot write in your tenant any more than in ours.</li>
+      <li><strong>A write app, optional.</strong> The permissions listed under <code>actions</code>, or
+      the ones for the actions you use. Each kind of action you turn on in Settings signs in to it, as
+      the person already signed in. Without one, the action switches say your organization has no
+      write app.</li>
+      <li><strong>An app protection app, optional</strong>, only if you apply an Intune app protection
+      policy to the app. It holds one permission, <code>DeviceManagementManagedApps.ReadWrite</code> on
+      Microsoft Mobile Application Management, and nothing on Microsoft Graph. Without one, app
+      protection goes on through TenantKeep App Protection. The read app is never used for it.</li>
+    </ul>
+    <p>Each app is single tenant, a public client with no secret, with the iOS / macOS platform for the
+    bundle ID <code>com.kainor.tenantkeep.oncall</code>, which gives the redirect
+    <code>msauth.com.kainor.tenantkeep.oncall://auth</code>. For the Mac menu bar app the read and
+    write apps also need the bundle ID <code>com.kainor.tenantkeep.menubar</code>, which gives
+    <code>msauth.com.kainor.tenantkeep.menubar://auth</code>. The script
+    <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/tools/setup/New-TenantKeepCustomApp.ps1">New-TenantKeepCustomApp.ps1</a>
+    creates them with exactly these permissions, in the tenant you sign in to; run without
+    <code>-Apply</code> it creates nothing and prints what it would create. It talks to Microsoft
+    Graph and nothing else.</p>
+    <p>To point the app at them, an Intune app configuration policy sets the <code>signIn.</code>
+    keys, which also lock the setting on the phone (see the
+    <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/MANAGED-CONFIG.md">managed
+    configuration reference</a>). Or someone enters them on the sign-in screen, under Use your
+    organization's own app registration: typed, or from a <code>tenantkeep-oncall://registration</code>
+    link opened on the phone or scanned from a QR code with the Camera app. On a Mac the link is
+    pasted into the menu bar app. Nothing is used until a confirmation screen has shown the tenant
+    and every ID in full and the person has confirmed it. Settings shows whose registrations are in
+    use and, for a configuration entered in the app, offers the way back to TenantKeep's.</p>
+    <p>At every interactive sign-in through your apps, before anything else is read, the app checks
+    that the account is in the tenant you named, that the read app holds nothing beyond what is
+    listed above, and that your organization owns each of your apps. Every check that cannot get an
+    answer refuses, and a refusal signs the person out and says why. A sign-in restored when the
+    app opens is not checked again; it is restored only if the checks passed at the last sign-in.</p>
+    <p>Two things stay as they are under your own registrations. Customer organizations are not
+    available: your apps sign in to your tenant only, so the organization switcher says so.
+    And Instant alerts still use Kainor's TenantKeep Alerts and TenantKeep Watch, below, which
+    your organization approves if it wants them.</p>
+
     <h3 id="instant-alerts">Instant alerts: the one application with its own access</h3>
     <p>Everything above is the app acting as you. Instant alerts (Pro, off by default) are the one
     exception: so they can arrive within minutes, a service Kainor runs watches your organization as a
@@ -502,7 +557,8 @@
     <h2 class="sec">For organizations that manage the app with Intune</h2>
     <p>An Intune app configuration policy can switch modules off, require extra confirmation for
     every action, keep the app to your own tenant, require the app lock, and name the break-glass
-    accounts to watch. A policy can only take things away or ask for more care; it cannot turn on a
+    accounts to watch, and name <a href="#own-app-registrations">your own app registrations</a>. A
+    policy can only take things away or ask for more care; it cannot turn on a
     write nobody turned on in the app. The keys, their defaults and a policy to paste are in the
     <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/MANAGED-CONFIG.md">managed
     configuration reference</a>.</p>
@@ -512,7 +568,7 @@
     copied in it from being pasted into other apps, and remove everything the app holds, on a phone
     your organization does not manage. Add the app to the policy as a custom app by its bundle ID,
     <code>com.kainor.tenantkeep.oncall</code>, and approve TenantKeep App Protection, the app the policy is
-    delivered through.</p>
+    delivered through, or name <a href="#own-app-registrations">your own app protection app</a>.</p>
     <p>This is enforced by Microsoft's Intune App SDK, which is Microsoft's and is the one part of the
     app whose source is not published. With no policy it changes nothing in the app, though it does
     fetch its own settings from Microsoft when the app opens. With a policy it sits between the app

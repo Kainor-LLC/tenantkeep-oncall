@@ -87,7 +87,7 @@
     <div class="head-main">
       <span class="eyebrow">TenantKeep On-Call</span>
       <h1 class="display">Privacy Policy</h1>
-      <p class="updated">Effective 5 December 2026</p>
+      <p class="updated">Effective 10 December 2026</p>
     </div>
   </div>
 </header>
@@ -223,6 +223,15 @@
         <td>Until you change them or delete the app</td>
       </tr>
       <tr>
+        <td>If your organization has the app sign in through its own app registrations: its tenant ID
+        or domain and the apps' client IDs, as entered in the app or as its Intune configuration set
+        them, and which of them last passed the app's checks at sign-in. Nothing about the person
+        signed in, and nothing new is sent to us</td>
+        <td>Standard iOS app preferences</td>
+        <td>Until you go back to TenantKeep's registrations, your organization removes them, a wipe,
+        or you delete the app</td>
+      </tr>
+      <tr>
         <td>Diagnostic events</td>
         <td>App memory only, never written to disk</td>
         <td>Cleared when the app closes</td>
@@ -278,14 +287,19 @@
     <ul>
       <li>Which operations ran and whether they succeeded</li>
       <li>HTTP status codes and Microsoft Graph request identifiers</li>
-      <li>When a request got no answer, the network error number iOS gave, such as -1009 for no
+      <li>When a request got no answer, the network error number iOS or macOS gave, such as -1009 for no
       internet connection or -1005 for a dropped connection</li>
       <li>Endpoint templates, such as <code>/directory/deviceLocalCredentials/{entraDeviceId}</code>,
       with real identifiers never substituted in</li>
-      <li>App version, iOS version, and device model</li>
+      <li>App version, iOS or macOS version, and device model</li>
+      <li>Whose app registrations the app signs in through, TenantKeep's or your organization's own,
+      and, by kind, why your organization's managed choice of them was not used, which sign-in check
+      refused your organization's own registrations, and whether a change of them waits for sign-out,
+      never a tenant ID or a client ID</li>
       <li>The name of any managed configuration setting your organization's two Intune policies set
       differently, without either value</li>
-      <li>Your Microsoft tenant ID, only if you switch that option on</li>
+      <li>Your Microsoft tenant ID, only if you switch that option on, on the iPhone or iPad; the Mac
+      app's report never carries it</li>
     </ul>
     <p>It cannot contain a password, a recovery key, a username, a device name, or any response from
     Microsoft. Those values have nowhere to go in the report's structure. You can read the entire
@@ -427,10 +441,14 @@
     Entra roles, Microsoft 365 service health, secrets and certificates about to expire, and Secure
     Score. It never reads or shows a password or a recovery key, and it has no Instant alerts.</p>
     <p>On the Mac it keeps Microsoft's sign-in cache in its own Keychain group and a few settings of its
-    own, and nothing it read is written to disk. Signing out removes the sign-in; if Microsoft says the
+    own, and nothing it read is written to disk. What it records for a diagnostic report is kept in
+    memory only and cleared when the app quits. A report leaves the Mac only when you choose
+    Copy Diagnostic Report, Email to Support or Send Feedback, which copy it or hand it to your mail
+    app, and it never carries your tenant ID. Signing out removes the sign-in; if Microsoft says the
     account was disabled or deleted, the app also removes its settings. It contacts no server of ours,
     and collects no analytics, telemetry, crash reports or usage statistics. Your organization can turn
-    it off or pin it to your tenant with a configuration profile.</p>
+    it off, pin it to your tenant, or have it sign in through its own app registrations with a
+    configuration profile.</p>
 
     <h2 class="sec">Children</h2>
     <p>TenantKeep On-Call is a tool for IT administrators. It is not directed at children, and we do not knowingly

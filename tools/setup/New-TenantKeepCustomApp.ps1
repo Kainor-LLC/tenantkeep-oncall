@@ -36,8 +36,9 @@
       The app protection app (with -AppProtectionApp). Only for an organization that
       applies an Intune app protection policy to TenantKeep. It holds one permission, on
       Microsoft Mobile Application Management, not on Microsoft Graph: the one listed under
-      "appProtection" in docs/app-registrations.json. This version of TenantKeep does not
-      take its ID yet; the script prints it to keep for when it does.
+      "appProtection" in docs/app-registrations.json. Intune app protection then enrols
+      through it, at your tenant, in place of Kainor's TenantKeep App Protection. The read
+      app is never used for that: enrolment needs this permission, which writes.
 
     Each app gets the "iOS / macOS" platform for the iPhone and iPad app, bundle ID
     com.kainor.tenantkeep.oncall (redirect URI msauth.com.kainor.tenantkeep.oncall://auth).
@@ -51,7 +52,10 @@
     It then prints the tenant ID and each app's client ID, the link that sets TenantKeep up
     (tenantkeep-oncall://registration?...), the same link as a QR code drawn here in the
     console for the iPhone's Camera app, and the Intune app configuration XML with the
-    signIn. keys, for a managed devices app configuration policy. Opening the link or
+    signIn. keys, for a managed devices app configuration policy. The link and the XML name
+    each app created: the read app always, the write app and the app protection app when
+    they were made (protection= in the link, signIn.appProtectionClientId in the XML).
+    Opening the link or
     scanning the code shows a confirmation screen in TenantKeep; nothing is used until the
     person confirms it.
 
@@ -69,8 +73,12 @@
     If creating an app or its service principal fails, the script stops before the next
     app, says what was created and what was not, still prints the link and configuration
     when the read app and its service principal exist, and ends with an error. An app left
-    without its service principal is not in the link; to get a link with it, delete it and
-    any app created before it, then run the script again.
+    without its service principal is not in the link. For the read app or the write app, to
+    get a link with it, delete it and any app created before it, then run the script again.
+    The app protection app is made last, so for it the fix is its service principal, made
+    by hand in the Entra admin center; the output then says what to add to the link and the
+    XML. If the app protection app itself was not created, the output says how to create it
+    by hand, User.Read on Microsoft Graph removed before consent is granted, and what to add.
 
     It signs out of Microsoft Graph after the create step, which also ends a Microsoft Graph
     session already open in that PowerShell window.
@@ -620,13 +628,24 @@ $stopped = $null
 if ($failure -or $declined.Count -gt 0) {
     $out = [System.Collections.Generic.List[string]]::new()
     $out.Add('')
-    if ($failure -and $failure.Application) {
+    if ($failure -and $failure.Application -and $failure.App.Kind -eq 'appProtection') {
+        # The app protection app is made last, so deleting it and running again would also
+        # mean deleting the read and write apps. Its principal made by hand is the whole fix.
+        $protectionId = $failure.Application.AppId
+        $stopped = "The service principal for '$($failure.App.Name)' could not be created: $($failure.Message)"
+        $out.Add("Stopped. '$($failure.App.Name)' was created, client ID $protectionId, but its service principal was not, so TenantKeep cannot use it yet. It is not in the link or configuration below. Create its service principal by hand (Entra admin center, App registrations, the app, Overview, Create Service Principal) and grant it admin consent, then add &protection=$protectionId to the end of the link, and the key signIn.appProtectionClientId with the string $protectionId to the configuration.")
+    }
+    elseif ($failure -and $failure.Application) {
         $stopped = "The service principal for '$($failure.App.Name)' could not be created: $($failure.Message)"
         $out.Add("Stopped. '$($failure.App.Name)' was created, client ID $($failure.Application.AppId), but its service principal was not, so TenantKeep cannot use it. It is not in the link or configuration below. To get the link with it, delete '$($failure.App.Name)' and any app listed below as created (Entra admin center, App registrations), then run this script again. Creating the principal by hand (App registrations, the app, Overview, Create Service Principal) also makes the app usable, but this script then prints no link for it.")
     }
     elseif ($failure) {
         $stopped = "'$($failure.App.Name)' could not be created: $($failure.Message)"
         $out.Add("Stopped. '$($failure.App.Name)' was not created.")
+        if ($failure.App.Kind -eq 'appProtection') {
+            # Made last, so running again would mean deleting the read and write apps first.
+            $out.Add("To add it without deleting the apps created before it and running this script again, create it by hand in the Entra admin center: App registrations, New registration, single tenant; Authentication, Add a platform, iOS / macOS, bundle ID com.kainor.tenantkeep.oncall, which gives the redirect $iosRedirect, and Allow public client flows; API permissions, remove User.Read on Microsoft Graph, which the Entra admin center gives every new registration and TenantKeep refuses on this app, add Microsoft Mobile Application Management, delegated DeviceManagementManagedApps.ReadWrite, and only then Grant admin consent. Then add &protection= and its client ID to the end of the link, and the key signIn.appProtectionClientId with its client ID as a string to the configuration.")
+        }
     }
     if ($failure) { $out.Add("Microsoft Graph said: $($failure.Message)") }
     foreach ($app in $planned) {
@@ -657,21 +676,26 @@ if (-not $made.Contains('read')) {
 
 $link = "tenantkeep-oncall://registration?tenant=$tenant&read=$($made['read'])"
 if ($made.Contains('write')) { $link += "&write=$($made['write'])" }
+# The app protection app (signIn.appProtectionClientId, the link's protection=, A6b).
+if ($made.Contains('appProtection')) { $link += "&protection=$($made['appProtection'])" }
 
 $out = [System.Collections.Generic.List[string]]::new()
 $out.Add('')
 $out.Add("Tenant ID:              $tenant")
 $out.Add("Read app client ID:     $($made['read'])")
 if ($made.Contains('write')) { $out.Add("Write app client ID:    $($made['write'])") }
-if ($made.Contains('appProtection')) {
-    $out.Add("App protection app ID:  $($made['appProtection'])")
-    $out.Add('This version of TenantKeep does not take the app protection app''s ID yet, so it is not in the link or the configuration below. Keep it.')
-}
+if ($made.Contains('appProtection')) { $out.Add("App protection app ID:  $($made['appProtection'])") }
 if ($WriteApp -and $declined.Contains('write')) {
     $out.Add('The write app was declined at the prompt and not created, so it is not in the link or the configuration below.')
 }
 elseif ($WriteApp -and -not $made.Contains('write')) {
     $out.Add('The write app is not complete, so it is not in the link or the configuration below.')
+}
+if ($AppProtectionApp -and $declined.Contains('appProtection')) {
+    $out.Add('The app protection app was declined at the prompt and not created, so it is not in the link or the configuration below.')
+}
+elseif ($AppProtectionApp -and -not $made.Contains('appProtection')) {
+    $out.Add('The app protection app is not complete, so it is not in the link or the configuration below.')
 }
 foreach ($line in @(Get-ConsentLines)) { $out.Add($line) }
 $out.Add('')
@@ -691,6 +715,10 @@ $out.Add("  <string>$($made['read'])</string>")
 if ($made.Contains('write')) {
     $out.Add('  <key>signIn.writeClientId</key>')
     $out.Add("  <string>$($made['write'])</string>")
+}
+if ($made.Contains('appProtection')) {
+    $out.Add('  <key>signIn.appProtectionClientId</key>')
+    $out.Add("  <string>$($made['appProtection'])</string>")
 }
 $out.Add('</dict>')
 foreach ($line in $out) { Write-Information $line -InformationAction Continue }

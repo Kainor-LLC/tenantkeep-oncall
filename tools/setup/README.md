@@ -34,8 +34,10 @@ principal:
   TenantKeep refuses to sign in through a read app that holds anything else.
 - **The write app**, with `-WriteApp`. The permissions listed under `actions` in the same file.
 - **The app protection app**, with `-AppProtectionApp`. Only the one permission listed under
-  `appProtection`, on Microsoft Mobile Application Management. This version of TenantKeep
-  does not take its ID yet.
+  `appProtection`, on Microsoft Mobile Application Management, and nothing on Microsoft
+  Graph. Only for an organization that applies an Intune app protection policy to TenantKeep:
+  enrolment then goes through it, at your tenant, in place of Kainor's TenantKeep App
+  Protection.
 
 Each gets the "iOS / macOS" platform for `com.kainor.tenantkeep.oncall`; with `-MacApp` the
 read and write apps also get it for `com.kainor.tenantkeep.menubar`. `-GrantConsent` grants
@@ -49,15 +51,21 @@ closing lines name each app as created or not.
 
 If creating an app or its service principal fails, it stops before the next app, says what was
 created and what was not, and still prints the link and configuration when the read app and its
-service principal exist. An app left without its service principal is not in the link: to get
-a link with it, delete it and any app created before it, then run the script again. A consent request is sent once and never tried again; if it fails, the
+service principal exist. An app left without its service principal is not in the link. For the
+read app or the write app, to get a link with it, delete it and any app created before it, then
+run the script again. The app protection app is created last, so for it the output says to
+create its service principal by hand in the Entra admin center and what to add to the link and
+the XML, and if the app itself was not created, how to create it by hand, with `User.Read` on Microsoft Graph removed before consent is granted. A consent request is sent once and never tried again; if it fails, the
 apps are kept and the output says which app to grant consent to in the Entra admin center. It
 signs out of Microsoft Graph afterwards, which also ends a Graph session already open in that
 PowerShell window.
 
 It prints the tenant ID, each client ID, the `tenantkeep-oncall://registration?...` link,
 the same link as a QR code for the iPhone's Camera app, and the Intune app configuration XML
-with the `signIn.` keys.
+with the `signIn.` keys. Both name every app it created: `tenant` and `read` always, `write`
+and `protection` (in the XML, `signIn.writeClientId` and `signIn.appProtectionClientId`) when
+those apps were made. On a Mac the menu bar app takes the same link pasted into it; it does not
+use app protection, so it keeps the app protection app's ID without signing in to it.
 
 **It sends nothing anywhere but Microsoft Graph.** The QR code is drawn by the script in the
 console; no web service sees the link, and nothing goes to Kainor.

@@ -4,7 +4,7 @@ TenantKeep On-Call can be protected by a Microsoft Intune app protection policy,
 your organization does not manage. This page says what makes that possible, what it costs in
 what the app can promise, and how to turn it on.
 
-Last checked against the code on 2026-11-23.
+Last checked against the code on 2026-12-10.
 
 ## The One Closed-Source Component
 
@@ -60,6 +60,8 @@ host was contacted in testing.
    own app management record. It is not a Microsoft Graph permission and gives no access to
    your directory. It is separate so that the app you sign in through still holds read
    permissions only, and an organization that does not use app protection never approves it.
+   An organization that signs in through its own app registrations can approve its own app
+   protection app instead (see Under Your Own App Registrations, below).
 2. **Create an iOS app protection policy** in Intune. TenantKeep On-Call is not in
    Microsoft's list of apps, so add it as a custom app by its bundle ID,
    `com.kainor.tenantkeep.oncall`, and assign the policy to a group. Each person needs an Intune
@@ -70,8 +72,43 @@ host was contacted in testing.
    the app so it can start again protected.
 
 The SDK never signs in. It asks the app for a token, and the app gets one through TenantKeep
-App Protection, silently, for the person signed in, in their own organization. It is given a
-token for that one service and for nothing else.
+App Protection, or the organization's own app protection app, silently, for the person signed
+in, in their own organization. It is given a token for that one service and for nothing else.
+
+## Under Your Own App Registrations
+
+An organization can have TenantKeep sign in through app registrations it creates and owns
+(see [MANAGED-CONFIG.md](MANAGED-CONFIG.md), Your Own App Registrations). App protection then
+works one of two ways:
+
+- **With your own app protection app.** Name it with `signIn.appProtectionClientId`, the
+  `protection=` part of a registration link, or the App Protection App field when the
+  configuration is typed in the app. It holds one permission, `DeviceManagementManagedApps.ReadWrite`
+  on Microsoft Mobile Application Management, and nothing on Microsoft Graph. Before an
+  enrolment the app tells the SDK that app's client ID and your tenant's sign-in address, through
+  the SDK's own override settings, and gets the SDK's token through it. The redirect is the one
+  every registration has, `msauth.com.kainor.tenantkeep.oncall://auth`.
+- **Without one.** App protection goes on through Kainor's TenantKeep App Protection, exactly as
+  above, while the read and write apps are your own. Your organization approves TenantKeep App
+  Protection for that one purpose; it holds no Microsoft Graph permission.
+
+The read app is never used for app protection: enrolment needs `DeviceManagementManagedApps.ReadWrite`,
+which writes, and the read app may hold reads only.
+
+At every interactive sign-in TenantKeep checks your app protection app as it checks the others:
+that your organization owns it, and that the only permission granted to it in your tenant is
+that one. Anything else granted to it refuses the configuration. The Entra admin center gives
+every new registration `User.Read` on Microsoft Graph, so remove it from the app protection
+app before you grant consent. `tools/setup/New-TenantKeepCustomApp.ps1 -AppProtectionApp` creates
+the app with that one permission and nothing else.
+
+A change of which app enrols, in either direction, unenrols the person first and enrols them
+again through the new app, with no wipe. Keys a managed apps policy delivers are kept through
+that unenrolment, as MANAGED-CONFIG.md says under Keys From a Managed Apps Policy.
+
+Not yet seen on a device: an enrolment through an organization's own app protection app, and
+the configuration Intune sends again after the re-enrolment. Both are written and tested in
+code.
 
 ## What a Policy Changes
 
@@ -169,7 +206,7 @@ What this setting covers, and what it does not:
   not pass for it, so phones need to be enrolled and compliant to pass such a policy. Tested
   in Kainor's tenant on 3 and 4 December 2026.
 - **A person can decline.** Without Conditional Access, someone who never signs in to
-  TenantKeep App Protection is not protected. Approving the registration for the whole
+  TenantKeep App Protection, or to your own app protection app, is not protected. Approving the registration for the whole
   organization makes the app do it without asking.
 
 ## What Microsoft Receives

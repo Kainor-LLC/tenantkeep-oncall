@@ -46,6 +46,8 @@ says exactly what, and what changes once a policy applies.
    read permissions only; each kind of change goes through a separate registration, or one
    registration for all of them, that an organization approves separately. The list is
    [docs/app-registrations.json](docs/app-registrations.json), and tests hold the code to it.
+   An organization can use its own app registrations instead, and a read app of its own that
+   holds anything beyond the read list, `User.Read` and the sign-in scopes is refused at sign-in.
    Every reveal and every change appears in the tenant's own Entra audit log.
 3. **Changes are off until you turn them on.** Every change to a device, a person, a group or
    someone's role request goes through one gate, `ActionRunner`, and is written to a shift log
@@ -161,8 +163,9 @@ xcodebuild -project App/TenantKeepOnCall/TenantKeepOnCall.xcodeproj -scheme "Ten
 
 Two PowerShell scripts in `tools/` check the macOS LAPS calls against a live tenant using the
 Microsoft Graph PowerShell SDK. They read only and never print a password. The scripts in
-`tools/setup/` create Kainor's own app registrations and are published so the registrations can
-be checked.
+`tools/setup/` create Kainor's own app registrations, published so the registrations can be
+checked, and an organization's own (`New-TenantKeepCustomApp.ps1`); each creates nothing without
+`-Apply`. [tools/setup/README.md](tools/setup/README.md) says what each does.
 
 ## Documents
 
@@ -172,7 +175,8 @@ be checked.
   the alert service and the relay, and what each keeps.
 - [docs/APP-PROTECTION.md](docs/APP-PROTECTION.md): Intune app protection, and Microsoft's
   SDK, the one closed-source component.
-- [docs/MANAGED-CONFIG.md](docs/MANAGED-CONFIG.md): Intune app configuration.
+- [docs/MANAGED-CONFIG.md](docs/MANAGED-CONFIG.md): Intune app configuration, and an
+  organization's own app registrations.
 - [docs/ENTITLEMENT-API.md](docs/ENTITLEMENT-API.md): the licensing contract.
 - [docs/SECURITY-ONE-PAGER.md](docs/SECURITY-ONE-PAGER.md): a one-page summary for a
   security team.
