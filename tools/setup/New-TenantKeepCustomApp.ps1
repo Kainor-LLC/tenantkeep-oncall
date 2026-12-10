@@ -78,7 +78,8 @@
     The app protection app is made last, so for it the fix is its service principal, made
     by hand in the Entra admin center; the output then says what to add to the link and the
     XML. If the app protection app itself was not created, the output says how to create it
-    by hand, User.Read on Microsoft Graph removed before consent is granted, and what to add.
+    by hand, with User.Read on Microsoft Graph removed before consent is granted, and what
+    to add.
 
     It signs out of Microsoft Graph after the create step, which also ends a Microsoft Graph
     session already open in that PowerShell window.

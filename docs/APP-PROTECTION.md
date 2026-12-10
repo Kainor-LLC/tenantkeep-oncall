@@ -130,21 +130,30 @@ code.
 - **A selective wipe.** When Intune orders your data off the device, the app removes more
   than sign-out does: every sign-in, the reveal count, the licence record, the list of
   customer organizations, notification choices and break-glass accounts, the Instant alerts
-  key, the shift log, saved searches, its files and its settings, all but one: a note that
-  Microsoft ended a sign-in on this phone, if it did, which names no person and no
-  organization. It tells Kainor's alert service the phone has left first, and shows no
-  Microsoft sign-out page. A wipe that arrives while no window is open, as in a launch for
-  the background check, removes the same things; the alert service may not be told then,
-  and removes the phone 30 days after it last checked in. The settings a wipe removes include
-  the note that the first-launch tour was seen, so a wiped app shows the tour again before
-  the sign-in screen: at once in a window that was already on the sign-in screen, and after
-  the tour shown again from Settings, if the wipe found it open. On iPad it shows in one
-  window at a time. Finished, skipped, or followed by a sign-in in any window, it closes in
-  every window; if its window closes first, or has a reason to give, another window on the
-  sign-in screen with nothing to say shows it. When the sign-in screen has a reason to give, as after Microsoft ended the session
-  or an erase for a disabled or deleted account, the sign-in screen shows with its reason
-  instead, and the tour waits for a later time the app is signed out with nothing to say, or
-  the next launch.
+  key, the shift log, saved searches, your feedback requests on this phone, its files and
+  its settings, all but one: a note that Microsoft ended a sign-in on this phone, if it did,
+  which names no person and no organization. If a call to Kainor's feedback service was
+  under way and the wipe stopped waiting for it after five seconds, a second setting stays
+  too: the date from which the feedback requests are owed a second removal, once that call
+  is over, which names nobody. After seven days the app no longer acts on it; it is removed
+  once that removal is done, or at the next sign-in. It tells
+  Kainor's alert service the phone has left first, and shows no Microsoft sign-out page. It
+  tells Kainor's feedback service nothing, so a request sent before the wipe with Notify me
+  of replies on keeps this phone's push address there: a notification that Kainor replied,
+  with no content, can still arrive until the service's retention removes the address (see
+  the [privacy policy](https://kainor.com/privacy/#feedback)). A wipe that arrives while no
+  window is open, as in a launch for the background check, removes the same things; the
+  alert service may not be told then, and removes the phone 30 days after it last checked
+  in. The settings a wipe removes include the note that the first-launch tour was seen, so a
+  wiped app shows the tour again before the sign-in screen: at once in a window that was
+  already on the sign-in screen, and after the tour shown again from Settings, if the wipe
+  found it open. On iPad it shows in one window at a time. Finished, skipped, or followed by
+  a sign-in in any window, it closes in every window; if its window closes first, or has a
+  reason to give, another window on the sign-in screen with nothing to say shows it. When
+  the sign-in screen has a reason to give, as after Microsoft ended the session or an erase
+  for a disabled or deleted account, the sign-in screen shows with its reason instead, and
+  the tour waits for a later time the app is signed out with nothing to say, or the next
+  launch.
 
 Settings, General shows whether a policy is applied and what it is doing to notifications
 and the watch.

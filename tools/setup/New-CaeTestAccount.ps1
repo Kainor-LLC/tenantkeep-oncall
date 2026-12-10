@@ -17,8 +17,10 @@
       Reader by default: the sign-in log the measurement reads needs a role, and it is the
       least that does.
 
-    It warns, and changes nothing, if the account already holds the role actively: a role
-    that is always on cannot be timed ending.
+    It warns if the account already holds the role actively, since a role that is always
+    on cannot be timed ending. The warning stops nothing: with -Apply the script still makes
+    the changes above. Remove the active assignment in the Entra admin center before the
+    measurement.
 
     Without -Apply it only reads and prints what it would do. Safe to run again. It deletes
     nothing. When the measurement is over, block or delete the account in the Entra admin

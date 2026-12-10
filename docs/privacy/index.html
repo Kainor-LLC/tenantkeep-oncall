@@ -105,6 +105,8 @@
       <p>We collect no analytics, no telemetry, no crash reports, and no usage statistics. There is no
       account to create with us. Diagnostic information is gathered only when you tap a button, stays
       on your device until you choose to send it, and cannot contain a password or a recovery key.</p>
+      <p>If you <a href="#feedback">send us feedback</a>, we receive what you write, anything you
+      choose to attach, and the few other things that section lists.</p>
       <p>This policy also covers <a href="#menu-bar">TenantKeep Menu Bar</a>, the Mac app, which
       sends Kainor LLC nothing at all.</p>
       <p>The sections below say the same thing in more detail, because "trust us" isn't good enough for
@@ -232,6 +234,21 @@
         or you delete the app</td>
       </tr>
       <tr>
+        <td>Your feedback requests, once you send one from the app: for each, its reference (such as
+        TK-142), the random reply token that lets the app read Kainor's replies, its kind, when it was
+        sent, which of Kainor's replies you have opened (for a reply with no readable time, a scrambled
+        form of its text, never the text), whether Notify me of replies is on, and, while it is, a
+        scrambled form of the push address last sent for it and when. Also the token of a send that got
+        no answer, so trying again cannot file it twice, and the identifier of the app's App Attest key.
+        Never what you wrote, your email or the report</td>
+        <td>iOS Keychain, marked device-only so it is not synced to iCloud or restored to another
+        device, readable after the phone is first unlocked</td>
+        <td>Kept through sign-out. Removed by an organization's wipe, or when Microsoft says the
+        signed-in account is disabled or deleted, or one request at a time when
+        Kainor's service no longer holds it and you remove it. iOS may keep Keychain items after the
+        app is deleted</td>
+      </tr>
+      <tr>
         <td>Diagnostic events</td>
         <td>App memory only, never written to disk</td>
         <td>Cleared when the app closes</td>
@@ -263,7 +280,8 @@
 
     <h2 class="sec">What we collect</h2>
     <p>Nothing automatically. If an administrator turns on Instant alerts, the app sends our service what
-    <a href="#instant-alerts">that section</a> lists, and nothing else. Otherwise, TenantKeep On-Call contains no analytics SDK, no telemetry, no crash
+    <a href="#instant-alerts">that section</a> lists, and nothing else. If you send feedback, we receive
+    what <a href="#feedback">that section</a> lists. Otherwise, TenantKeep On-Call contains no analytics SDK, no telemetry, no crash
     reporting service, no advertising identifier, and no third-party tracking of any kind. We do not
     know how many devices you looked up, which ones, or whether you used the app today.</p>
     <p>This is enforced in the code, not just promised: the module that handles credentials is compiled
@@ -281,7 +299,7 @@
     which devices were looked at, which credentials were revealed, or who did the looking, because
     none of that is ever sent.</p>
 
-    <h3>Diagnostics you choose to send</h3>
+    <h3 id="diagnostics">Diagnostics you choose to send</h3>
     <p>If you tap <em>Gather diagnostics</em> in Settings, the app assembles a report and shows it to
     you. Nothing is transmitted until you choose to email or share it. The report contains:</p>
     <ul>
@@ -350,6 +368,10 @@
     <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/INSTANT-ALERTS.md">Instant alerts contract</a>
     and the <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/RELAY-API.md">relay contract</a>,
     and the source of both services is in the same repository.</p>
+    <p><strong>Send Feedback.</strong> When you tap Send or use Find my requests, and afterwards to
+    read Kainor's replies to what you sent, the phone contacts Kainor's feedback service, as <a href="#feedback">that section</a>
+    describes. This version of the app has no address for that service yet, so it offers email
+    instead and contacts no feedback service.</p>
     <p><strong>Microsoft's Intune App SDK.</strong> TenantKeep On-Call includes Microsoft's Intune App SDK,
     so that an organization can protect the app with an Intune app protection policy. It is Microsoft's
     software, not ours, and it contacts Microsoft on its own account:</p>
@@ -433,6 +455,86 @@
     above on the organization's behalf, as its processor or service provider. A data processing agreement
     (Common Paper's standard) is available on request at support@kainor.com.</p>
 
+    <h2 class="sec" id="feedback">Send Feedback</h2>
+    <p>Send Feedback, in Settings under Help and on the diagnostics page, sends Kainor a bug, a feature
+    request, a question or a security problem. Nothing is sent until you tap Send, and the preview shows
+    exactly what will be sent.</p>
+    <p><strong>By email.</strong> This version of the app has no address for Kainor's feedback service
+    yet, so Send Feedback opens your mail app with an email to support@kainor.com holding the kind,
+    your text and, if you leave it attached, the diagnostic report. It also offers email only when your
+    organization has turned feedback from the app off, or when the device cannot use Apple's App
+    Attest. Nothing leaves until you send that email, and it then reaches us as any email does. The
+    rest of this section is about sending from the app, once the service's address is in it.</p>
+    <p><strong>What a send from the app carries.</strong> The kind, your text (up to 5,000 characters),
+    the diagnostic report if you leave <em>Attach diagnostic report</em> on (it starts on for bugs, and
+    you can read it first), a reply email only if you type one (it is never filled in from your
+    account), and a random reply token the phone makes. The report is the one described under
+    <a href="#diagnostics">Diagnostics you choose to send</a>, never with your tenant ID, with the error
+    codes of the last sign-in failure, if there was one. Above your text the app asks you not to include
+    passwords, keys, or names of people, devices or organizations. No Microsoft token, tenant ID,
+    account or device identifier is sent, apart from anything you write or attach yourself.</p>
+    <p><strong>Proving it is the app.</strong> Before its first call the app proves to the service, with
+    Apple's App Attest, that it is the genuine app, and every call after that carries the key's
+    identifier and a signature. The key is made by the app on this phone for this purpose; it is not
+    your phone's identity and is not tied to you or to any request.</p>
+    <p><strong>Where it goes.</strong> The service opens an issue in Kainor's private GitHub
+    repository holding the kind, your text, the reply email and the report, and answers with a
+    reference such as TK-142. GitHub (GitHub, Inc., part of Microsoft) keeps that repository. The
+    private issue stays until Kainor deletes it. Kainor may publish a request in a public repository,
+    so others can follow it: only a title and text, as written or edited by Kainor, after an automated
+    check for anything identifying (addresses, names of devices, identifiers, keys and the like) and
+    Kainor's own reading. Never the report, the reply email or the replies, and never anything from a
+    security problem.</p>
+    <p><strong>Replies.</strong> Kainor's replies on the private issue come back to the app, which asks
+    for them when you open Help or Send Feedback (at most once a minute after an ask that went
+    through, and again at once after one that failed), when the app is started and each time it comes
+    to the front (at most once a day while it stays running, or a quarter of an hour after an ask that
+    failed), when you open a reply's notification, and after Find my requests finds your requests, and
+    only while it holds a request. The phone keeps the time of the last ask in memory only, so the
+    minute and the day start again when the app is started again, after a sign-out or an ended
+    session, and after a switch to another organization. Each ask carries the reply tokens it holds. An
+    answer you write in the app is added to the private issue.</p>
+    <p><strong>Notify me of replies.</strong> Off for each request until you turn it on. Only then does
+    the phone send the service its Apple push address, and whether it is a test build's or not, for that
+    request alone; turning it off deletes it. The app sends the address again when Apple gives it a new
+    one, when the service says it no longer holds it, and at most once a week otherwise, so an address
+    the service dropped is put back. A notification says only "Kainor replied to your request." with
+    the reference, never the reply, and goes from the service through Apple, not through the Instant
+    alerts relay. When your organization turns feedback from the app off, the phone sends the service
+    one request to turn notifications off for each request that has them on, so it deletes the
+    address; an off that does not get through is tried again at later launches, three tries in all,
+    and after that the phone sends nothing more.</p>
+    <p><strong>After an organization's wipe.</strong> A wipe removes your requests from the phone and
+    sends the service nothing. For a request sent before it with Notify me of replies on, a notification
+    that Kainor replied, with no content, may still arrive on the phone until the service's retention
+    removes the address.</p>
+    <p><strong>Finding your requests again.</strong> On a new phone, or after the app was deleted,
+    <em>Find my requests</em> takes the email you gave with your requests. If any of them carries it, the
+    service emails a six-digit code to it, through Microsoft's Azure Communication Services from a Kainor
+    address, with no tracking; the answer is the same whether or not it did. The code lasts ten minutes
+    and allows five tries. An address gets at most five codes and fifteen wrong tries a day, counted
+    in UTC. The right code gives your requests new reply tokens on this phone, the old ones stop
+    working, and any push address held for them is deleted.</p>
+    <p><strong>What the service keeps.</strong> For each request: the SHA-256 of its reply token (never
+    the token), a keyed hash (HMAC) of the reply email if you gave one (never the email), the issue
+    number and reference, when it was sent, a hash of the identifier of each answer of yours being
+    posted or among the 20 newest posted (never the answer, which is on the issue), and, while Notify
+    me of replies is on, the push address and whether it is a test
+    build's. For each App Attest key: its identifier, its public half, a counter and which app it is
+    for. For an address sent a recovery code: a keyed hash of the code waiting and that day's counts,
+    under the address's keyed hash. It never keeps your text, your report or your email; those are in
+    the private issue only. Its logs record the kind of a failure, status codes and a reference, never
+    what you wrote, your email, a token or a push address. The address your connection comes from is
+    used in memory to limit requests, and not kept.</p>
+    <p><strong>How long.</strong> A request's record, with its push address, is deleted 90 days after
+    its private issue is closed, at the next daily run once the issue is deleted, or once GitHub has
+    not found the issue for 180 days; an open issue keeps it. An App Attest key no call has used for 180 days is deleted. A recovery code's record goes once
+    its ten minutes are up and its day is over.</p>
+    <p><strong>Where, and who else.</strong> The service runs in Microsoft Azure; its setup places it
+    in the Central US region. GitHub holds the issues, Microsoft's Azure Communication Services sends a
+    recovery code, and Apple delivers a notification of a reply. Each receives only what is described
+    here.</p>
+
     <h2 class="sec" id="menu-bar">TenantKeep Menu Bar, the Mac app</h2>
     <p>TenantKeep Menu Bar is a separate, free app for the Mac. It signs in the same way, with your own
     Microsoft account through Microsoft's sign-in, and its requests go from your Mac directly to Microsoft
@@ -444,7 +546,8 @@
     own, and nothing it read is written to disk. What it records for a diagnostic report is kept in
     memory only and cleared when the app quits. A report leaves the Mac only when you choose
     Copy Diagnostic Report, Email to Support or Send Feedback, which copy it or hand it to your mail
-    app, and it never carries your tenant ID. Signing out removes the sign-in; if Microsoft says the
+    app, and it never carries your tenant ID. Send Feedback on the Mac is email only: it sends nothing
+    to Kainor's feedback service and has no Notify me of replies. Signing out removes the sign-in; if Microsoft says the
     account was disabled or deleted, the app also removes its settings. It contacts no server of ours,
     and collects no analytics, telemetry, crash reports or usage statistics. Your organization can turn
     it off, pin it to your tenant, or have it sign in through its own app registrations with a
@@ -458,7 +561,8 @@
     <p>Data protection laws such as the GDPR and the CCPA give you rights to access, correct, and delete
     personal information a company holds about you. Kainor LLC holds no personal information about
     TenantKeep On-Call users, except, for a phone registered for Instant alerts, the phone's push token
-    and public encryption key, held under the organization's tenant ID. Turning Instant alerts off on the
+    and public encryption key, held under the organization's tenant ID, and what you send us as
+    feedback, as <a href="#feedback">that section</a> describes. Turning Instant alerts off on the
     phone deletes them, except a registration an earlier version of the app made while working in a customer's
     organization, which the service deletes 30 days after the phone last checked in for that customer. You can
     also email us to have them deleted. If you email us and we are holding

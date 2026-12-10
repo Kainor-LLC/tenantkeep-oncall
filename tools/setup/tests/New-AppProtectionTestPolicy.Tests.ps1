@@ -30,12 +30,16 @@ BeforeAll {
     function global:ConvertTo-FakeObject($Value) { $Value | ConvertTo-Json -Depth 10 | ConvertFrom-Json }
 
     function global:Fake_Connect-MgGraph { [CmdletBinding()] param([string[]] $Scopes, [string] $TenantId, [switch] $NoWelcome) }
-    function global:Fake_Get-MgContext { [pscustomobject]@{ Account = 'admin@example.invalid'; TenantId = '11111111-1111-1111-1111-111111111111' } }
+    function global:Fake_Get-MgContext {
+        if ($global:FakeIntune.NoContext) { return $null }
+        [pscustomobject]@{ Account = 'admin@example.invalid'; TenantId = '11111111-1111-1111-1111-111111111111' }
+    }
     function global:Fake_Disconnect-MgGraph { [CmdletBinding()] param() }
 
     function global:Fake_Invoke-MgGraphRequest {
         [CmdletBinding()] param([string] $Method, [string] $Uri, [string] $Body, [string] $ContentType, [string] $OutputType)
         $state = $global:FakeIntune
+        $state.Requests.Add("$Method $Uri")
         if ($Method -ne 'GET') {
             $state.Sent.Add([pscustomobject]@{ Method = $Method; Uri = $Uri; Body = if ($Body) { $Body | ConvertFrom-Json } else { $null } })
             if ($Uri -like '*/targetApps') { $state.Targeted = @(($Body | ConvertFrom-Json).apps | ForEach-Object { $_.mobileAppIdentifier.bundleId }) }
@@ -76,9 +80,11 @@ AfterAll {
 Describe 'New-AppProtectionTestPolicy.ps1' {
     BeforeEach {
         $global:FakeIntune = @{
-            Sent     = [System.Collections.Generic.List[object]]::new()
-            Targeted = @()
-            Plans    = @(@{ servicePlanName = 'INTUNE_A'; provisioningStatus = 'Success' })
+            Sent      = [System.Collections.Generic.List[object]]::new()
+            Requests  = [System.Collections.Generic.List[string]]::new()
+            Targeted  = @()
+            Plans     = @(@{ servicePlanName = 'INTUNE_A'; provisioningStatus = 'Success' })
+            NoContext = $false
         }
     }
 
@@ -118,5 +124,12 @@ Describe 'New-AppProtectionTestPolicy.ps1' {
         $out = Invoke-Policy
         $out | Should -Match 'has no Intune licence'
         $out | Should -Not -Match 'They have an Intune licence'
+    }
+
+    It 'stops with a plain line, before any read or change, when Connect-MgGraph leaves nobody signed in' {
+        $global:FakeIntune.NoContext = $true
+        { Invoke-Policy -Apply } | Should -Throw '*Not signed in to Microsoft Graph, so nothing was changed*'
+        $global:FakeIntune.Requests | Should -BeNullOrEmpty
+        $global:FakeIntune.Sent | Should -BeNullOrEmpty
     }
 }

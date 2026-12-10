@@ -30,11 +30,15 @@ BeforeAll {
         [CmdletBinding()] param([string[]] $Scopes, [string] $TenantId, [switch] $NoWelcome)
         $global:FakeOriginal.Scopes = $Scopes
     }
-    function global:Fake_Get-MgContext { [pscustomobject]@{ Account = 'admin@example.invalid'; TenantId = '11111111-1111-1111-1111-111111111111' } }
+    function global:Fake_Get-MgContext {
+        if ($global:FakeOriginal.NoContext) { return $null }
+        [pscustomobject]@{ Account = 'admin@example.invalid'; TenantId = '11111111-1111-1111-1111-111111111111' }
+    }
     function global:Fake_Disconnect-MgGraph { [CmdletBinding()] param() }
 
     function global:Fake_Get-MgApplication {
         [CmdletBinding()] param([string] $Filter)
+        $global:FakeOriginal.Reads.Add("application $Filter")
         # Every write permission listed but the first, and no consent page.
         $listed = @($script:Actions.scopes | Select-Object -Skip 1 | ForEach-Object { [pscustomobject]@{ Id = "scope-$_"; Type = 'Scope' } })
         [pscustomobject]@{
@@ -45,6 +49,7 @@ BeforeAll {
     }
     function global:Fake_Get-MgServicePrincipal {
         [CmdletBinding()] param([string] $Filter)
+        $global:FakeOriginal.Reads.Add("service principal $Filter")
         [pscustomobject]@{ Id = 'sp-graph'; Oauth2PermissionScopes = @($script:Actions.scopes | ForEach-Object { [pscustomobject]@{ Value = $_; Id = "scope-$_" } }) }
     }
     function global:Fake_Update-MgApplication {
@@ -66,8 +71,10 @@ AfterAll {
 Describe 'Set-OnCallOriginalApp.ps1' {
     BeforeEach {
         $global:FakeOriginal = @{
-            Updates = [System.Collections.Generic.List[object]]::new()
-            Scopes  = $null
+            Updates   = [System.Collections.Generic.List[object]]::new()
+            Reads     = [System.Collections.Generic.List[string]]::new()
+            Scopes    = $null
+            NoContext = $false
         }
     }
 
@@ -87,5 +94,12 @@ Describe 'Set-OnCallOriginalApp.ps1' {
         $global:FakeOriginal.Updates | Should -HaveCount 3
         @($global:FakeOriginal.Updates[0].Web.RedirectUris) | Should -Be @('https://tenantkeep.app/consent/')
         $global:FakeOriginal.Updates[2].DisplayName | Should -Be $script:Actions.name
+    }
+
+    It 'stops with a plain line, before any read or change, when Connect-MgGraph leaves nobody signed in' {
+        $global:FakeOriginal.NoContext = $true
+        { Invoke-Original -Rename -Apply } | Should -Throw '*Not signed in to Microsoft Graph, so nothing was changed*'
+        $global:FakeOriginal.Reads | Should -BeNullOrEmpty
+        $global:FakeOriginal.Updates | Should -BeNullOrEmpty
     }
 }

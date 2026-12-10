@@ -365,15 +365,16 @@ final class AppRegistrationTests: XCTestCase {
     ]
 
     /// Scopes that no registration holds and that may be written in one file only, each with
-    /// that file and its reason. Anywhere else the name is homeless like any other, so a
-    /// module that later requests it fails the test below.
+    /// that file's path from the repository root and its reason. Anywhere else the name is
+    /// homeless like any other, a file of the same name in another folder included, so a
+    /// module that later requests it fails the test below (A8c R1-2).
     private static let notRoutedOnlyIn: [String: (file: String, reason: String)] = [
-        "User.Read": ("RegistrationChecks.swift",
+        "User.Read": ("TenantKeepKit/Sources/AuthKit/RegistrationChecks.swift",
                       "allowed on an organization's read app by the read app's checks (Connor 2026-12-09), never requested")
     ]
 
     /// Every permission name written in `text`, outside a comment line, and those of them
-    /// with no registration, as "file: name".
+    /// with no registration, as "file: name". `file` is the path from the repository root.
     private static func scan(file: String, text: String) throws -> (found: Set<String>, homeless: [String]) {
         let scope = try NSRegularExpression(
             pattern: #""([A-Z][A-Za-z-]+\.(?:Read|ReadWrite|ReadBasic|RevokeSessions|EnableDisableAccount|PrivilegedOperations)(?:\.[A-Za-z]+)*)""#)
@@ -396,21 +397,35 @@ final class AppRegistrationTests: XCTestCase {
         return (found, homeless)
     }
 
-    func testEveryPermissionWrittenInTheSourceHasARegistration() throws {
+    /// Every Swift file under `folders` of `root`, scanned with its path from `root`.
+    private static func scanTree(root: URL, folders: [String]) throws
+        -> (found: Set<String>, foundIn: [String: Set<String>], homeless: [String]) {
+        let rootParts = root.standardizedFileURL.resolvingSymlinksInPath().pathComponents
         var found: Set<String> = []
         var foundIn: [String: Set<String>] = [:]
         var homeless: [String] = []
-        for folder in ["TenantKeepKit/Sources", "App"] {
-            let files = FileManager.default.enumerator(at: repositoryRoot.appendingPathComponent(folder), includingPropertiesForKeys: nil)
+        for folder in folders {
+            let files = FileManager.default.enumerator(at: root.appendingPathComponent(folder), includingPropertiesForKeys: nil)
             while let file = files?.nextObject() as? URL {
                 guard file.pathExtension == "swift" else { continue }
+                let parts = file.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+                guard parts.count > rootParts.count, Array(parts.prefix(rootParts.count)) == rootParts else {
+                    XCTFail(file.path + " is not under " + root.path)
+                    continue
+                }
+                let path = parts.dropFirst(rootParts.count).joined(separator: "/")
                 let text = try String(contentsOf: file, encoding: .utf8)
-                let result = try Self.scan(file: file.lastPathComponent, text: text)
+                let result = try scan(file: path, text: text)
                 found.formUnion(result.found)
-                for name in result.found { foundIn[name, default: []].insert(file.lastPathComponent) }
+                for name in result.found { foundIn[name, default: []].insert(path) }
                 homeless += result.homeless
             }
         }
+        return (found, foundIn, homeless)
+    }
+
+    func testEveryPermissionWrittenInTheSourceHasARegistration() throws {
+        let (found, foundIn, homeless) = try Self.scanTree(root: repositoryRoot, folders: ["TenantKeepKit/Sources", "App"])
         XCTAssertGreaterThan(found.count, 25, "the source scan found too little; the pattern is probably broken")
         XCTAssertTrue(homeless.isEmpty, "Permissions with no registration in AppRegistration:\n" + homeless.joined(separator: "\n"))
         for name in Self.notRouted.keys {
@@ -426,12 +441,30 @@ final class AppRegistrationTests: XCTestCase {
     /// that writes it, to request it, is caught.
     func testUserReadIsAllowedOnlyInTheReadAppsChecks() throws {
         let line = "    static let wanted = [" + "\"User.Read\"" + "]\n"
-        let inChecks = try Self.scan(file: "RegistrationChecks.swift", text: line)
+        let inChecks = try Self.scan(file: "TenantKeepKit/Sources/AuthKit/RegistrationChecks.swift", text: line)
         XCTAssertEqual(inChecks.found, ["User.Read"])
         XCTAssertEqual(inChecks.homeless, [])
         let inAModule = try Self.scan(file: "PeopleService.swift", text: line)
         XCTAssertEqual(inAModule.homeless, ["PeopleService.swift: User.Read"])
         let inTheApp = try Self.scan(file: "SettingsView.swift", text: line)
         XCTAssertEqual(inTheApp.homeless, ["SettingsView.swift: User.Read"])
+    }
+
+    /// The tree scan passes each file's path from the repository root, so a file that only
+    /// shares the checks' name, in another folder, gets no exception (A8c R1-2).
+    func testAFileNamedLikeTheChecksElsewhereGetsNoException() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AppRegistrationTests-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let line = "    static let wanted = [" + "\"User.Read\"" + "]\n"
+        for folder in ["TenantKeepKit/Sources/AuthKit", "App/TenantKeepOnCall/TenantKeepOnCall"] {
+            let directory = root.appendingPathComponent(folder)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try line.write(to: directory.appendingPathComponent("RegistrationChecks.swift"), atomically: true, encoding: .utf8)
+        }
+        let result = try Self.scanTree(root: root, folders: ["TenantKeepKit/Sources", "App"])
+        XCTAssertEqual(result.homeless, ["App/TenantKeepOnCall/TenantKeepOnCall/RegistrationChecks.swift: User.Read"])
+        XCTAssertEqual(result.foundIn["User.Read"], ["TenantKeepKit/Sources/AuthKit/RegistrationChecks.swift",
+                                                     "App/TenantKeepOnCall/TenantKeepOnCall/RegistrationChecks.swift"])
     }
 }

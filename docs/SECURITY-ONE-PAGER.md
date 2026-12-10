@@ -52,9 +52,10 @@ administrator and the credential.
 | Clipboard copy (Pro) | Local pasteboard only, no Universal Clipboard | Expires after 90 seconds |
 | Free-tier reveal tally | iOS Keychain (count only, no identifiers) | Rolling 30 days |
 | Organization license token | iOS Keychain, device-only | Until removed; refreshed about monthly |
+| Feedback requests sent from the app | iOS Keychain, device-only, never synced: references, reply tokens and which replies were opened, never the text or report | Through sign-out; removed by an organization's wipe |
 | Microsoft's Intune App SDK's own state | iOS Keychain, in Microsoft's own group, and a folder of its own | Kept by the SDK on every install; the app neither reads nor writes it |
 
-**Nothing is written to disk, to a log, to a backup, or to any Kainor system.** The module
+**No credential is written to disk, to a log, to a backup, or to any Kainor system.** The module
 that handles credentials links no logging, analytics or crash-reporting framework, and the
 build fails if one is added (`scripts/isolation-check.sh`).
 
@@ -72,8 +73,8 @@ working, is in `docs/APP-PROTECTION.md`.
 
 ## What Kainor receives
 
-For a **free-tier** installation: nothing. The app contacts `login.microsoftonline.com` and
-`graph.microsoft.com` only.
+For a **free-tier** installation: nothing, unless a person sends feedback or uses Find my requests. The app contacts
+`login.microsoftonline.com` and `graph.microsoft.com` only.
 
 For an **organization with a paid license**, after an administrator taps Activate: a request
 to one Kainor endpoint containing your Microsoft tenant ID and a version number, about once
@@ -93,6 +94,16 @@ stops it at once and deletes what it holds within two days; an organization with
 deleted at the next daily cleanup. Full specification:
 `docs/INSTANT-ALERTS.md`.
 
+When a person **sends feedback from the app** (Settings, Help, Send Feedback): the kind, their
+text, the diagnostic report if they leave it attached (never with the tenant ID), a reply email
+only if they type one, and a random reply token, proved to come from the genuine app with
+Apple's App Attest. It becomes an issue in Kainor's private GitHub repository; the service keeps
+a hash of the token and a keyed hash of the email, never the text, and, only for a request with
+Notify me of replies on, the phone's push address. Find my requests sends the email the person
+types, then the code mailed to it. A security problem is never published. This
+version of the app has no address for the service, so Send Feedback offers email instead. Full
+detail: the privacy policy and `feedback/README.md`.
+
 **No analytics, telemetry or crash reporting of any kind**, on any tier. Diagnostics exist,
 but are assembled on the device only when the administrator asks, are shown in full before
 sending, and are structurally incapable of containing a credential, device name or user name.
@@ -108,7 +119,8 @@ forge one, and a forged license could not read a credential in any case.
 
 Kainor LLC does not receive your organization's device data or credentials and therefore
 does not act as a processor of them; Microsoft remains the processor under your existing
-agreement. Kainor holds no personal data about LAPSlock users. A tenant ID identifies an
+agreement. Kainor holds no personal data about LAPSlock users beyond what a person chooses to send as
+feedback. A tenant ID identifies an
 organization. Kainor LLC is a single-member company and does not currently hold a SOC 2 or
 ISO 27001 certification; the controls above are enforced in published source rather than
 attested by a third party.

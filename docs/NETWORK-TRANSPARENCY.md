@@ -22,6 +22,7 @@ requests of its own to Microsoft; those are the last two rows, and
 | `www.bleepingcomputer.com` | BleepingComputer | Only when the Digest is read, on the same schedule | A GET for the public news feed: headlines and short summaries. Same rule. The app never fetches an article page; *Open on the site* hands the link to Safari. Shown with BleepingComputer's written agreement. |
 | `kainor-lapslock-prod-func.azurewebsites.net` | Kainor LLC | **Only after you activate an organization license**, then about monthly | A version number and your Microsoft tenant ID. Nothing else. A signed license statement comes back. |
 | `kainor-watch-prod-func.azurewebsites.net` | Kainor LLC | **Only after an administrator turns on Instant alerts** (Pro), then about daily and when the phone's push address changes | The phone's push token, its public key, the break-glass accounts set for the organization, and a Microsoft token for the On-Call app's `Alerts.Register` scope, which cannot read anything from Microsoft. The service's public sender key comes back. Everything the service reads and keeps is in [INSTANT-ALERTS.md](INSTANT-ALERTS.md). |
+| Kainor's feedback service (no address in this version) | Kainor LLC | **Only after you tap Send in Send Feedback or use *Find my requests***, then to read replies to what you sent, only while the phone holds a request: on opening Help or Send Feedback (at most once a minute after a read that went through, and again at once after one that failed), when the app is started and each time it comes to the front (at most once a day while it stays running, or a quarter of an hour after a read that failed; the phone keeps the time of the last read in memory only, so the minute and the day start again when the app is started again, after a sign-out or an ended session, and after a switch to another organization), on opening a reply's notification, and after *Find my requests* finds your requests; when you answer a reply, use *Find my requests*, or turn *Notify me of replies* on or off; at launch to send the push address again for a request with notifications on; and, when your organization turns feedback from the app off, a request to turn each request's notifications off, tried again at later launches if it does not get through, three tries in all. This version has no address for the service, so Send Feedback offers email to support@kainor.com instead and this row sends nothing | The first call proves to the service, with Apple's App Attest, that this is the genuine app; each call after carries that key's identifier and a signature. The key is made by the app and is not a device identity. A send carries the kind, your text, the diagnostic report if attached (never with the tenant ID), a reply email if you typed one, and a random reply token; a reference such as TK-142 comes back. A read of replies carries the reply tokens the phone holds; replies and status come back. *Find my requests* carries the email you type, then the code mailed to it. *Notify me of replies* carries the request's reply token and, when turned on, the phone's Apple push address and whether it is a test build. No Microsoft token, no tenant ID. What the service keeps, and for how long, is in the [privacy policy](https://kainor.com/privacy/#feedback) and `feedback/README.md`. |
 | `config.edge.skype.com` | Microsoft | **Every install, at launch**, and again from time to time. Made by Microsoft's Intune App SDK, not by Kainor's code | A GET for the SDK's own settings, carrying an identifier the SDK makes up for the install, the SDK's version and the iOS version. No sign-in token, no account, no tenant, nothing from the app. Microsoft documents no way to turn it off. |
 | Intune's app management service, under `manage.microsoft.com` | Microsoft | **Only when your organization applies an Intune app protection policy** and the person has signed in to TenantKeep App Protection: at enrolment, about every eight hours after, and at sign-out | The SDK's own requests, as the signed-in person, with a token good for that service alone: enrolling the app, fetching the policy and its configuration, checking in. Named in the SDK's binary and not captured with a proxy when this was written. |
 
@@ -33,11 +34,13 @@ alert service reads from your tenant, as the TenantKeep Watch application, is in
 [INSTANT-ALERTS.md](INSTANT-ALERTS.md). The source of both is in this repository, under `relay/`
 and `watch/`.
 
-**A free-tier installation never contacts Kainor.** It talks to the two Microsoft hosts for
-your data, the four public feed hosts for the Digest, and nothing else, and there is no code
-path that can change that without a tap on *Activate organization license* or, with Pro, turning
-on *Instant alerts* in Settings. Demo
-mode has no path to Kainor at all.
+**A free-tier installation never contacts Kainor unless you send feedback or look for requests you sent.** It talks to the two
+Microsoft hosts for your data, the four public feed hosts for the Digest, and nothing else, and
+there is no code path that can change that without a tap on *Activate organization license*,
+with Pro, turning on *Instant alerts* in Settings, or, once the app has the feedback service's
+address, a tap on Send in Send Feedback or on *Find my requests*. Demo mode has no path to Kainor
+but Send: a request sent from the demo goes to Kainor like any other, and the demo does not offer
+*Find my requests*.
 
 **The feed hosts cannot receive anything of yours, structurally.** The code that fetches
 them is a package target capped at Foundation by the isolation guard in `scripts/isolation-check.sh`:
@@ -96,7 +99,7 @@ already covered by the license. That reasoning is spelled out in the contract, s
 2. Sign in to LAPSlock and use it normally: search, open a device, reveal a Windows LAPS
    password, reveal a BitLocker key.
 3. Read the capture. You will see `login.microsoftonline.com` and `graph.microsoft.com`.
-   **You will not see a Kainor host.** If you open the Security module's Digest tab you will
+   **You will not see a Kainor host**, unless you send feedback from the app or use *Find my requests*. If you open the Security module's Digest tab you will
    also see `www.cisa.gov`, `api.msrc.microsoft.com`, `isc.sans.edu` and
    `www.bleepingcomputer.com`, each a plain GET with no
    `Authorization` header and no cookie. A repeat read adds `If-None-Match` or
@@ -130,10 +133,11 @@ Refresh would each be a breaking change to the entitlement contract, requiring a
 of it and a note in the release notes. The public feed hosts were added with the Threat
 Digest, CISA and Microsoft first and the two news publishers with their agreement on
 2026-10-29; they receive a request for a public file and nothing else, and the list in
-section 1 says so. If you ever observe otherwise, you have found either a bug or a broken promise, and
+section 1 says so. Kainor's feedback service was added with Send Feedback in December 2026; it
+receives what you choose to send, the calls that read replies to it, and what *Find my requests* and *Notify me of replies* carry, as section 1 lists, and nothing else. If you ever observe otherwise, you have found either a bug or a broken promise, and
 we would like to hear about both.
 
 ---
 
-*Last updated 2026-09-02. Kainor LLC is not affiliated with, endorsed by, or sponsored by
+*Last updated 2026-12-10. Kainor LLC is not affiliated with, endorsed by, or sponsored by
 Microsoft Corporation.*

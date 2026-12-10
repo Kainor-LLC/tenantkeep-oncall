@@ -13,6 +13,12 @@ password from your tenant in our inbox any more than you do.
 
 **Please don't** open a public GitHub issue for a vulnerability. Use email first.
 
+In a version of the app that sends feedback from the app, you can also use Settings, Help,
+Send Feedback, with the kind *Security problem*. It goes to Kainor's private feedback
+repository like any other request, and a security problem is never published: the automation
+that copies other requests to the public feedback repository refuses one. Today's version has
+no address for the feedback service, so Send Feedback offers email instead.
+
 ## What to expect
 
 - Acknowledgement within 3 business days.

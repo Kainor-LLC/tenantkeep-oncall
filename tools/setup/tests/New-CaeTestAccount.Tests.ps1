@@ -49,7 +49,7 @@ BeforeAll {
             return ConvertTo-FakeCae @{ id = 'account-1'; userPrincipalName = 'cae-test@example.invalid'; displayName = 'TenantKeep CAE Test'; accountEnabled = $state.Enabled }
         }
         if ($Uri -like '*/roleDefinitions?*') { return ConvertTo-FakeCae @{ value = @(@{ id = 'role-1'; displayName = 'Reports Reader'; templateId = 'role-1' }) } }
-        if ($Uri -like '*/roleAssignments?*') { return ConvertTo-FakeCae @{ value = @() } }
+        if ($Uri -like '*/roleAssignments?*') { return ConvertTo-FakeCae @{ value = @($state.Active) } }
         if ($Uri -like '*/roleEligibilitySchedules?*') { return ConvertTo-FakeCae @{ value = @() } }
         throw "The stand-in has no answer for $Method $Uri"
     }
@@ -75,6 +75,7 @@ Describe 'New-CaeTestAccount.ps1' {
             NoContext     = $false
             AccountExists = $true
             Enabled       = $false
+            Active        = @()
         }
     }
 
@@ -107,5 +108,14 @@ Describe 'New-CaeTestAccount.ps1' {
         $global:FakeCae.NoContext = $true
         { Invoke-Cae -Apply } | Should -Throw '*Not signed in to Microsoft Graph, so nothing was changed*'
         $global:FakeCae.Requests | Should -BeNullOrEmpty
+    }
+
+    It 'with -Apply and the role already active, warns and still sends the changes, as its help says' {
+        $global:FakeCae.Active = @(@{ id = 'assignment-1' })
+        $out = Invoke-Cae -Apply
+        $out | Should -Match ([regex]::Escape('cae-test@example.invalid holds Reports Reader actively'))
+        @($global:FakeCae.Sent | ForEach-Object { "$($_.Method) $($_.Uri)" }) | Should -Be @(
+            'PATCH /v1.0/users/account-1',
+            'POST /v1.0/roleManagement/directory/roleEligibilityScheduleRequests')
     }
 }

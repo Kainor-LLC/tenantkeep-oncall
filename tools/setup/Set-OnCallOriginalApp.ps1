@@ -78,6 +78,11 @@ $connect = @{ Scopes = $connectScope; NoWelcome = $true }
 if ($TenantId) { $connect.TenantId = $TenantId }
 Connect-MgGraph @connect
 $context = Get-MgContext
+# Connect-MgGraph can return with nobody signed in (a closed browser window, a cancelled
+# prompt), as New-OnCallApps.ps1 says. Stop there, plainly, before anything is read or sent.
+if (-not $context) {
+    throw 'Not signed in to Microsoft Graph, so nothing was changed. Run the script again and finish the sign-in, or pass -TenantId to sign in to that tenant.'
+}
 Write-Information "Signed in as $($context.Account) in tenant $($context.TenantId)" -InformationAction Continue
 
 $app = Get-MgApplication -Filter "appId eq '$appId'" | Select-Object -First 1
