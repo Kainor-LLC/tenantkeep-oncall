@@ -813,6 +813,31 @@ public sealed class FeedbackHandlerTests
             threads.EnumerateArray().Select(t => (t.GetProperty("reference").GetString(), t.GetProperty("locked").GetBoolean())));
     }
 
+    /// Loop F7e: each thread says whether its record holds a push address, an unavailable
+    /// issue's too, and never the address itself.
+    [Fact]
+    public async Task ThreadsSayWhetherAPushAddressIsHeld()
+    {
+        var address = new string('a', 64);
+        await Sent(Token);
+        await Sent(OtherToken);
+        await Sent("goneAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjjk");
+        _github.Issues.Remove(144);
+        foreach (var token in new[] { Token, "goneAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjjk" })
+        {
+            var record = _store.Rows[Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(token)))];
+            record.PushToken = address;
+            record.PushEnvironment = "production";
+        }
+
+        var answer = await Handler().ThreadsAsync($"{Token},{OtherToken},goneAAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjjk", From(), default);
+        var threads = Json(answer).GetProperty("threads");
+        Assert.Equal([("TK-142", true), ("TK-143", false), ("TK-144", true)],
+            threads.EnumerateArray().Select(t => (t.GetProperty("reference").GetString(), t.GetProperty("push").GetBoolean())));
+        Assert.DoesNotContain(address, answer.Body);
+        Assert.DoesNotContain("production", answer.Body);
+    }
+
     [Fact]
     public async Task AReplyToAnotherReportOrWithAnUnknownTokenIsNotFound()
     {

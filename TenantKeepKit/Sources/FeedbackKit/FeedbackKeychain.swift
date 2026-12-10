@@ -8,7 +8,7 @@ import Security
 // newest one opened, F4b, and which of those without a time the app could read, each by the
 // SHA-256 of its text, F4d), which requests have Notify me of replies on (loop F7b: a flag, never
 // the push address, which is asked of Apple at each launch; since F7d also the SHA-256 of the
-// address the service last took, and the off owed after the organization turned feedback off), a failed send's reply token with the SHA-256 that tells a retry of the same request (loop F3d, decided by Connor 2026-12-08), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
+// address the service last took, with the date it was last sent since F7e, and the off owed after the organization turned feedback off), a failed send's reply token with the SHA-256 that tells a retry of the same request (loop F3d, decided by Connor 2026-12-08), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
 // and held in memory only. After first unlock, this device only, never
 // synchronized. Nothing a person wrote is in it: not the text, the report or the email.
 // When it is removed (a sign-out, an organization's erase) is the app's to say.
@@ -95,12 +95,18 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         /// request (loop F7d, R2-5), never the address: a launch whose address has the same
         /// hash sends nothing. Nil while the switch is off, or before the service took one.
         public var pushSent: String?
+        /// When the service last took the address `pushSent` is the hash of (loop F7e): a
+        /// launch more than `FeedbackPush.resendAfter` later sends it again, so an address the
+        /// service dropped without the phone hearing of it is put back. Only the date, never
+        /// the address. Nil whenever `pushSent` is, and for a hash an F7d build kept.
+        public var pushSentAt: Date?
         /// How many more launches try the off this request is owed, since the organization
         /// turned feedback off while its switch was on (loop F7d, R1-7). Nil when none is owed.
         public var pushOffOwed: Int?
 
         public init(reference: String, token: String, sent: Date, kind: String? = nil, seen: FeedbackSeenMark? = nil,
-             legacySeenCount: Int? = nil, push: Bool = false, pushSent: String? = nil, pushOffOwed: Int? = nil) {
+             legacySeenCount: Int? = nil, push: Bool = false, pushSent: String? = nil, pushSentAt: Date? = nil,
+             pushOffOwed: Int? = nil) {
             self.reference = reference
             self.token = token
             self.sent = sent
@@ -109,11 +115,12 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             self.legacySeenCount = legacySeenCount
             self.push = push
             self.pushSent = pushSent
+            self.pushSentAt = pushSentAt
             self.pushOffOwed = pushOffOwed
         }
 
         public enum CodingKeys: String, CodingKey {
-            case reference, token, sent, kind, seen, push, pushSent, pushOffOwed
+            case reference, token, sent, kind, seen, push, pushSent, pushSentAt, pushOffOwed
             case legacySeenCount = "seenReplies"
         }
 
@@ -128,6 +135,7 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             legacySeenCount = try container.decodeIfPresent(Int.self, forKey: .legacySeenCount)
             push = try container.decodeIfPresent(Bool.self, forKey: .push) ?? false
             pushSent = try container.decodeIfPresent(String.self, forKey: .pushSent)
+            pushSentAt = try container.decodeIfPresent(Date.self, forKey: .pushSentAt)
             pushOffOwed = try container.decodeIfPresent(Int.self, forKey: .pushOffOwed)
         }
 
@@ -143,6 +151,7 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             try container.encodeIfPresent(legacySeenCount, forKey: .legacySeenCount)
             if push { try container.encode(push, forKey: .push) }
             try container.encodeIfPresent(pushSent, forKey: .pushSent)
+            try container.encodeIfPresent(pushSentAt, forKey: .pushSentAt)
             try container.encodeIfPresent(pushOffOwed, forKey: .pushOffOwed)
         }
     }
@@ -234,7 +243,10 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
                 request.legacySeenCount = earlier.legacySeenCount
             }
             request.push = request.push || earlier.push
-            if request.push, request.pushSent == nil { request.pushSent = earlier.pushSent }
+            if request.push, request.pushSent == nil {
+                request.pushSent = earlier.pushSent
+                request.pushSentAt = earlier.pushSentAt
+            }
             if !request.push, request.pushOffOwed == nil { request.pushOffOwed = earlier.pushOffOwed }
         }
         requests.removeAll { $0.reference == request.reference }
@@ -266,6 +278,7 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
                 requests[index].token = found.token
                 requests[index].push = false
                 requests[index].pushSent = nil
+                requests[index].pushSentAt = nil
                 // The service deleted the address with the old token, so no off is owed.
                 requests[index].pushOffOwed = nil
             } else {
@@ -279,15 +292,35 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
     public mutating func setPush(_ reference: String, on: Bool) {
         for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) {
             requests[index].push = on
-            if on { requests[index].pushOffOwed = nil } else { requests[index].pushSent = nil }
+            if on { requests[index].pushOffOwed = nil } else { forgetPushSent(at: index) }
         }
     }
 
-    /// Records the hash of the address the service took for `reference`, while its switch is on.
-    public mutating func markPushSent(_ reference: String, hash: String) {
+    /// Records the hash of the address the service took for `reference`, and when, while its
+    /// switch is on.
+    public mutating func markPushSent(_ reference: String, hash: String, at date: Date) {
         for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) && requests[index].push {
             requests[index].pushSent = hash
+            requests[index].pushSentAt = date
         }
+    }
+
+    /// The service says it holds no push address for `reference` (loop F7e): no address is
+    /// held as sent, so the next launch sends this launch's again. The switch stays as it is.
+    /// True when a hash was forgotten.
+    @discardableResult
+    public mutating func forgetPushSent(_ reference: String) -> Bool {
+        var forgot = false
+        for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) && requests[index].pushSent != nil {
+            forgetPushSent(at: index)
+            forgot = true
+        }
+        return forgot
+    }
+
+    private mutating func forgetPushSent(at index: Int) {
+        requests[index].pushSent = nil
+        requests[index].pushSentAt = nil
     }
 
     /// The organization turned feedback off (loop F7d, R1-7): every switch that is on is
@@ -297,7 +330,7 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         var owed: [String] = []
         for index in requests.indices where requests[index].push {
             requests[index].push = false
-            requests[index].pushSent = nil
+            forgetPushSent(at: index)
             requests[index].pushOffOwed = tries
             owed.append(requests[index].reference)
         }

@@ -856,8 +856,12 @@ final class FeedbackAtLaunchTests: AppFileBatchTestCase {
         XCTAssertNil(atLaunch.work)
     }
 
-    /// Someone kept signed in: the session goes on, with its token for a retry, and an erase
-    /// owed waits for a launch with nobody. Only the first launch restore in the process looks.
+    /// Someone kept signed in: the session goes on, with its token for a retry, and the item
+    /// is not erased. The restore going live gives an erase owed up (F7e, review note R1-2),
+    /// so a later launch with nobody kept cannot remove that session's requests. Only the
+    /// first launch restore in the process looks: an erase owed again later in the process is
+    /// not carried out by a second window's restore with nobody kept, nor is the send's token
+    /// removed.
     func testALaunchWithSomeoneSignedInLeavesTheItemAndOnlyTheFirstLooks() async throws {
         let item = try item()
         let owed = owed()
@@ -873,17 +877,22 @@ final class FeedbackAtLaunchTests: AppFileBatchTestCase {
 
         XCTAssertEqual(root.mode, .live(person))
         XCTAssertEqual(try item.load().pendingSends.count, 1, "kept for the session's retry")
-        XCTAssertTrue(owed.isOwed)
+        XCTAssertFalse(isGone(item))
+        XCTAssertFalse(owed.isOwed, "given up: the restored session went live")
         XCTAssertTrue(atLaunch.looked)
 
-        // A second window in the same process, with nobody kept by then.
+        // An erase owed again later in the process, and a second window, with nobody kept by then.
+        owed.owe()
         cache.account = nil
         let (second, _) = window(ledger: SharedSessionLedger(), cache: cache, signOuts: SignOutsUnderWay(),
                                  relay: try alerts(AlertService(holdsRemovals: false)))
         second.feedbackAtLaunch = atLaunch
         await second.restoreSession()
+        await atLaunch.work?.value
+        XCTAssertEqual(second.mode, .signedOut)
         XCTAssertTrue(owed.isOwed, "not a launch: the process looked once")
         XCTAssertFalse(isGone(item))
+        XCTAssertEqual(try item.load().pendingSends.count, 1, "not a launch: the token stays")
     }
 }
 

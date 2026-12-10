@@ -4,7 +4,8 @@ import Observation
 // My Requests (release 2.1, loop F4): the requests kept in the seventh Keychain item, their
 // status and replies from the feedback service, the badge, and answers.
 //
-// When it asks: each time Help or Send Feedback opens, at least a minute apart in the app, and
+// When it asks: each time Help or Send Feedback opens, at least a minute apart in the app after
+// a read that went through (one that failed holds nothing off, loop F7e), and
 // otherwise at most once a day while the app is in front (`refresh(.daily)`, which
 // `AppRootModel.askForFeedbackReplies` calls after the launch restore and on each return to the
 // front), or a quarter of an hour after a daily ask that failed. Never while the organization
@@ -14,7 +15,11 @@ import Observation
 //
 // What is kept: the requests and which of Kainor's replies were opened, in the Keychain item.
 // Replies, answers and status are in memory only, read again each time, and dropped at every
-// session end (loop F3d item 8).
+// session end (loop F3d item 8) and at a switch to another organization (loop F7e).
+//
+// A read also tells Notify me of replies when the service holds no push address for a request
+// whose address this phone holds as sent (loop F7e): Apple refused it and the service deleted
+// it. The item then forgets the address as sent, so the next launch sends it again.
 
 @MainActor
 @Observable
@@ -119,6 +124,16 @@ public final class FeedbackInbox {
     /// and the next ask is made whenever it is next due. The list of requests is the Keychain
     /// item's, which belongs to the install and stays (loop F3d item 8, from F4's review R1-8).
     public func sessionEnded() {
+        dropHeld()
+    }
+
+    /// A switch to another organization (loop F7e): what is held in memory goes as at a
+    /// session end, and a read or an answer out keeps nothing, though no session ended.
+    public func organizationChanged() {
+        dropHeld()
+    }
+
+    private func dropHeld() {
         sessionEnds += 1
         threads = [:]
         notOnRecord = []
@@ -178,6 +193,7 @@ public final class FeedbackInbox {
             self.lastAskFailed = result.failure != nil
             self.apply(result)
             await self.keepCountsAsMarks()
+            await self.forgetDroppedAddresses(result.threads)
         }
         inFlight = read
         await read.value
@@ -185,12 +201,13 @@ public final class FeedbackInbox {
     }
 
     /// How long after the last ask `asking` waits: a day for the daily one, or a quarter of an
-    /// hour when the last read failed; `openedGap` on opening; nothing after a recovery or a
-    /// reply's notification.
+    /// hour when the last read failed; `openedGap` on opening, or nothing when the last read
+    /// failed, so opening Help again after a failure asks again (loop F7e, from W2b's review
+    /// R1-5); nothing after a recovery or a reply's notification.
     private func wait(before asking: Asking) -> TimeInterval {
         switch asking {
         case .daily: lastAskFailed ? Self.retryAfterFailure : Self.day
-        case .opened: openedGapInUse
+        case .opened: lastAskFailed ? 0 : openedGapInUse
         case .recovered, .notified: 0
         }
     }
@@ -217,6 +234,30 @@ public final class FeedbackInbox {
             }
         }
         readFailure = read.failure
+    }
+
+    /// Forgets, in the Keychain item, the address held as sent for each request the read says
+    /// the service holds no push address for, while its switch is on (loop F7e): Apple refused
+    /// the address (BadDeviceToken, 410) and the service deleted it, so the next launch sends
+    /// it again rather than taking it as held. A thread that does not say (a service from
+    /// before F7e) changes nothing, and nothing waits at the gate unless something is to be
+    /// forgotten. A turn-on the service took after the read was answered may have its hash
+    /// forgotten too; the next launch then sends its address once more, which costs a call.
+    private func forgetDroppedAddresses(_ threads: [FeedbackThread]) async {
+        let dropped = threads.filter { $0.push == false }.map(\.reference)
+        func held(_ record: FeedbackKeychainRecord) -> [String] {
+            dropped.filter { reference in
+                record.requests.contains { FeedbackReference.same($0.reference, reference) && $0.push && $0.pushSent != nil }
+            }
+        }
+        guard !dropped.isEmpty, let before = try? store.load(), !held(before).isEmpty else { return }
+        await gate.enter()
+        defer { gate.leave() }
+        guard var record = try? store.load() else { return }
+        let forget = held(record)
+        guard !forget.isEmpty else { return }
+        for reference in forget { record.forgetPushSent(reference) }
+        try? store.save(record)
     }
 
     private func sender(for base: URL) -> FeedbackSender {

@@ -151,6 +151,10 @@ public final class FeedbackSender {
     /// not only a lost answer (review note R1-3 of F3c).
     public var hasUnansweredSend: Bool { pending != nil }
 
+    /// The token of that send, or nil: the shelf keeps another window's in the item while it
+    /// lets go of this window's (loop F7e).
+    public var unansweredToken: String? { pending?.token }
+
     /// For each request, by `FeedbackReference.key`, the last answer that did not get a
     /// settled answer from the service and the reply ID it went with, so the same text tried
     /// again goes with the same ID and the service does not post it twice. In memory only.
@@ -183,10 +187,21 @@ public final class FeedbackSender {
         func string(_ name: String) -> String? { (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?[name] as? String }
     }
 
-    public func send(_ draft: FeedbackDraft) async -> FeedbackSendOutcome {
+    /// Waits for this call's turn at the gate. False when an organization's erase removed the
+    /// feedback item while the call waited (W1 R2-2, loop F7e): the call then sends nothing and
+    /// writes nothing, as it would write the item back, with a new App Attest key ID if
+    /// nothing else. The gate is held either way, and left by the caller.
+    private func turn() async -> Bool {
+        let asked = gate.erasures
         await gate.enter()
+        return gate.erasures == asked
+    }
+
+    public func send(_ draft: FeedbackDraft) async -> FeedbackSendOutcome {
+        let inTurn = await turn()
         defer { gate.leave() }
         do {
+            guard inTurn else { throw Stop(failure: .keychain) }
             return try await sendChecked(draft)
         } catch let stop as Stop {
             await failures.record(stop.failure, httpStatus: stop.http)
@@ -299,10 +314,11 @@ public final class FeedbackSender {
     public func threads(tokens: [String]) async -> FeedbackThreadsRead {
         let pages = FeedbackThreadsPage.pages(tokens)
         guard !pages.isEmpty else { return FeedbackThreadsRead() }
-        await gate.enter()
+        let inTurn = await turn()
         defer { gate.leave() }
         var read = FeedbackThreadsRead()
         do {
+            guard inTurn else { throw Stop(failure: .keychain) }
             var record: FeedbackKeychainRecord
             do { record = try store.load() } catch { throw Stop(failure: .keychain) }
             for page in pages {
@@ -344,11 +360,12 @@ public final class FeedbackSender {
     /// an answer from the service but `401 not_genuine`, which the service refuses before it
     /// writes anything. A failure is recorded by kind and status, never the text or the token.
     public func reply(reference: String, token: String, text: String) async -> FeedbackAnswerOutcome {
-        await gate.enter()
+        let inTurn = await turn()
         defer { gate.leave() }
         let outcome: FeedbackAnswerOutcome
         var http: Int?
         do {
+            guard inTurn else { throw Stop(failure: .keychain) }
             (outcome, http) = try await replyChecked(reference: reference, token: token, text: text)
         } catch {
             let stop = error as? Stop ?? Stop(failure: .service)
@@ -412,9 +429,10 @@ public final class FeedbackSender {
     /// or not any request has the address. A failure is recorded by kind and status, never the
     /// address.
     public func recoverStart(email: String) async -> FeedbackRecoveryStart {
-        await gate.enter()
+        let inTurn = await turn()
         defer { gate.leave() }
         do {
+            guard inTurn else { throw RecoveryStop(failure: .keychain) }
             let body = try Self.recoveryBody(["email": email])
             var record: FeedbackKeychainRecord
             do { record = try store.load() } catch { throw RecoveryStop(failure: .keychain) }
@@ -435,9 +453,10 @@ public final class FeedbackSender {
     /// merged into the Keychain item (`FeedbackKeychainRecord.merge(recovered:)`). A failure is
     /// recorded by kind and status, never the address or the code.
     public func recoverFinish(email: String, code: String) async -> FeedbackRecoveryFinish {
-        await gate.enter()
+        let inTurn = await turn()
         defer { gate.leave() }
         do {
+            guard inTurn else { throw RecoveryStop(failure: .keychain) }
             let body = try Self.recoveryBody(["email": email, "code": code])
             var record: FeedbackKeychainRecord
             do { record = try store.load() } catch { throw RecoveryStop(failure: .keychain) }
@@ -528,11 +547,12 @@ public final class FeedbackSender {
 
     /// As `push(token:address:environment:)`, with the token read once this call holds the
     /// gate, so what was decided before waiting there cannot go out stale (F7b R1-1). Nil,
-    /// with nothing sent or recorded, when `tokenAtSend` gives none.
+    /// with nothing sent or recorded, when `tokenAtSend` gives none, or the item was erased
+    /// while this call waited for its turn.
     public func push(tokenAtSend: @MainActor () -> String?, address: String?, environment: String) async -> FeedbackPushOutcome? {
-        await gate.enter()
+        let inTurn = await turn()
         defer { gate.leave() }
-        guard let token = tokenAtSend() else { return nil }
+        guard inTurn, let token = tokenAtSend() else { return nil }
         let on = address != nil
         var http: Int?
         let outcome: FeedbackPushOutcome

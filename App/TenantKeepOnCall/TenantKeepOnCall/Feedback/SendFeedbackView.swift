@@ -49,6 +49,14 @@ final class SendFeedbackModel {
     @ObservationIgnored private let shelf: UnansweredFeedback?
     /// My Requests, read again once a request is sent, so it is listed at once (loop F4).
     @ObservationIgnored private let inbox: FeedbackInbox?
+    /// The window whose screen shows this model now (`feedbackWindow`). The shelf takes it as
+    /// the model's window when it keeps the model, at its send, and a screen in another window
+    /// showing the kept model later does not change that (loop F7e, review note R1-1). Nil
+    /// until a screen shows it.
+    @ObservationIgnored var window: ObjectIdentifier?
+
+    /// The reply token of this model's send that got no answer naming its reference, or nil.
+    var unansweredToken: String? { sender?.unansweredToken }
 
     /// A model whose route does not change: for the tests and the previews.
     convenience init(route: FeedbackRoute, sender: FeedbackSender?, inbox: FeedbackInbox? = nil) {
@@ -108,6 +116,14 @@ final class SendFeedbackModel {
         case .editing where text.isEmpty && email.isEmpty, .sent(_, kept: true): return kept
         default: return self
         }
+    }
+
+    /// The model a screen in `window` shows once it appears (`reopened()`), told which window
+    /// that is.
+    func shown(in window: ObjectIdentifier?) -> SendFeedbackModel {
+        let model = reopened()
+        model.window = window
+        return model
     }
 
     func setReport(_ report: String?) { self.report = report }
@@ -245,7 +261,10 @@ final class UnansweredFeedback {
     /// Where the tokens are kept across a relaunch, or nil (the tests' shelves that have none).
     private let store: (any FeedbackRecordStoring)?
     private let gate: FeedbackCallGate
-    private var kept: [(model: SendFeedbackModel, session: Int)] = []
+    /// Each kept model with the session and the window it was kept in: the window its screen
+    /// was in at its send, fixed then, so a screen in another window that shows it later does
+    /// not take it over (loop F7e, review note R1-1).
+    private var kept: [(model: SendFeedbackModel, session: Int, window: ObjectIdentifier?)] = []
     private var observer: ObserverToken?
 
     init(ledger: SharedSessionLedger, store: (any FeedbackRecordStoring)? = nil, gate: FeedbackCallGate? = nil) {
@@ -275,7 +294,7 @@ final class UnansweredFeedback {
     func keep(_ model: SendFeedbackModel) {
         letGoIfEnded()
         guard !kept.contains(where: { $0.model === model }) else { return }
-        kept.append((model, ledger.ended))
+        kept.append((model, ledger.ended, model.window))
     }
 
     /// Lets go of `model`, if it is kept.
@@ -292,20 +311,29 @@ final class UnansweredFeedback {
         return kept[(index + 1) % kept.count].model
     }
 
-    /// The demo was left. It ends no session in the ledger, so the app says so here, from
-    /// `AppRootModel.endSession()` as the demo signs out: every model kept is let go, and the
-    /// tokens kept in the Keychain item are removed, as at a session end. A send made in the
-    /// demo goes to Kainor's service as any other does, so its token is kept too until then.
-    func demoLeft() {
-        letGoOfEverything()
+    /// The demo was left in `window`. It ends no session in the ledger, so the app says so
+    /// here, from `AppRootModel.endSession()` as the demo signs out: every model kept in that
+    /// window is let go, and the tokens kept in the Keychain item are removed, as at a session
+    /// end. A send made in the demo goes to Kainor's service as any other does, so its token is
+    /// kept too until then.
+    func demoLeft(in window: ObjectIdentifier? = nil) {
+        letGoOfEverything(in: window)
     }
 
-    /// Lets go of every model kept and removes the tokens kept in the Keychain item, as at a
-    /// session end: leaving the demo, and a switch to another organization, which ends no
-    /// session either (W2 item 9).
-    func letGoOfEverything() {
-        kept.removeAll()
-        forgetKeptTokens()
+    /// Lets go of every model kept in `window` and removes the tokens kept in the Keychain
+    /// item, as at a session end: leaving the demo, and a switch to another organization,
+    /// which ends no session either (W2 item 9). Scoped by window (loop F7e, W2b R1-4): a model
+    /// kept in another iPad window stays, and so does its token. A model kept with no window
+    /// named, and every model when `window` is nil, is let go.
+    func letGoOfEverything(in window: ObjectIdentifier? = nil) {
+        kept.removeAll { window == nil || $0.window == nil || $0.window == window }
+        forgetKeptTokens(but: { [weak self] in self?.keptTokens ?? [] })
+    }
+
+    /// The reply tokens of the models kept now, in this session.
+    private var keptTokens: Set<String> {
+        letGoIfEnded()
+        return Set(kept.compactMap { $0.model.unansweredToken })
     }
 
     private func letGoIfEnded() {
@@ -318,20 +346,23 @@ final class UnansweredFeedback {
     /// session end's notification is delivered before `endSession()` returns, so this write is
     /// done by then (review note R1-2 of F3d-b). And again after any call to the service that
     /// is out, which holds the item as it read it and can write a token back when it ends.
-    private func forgetKeptTokens() {
+    /// `staying` gives the tokens of models still kept in another window, which stay (F7e). It
+    /// is asked again in the gate's turn, so a send kept in another window that was waiting at
+    /// the gate, with no token in the item yet, keeps the token it writes (review note R1-4).
+    private func forgetKeptTokens(but staying: @escaping @MainActor () -> Set<String> = { [] }) {
         guard let store else { return }
-        Self.removePendingSends(from: store)
+        Self.removePendingSends(from: store, but: staying())
         let gate = gate
         Task { @MainActor in
             await gate.enter()
             defer { gate.leave() }
-            Self.removePendingSends(from: store)
+            Self.removePendingSends(from: store, but: staying())
         }
     }
 
-    private static func removePendingSends(from store: any FeedbackRecordStoring) {
-        guard var record = try? store.load(), !record.pendingSends.isEmpty else { return }
-        record.pendingSends = []
+    private static func removePendingSends(from store: any FeedbackRecordStoring, but staying: Set<String>) {
+        guard var record = try? store.load(), record.pendingSends.contains(where: { !staying.contains($0.token) }) else { return }
+        record.pendingSends.removeAll { !staying.contains($0.token) }
         try? store.save(record)
     }
 }
@@ -369,6 +400,7 @@ struct SendFeedbackView: View {
     @State private var showingReport = false
     @State private var mailError: String?
     @Environment(\.openURL) private var openURL
+    @Environment(\.feedbackWindow) private var feedbackWindow
     /// My Requests: the demo's sample in demo, the kept requests otherwise.
     private let inbox: FeedbackInbox
 
@@ -393,7 +425,11 @@ struct SendFeedbackView: View {
             MyRequestsSection(inbox: inbox)
         }
         .navigationTitle("Send Feedback")
-        .onAppear { model = model.reopened() }
+        .onAppear {
+            // The window this screen is in, which a send from here is kept in, so leaving the
+            // demo or a switch of organization in another window does not let go of it (F7e).
+            model = model.shown(in: feedbackWindow)
+        }
         .task {
             // Opening Send Feedback asks for replies and status (loop F4).
             await inbox.refresh(.opened)
@@ -624,4 +660,11 @@ struct SendFeedbackView: View {
             }
         }
     }
+}
+
+extension EnvironmentValues {
+    /// The window a Send Feedback screen is in, by its root model (`AppRootModel.feedbackWindow`),
+    /// so the shelf lets go of one window's kept screens without another's (loop F7e, W2b R1-4).
+    /// Nil outside a window's root, as in previews.
+    @Entry var feedbackWindow: ObjectIdentifier? = nil
 }

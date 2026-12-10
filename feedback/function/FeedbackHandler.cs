@@ -157,7 +157,11 @@ public sealed class FeedbackHandler
         }
     }
 
-    /// <summary>GET /feedback/threads, for the tokens in the X-Feedback-Tokens header.</summary>
+    /// <summary>
+    /// GET /feedback/threads, for the tokens in the X-Feedback-Tokens header. Each thread says
+    /// whether the record holds a push address (<c>push</c>, loop F7e), never the address, so a
+    /// phone whose address was deleted (Apple's BadDeviceToken or 410) sends it again.
+    /// </summary>
     public async Task<Answer> ThreadsAsync(string? tokensHeader, Caller caller, CancellationToken cancel)
     {
         var signed = Encoding.UTF8.GetBytes(tokensHeader ?? "");
@@ -179,11 +183,11 @@ public sealed class FeedbackHandler
                     var issue = await repository.GetIssueAsync(record.IssueNumber, cancel);
                     if (issue is null)
                     {
-                        threads.Add(new { reference = record.Reference, status = "unavailable", locked = false, replies = Array.Empty<object>() });
+                        threads.Add(new { reference = record.Reference, status = "unavailable", locked = false, push = record.PushToken.Length > 0, replies = Array.Empty<object>() });
                         continue;
                     }
                     var comments = await repository.CommentsAsync(record.IssueNumber, cancel);
-                    threads.Add(new { reference = record.Reference, status = Status(issue), locked = issue.Locked, replies = Replies(comments) });
+                    threads.Add(new { reference = record.Reference, status = Status(issue), locked = issue.Locked, push = record.PushToken.Length > 0, replies = Replies(comments) });
                 }
             }
         }

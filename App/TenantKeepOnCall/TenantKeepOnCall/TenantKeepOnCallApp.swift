@@ -302,7 +302,11 @@ struct OrganizationErase {
             // removed once that call is done, or at the next launch with no session if the
             // process ends first (`FeedbackAtLaunch`). Then the list held in memory is read
             // again from the item, now empty, so no request's reference or token stays on
-            // screen.
+            // screen. The gate is told the item was erased, so a call that asked for its turn
+            // before the erase and gets it after sends nothing and writes nothing (loop F7e,
+            // W1 R2-2): it read nothing yet, and would write the item back with a new App
+            // Attest key ID. A call already out when the wait ends writes it back, and the
+            // removal after it takes that away.
             //
             // Nothing is sent to the feedback service (W1 R1-4, decided by Connor 2026-12-09):
             // a wipe must not wait on or fail for a network call. A request with Notify me of
@@ -314,11 +318,13 @@ struct OrganizationErase {
                 if await feedbackGate.enter(within: feedbackWait) {
                     defer { feedbackGate.leave() }
                     let gone = feedback.erase()
+                    feedbackGate.itemErased()
                     inbox.reload()
                     return gone
                 }
                 eraseOwed.owe()
                 let gone = feedback.erase()
+                feedbackGate.itemErased()
                 inbox.reload()
                 // Once the calls that were out are done: anything they wrote back goes too.
                 Task { @MainActor in
@@ -355,18 +361,41 @@ extension KeychainFeedbackStore {
 
 /// Whether an organization's erase still owes the removal of the feedback item: set when the
 /// erase stopped waiting for a call to the feedback service that was out, which could write
-/// the item back once answered (W2 item 7). One flag in the app's settings, written after the
-/// erase removed them, and nothing else: no reference, token or account.
+/// the item back once answered (W2 item 7). One date in the app's settings, when it became
+/// owed, written after the erase removed them, and nothing else: no reference, token or
+/// account.
+///
+/// Given up `givenUpAfter` (7 days) after that date (loop F7e), so a launch much later cannot
+/// erase requests sent since, and given up at once at a sign-in that goes live
+/// (`FeedbackAtLaunch.signedIn()`), so a later launch with nobody signed in cannot erase that
+/// session's requests. A value an earlier build wrote (W2's, a plain true) is not a date and
+/// is not owed.
 struct FeedbackEraseOwed {
     static let key = "feedback.eraseOwed"
     static let standard = FeedbackEraseOwed(defaults: .standard)
+    /// How long after it became owed the removal is still carried out.
+    static let givenUpAfter: TimeInterval = 7 * 24 * 60 * 60
 
     let defaults: UserDefaults
+    var now: @Sendable () -> Date = { Date() }
 
-    var isOwed: Bool { defaults.bool(forKey: Self.key) }
-    func owe() { defaults.set(true, forKey: Self.key) }
+    var isOwed: Bool {
+        guard let since = defaults.object(forKey: Self.key) as? Date else { return false }
+        let age = now().timeIntervalSince(since)
+        return age >= 0 && age < Self.givenUpAfter
+    }
+    func owe() { defaults.set(now(), forKey: Self.key) }
     func settle() { defaults.removeObject(forKey: Self.key) }
 }
+
+/// The feedback item as the launch's look uses it: read, written and removed. The app's is the
+/// seventh Keychain item; a test's can fail a read.
+protocol FeedbackItemStore: FeedbackRecordStoring {
+    /// Removes the item; true when it is gone or was not there.
+    func erase() -> Bool
+}
+
+extension KeychainFeedbackStore: FeedbackItemStore {}
 
 /// What the first launch restore in a process does to the feedback item when nobody is kept
 /// signed in (W2 item 7, F3e R1-2). An erase still owed is carried out: the whole item goes,
@@ -380,20 +409,30 @@ struct FeedbackEraseOwed {
 /// feedback service (an owed push off, a changed push address) holds the call gate for as
 /// long as the service takes to answer, and the sign-in screen must not wait on that. The
 /// work runs in a task of its own, in line at the gate, and only when there is any. In line
-/// first, it comes before any call a sign-in that follows can make.
+/// first, it comes before any call a sign-in that follows can make, and every write of the
+/// item a session makes goes through the gate (loop F7e, W2b R2-1), so the work removes
+/// nothing that session wrote. Whether an erase is owed is read when the work is decided, so
+/// a sign-in that gives the owed erase up while the work waits in line (`signedIn()`) does
+/// not turn it into a removal of the send tokens alone.
+///
+/// "Nobody kept" is the sign-in library's cache read and found holding nobody: a cache that
+/// could not be read counts as someone kept, so an erase owed is not carried out over a
+/// person who is still signed in (loop F7e). A read of the item that fails is tried once more,
+/// in the work's turn at the gate, before stale send tokens are left for a later launch (loop
+/// F7e, W2b R2-2).
 @MainActor
 final class FeedbackAtLaunch {
     nonisolated deinit {} // DeinitPathTests
     static let shared = FeedbackAtLaunch(item: KeychainFeedbackStore(), owed: .standard, gate: .shared, inbox: { .shared })
 
-    private let item: KeychainFeedbackStore
+    private let item: any FeedbackItemStore
     private let owed: FeedbackEraseOwed
     private let gate: FeedbackCallGate
     private let inbox: @MainActor () -> FeedbackInbox?
     /// Whether this process has looked already: once, at the first launch restore.
     private(set) var looked = false
 
-    init(item: KeychainFeedbackStore, owed: FeedbackEraseOwed, gate: FeedbackCallGate,
+    init(item: any FeedbackItemStore, owed: FeedbackEraseOwed, gate: FeedbackCallGate,
          inbox: @escaping @MainActor () -> FeedbackInbox?) {
         self.item = item
         self.owed = owed
@@ -410,11 +449,16 @@ final class FeedbackAtLaunch {
     func settle(keepsAnyone: Bool) {
         guard !looked else { return }
         looked = true
-        guard !keepsAnyone, hasWork else { return }
+        guard !keepsAnyone else { return }
+        let erase = owed.isOwed
+        // A send's token left behind, or an item that could not be read, which is read again
+        // in the work's turn.
+        let record = try? item.load()
+        guard erase || record == nil || record?.pendingSends.isEmpty == false else { return }
         work = Task { @MainActor [self] in
             await gate.enter()
             defer { gate.leave() }
-            if owed.isOwed {
+            if erase {
                 if item.erase() { owed.settle() }
                 inbox()?.reload()
             } else if var record = try? item.load(), !record.pendingSends.isEmpty {
@@ -424,9 +468,13 @@ final class FeedbackAtLaunch {
         }
     }
 
-    /// An erase owed, or a send's token left behind.
-    private var hasWork: Bool {
-        owed.isOwed || ((try? item.load())?.pendingSends.isEmpty == false)
+    /// A sign-in or a restore went live (loop F7e, W2b R1-2, review note R1-2): an erase still
+    /// owed is given up, so a trailing removal that failed cannot erase this session's
+    /// requests at a later launch. Work this
+    /// launch already decided is still carried out, in its turn at the gate, ahead of anything
+    /// the session writes.
+    func signedIn() {
+        owed.settle()
     }
 }
 
@@ -1177,7 +1225,11 @@ final class AppRootModel {
             noteSessionAssigned(by: "switch tail", tenant: tenant)
             // A kept Send Feedback draft does not follow the person into another organization
             // (F3d item 2): a switch ends no session in the ledger, so it is let go here.
-            if now.tenantId.lowercased() != tenant.lowercased() { dropKeptFeedback() }
+            // Nor do the replies held in memory, read while signed in elsewhere (F7e).
+            if now.tenantId.lowercased() != tenant.lowercased() {
+                dropKeptFeedback()
+                feedbackInbox.organizationChanged()
+            }
             liveSession = LiveSession(auth: session.auth, tenantId: tenant, home: session.home, sessionEnds: sessionEnds, ledger: ledger)
             operatingTenantId = tenant
             Task { await settleAllWriteRoutes() }
@@ -1303,7 +1355,9 @@ final class AppRootModel {
         // behind (W2 item 7, F3e R1-2). Started here, not waited for: a feedback call out
         // must not hold back the sign-in screen (R1-1).
         if !feedbackAtLaunch.looked {
-            feedbackAtLaunch.settle(keepsAnyone: await auth.keepsAnyone)
+            // Nobody kept only when the sign-in library's cache was read and held nobody: one
+            // that could not be read is taken as holding someone (F7e).
+            feedbackAtLaunch.settle(keepsAnyone: await auth.keptPeople != [])
             guard case .signedOut = mode else { return }
         }
         isRestoringSession = true
@@ -1359,6 +1413,10 @@ final class AppRootModel {
             await actOnRecordedEnd(for: nil)
             return
         }
+        // A session went live, so a feedback item an erase still owes is given up, as at a
+        // sign-in: a later launch with nobody kept cannot remove this session's requests (F7e,
+        // review note R1-2). A cache that could not be read at the launch look reaches here.
+        feedbackAtLaunch.signedIn()
         // Live: a call waiting on this restore has nothing to do, and need not wait for the
         // rest below, which reaches the network (loop task 41 review, R1-4).
         releaseRestoreWaiters()
@@ -1516,6 +1574,9 @@ final class AppRootModel {
                 await signInOvertaken(since: began)
                 return
             }
+            // A new session: a feedback item an erase still owes is no longer removed at a
+            // later launch, which would take this session's requests with it (F7e).
+            feedbackAtLaunch.signedIn()
             await refreshReadPermissions(for: account, from: auth)
             AlertsRunner.unpauseAll()
             recomputeEntitlement()
@@ -2145,9 +2206,10 @@ final class AppRootModel {
     private func endSession(forgetting: Bool = true) {
         // Leaving the demo ends no session in the ledger, which is what lets a kept Send
         // Feedback draft go at every other session end (`UnansweredFeedback`), so the shelf is
-        // told here: every kept draft is let go, and a demo send's token kept in the Keychain
-        // item for a relaunch is removed with it (F3d item 1, W2 items 5 and 11).
-        if mode == .demo { feedbackShelf.demoLeft() }
+        // told here: every draft kept in this window is let go, and a demo send's token kept in
+        // the Keychain item for a relaunch is removed with it (F3d item 1, W2 items 5 and 11,
+        // F7e).
+        if mode == .demo { feedbackShelf.demoLeft(in: feedbackWindow) }
         sessionCheck?.cancel()
         sessionCheck = nil
         isSigningOut = false
@@ -2536,7 +2598,7 @@ final class AppRootModel {
     /// The one is always the record that Microsoft ended a session (`SessionEndRecord`),
     /// which names nobody and which the sign-in after an ended session is to read (fix 5b).
     /// The second, when the erase stopped waiting for a feedback call that was out, is
-    /// `feedback.eraseOwed` (`FeedbackEraseOwed`), one flag that names nobody, written after
+    /// `feedback.eraseOwed` (`FeedbackEraseOwed`), one date that names nobody, written after
     /// the settings are erased so a late write of the feedback item is removed too (W2 item
     /// 7), and itself removed once that later removal succeeds (`FeedbackAtLaunch` carries
     /// it out at a launch with nobody signed in if the process ends first). Microsoft's SDK
@@ -2779,12 +2841,21 @@ final class AppRootModel {
     /// the app's one. A test gives its own.
     @ObservationIgnored var feedbackAtLaunch: FeedbackAtLaunch = .shared
 
-    /// Lets go of every Send Feedback screen kept on the shelf, with the person's text, email,
-    /// report and token, and removes the tokens kept in the Keychain item for a relaunch
-    /// (F3d-b), so the screen next opens empty and a retry cannot carry a token into another
-    /// organization or out of the demo (W2 items 5, 9 and 11).
+    /// My Requests' replies held in memory, dropped at a switch to another organization (F7e):
+    /// the app's one. A test gives its own.
+    @ObservationIgnored var feedbackInbox: FeedbackInbox = .shared
+
+    /// This window, as its Send Feedback screens name it to the shelf (`feedbackWindow` in
+    /// the environment, set by `AppRootView`).
+    var feedbackWindow: ObjectIdentifier { ObjectIdentifier(self) }
+
+    /// Lets go of this window's Send Feedback screens kept on the shelf, with the person's
+    /// text, email, report and token, and removes the tokens kept in the Keychain item for a
+    /// relaunch (F3d-b), so the screen next opens empty and a retry cannot carry a token into
+    /// another organization or out of the demo (W2 items 5, 9 and 11). Another iPad window's
+    /// kept screen and its token stay (F7e, W2b R1-4).
     private func dropKeptFeedback() {
-        feedbackShelf.letGoOfEverything()
+        feedbackShelf.letGoOfEverything(in: feedbackWindow)
     }
 
     /// Kainor's replies to the requests kept on this phone, asked for at launch and each time
@@ -3473,6 +3544,8 @@ struct AppRootView: View {
         content
             // Settings, wherever it opens, offers the tour again through this.
             .environment(tour)
+            // Send Feedback, wherever it opens, names this window to the shelf (F7e).
+            .environment(\.feedbackWindow, root.feedbackWindow)
             // A switch cross-fades the old organization's shell into the new one instead of
             // cutting. The order is unchanged: the new shell is built from the new session.
             .animation(.easeInOut(duration: 0.25), value: shellKey)
@@ -4352,6 +4425,8 @@ nonisolated protocol AppSignIn: AnyObject, WriteRouteSetting, InstantAlertsSignI
     func forgetEveryone() async -> Bool
     /// Whether any registration's cache still holds someone (A4, R1-1).
     var keepsAnyone: Bool { get async }
+    /// Everyone the registrations' caches hold, or nil when a cache could not be read (F7e).
+    var keptPeople: Set<String>? { get async }
     func forgetReadRoute(for tenantId: String) async
     func moveReadsToReadRegistration(customers: [String]) async throws
 }
@@ -4360,6 +4435,8 @@ extension AppSignIn {
     /// For the app tests' stand-ins written before A4, which keep nobody between a sign-out
     /// and a restore. The sign-in library's manager answers for itself.
     var keepsAnyone: Bool { get async { false } }
+    /// Read from `keepsAnyone`, for the stand-ins, whose caches can always be read.
+    var keptPeople: Set<String>? { get async { await keepsAnyone ? ["someone"] : [] } }
 }
 
 extension MSALAuthManager: AppSignIn {}

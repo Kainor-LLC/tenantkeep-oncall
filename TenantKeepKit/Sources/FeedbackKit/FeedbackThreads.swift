@@ -6,7 +6,7 @@ import Foundation
 // `POST /feedback/threads/{ref}/reply` (`feedback/README.md`, "Threads and Status"), read and
 // built by value so a test can check each.
 //
-// `GET /feedback/threads` answers `{"threads":[{"reference","status","locked","replies":[{"from",
+// `GET /feedback/threads` answers `{"threads":[{"reference","status","locked","push","replies":[{"from",
 // "text","at"}]}]}`. A token the service does not know is left out. `from` is `kainor` (a comment by a
 // member of Kainor-LLC) or `you` (the person's own answer, posted by the service).
 
@@ -95,12 +95,16 @@ public struct FeedbackThread: Equatable, Sendable {
     /// The issue is locked on GitHub, so it takes no answers (F4c, review note R1-2 of F4b).
     /// False when the service did not say.
     public var locked = false
+    /// Whether the service holds a push address for this request (loop F7e), never the
+    /// address. Nil when the service did not say, as one from before F7e does not.
+    public var push: Bool?
 
-    public init(reference: String, status: FeedbackStatus, replies: [FeedbackReply], locked: Bool = false) {
+    public init(reference: String, status: FeedbackStatus, replies: [FeedbackReply], locked: Bool = false, push: Bool? = nil) {
         self.reference = reference
         self.status = status
         self.replies = replies
         self.locked = locked
+        self.push = push
     }
 
     /// Kainor's replies, the ones the badge counts.
@@ -179,7 +183,7 @@ public struct FeedbackThread: Equatable, Sendable {
                 return FeedbackReply(from: from, text: text, at: (reply["at"] as? String).flatMap(FeedbackTime.parse))
             }
             return FeedbackThread(reference: reference, status: FeedbackStatus(service: thread["status"] as? String), replies: replies,
-                                  locked: thread["locked"] as? Bool ?? false)
+                                  locked: thread["locked"] as? Bool ?? false, push: thread["push"] as? Bool)
         }
     }
 }
@@ -344,6 +348,16 @@ public final class FeedbackCallGate {
     public static let shared = FeedbackCallGate()
 
     public init() {}
+
+    /// How many times an organization's erase has removed the feedback item in this process
+    /// (`itemErased()`). A call that asked for its turn before an erase and is given it after
+    /// sends nothing and writes nothing (`FeedbackSender`, loop F7e, W1 R2-2).
+    public private(set) var erasures = 0
+
+    /// An organization's erase removed the feedback item.
+    public func itemErased() {
+        erasures += 1
+    }
 
     private var busy = false
     /// Those in line, each answered true when the gate is handed to it, or false when it gave

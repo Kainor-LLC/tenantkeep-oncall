@@ -23,6 +23,11 @@ import UserNotifications
 //   whose last address the service took was another (F7d, R2-5): the item keeps the SHA-256 of
 //   that address and the environment, never the address, so a launch with the same address
 //   sends nothing and launches cannot use up the service's 20 push changes in ten minutes.
+// - An address the service no longer holds is sent again (loop F7e): a threads read that says
+//   the service holds none for a request (`FeedbackInbox`) forgets the hash, and a launch more
+//   than `resendAfter` (7 days) after the service last took the address sends it once more
+//   whatever the hash says, so an address dropped without the phone hearing of it is put back
+//   within a week. The item keeps the date it was last taken beside the hash, never the address.
 // - When the organization turns feedback off (`feedback.disabled`), each request with the
 //   switch on is sent one off, so the service deletes its address, and the switches are cleared
 //   (F7d, R1-7, decided by Connor 2026-12-09). After that nothing is sent, but an off that was
@@ -142,6 +147,10 @@ public final class FeedbackPush {
     /// How many launches try an off owed since the organization turned feedback off, one try
     /// each, before it is given up (F7d, R1-7).
     public static let offTries = 3
+    /// How long after the service last took a request's address a launch sends it again, though
+    /// the address has not changed (F7e): the backstop for an address the service dropped, or
+    /// one Apple returned to after an answer that was lost.
+    public static let resendAfter: TimeInterval = 7 * 24 * 60 * 60
     /// The line under a switch left on after a lost answer (F7d, R2-4).
     public static let unconfirmedLine = "The feedback service didn't confirm the change, so this stays on. The app will try again the next time it starts."
 
@@ -170,6 +179,7 @@ public final class FeedbackPush {
     @ObservationIgnored private let askToNotify: @MainActor () async -> Bool
     @ObservationIgnored private let register: @MainActor () -> Void
     @ObservationIgnored private let addressWait: Duration
+    @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private var sender: (base: URL, sender: FeedbackSender)?
 
     /// - Parameters:
@@ -180,13 +190,14 @@ public final class FeedbackPush {
     ///   - addressWait: how long turning on waits for the address.
     ///   - serviceBase: the service's address whatever the organization's switch says, for the
     ///     offs owed once it turns feedback off; nil for the route's own.
+    ///   - now: the time, for when an address was last taken (F7e).
     public init(store: any FeedbackRecordStoring, route: @escaping @MainActor () -> FeedbackRoute,
          serviceBase: (@MainActor () -> URL?)? = nil,
          makeSender: @escaping @MainActor (URL) -> FeedbackSender, gate: FeedbackCallGate? = nil,
          failures: FeedbackFailureLog? = nil, environment: String,
          notificationStatus: @escaping @MainActor () async -> UNAuthorizationStatus,
          askToNotify: @escaping @MainActor () async -> Bool, register: @escaping @MainActor () -> Void,
-         addressWait: Duration = .seconds(20)) {
+         addressWait: Duration = .seconds(20), now: @escaping () -> Date = Date.init) {
         self.store = store
         self.route = route
         self.serviceBase = serviceBase ?? {
@@ -201,6 +212,7 @@ public final class FeedbackPush {
         self.askToNotify = askToNotify
         self.register = register
         self.addressWait = addressWait
+        self.now = now
     }
 
     // MARK: - what the switch shows
@@ -342,12 +354,12 @@ public final class FeedbackPush {
         SHA256.hash(data: Data((address + " " + environment).utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Records that the service took `address` for `reference`, while its switch is on.
+    /// Records that the service took `address` for `reference`, and when, while its switch is on.
     private func markSent(_ reference: String, address: String) async {
         await gate.enter()
         defer { gate.leave() }
         guard var record = try? store.load() else { return }
-        record.markPushSent(reference, hash: sentHash(address))
+        record.markPushSent(reference, hash: sentHash(address), at: now())
         try? store.save(record)
     }
 
@@ -428,15 +440,16 @@ public final class FeedbackPush {
         refusal = reason
     }
 
-    /// Sends `address` for each request with the switch on, but one whose switch is being
-    /// changed, which sends its own. Whether a request has the switch on is read again when its
+    /// Sends `address` for each request with the switch on whose address the service last took
+    /// is another, or was taken more than `resendAfter` ago (F7e), but one whose switch is
+    /// being changed, which sends its own. Whether a request has the switch on is read again when its
     /// call goes, not from the list read at the start, so a request turned off while earlier
     /// ones were sent is not sent the address (F7b R1-1). One the service no longer knows is
     /// turned off here; any other failure is shown under its switch (F7b R1-6).
     private func resend(_ address: String) async {
         guard address == self.address, case .inApp(let base) = route(), let record = try? store.load() else { return }
         let hash = sentHash(address)
-        for request in record.requests where request.push && request.pushSent != hash {
+        for request in record.requests where request.push && !takenLately(request, hash: hash) {
             let key = FeedbackReference.key(request.reference)
             let outcome = await sender(for: base).push(tokenAtSend: { [weak self] in
                 self?.tokenToResend(request.reference, address: address)
@@ -459,6 +472,15 @@ public final class FeedbackPush {
             }
         }
         reload()
+    }
+
+    /// Whether the service took the address with `hash` for `request` less than `resendAfter`
+    /// ago, so a launch need not send it (F7d R2-5, F7e). A hash with no date, kept by an F7d
+    /// build, or a date ahead of the clock, is not taken as lately.
+    private func takenLately(_ request: FeedbackKeychainRecord.Request, hash: String) -> Bool {
+        guard request.pushSent == hash, let at = request.pushSentAt else { return false }
+        let age = now().timeIntervalSince(at)
+        return age >= 0 && age < Self.resendAfter
     }
 
     /// The token to send `address` with for `reference`, read as the call goes: nil when its
