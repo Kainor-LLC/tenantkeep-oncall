@@ -67,6 +67,10 @@ final class FirstUnlockTests: XCTestCase {
     private var submitted: [Date] = []
 
     override func setUp() async throws {
+        // The counts below are read from the shared recorder, and a full ring folds a new
+        // event into an identical newest one at once, so events other tests left there could
+        // hide one of these (C10d, C10c-b's review R3-2). Each test starts with it empty.
+        await DiagnosticsRecorder.shared.clear()
         saved = (AlertsRunner.preferencesStore, AlertsRunner.lastSeen, AlertsRunner.checkLog, AlertsRunner.sessionEnds, DigestAlerts.isOn,
                  AlertsRunner.currentPlan, AlertsRunner.submitNext, FirstUnlock.readings)
         let name = "FirstUnlockTests." + UUID().uuidString

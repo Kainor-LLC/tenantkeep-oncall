@@ -68,7 +68,7 @@ final class DiagnosticLeftoversTests: XCTestCase {
         // The summary and the heading still count each one.
         XCTAssertTrue(all.contains { $0.hasPrefix("[G1] 212x  tokenSilent  transportError  urlError=-1009  newest=") },
                       all.joined(separator: "\n"))
-        XCTAssertTrue(all.contains("== Recent events: 212 failures of max 250, 0 successes of max 250 =="),
+        XCTAssertTrue(all.contains("== Recent events: 212 failures in 1 line of max 250, 0 successes of max 250 =="),
                       all.joined(separator: "\n"))
     }
 
@@ -196,8 +196,9 @@ final class DiagnosticLeftoversTests: XCTestCase {
         for i in 0..<10 { many.append(try at(t0.addingTimeInterval(Double(200 + i)), offline())) }
         let body = DiagnosticReportText.trimmedForEmail(await report(many, folding: true), eventLimit: 40)
         XCTAssertEqual(lines(body).filter { $0.hasPrefix("[F") }.count, 40)
-        // 40 entries kept: the run of 10 and 39 others, 49 failures of the 55 the heading counts.
-        XCTAssertTrue(body.contains("== Recent events: 55 failures of max 250"), body)
+        // 40 entries kept: the run of 10 and 39 others, 49 failures of the 55 the heading counts
+        // in the 46 lines of the full list.
+        XCTAssertTrue(body.contains("== Recent events: 55 failures in 46 lines of max 250"), body)
         XCTAssertTrue(body.contains("[!] Trimmed for email: showing 49 of 55 failures and 0 of 0 successes"), body)
         XCTAssertTrue(lines(body).first { $0.hasPrefix("[F1] ") }?.contains(", 10 times  tokenSilent") ?? false, body)
     }
@@ -209,7 +210,7 @@ final class DiagnosticLeftoversTests: XCTestCase {
         let all = lines(await report(events, folding: true, capacity: 10))
         XCTAssertEqual(all.filter { $0.hasPrefix("[F") },
                        ["[F1] 2026-12-09T08:10:00Z to 2026-12-09T08:10:14Z, 15 times  tokenSilent  transportError  urlError=-1009"])
-        XCTAssertTrue(all.contains("== Recent events: 15 failures in 10 entries of max 10, 0 successes of max 10 =="),
+        XCTAssertTrue(all.contains("== Recent events: 15 failures in 1 line of max 10, 0 successes of max 10 =="),
                       all.joined(separator: "\n"))
         XCTAssertTrue(all.contains { $0.hasPrefix("[G1] 15x  tokenSilent  transportError  urlError=-1009  newest=2026-12-09T08:10:14Z") },
                       all.joined(separator: "\n"))
@@ -234,13 +235,16 @@ final class DiagnosticLeftoversTests: XCTestCase {
         XCTAssertTrue(all.contains("== Failure summary: 213 failures of 2 kinds, most frequent first =="), all.joined(separator: "\n"))
         XCTAssertTrue(all.contains { $0.hasPrefix("[G1] 212x  tokenSilent  transportError  urlError=-1009  newest=") })
         XCTAssertTrue(all.contains { $0.hasPrefix("[G2] 1x  signIn  notAuthorized  aad=AADSTS50076  newest=") })
-        XCTAssertTrue(all.contains("== Recent events: 213 failures in 150 entries of max 150, 0 successes of max 50 =="),
+        XCTAssertTrue(all.contains("== Recent events: 213 failures in 2 lines of max 150, 0 successes of max 50 =="),
                       all.joined(separator: "\n"))
 
         // Without the report's folding, each entry the ring holds is a line: the run is 149 of
         // them, the oldest of which is the part the ring folded, and the sign-in failure is last.
-        let unfolded = lines(await recorder.buildReport(environment: environment, includeTenantId: false, foldingRepeats: false))
-            .filter { $0.hasPrefix("[F") }
+        // The heading counts those lines (C10d).
+        let unfoldedAll = lines(await recorder.buildReport(environment: environment, includeTenantId: false, foldingRepeats: false))
+        XCTAssertTrue(unfoldedAll.contains("== Recent events: 213 failures in 150 lines of max 150, 0 successes of max 50 =="),
+                      unfoldedAll.joined(separator: "\n"))
+        let unfolded = unfoldedAll.filter { $0.hasPrefix("[F") }
         XCTAssertEqual(unfolded.count, 150)
         XCTAssertEqual(unfolded.last, "[F150] 2026-12-09T08:09:00Z  signIn  notAuthorized  aad=AADSTS50076")
         XCTAssertTrue(unfolded[148].hasPrefix("[F149] 2026-12-09T08:10:00Z to 2026-12-09T09:13:00Z, 64 times  tokenSilent"),
@@ -282,8 +286,49 @@ final class DiagnosticLeftoversTests: XCTestCase {
         let all = lines(await recorder.buildReport(environment: environment, includeTenantId: false))
         XCTAssertEqual(all.filter { $0.hasPrefix("[S") },
                        ["[S1] 2026-12-09T08:10:00Z to 2026-12-09T09:09:00Z, 60 times  graphRead  success  endpoint=/v1.0/admin/serviceAnnouncement"])
-        XCTAssertTrue(all.contains("== Recent events: 0 failures of max 150, 60 successes in 50 entries of max 50 =="),
+        XCTAssertTrue(all.contains("== Recent events: 0 failures of max 150, 60 successes in 1 line of max 50 =="),
                       all.joined(separator: "\n"))
+    }
+
+    /// The heading's count agrees with the list under it (C10d, C10c-b's review R3-4): it says
+    /// how many lines the list shows and how many events those lines stand for, whether the
+    /// report folds or not, and whether the ring folded or not.
+    func test_theHeadingCountsTheLinesTheListShows() async throws {
+        let refused = DiagnosticEvent(operation: .signIn, outcome: .notAuthorized, aadErrorCode: "AADSTS50076")
+        let small = DiagnosticsRecorder(capacity: 10)
+        await small.record(try at(t0, refused))
+        for i in 0..<25 { await small.record(try at(t0.addingTimeInterval(Double(60 + i)), offline())) }
+        for i in 0..<3 {
+            await small.record(try at(t0.addingTimeInterval(Double(120 + i)),
+                                      DiagnosticEvent(operation: .graphRead, outcome: .success, endpointTemplate: "/v1.0/s")))
+        }
+
+        for folding in [true, false] {
+            let all = lines(await small.buildReport(environment: environment, includeTenantId: false, foldingRepeats: folding))
+            let failures = all.filter { $0.hasPrefix("[F") }
+            let successes = all.filter { $0.hasPrefix("[S") }
+            let failureEvents = failures.reduce(0) { $0 + DiagnosticReportText.foldedCount(of: $1) }
+            let successEvents = successes.reduce(0) { $0 + DiagnosticReportText.foldedCount(of: $1) }
+            XCTAssertEqual(failureEvents, 26)
+            XCTAssertEqual(successEvents, 3)
+            let heading = try XCTUnwrap(all.first { $0.hasPrefix("== Recent events: ") })
+            func part(_ events: Int, _ listed: Int, _ word: String) -> String {
+                listed == events
+                    ? "\(events) \(word) of max 10"
+                    : "\(events) \(word) in \(listed) \(listed == 1 ? "line" : "lines") of max 10"
+            }
+            XCTAssertEqual(heading, "== Recent events: \(part(failureEvents, failures.count, "failures")), "
+                           + "\(part(successEvents, successes.count, "successes")) ==", "folding \(folding)")
+            XCTAssertFalse(heading.contains("entries"), heading)
+        }
+        // Folded: the run is one line beside the sign-in failure. Not folded: the ring's ten
+        // entries, the run in nine of them.
+        let folded = lines(await small.buildReport(environment: environment, includeTenantId: false))
+        XCTAssertTrue(folded.contains("== Recent events: 26 failures in 2 lines of max 10, 3 successes in 1 line of max 10 =="),
+                      folded.joined(separator: "\n"))
+        let plain = lines(await small.buildReport(environment: environment, includeTenantId: false, foldingRepeats: false))
+        XCTAssertTrue(plain.contains("== Recent events: 26 failures in 10 lines of max 10, 3 successes of max 10 =="),
+                      plain.joined(separator: "\n"))
     }
 
     // MARK: - 3. the demo mark

@@ -14,11 +14,11 @@ import TenantPulseKit
 // Email to Support sends, checked for what it says and for what it must never carry, as the
 // iPhone's report is checked (DiagnosticsKitTests' `test_reportContainsNoFreeText`).
 //
-// What no test here reaches: `MSALAuthManager` (`checkSession()` asks it alone, so its call
-// is not run here; the request is run through `MacDiagnostics.sessionTokenFailure` and the
-// line it records is built by `MacDiagnostics.sessionTokenEvent`, both run below with a
-// stand-in that notes its failure where the manager does; that the manager notes it is not
-// run; the session check's own recording is run
+// What no test here reaches: `MSALAuthManager` (`checkSession()` and the status read are run
+// below with a sign-in stand-in in its place, which notes its failure where the manager does;
+// the request is run through `MacDiagnostics.sessionTokenFailure` and the line it records is
+// built by `MacDiagnostics.sessionTokenEvent`; that the manager notes it is not run, and nor
+// is the fifteen-minute timer that starts the status read; the session check's own recording is run
 // through `MacDiagnostics.recordingSessionCheck`, and `prepare()`'s use of it is not),
 // a live activation (it needs the session check `prepare()` makes; the demo path runs the
 // same recording wrapper), opening the mail app, and the menu's SwiftUI.
@@ -89,6 +89,34 @@ private actor TokenAuth: AuthManaging {
     func token(scopes: [String], allowInteractive: Bool) async throws -> String { secretToken }
     func signIn() async throws -> AdminAccount { throw AuthError.userCancelled }
     func signOut(account: AdminAccount) async throws {}
+}
+
+/// Signed in on a Mac with no network: every token request fails as the sign-in manager's
+/// does offline, noting the URL system's code for the request (`TokenRequestNote`).
+private actor OfflineSignIn: MacSignInSource {
+    var currentAccount: AdminAccount? { AdminAccount(id: "a.t", tenantId: tenant, username: "admin@contoso.com") }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        TokenRequestNote.current?.noteFailure(AuthFailureDetail(step: .tokenSilent, urlErrorCode: -1009))
+        throw AuthError.underlying("offline")
+    }
+    func signIn() async throws -> AdminAccount { throw AuthError.userCancelled }
+    func signOut(account: AdminAccount) async throws {}
+    var lastAuthFailure: AuthFailureDetail? { nil }
+    func refuseSignIn(account: AdminAccount) async throws {}
+    func forgetEveryone() async -> Bool { true }
+    var keptPeople: Set<String>? { [] }
+}
+
+/// Signed in, answering the session line's token request.
+private actor AnsweringSignIn: MacSignInSource {
+    var currentAccount: AdminAccount? { AdminAccount(id: "a.t", tenantId: tenant, username: "admin@contoso.com") }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { secretToken }
+    func signIn() async throws -> AdminAccount { throw AuthError.userCancelled }
+    func signOut(account: AdminAccount) async throws {}
+    var lastAuthFailure: AuthFailureDetail? { nil }
+    func refuseSignIn(account: AdminAccount) async throws {}
+    func forgetEveryone() async -> Bool { true }
+    var keptPeople: Set<String>? { [] }
 }
 
 /// Signed in, refusing every token.
@@ -588,6 +616,49 @@ final class MacDiagnosticsTests: XCTestCase {
         let text = try XCTUnwrap(opened.first?.absoluteString.removingPercentEncoding)
         XCTAssertFalse(text.contains("Trimmed for email"), "61 events are two entries, under the limit")
         XCTAssertTrue(text.contains(", 60 times  tokenSilent"), text)
+    }
+
+    /// A Mac left awake and offline (C10d, C10c-b's review R3-1): each status read records one
+    /// line, the session line's failed token request, and not service health's failure
+    /// beside it, so 100 reads are one folded line and the earlier sign-in failure stays.
+    /// Runs `refreshStatus()` itself, the timer's and the menu's read, with a stand-in for the
+    /// sign-in manager that fails as it does offline, noting the URL system's code.
+    func testAnAwakeOfflineMacsStatusReadsFoldIntoOneLine() async throws {
+        let offline = OfflineSignIn()
+        let (model, _) = liveModel(auth: offline)
+        model.signInStandIn = offline
+        await model.diagnostics.record(DiagnosticEvent(operation: .signIn, outcome: .notAuthorized, aadErrorCode: "AADSTS50076"))
+
+        for _ in 0..<100 { await model.refreshStatus() }
+
+        XCTAssertEqual(model.mode, .live, "an offline read does not end the session")
+        XCTAssertNotNil(model.sessionProblem)
+        XCTAssertNotNil(model.pulseError, "service health's failure is still shown")
+        let report = await model.diagnosticReport()
+        let failures = report.split(separator: "\n").filter { $0.hasPrefix("[F") }
+        XCTAssertEqual(failures.count, 2, report)
+        XCTAssertTrue(failures[0].contains(", 100 times  tokenSilent  transportError  urlError=-1009"), String(failures[0]))
+        XCTAssertTrue(failures[1].hasSuffix("  signIn  notAuthorized  aad=AADSTS50076"), String(failures[1]))
+        XCTAssertTrue(report.contains("== Recent events: 101 failures in 2 lines of max 150"), report)
+        let recorded = await events(model)
+        XCTAssertEqual(recorded.count, 101)
+        XCTAssertFalse(recorded.contains { $0.endpointTemplate == "/v1.0/admin/serviceAnnouncement" },
+                       "service health's failure was recorded beside the session line's")
+        await model.signOut()
+    }
+
+    /// Service health's failure is recorded when the session line's request succeeded: the
+    /// status read's one line is then service health's.
+    func testAStatusReadWhoseTokenAnswersRecordsServiceHealthsFailure() async {
+        let (model, _) = liveModel(auth: TokenAuth())
+        model.signInStandIn = AnsweringSignIn()
+
+        await model.refreshStatus()
+
+        let recorded = await events(model)
+        XCTAssertEqual(recorded.map(\.endpointTemplate), ["/v1.0/admin/serviceAnnouncement"])
+        XCTAssertEqual(recorded.map(\.outcome), [.serviceUnavailable])
+        await model.signOut()
     }
 
     // MARK: - demo marked (C10c, R1-5)

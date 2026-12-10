@@ -672,8 +672,8 @@ public actor DiagnosticsRecorder {
     /// failures, or in the successes, are listed as one entry with the count and the first and
     /// last time (`DiagnosticReportText.folded(newestFirst:)`), and the entry counts as one
     /// entry where the email trims. The summary and the heading count each event, those a
-    /// full ring folded included, and the heading says how many entries hold them when that
-    /// is fewer. On for every caller, so the phone and the Mac read the same; `false` lists
+    /// full ring folded included, and the heading says how many lines the list shows them in
+    /// when that is fewer (C10d). On for every caller, so the phone and the Mac read the same; `false` lists
     /// each entry the rings hold on its own line, a run a full ring folded still as one.
     public func buildReport(environment: DiagnosticEnvironment, includeTenantId: Bool,
                             foldingRepeats: Bool = true) -> String {
@@ -699,34 +699,41 @@ public actor DiagnosticsRecorder {
         let newestSuccessesFirst = successes.reversed().map(\.entry)
         lines.append(contentsOf: DiagnosticReportText.failureSummary(newestFirst: newestFailuresFirst))
         lines.append("")
-        lines.append("\(DiagnosticReportText.heading) Recent events: \(Self.held(newestFailuresFirst, "failures", failureCapacity)), \(Self.held(newestSuccessesFirst, "successes", successCapacity)) \(DiagnosticReportText.heading)")
+        // What the lists show: one line for each entry, after the report's own fold.
+        let failureList = foldingRepeats ? DiagnosticReportText.folded(newestFirst: newestFailuresFirst) : newestFailuresFirst
+        let successList = foldingRepeats ? DiagnosticReportText.folded(newestFirst: newestSuccessesFirst) : newestSuccessesFirst
+        lines.append("\(DiagnosticReportText.heading) Recent events: \(Self.held(failureList, "failures", failureCapacity)), \(Self.held(successList, "successes", successCapacity)) \(DiagnosticReportText.heading)")
         if failures.isEmpty && successes.isEmpty {
             lines.append(DiagnosticReportText.noneRecorded)
         }
-        if !newestFailuresFirst.isEmpty {
+        if !failureList.isEmpty {
             lines.append(DiagnosticReportText.failuresHeading)
-            lines.append(contentsOf: eventLines(newestFailuresFirst, prefix: "F", folding: foldingRepeats))
+            lines.append(contentsOf: eventLines(failureList, prefix: "F"))
         }
-        if !newestSuccessesFirst.isEmpty {
+        if !successList.isEmpty {
             lines.append(DiagnosticReportText.successesHeading)
-            lines.append(contentsOf: eventLines(newestSuccessesFirst, prefix: "S", folding: foldingRepeats))
+            lines.append(contentsOf: eventLines(successList, prefix: "S"))
         }
         return lines.joined(separator: "\n")
     }
 
-    /// The heading's words for one ring: "212 failures of max 150", and once the ring has
-    /// folded repeats to fit, "212 failures in 150 entries of max 150".
-    private static func held(_ entries: [DiagnosticReportText.Entry], _ word: String, _ capacity: Int) -> String {
-        let events = entries.reduce(0) { $0 + $1.count }
-        return events == entries.count
+    /// The heading's words for one list, counting what the list below it shows (C10d, C10c-b's
+    /// review R3-4): the events, and the lines they are listed in when that is fewer, as when
+    /// repeats are folded. "3 failures of max 150" when each event is a line of its own, and
+    /// "213 failures in 2 lines of max 150" when 213 are listed in two lines. The max is the
+    /// ring's size, which also bounds the lines: a ring keeps at most that many entries, and
+    /// the list never has more lines than the ring has entries.
+    private static func held(_ listed: [DiagnosticReportText.Entry], _ word: String, _ capacity: Int) -> String {
+        let events = listed.reduce(0) { $0 + $1.count }
+        let lineWord = listed.count == 1 ? "line" : "lines"
+        return events == listed.count
             ? "\(events) \(word) of max \(capacity)"
-            : "\(events) \(word) in \(entries.count) entries of max \(capacity)"
+            : "\(events) \(word) in \(listed.count) \(lineWord) of max \(capacity)"
     }
 
     /// One list's lines, newest first, each marked `[F1]` or `[S1]` with the client's call
     /// lines under it; a folded run is one entry with one marker.
-    private func eventLines(_ newestFirst: [DiagnosticReportText.Entry], prefix: String, folding: Bool) -> [String] {
-        let entries = folding ? DiagnosticReportText.folded(newestFirst: newestFirst) : newestFirst
+    private func eventLines(_ entries: [DiagnosticReportText.Entry], prefix: String) -> [String] {
         var lines: [String] = []
         for (index, entry) in entries.enumerated() {
             let marker = prefix + "\(index + 1)"
