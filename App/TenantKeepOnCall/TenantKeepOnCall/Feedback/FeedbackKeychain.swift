@@ -6,7 +6,8 @@ import Security
 // reply tokens, kinds and which of Kainor's replies have been opened (loop F4: the time of the
 // newest one opened, F4b, and which of those without a time the app could read, each by the
 // SHA-256 of its text, F4d), which requests have Notify me of replies on (loop F7b: a flag, never
-// the push address, which is asked of Apple at each launch), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
+// the push address, which is asked of Apple at each launch; since F7d also the SHA-256 of the
+// address the service last took, and the off owed after the organization turned feedback off), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
 // and held in memory only. After first unlock, this device only, never
 // synchronized. Nothing a person wrote is in it: not the text, the report or the email.
 //
@@ -92,9 +93,16 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         /// push address is never kept, and goes to the service only while this is true. False
         /// for a request kept before, and written only when true.
         var push: Bool
+        /// The SHA-256 of the push address and environment the service last took for this
+        /// request (loop F7d, R2-5), never the address: a launch whose address has the same
+        /// hash sends nothing. Nil while the switch is off, or before the service took one.
+        var pushSent: String?
+        /// How many more launches try the off this request is owed, since the organization
+        /// turned feedback off while its switch was on (loop F7d, R1-7). Nil when none is owed.
+        var pushOffOwed: Int?
 
         init(reference: String, token: String, sent: Date, kind: String? = nil, seen: FeedbackSeenMark? = nil,
-             legacySeenCount: Int? = nil, push: Bool = false) {
+             legacySeenCount: Int? = nil, push: Bool = false, pushSent: String? = nil, pushOffOwed: Int? = nil) {
             self.reference = reference
             self.token = token
             self.sent = sent
@@ -102,10 +110,12 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             self.seen = seen
             self.legacySeenCount = legacySeenCount
             self.push = push
+            self.pushSent = pushSent
+            self.pushOffOwed = pushOffOwed
         }
 
         enum CodingKeys: String, CodingKey {
-            case reference, token, sent, kind, seen, push
+            case reference, token, sent, kind, seen, push, pushSent, pushOffOwed
             case legacySeenCount = "seenReplies"
         }
 
@@ -119,6 +129,8 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             seen = try container.decodeIfPresent(FeedbackSeenMark.self, forKey: .seen)
             legacySeenCount = try container.decodeIfPresent(Int.self, forKey: .legacySeenCount)
             push = try container.decodeIfPresent(Bool.self, forKey: .push) ?? false
+            pushSent = try container.decodeIfPresent(String.self, forKey: .pushSent)
+            pushOffOwed = try container.decodeIfPresent(Int.self, forKey: .pushOffOwed)
         }
 
         /// Writes only what is there, so the count an earlier build kept goes once it is turned
@@ -132,6 +144,8 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             try container.encodeIfPresent(seen, forKey: .seen)
             try container.encodeIfPresent(legacySeenCount, forKey: .legacySeenCount)
             if push { try container.encode(push, forKey: .push) }
+            try container.encodeIfPresent(pushSent, forKey: .pushSent)
+            try container.encodeIfPresent(pushOffOwed, forKey: .pushOffOwed)
         }
     }
 
@@ -168,6 +182,8 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
                 request.legacySeenCount = earlier.legacySeenCount
             }
             request.push = request.push || earlier.push
+            if request.push, request.pushSent == nil { request.pushSent = earlier.pushSent }
+            if !request.push, request.pushOffOwed == nil { request.pushOffOwed = earlier.pushOffOwed }
         }
         requests.removeAll { $0.reference == request.reference }
         requests.append(request)
@@ -197,6 +213,9 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             if let index = requests.firstIndex(where: { FeedbackReference.same($0.reference, found.reference) }) {
                 requests[index].token = found.token
                 requests[index].push = false
+                requests[index].pushSent = nil
+                // The service deleted the address with the old token, so no off is owed.
+                requests[index].pushOffOwed = nil
             } else {
                 requests.append(Request(reference: found.reference, token: found.token, sent: found.sent))
             }
@@ -204,9 +223,41 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
     }
 
     /// Turns Notify me of replies on or off for `reference`, as the service last took it.
+    /// Turned on, no off is owed any more; turned off, no address is held as sent.
     mutating func setPush(_ reference: String, on: Bool) {
         for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) {
             requests[index].push = on
+            if on { requests[index].pushOffOwed = nil } else { requests[index].pushSent = nil }
+        }
+    }
+
+    /// Records the hash of the address the service took for `reference`, while its switch is on.
+    mutating func markPushSent(_ reference: String, hash: String) {
+        for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) && requests[index].push {
+            requests[index].pushSent = hash
+        }
+    }
+
+    /// The organization turned feedback off (loop F7d, R1-7): every switch that is on is
+    /// turned off and owes the service one off, tried at most `tries` times. The references
+    /// changed, or none.
+    mutating func owePushOffs(tries: Int) -> [String] {
+        var owed: [String] = []
+        for index in requests.indices where requests[index].push {
+            requests[index].push = false
+            requests[index].pushSent = nil
+            requests[index].pushOffOwed = tries
+            owed.append(requests[index].reference)
+        }
+        return owed
+    }
+
+    /// One try of an owed off is over: taken (or nothing there to turn off), so none is owed;
+    /// or not, so one fewer try is left, and none once they are used.
+    mutating func settleOwedOff(_ reference: String, taken: Bool) {
+        for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) {
+            guard let left = requests[index].pushOffOwed else { continue }
+            requests[index].pushOffOwed = taken || left <= 1 ? nil : left - 1
         }
     }
 

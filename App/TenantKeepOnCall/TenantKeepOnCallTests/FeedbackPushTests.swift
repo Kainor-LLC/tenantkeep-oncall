@@ -245,7 +245,10 @@ final class FeedbackPushTests: XCTestCase {
             XCTAssertEqual(harness.pushCalls.map { harness.body($0)["on"] as? Bool }, [true, false], "\(item.failure)")
             XCTAssertEqual(harness.flag(142), true, "the service may hold the address: \(item.failure)")
             XCTAssertTrue(harness.push.isOn("TK-142"))
-            XCTAssertEqual(harness.push.line("TK-142"), item.line)
+            // Not the failure's own "try again" under a switch that stays on (F7d, R2-4).
+            XCTAssertEqual(harness.push.line("TK-142"),
+                           "The feedback service didn't confirm the change, so this stays on. The app will try again the next time it starts.")
+            XCTAssertNotEqual(harness.push.line("TK-142"), item.line)
             let entries = await harness.log.entries
             XCTAssertEqual(entries.count, 2, "the turn-on and the off, each recorded")
             XCTAssertEqual(entries.first?.push, item.failure)

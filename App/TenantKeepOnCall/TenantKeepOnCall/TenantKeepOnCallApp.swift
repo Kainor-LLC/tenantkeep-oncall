@@ -112,6 +112,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         WatchConnector.shared.start()
         // Apple asks for push registration at every launch; a token can change.
         RelayCoordinator.shared.registerIfOn()
+        // An organization that turned feedback off: each switch on is sent one off, and any
+        // owed from an earlier launch tried again, now and at each new policy (loop F7d).
+        FeedbackPush.shared.watchOrganization()
         // And for Notify me of replies, while any request has it on (loop F7b).
         FeedbackPush.shared.registerIfOn()
         // And the organization's switch for them, whenever a new policy arrives (Q10).
@@ -3118,6 +3121,9 @@ struct AppRootView: View {
                     $0.overrideUserInterfaceStyle = settings.appearance.interfaceStyle
                     linkNotices.window = $0
                     feedbackThreads.window = $0
+                    // A reply's tap that arrived before this window could show it (F7d, R2-2),
+                    // after this layout pass. At a launch the restore's end opens it instead.
+                    if !root.isRestoringSession { Task { @MainActor in openPendingFeedbackThread() } }
                 },
                 found: { scene in lockPresenter.attach(to: scene, model: appLock) }))
             .task {
@@ -3212,13 +3218,13 @@ struct AppRootView: View {
 
     /// Opens the thread of a tapped notification of Kainor's reply, at a cold launch or while
     /// running. Not in the demo, which never shows the requests kept on the phone: the tap
-    /// waits until the demo ends. Only a request this phone holds is opened.
+    /// waits until the demo ends. Only a request this phone holds is opened, and only once
+    /// this window can show it: until then the tap waits (F7d, R2-2).
     private func openPendingFeedbackThread() {
-        guard let reference = FeedbackReplyRoute.takeToOpen(inDemo: root.mode == .demo, held: { reference in
+        feedbackThreads.openPending(inDemo: root.mode == .demo, held: { reference in
             FeedbackInbox.shared.reload()
             return FeedbackInbox.shared.request(reference)?.reference
-        }) else { return }
-        feedbackThreads.show(reference)
+        })
     }
 
     /// Answers the registration link that arrived, once the launch restore has and no change

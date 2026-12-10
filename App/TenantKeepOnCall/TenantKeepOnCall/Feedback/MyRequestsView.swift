@@ -239,6 +239,8 @@ struct FeedbackThreadFromNotification: View {
                     }
                 }
         }
+        // Presented by UIKit, outside the app's scene, so the app's accent is set here (F7d, R2-3).
+        .tint(Brand.accent)
         .task { await inbox.refresh(.opened) }
     }
 }
