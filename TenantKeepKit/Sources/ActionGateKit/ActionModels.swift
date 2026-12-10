@@ -132,8 +132,15 @@ public enum ActionFailure: Sendable, Equatable {
     /// Stopped before the write's first send: its sign-in was closed, or its task cut off
     /// before the request left (a write cut off while out is `transport(status: 0)`, which may
     /// have arrived). Nothing was sent, and the screen says so (Z1, taken on the standing word
-    /// 2026-12-10; until then it said "Cancelled." alone).
+    /// 2026-12-10; until then it said "Cancelled." alone). A resumed write stopped the same way
+    /// is `signInStepCancelled` (Z2).
     case cancelled
+    /// A resumed write (`ActionRunner.resume`) stopped before it was sent again: the sign-in
+    /// step Microsoft asked for was closed, or its task cut off before the request left. The
+    /// first send did reach Microsoft, which answered with that sign-in step instead of
+    /// carrying the action out, so "Nothing was sent" would not be true; the action was not
+    /// carried out (Z2, from Z1's review, R1-7). Until then it was `cancelled`.
+    case signInStepCancelled
     /// The action was not a POST, or was otherwise refused before sending.
     case refused(reason: String)
     /// A change made of several requests, some of which did not go through. The detail
@@ -174,9 +181,12 @@ public enum ActionFailure: Sendable, Equatable {
         return nil
     }
 
+    /// What a resumed write stopped at its sign-in step says (`signInStepCancelled`).
+    public static let signInStepCancelledLine = "Cancelled. Microsoft asked for another sign-in step first, so the action wasn't carried out."
+
     public var description: String {
         switch self {
-        case .consentRequired:            return "This organization hasn't granted TenantKeep permission for this action yet."
+        case .consentRequired:           return "This organization hasn't granted TenantKeep permission for this action yet."
         case .notFound:                   return "Microsoft no longer has this object."
         case .badRequest(let code):       return code.map { "Microsoft rejected the request (\($0))." } ?? "Microsoft rejected the request."
         case .throttled(let retryAfter):
@@ -187,6 +197,7 @@ public enum ActionFailure: Sendable, Equatable {
         case .serviceUnavailable:         return "Microsoft Graph returned an error. The action may not have been carried out: check before sending it again."
         case .transport:                  return "The connection failed before Microsoft answered. The request may still have arrived: check before sending it again."
         case .cancelled:                  return "Cancelled. Nothing was sent."
+        case .signInStepCancelled:        return Self.signInStepCancelledLine
         case .refused(let reason):        return reason
         case .incomplete(let detail):     return detail
         case .confirmationExpired:        return "Not sent. Your confirmation ran out after five minutes. Start the action again to confirm it."

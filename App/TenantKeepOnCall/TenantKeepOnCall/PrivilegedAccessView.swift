@@ -900,6 +900,15 @@ final class ActivateFormState {
                 recheckEndedScopes = scopes
                 recheckEndedHeard = heard
             }
+            // A failure a read meets once the session has ended, after the window heard
+            // Microsoft's end with nobody signed in since: the end, with what the session
+            // check gives, as the read of what can be activated says it (Z2, from Z1's review,
+            // R1-5), not that the person is signed out.
+            if recheckSignInLine == nil, Self.readFollowsAnEnd(error), let heard = signInAgain.windowEnd() {
+                recheckSignInLine = SessionStanding.endedSentence(heard: heard)
+                recheckEndedScopes = PrivilegedAccessGraph.readScopes
+                recheckEndedHeard = heard
+            }
             // Nobody signed in in this window (`AppRootModel.recheckPrivilegedRequest`):
             // nothing was sent, said as that, not "Couldn't reach Microsoft" (Z1, from L8-c's
             // review, R1-3).
@@ -1022,7 +1031,9 @@ struct PrivilegedFailure: Equatable {
     /// The section's header: "Activation Not Confirmed" over an activation cut off before
     /// Microsoft answered, which may have arrived (Connor, 2026-12-07); "Check Interrupted"
     /// over a first read of what can be activated cut off, when nothing was being activated
-    /// (C3b, Connor 2026-12-07); "Couldn't Activate" for everything else.
+    /// (C3b, Connor 2026-12-07); also over Activate's connection failure and server error,
+    /// which may have arrived too (Z2, from Z1's review, R1-6); "Couldn't Activate" for
+    /// everything else.
     var header = "Couldn't Activate"
 
     private init(title: String, explanation: String, isReadInterrupted: Bool) {
@@ -1140,7 +1151,8 @@ struct PrivilegedFailure: Equatable {
             if status >= 500, activation {
                 // A 502 or 504 can come back after the activation arrived: not "Nothing was
                 // changed", and check before trying again, as the watch says (L8-c's review,
-                // R1-3).
+                // R1-3), under a header that says it is not known (Z2).
+                header = "Activation Not Confirmed"
                 explanation = ActivationLines.activationServerErrorExplanation
                     + " If it keeps happening, send a diagnostics report from Settings." + codeLine
             } else if status == 400 {
@@ -1158,6 +1170,7 @@ struct PrivilegedFailure: Equatable {
             explanation = activation
                 ? ActivationLines.activationConnectionFailed
                 : "Check the connection and try again. Nothing was changed."
+            if activation { header = "Activation Not Confirmed" }
         case .cancelled:
             // Activate's request was cut off before Microsoft answered, as at the Intune App
             // SDK's restart. A write that may have arrived: not "Nothing was changed", and

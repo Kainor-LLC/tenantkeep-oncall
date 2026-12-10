@@ -427,11 +427,19 @@ public final class FeedbackInbox {
     }
 
     /// Forgets a request the service no longer has on record, from the list and the item.
+    /// Once an organization's erase has removed the item while this waited for the gate,
+    /// nothing is written, which would write the item back (Z2, from Z1's review, R1-1): the
+    /// erase removed the request with everything else, and the list is read again.
     public func remove(_ reference: String) async {
         let key = FeedbackReference.key(reference)
         removalFailures.remove(key)
-        await gate.enter()
+        let asked = gate.erasures
+        let inTurn = await gate.turn(since: asked)
         defer { gate.leave() }
+        guard inTurn else {
+            reload()
+            return
+        }
         guard var record = try? store.load() else {
             keychainUnreadable = true
             removalFailures.insert(key)

@@ -855,7 +855,8 @@ enum WatchHandlers {
         case .failed(let failure):
             // A reason that points at Settings points at the iPhone's (L8, from L1's review R2-4).
             if case .refused(let reason) = failure { return WatchReply(outcome: .failed, message: ApprovalsService.onTheWatch(reason)) }
-            return WatchReply(outcome: .failed, message: failure.description)
+            // A decision cut off before it was sent says so, as the phone does (Z2).
+            return WatchReply(outcome: .failed, message: ApprovalsModel.line(for: failure))
         }
     }
 }

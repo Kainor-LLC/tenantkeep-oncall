@@ -685,6 +685,35 @@ final class FeedbackLaunchLeftoversTests: AppFileBatchTestCase {
         XCTAssertEqual(store.record.pendingSends, [])
     }
 
+    /// Z2 (Z1's review, R1-2): the shelf follows the scene session, not the root model. A
+    /// draft kept by a scene's first root model is let go when that scene, reconnected with a
+    /// new root model since, is discarded, and when the new root leaves the demo; a draft kept
+    /// in another scene stays. Until Z2 the scene remembered only its newest root, so the older
+    /// draft waited for a session end.
+    func testAReconnectedScenesOlderDraftFollowsTheScene() async throws {
+        for leaving in ["discarded", "demoLeft"] {
+            let store = PendingItem()
+            let shelf = UnansweredFeedback(ledger: SharedSessionLedger(), store: store, gate: FeedbackCallGate())
+            let before = FirstWindow(), other = FirstWindow(), after = FirstWindow()
+            let (older, theirs) = await keptSends(on: shelf, store: store, windows: (ObjectIdentifier(before), ObjectIdentifier(other)))
+            shelf.window(ObjectIdentifier(before), inScene: "scene-one")
+            shelf.window(ObjectIdentifier(other), inScene: "scene-two")
+            // The scene reconnects with a new root model.
+            shelf.window(ObjectIdentifier(after), inScene: "scene-one")
+            XCTAssertNotNil(older.unansweredToken)
+            let theirToken = try XCTUnwrap(theirs.unansweredToken)
+
+            if leaving == "discarded" {
+                shelf.scenesDiscarded(["scene-one"])
+            } else {
+                shelf.demoLeft(in: ObjectIdentifier(after))
+            }
+            XCTAssertIdentical(shelf.model, theirs, "the older draft of the scene is let go: " + leaving)
+            XCTAssertNil(shelf.other(than: theirs), leaving)
+            XCTAssertEqual(store.record.pendingSends.map(\.token), [theirToken], "only that scene's token goes: " + leaving)
+        }
+    }
+
     /// Through a window's root: leaving the demo there keeps a draft kept in another window.
     func testAWindowLeavingTheDemoKeepsAnotherWindowsDraft() async throws {
         let ledger = SharedSessionLedger()

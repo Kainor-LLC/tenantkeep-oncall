@@ -324,21 +324,38 @@ final class UnansweredFeedback {
     /// item, as at a session end: leaving the demo, and a switch to another organization,
     /// which ends no session either (W2 item 9). Scoped by window (loop F7e, W2b R1-4): a model
     /// kept in another iPad window stays, and so does its token. A model kept with no window
-    /// named, and every model when `window` is nil, is let go.
+    /// named, and every model when `window` is nil, is let go. The window is its scene (Z2):
+    /// a model kept by an earlier root model of the same scene session, before the scene was
+    /// reconnected with a new one, is that window's too.
     func letGoOfEverything(in window: ObjectIdentifier? = nil) {
-        kept.removeAll { window == nil || $0.window == nil || $0.window == window }
+        let scene = window.map(sameScene(as:))
+        kept.removeAll { entry in
+            guard let scene, let named = entry.window else { return true }
+            return scene.contains(named)
+        }
         forgetKeptTokens(but: { [weak self] in self?.keptTokens ?? [] })
     }
 
-    /// Each window's scene, by its session's `persistentIdentifier`: the window its Send
-    /// Feedback screens name to the shelf (`AppRootModel.feedbackWindow`). Recorded when the
+    /// Each scene, by its session's `persistentIdentifier`, with every window its Send
+    /// Feedback screens have named to the shelf in it (`AppRootModel.feedbackWindow`): a scene
+    /// reconnected with a new root model keeps the earlier one's too, so its drafts follow the
+    /// scene session, not the root model (Z2, from Z1's review, R1-2). Recorded when the
     /// window's view reaches its scene (`AppRootView`), so a scene discarded later can be told
     /// apart from the others (Z1).
-    private var windows: [String: ObjectIdentifier] = [:]
+    private var windows: [String: Set<ObjectIdentifier>] = [:]
 
-    /// The window `window` is shown in the scene whose session is `session`.
+    /// The window `window` is shown in the scene whose session is `session`. An identity seen
+    /// in another scene before is this one's now (a root model's memory used again by a new
+    /// one), so it is no longer counted as that scene's.
     func window(_ window: ObjectIdentifier, inScene session: String) {
-        windows[session] = window
+        for other in windows.keys where other != session { windows[other]?.remove(window) }
+        windows[session, default: []].insert(window)
+    }
+
+    /// `window` with every other window recorded in the same scene session, or `window` alone
+    /// when none was recorded.
+    private func sameScene(as window: ObjectIdentifier) -> Set<ObjectIdentifier> {
+        windows.values.filter { $0.contains(window) }.reduce([window]) { $0.union($1) }
     }
 
     /// iOS discarded the scenes whose sessions are `sessions` (an iPad window closed for good,
@@ -352,11 +369,11 @@ final class UnansweredFeedback {
     func scenesDiscarded(_ sessions: [String]) {
         var gone: Set<ObjectIdentifier> = []
         for session in sessions {
-            guard let window = windows.removeValue(forKey: session) else { continue }
-            gone.insert(window)
+            guard let scene = windows.removeValue(forKey: session) else { continue }
+            gone.formUnion(scene)
         }
         // The same identity still recorded for a scene that stays is that scene's: its drafts stay.
-        gone.subtract(windows.values)
+        for staying in windows.values { gone.subtract(staying) }
         guard !gone.isEmpty else { return }
         kept.removeAll { $0.window.map(gone.contains) ?? false }
         forgetKeptTokens(but: { [weak self] in self?.keptTokens ?? [] })

@@ -218,7 +218,9 @@ final class UserActionsServiceTests: XCTestCase {
         let result = await service(auth: auth, log: InMemoryShiftLog()).authenticationWipe(jane, satisfying: challenge, confirmedAt: Date())
         XCTAssertEqual(auth.claimsCalls, 1, "not asked again for the next method")
         XCTAssertEqual(StubProtocol.count("DELETE|"), 0)
-        XCTAssertEqual(result.outcome, .failed(.cancelled))
+        // The resumed removal's closed sign-in, worded as not carried out, not "Nothing was
+        // sent" (Z2, from Z1's review, R1-7). It still stops the wipe.
+        XCTAssertEqual(result.outcome, .failed(.signInStepCancelled))
     }
 
     // MARK: - a resumed wipe stays good for five minutes from its confirmation (D3)

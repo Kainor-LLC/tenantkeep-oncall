@@ -586,7 +586,9 @@ public actor UserActionsService: UserActionsProviding {
             if let challenge, !answered {
                 outcome = await runner.resume(action, satisfying: challenge, confirmedAt: confirmedAt)
                 switch outcome {
-                case .failed(.cancelled), .challenged: break
+                // A closed sign-in step stops the change below, as a cancellation does (Z2:
+                // the resumed removal now fails as `signInStepCancelled`, not `cancelled`).
+                case .failed(.cancelled), .failed(.signInStepCancelled), .challenged: break
                 case .failed(.confirmationExpired):
                     // Ran out during the sign-in: nothing was sent, and nothing after it is.
                     result.outcome = outcome
@@ -605,7 +607,7 @@ public actor UserActionsService: UserActionsProviding {
             } else {
                 outcome = await runner.run(action, checkingRoles: false)
             }
-            if case .failed(.cancelled) = outcome {
+            if outcome == .failed(.cancelled) || outcome == .failed(.signInStepCancelled) {
                 result.outcome = result.removed.isEmpty && result.failed.isEmpty ? outcome : .failed(.incomplete(result.incompleteDetail))
                 return result
             }

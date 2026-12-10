@@ -238,7 +238,8 @@
         TK-142), the random reply token that lets the app read Kainor's replies, its kind, when it was
         sent, which of Kainor's replies you have opened (for a reply with no readable time, a scrambled
         form of its text, never the text), whether Notify me of replies is on, and, while it is, a
-        scrambled form of the push address last sent for it and when. Also the token of a send that got
+        scrambled form of the push address last sent for it and when, and when it was last sent
+        again and not taken. Also the token of a send that got
         no answer, so trying again cannot file it twice, and the identifier of the app's App Attest key.
         Never what you wrote, your email or the report</td>
         <td>iOS Keychain, marked device-only so it is not synced to iCloud or restored to another
@@ -503,7 +504,7 @@
     the same address again at most once a week, so an address the service dropped without saying is
     put back: for at most five requests each time the app is started, those it was sent for longest
     ago first, and the rest at a later start; one of those that does not get through shows nothing
-    under a switch you did not touch and is tried again at a later start. A notification says only "Kainor replied to your request." with
+    under a switch you did not touch and is tried again at a later start, after the others. A notification says only "Kainor replied to your request." with
     the reference, never the reply, and goes from the service through Apple, not through the Instant
     alerts relay. When your organization turns feedback from the app off, the phone sends the service
     one request to turn notifications off for each request that has them on, so it deletes the

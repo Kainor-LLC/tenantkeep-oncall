@@ -100,13 +100,20 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         /// service dropped without the phone hearing of it is put back. Only the date, never
         /// the address. Nil whenever `pushSent` is, and for a hash an F7d build kept.
         public var pushSentAt: Date?
+        /// When a launch last sent this very address again as the backstop (`pushSentAt` more
+        /// than `FeedbackPush.resendAfter` ago, or none) and the service did not take it (Z2,
+        /// from Z1's review, R1-4): the backstop's order reads it before `pushSentAt`, so a
+        /// request that failed is tried after the others at the next launch, not first every
+        /// time. Only the date, never the address. Nil whenever `pushSent` is, and once the
+        /// service takes an address.
+        public var pushTriedAt: Date?
         /// How many more launches try the off this request is owed, since the organization
         /// turned feedback off while its switch was on (loop F7d, R1-7). Nil when none is owed.
         public var pushOffOwed: Int?
 
         public init(reference: String, token: String, sent: Date, kind: String? = nil, seen: FeedbackSeenMark? = nil,
              legacySeenCount: Int? = nil, push: Bool = false, pushSent: String? = nil, pushSentAt: Date? = nil,
-             pushOffOwed: Int? = nil) {
+             pushTriedAt: Date? = nil, pushOffOwed: Int? = nil) {
             self.reference = reference
             self.token = token
             self.sent = sent
@@ -116,11 +123,12 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             self.push = push
             self.pushSent = pushSent
             self.pushSentAt = pushSentAt
+            self.pushTriedAt = pushTriedAt
             self.pushOffOwed = pushOffOwed
         }
 
         public enum CodingKeys: String, CodingKey {
-            case reference, token, sent, kind, seen, push, pushSent, pushSentAt, pushOffOwed
+            case reference, token, sent, kind, seen, push, pushSent, pushSentAt, pushTriedAt, pushOffOwed
             case legacySeenCount = "seenReplies"
         }
 
@@ -136,6 +144,7 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             push = try container.decodeIfPresent(Bool.self, forKey: .push) ?? false
             pushSent = try container.decodeIfPresent(String.self, forKey: .pushSent)
             pushSentAt = try container.decodeIfPresent(Date.self, forKey: .pushSentAt)
+            pushTriedAt = try container.decodeIfPresent(Date.self, forKey: .pushTriedAt)
             pushOffOwed = try container.decodeIfPresent(Int.self, forKey: .pushOffOwed)
         }
 
@@ -152,6 +161,7 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             if push { try container.encode(push, forKey: .push) }
             try container.encodeIfPresent(pushSent, forKey: .pushSent)
             try container.encodeIfPresent(pushSentAt, forKey: .pushSentAt)
+            try container.encodeIfPresent(pushTriedAt, forKey: .pushTriedAt)
             try container.encodeIfPresent(pushOffOwed, forKey: .pushOffOwed)
         }
     }
@@ -246,6 +256,7 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
             if request.push, request.pushSent == nil {
                 request.pushSent = earlier.pushSent
                 request.pushSentAt = earlier.pushSentAt
+                request.pushTriedAt = earlier.pushTriedAt
             }
             if !request.push, request.pushOffOwed == nil { request.pushOffOwed = earlier.pushOffOwed }
         }
@@ -279,6 +290,7 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
                 requests[index].push = false
                 requests[index].pushSent = nil
                 requests[index].pushSentAt = nil
+                requests[index].pushTriedAt = nil
                 // The service deleted the address with the old token, so no off is owed.
                 requests[index].pushOffOwed = nil
             } else {
@@ -302,6 +314,18 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) && requests[index].push {
             requests[index].pushSent = hash
             requests[index].pushSentAt = date
+            requests[index].pushTriedAt = nil
+        }
+    }
+
+    /// Records that a launch sent the address with `hash` again for `reference` as the
+    /// backstop, at `date`, and the service did not take it (Z2): while its switch is on and
+    /// the hash is still the one the service last took, so the next launch tries it after the
+    /// others. Nothing else changes.
+    public mutating func markPushTried(_ reference: String, hash: String, at date: Date) {
+        for index in requests.indices where FeedbackReference.same(requests[index].reference, reference)
+            && requests[index].push && requests[index].pushSent == hash {
+            requests[index].pushTriedAt = date
         }
     }
 
@@ -321,6 +345,7 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
     private mutating func forgetPushSent(at index: Int) {
         requests[index].pushSent = nil
         requests[index].pushSentAt = nil
+        requests[index].pushTriedAt = nil
     }
 
     /// The organization turned feedback off (loop F7d, R1-7): every switch that is on is

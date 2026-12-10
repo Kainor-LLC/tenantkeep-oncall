@@ -3575,8 +3575,8 @@ struct AppRootView: View {
                 found: { scene in
                     lockPresenter.attach(to: scene, model: appLock)
                     // Which scene this window's Send Feedback drafts belong to, so closing the
-                    // window for good lets go of them (Z1).
-                    UnansweredFeedback.shared.window(root.feedbackWindow, inScene: scene.session.persistentIdentifier)
+                    // window for good lets go of them (Z1), on the root model's own shelf (Z2).
+                    root.feedbackShelf.window(root.feedbackWindow, inScene: scene.session.persistentIdentifier)
                 }))
             .task {
                 #if DEBUG

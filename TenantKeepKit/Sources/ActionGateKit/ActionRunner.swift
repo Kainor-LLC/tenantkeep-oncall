@@ -165,7 +165,7 @@ public actor ActionRunner {
             if expired.isSet {
                 return await record(action, .failed(.confirmationExpired), requestId: nil)
             }
-            return await record(action, .failed(Self.failure(for: error)), requestId: nil)
+            return await record(action, .failed(Self.failure(for: error, resumed: confirmedAt != nil)), requestId: nil)
         } catch {
             // The write's token was refused because the organization's write app has not
             // passed the checks, or because its app registrations name no write app (A5e):
@@ -244,6 +244,9 @@ public actor ActionRunner {
             case .serviceUnavailable: return "not known: service unavailable"
             case .transport:          return f.mayHaveHappened ? "not known: no answer" : "failed: transport"
             case .cancelled:          return "cancelled"
+            // Not sent again after Microsoft asked for a sign-in step (Z2). Not "requested",
+            // so a checklist never counts it as done.
+            case .signInStepCancelled: return "cancelled: sign-in step not finished"
             case .refused:            return "refused"
             case .incomplete:         return "incomplete"
             case .confirmationExpired: return "not sent: confirmation expired"
@@ -255,6 +258,15 @@ public actor ActionRunner {
             case .differentAccount:   return "not sent: different account"
             }
         }
+    }
+
+    /// What `error` fails a write as. Only `resume` sends with `resumed`: a resumed write cut
+    /// off before it was sent again, its sign-in step closed, already reached Microsoft once,
+    /// which answered with that step, so it is `signInStepCancelled`, not `cancelled`'s
+    /// "Nothing was sent" (Z2, from Z1's review, R1-7).
+    static func failure(for error: GraphError, resumed: Bool) -> ActionFailure {
+        let failure = failure(for: error)
+        return resumed && failure == .cancelled ? .signInStepCancelled : failure
     }
 
     static func failure(for error: GraphError) -> ActionFailure {

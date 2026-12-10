@@ -200,7 +200,8 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         XCTAssertFalse(failure.explanation.contains("Nothing was changed"))
         XCTAssertEqual(failure, PrivilegedFailure(.transport, activation: true))
         XCTAssertEqual(PrivilegedFailure(.transport).explanation, "Check the connection and try again. Nothing was changed.")
-        XCTAssertEqual(failure.header, "Couldn't Activate")
+        // Under a header that says it is not known (Z2, from Z1's review, R1-6).
+        XCTAssertEqual(failure.header, "Activation Not Confirmed")
         XCTAssertEqual(CutOffGraph.posts, 1)
     }
 

@@ -179,6 +179,18 @@ final class ApprovalsModel {
         return await send(approval, decision, justification: justification)
     }
 
+    /// A decision cut off before it was sent: its lookup of the request's approval, a read
+    /// that may have reached Microsoft, or the decision's own sign-in, closed. Either way the
+    /// decision was not sent, which is what this says, not "Nothing was sent" (Z2, from Z1's
+    /// review, R1-7). The Apple Watch says the same (`WatchHandlers.decide`).
+    nonisolated static let decisionCancelledLine = "Cancelled. Your decision wasn't sent."
+
+    /// What a failed decision says, on the phone and the wrist: the failure's own words, but
+    /// for a decision cut off before it was sent (`decisionCancelledLine`).
+    nonisolated static func line(for failure: ActionFailure) -> String {
+        failure == .cancelled ? decisionCancelledLine : failure.description
+    }
+
     /// What the strict approval asks to be typed back, in a sentence, as the sheet's header
     /// says it (`typedBackHeader`): the requester's name, or when Graph named nobody, the
     /// role's or the group's name, or the word approve (Q23b review, R1-2).
@@ -215,7 +227,7 @@ final class ApprovalsModel {
         case .challenged:
             failures[approval.id] = "Microsoft wants a fresh sign-in step. Approve this one in the Entra admin center."
         case .failed(let failure):
-            if case .refused(let reason) = failure { failures[approval.id] = reason } else { failures[approval.id] = failure.description }
+            if case .refused(let reason) = failure { failures[approval.id] = reason } else { failures[approval.id] = Self.line(for: failure) }
             // Microsoft's end of the session says so, as a read that met it does, with the
             // window's sign-in beside it (loop task 42c).
             writeEnds[approval.id] = WriteEnd(failure, line: failures[approval.id])
