@@ -8,7 +8,7 @@ import DeviceCheck
 // real one is `DCAppAttestService`, which a test cannot reach (the simulator does not support
 // it, and a real attestation needs Apple's servers).
 
-nonisolated enum FeedbackAttestError: Error, Equatable {
+public enum FeedbackAttestError: Error, Equatable {
     /// The key is unknown to App Attest or cannot be used again (an app that was deleted and
     /// installed again keeps its Keychain item but not its key; a key already attested).
     case invalidKey
@@ -18,7 +18,7 @@ nonisolated enum FeedbackAttestError: Error, Equatable {
     case failed
 }
 
-protocol FeedbackAttesting: Sendable {
+public protocol FeedbackAttesting: Sendable {
     var isSupported: Bool { get }
     func generateKey() async throws -> String
     func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data
@@ -26,22 +26,24 @@ protocol FeedbackAttesting: Sendable {
 }
 
 /// `DCAppAttestService`. Not run by any test.
-nonisolated struct DeviceAppAttest: FeedbackAttesting {
-    var isSupported: Bool { DCAppAttestService.shared.isSupported }
+public struct DeviceAppAttest: FeedbackAttesting {
+    public init() {}
 
-    func generateKey() async throws -> String {
+    public var isSupported: Bool { DCAppAttestService.shared.isSupported }
+
+    public func generateKey() async throws -> String {
         do { return try await DCAppAttestService.shared.generateKey() } catch { throw Self.mapped(error) }
     }
 
-    func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data {
+    public func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data {
         do { return try await DCAppAttestService.shared.attestKey(keyId, clientDataHash: clientDataHash) } catch { throw Self.mapped(error) }
     }
 
-    func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
+    public func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
         do { return try await DCAppAttestService.shared.generateAssertion(keyId, clientDataHash: clientDataHash) } catch { throw Self.mapped(error) }
     }
 
-    static func mapped(_ error: Error) -> FeedbackAttestError {
+    public static func mapped(_ error: Error) -> FeedbackAttestError {
         guard let dc = error as? DCError else { return .failed }
         switch dc.code {
         case .invalidKey: return .invalidKey

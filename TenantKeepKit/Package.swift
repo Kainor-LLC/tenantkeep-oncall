@@ -55,7 +55,8 @@ let package = Package(
         .library(name: "ApprovalsKit", targets: ["ApprovalsKit"]),
         .library(name: "WatchBridgeKit", targets: ["WatchBridgeKit"]),
         .library(name: "RelayKit", targets: ["RelayKit"]),
-        .library(name: "SavedSearchKit", targets: ["SavedSearchKit"])
+        .library(name: "SavedSearchKit", targets: ["SavedSearchKit"]),
+        .library(name: "FeedbackKit", targets: ["FeedbackKit"])
     ],
     dependencies: [
         // MSAL for iOS (official). Pinned; review release notes before bumping.
@@ -161,6 +162,20 @@ let package = Package(
         // Saved searches, phase 5 step C. Foundation only.
         .target(name: "SavedSearchKit"),
 
+        // Send Feedback's shared code, for the iPhone app and the Mac menu bar app (loop F6a,
+        // decided by Connor 2026-12-09): the request, the sender and its pending token, App
+        // Attest, threads and seen marks, recovery by email, Notify me of replies and the
+        // feedback Keychain item, whose name each app passes in. The screens stay in each app.
+        // A helper module like DiagnosticsKit: no feature flag, no scopes. Foundation, CryptoKit,
+        // Security, DeviceCheck, Observation and UserNotifications only. No AuthKit: it talks to
+        // Kainor's feedback service, not Microsoft Graph, so like ThreatDigestKit it must never
+        // be able to carry a token or the signed-in account there. Never CredentialKit, in
+        // either direction; isolation-check enforces both.
+        // NonisolatedNonsendingByDefault, as the app target has it (approachable concurrency),
+        // so a nonisolated async call still runs where it is called from, as it did when this
+        // code was the app's.
+        .target(name: "FeedbackKit", swiftSettings: [.enableUpcomingFeature("NonisolatedNonsendingByDefault")]),
+
         // Support diagnostics. CredentialKit must never import it: diagnostics are
         // recorded by the app layer from typed errors, never from inside the credential
         // path. The isolation guard enforces this.
@@ -203,6 +218,7 @@ let package = Package(
         .testTarget(name: "ApprovalsKitTests", dependencies: ["ApprovalsKit", "ActionGateKit", "AuthKit", "PrivilegedAccessKit"]),
         .testTarget(name: "WatchBridgeKitTests", dependencies: ["WatchBridgeKit"]),
         .testTarget(name: "RelayKitTests", dependencies: ["RelayKit"]),
-        .testTarget(name: "SavedSearchKitTests", dependencies: ["SavedSearchKit"])
+        .testTarget(name: "SavedSearchKitTests", dependencies: ["SavedSearchKit"]),
+        .testTarget(name: "FeedbackKitTests", dependencies: ["FeedbackKit"])
     ]
 )

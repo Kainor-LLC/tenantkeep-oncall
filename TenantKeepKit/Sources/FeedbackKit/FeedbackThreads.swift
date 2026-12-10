@@ -11,23 +11,23 @@ import Foundation
 // member of Kainor-LLC) or `you` (the person's own answer, posted by the service).
 
 /// A reference as the service hands them out: TK and digits.
-nonisolated enum FeedbackReference {
-    static func isValid(_ reference: String) -> Bool {
+public enum FeedbackReference {
+    public static func isValid(_ reference: String) -> Bool {
         guard reference.hasPrefix("TK-") else { return false }
         let digits = reference.dropFirst(3)
         return !digits.isEmpty && digits.count <= 10 && digits.allSatisfy { $0.isASCII && $0.isNumber }
     }
 
     /// The service compares references without regard to case.
-    static func same(_ a: String, _ b: String) -> Bool {
+    public static func same(_ a: String, _ b: String) -> Bool {
         a.caseInsensitiveCompare(b) == .orderedSame
     }
 
-    static func key(_ reference: String) -> String { reference.uppercased() }
+    public static func key(_ reference: String) -> String { reference.uppercased() }
 }
 
 /// A request's status, as the service names it, and in words.
-nonisolated enum FeedbackStatus: String, CaseIterable, Sendable {
+public enum FeedbackStatus: String, CaseIterable, Sendable {
     case received
     case planned
     case inProgress
@@ -36,7 +36,7 @@ nonisolated enum FeedbackStatus: String, CaseIterable, Sendable {
     /// The issue was deleted; the service's record goes at its next Retention run.
     case unavailable
 
-    var words: String {
+    public var words: String {
         switch self {
         case .received: "Received"
         case .planned: "Planned"
@@ -48,24 +48,30 @@ nonisolated enum FeedbackStatus: String, CaseIterable, Sendable {
     }
 
     /// A status a later service adds reads as Received, the one that promises nothing.
-    init(service: String?) {
+    public init(service: String?) {
         self = service.flatMap(FeedbackStatus.init(rawValue:)) ?? .received
     }
 }
 
 /// One reply on a request's thread.
-nonisolated struct FeedbackReply: Equatable, Sendable {
-    enum From: String, Sendable {
+public struct FeedbackReply: Equatable, Sendable {
+    public enum From: String, Sendable {
         case kainor
         case you
     }
 
-    let from: From
-    let text: String
+    public let from: From
+    public let text: String
     /// When it was posted. Nil only when the service's time could not be read.
-    let at: Date?
+    public let at: Date?
 
-    var author: String {
+    public init(from: From, text: String, at: Date?) {
+        self.from = from
+        self.text = text
+        self.at = at
+    }
+
+    public var author: String {
         switch from {
         case .kainor: "Kainor"
         case .you: "You"
@@ -74,30 +80,37 @@ nonisolated struct FeedbackReply: Equatable, Sendable {
 
     /// What tells a reply without a readable time apart from another: the SHA-256 of its text,
     /// lowercase hex, kept in the seen mark in place of the text (F4d).
-    var identity: String { Self.identity(text) }
+    public var identity: String { Self.identity(text) }
 
-    static func identity(_ text: String) -> String {
+    public static func identity(_ text: String) -> String {
         SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
 
 /// A request's status and its replies, in the order the service gives them.
-nonisolated struct FeedbackThread: Equatable, Sendable {
-    let reference: String
-    let status: FeedbackStatus
-    let replies: [FeedbackReply]
+public struct FeedbackThread: Equatable, Sendable {
+    public let reference: String
+    public let status: FeedbackStatus
+    public let replies: [FeedbackReply]
     /// The issue is locked on GitHub, so it takes no answers (F4c, review note R1-2 of F4b).
     /// False when the service did not say.
-    var locked = false
+    public var locked = false
+
+    public init(reference: String, status: FeedbackStatus, replies: [FeedbackReply], locked: Bool = false) {
+        self.reference = reference
+        self.status = status
+        self.replies = replies
+        self.locked = locked
+    }
 
     /// Kainor's replies, the ones the badge counts.
-    var kainorReplies: Int { kainor.count }
+    public var kainorReplies: Int { kainor.count }
 
     private var kainor: [FeedbackReply] { replies.filter { $0.from == .kainor } }
 
     /// What tells one of Kainor's replies from another, in order: its time, or for one whose
     /// time could not be read, its identity.
-    enum ReplyKey: Hashable, Sendable {
+    public enum ReplyKey: Hashable, Sendable {
         case at(Date)
         case undated(String)
     }
@@ -105,14 +118,14 @@ nonisolated struct FeedbackThread: Equatable, Sendable {
     /// Kainor's replies told apart, in order. A thread view marks them seen again whenever this
     /// changes, which a reply deleted and another posted does though the count does not, a
     /// reply without a readable time included (F4d).
-    var kainorTimes: [ReplyKey] { kainor.map { reply in reply.at.map(ReplyKey.at) ?? .undated(reply.identity) } }
+    public var kainorTimes: [ReplyKey] { kainor.map { reply in reply.at.map(ReplyKey.at) ?? .undated(reply.identity) } }
 
     /// The mark that covers every one of Kainor's replies here.
-    var newestMark: FeedbackSeenMark { Self.mark(covering: kainor) }
+    public var newestMark: FeedbackSeenMark { Self.mark(covering: kainor) }
 
     /// The mark for the first `seenCount` of Kainor's replies, in the service's order: how F4's
     /// build's count reads today. Nil when it counted none.
-    func mark(seenCount: Int) -> FeedbackSeenMark? {
+    public func mark(seenCount: Int) -> FeedbackSeenMark? {
         seenCount > 0 ? Self.mark(covering: Array(kainor.prefix(seenCount))) : nil
     }
 
@@ -121,7 +134,7 @@ nonisolated struct FeedbackThread: Equatable, Sendable {
     /// could not be read have no place in time, so they are told apart by identity: each one
     /// the mark does not hold is unread, so one deleted and another posted shows (F4d, review
     /// note R1-3 of F4c). A mark an earlier build kept is read as `keeping(_:)` keeps it.
-    func unseen(after mark: FeedbackSeenMark?) -> Int {
+    public func unseen(after mark: FeedbackSeenMark?) -> Int {
         guard let mark else { return kainorReplies }
         let newer = kainor.filter { reply in reply.at.map { $0 > mark.through } ?? false }.count
         let atTheMark = kainor.filter { $0.at == mark.through }.count
@@ -136,7 +149,7 @@ nonisolated struct FeedbackThread: Equatable, Sendable {
     /// `mark` with the replies without a readable time it covers as identities. One kept by
     /// F4b's build covers every such reply here, since that build showed none of them as unread
     /// (review note R1-2 of F4c); one kept by F4c's covers the first as many as it counted.
-    func keeping(_ mark: FeedbackSeenMark) -> FeedbackSeenMark {
+    public func keeping(_ mark: FeedbackSeenMark) -> FeedbackSeenMark {
         guard mark.undatedSeen == nil else { return mark }
         let undated = kainor.filter { $0.at == nil }.map(\.identity)
         var kept = mark
@@ -155,7 +168,7 @@ nonisolated struct FeedbackThread: Equatable, Sendable {
     /// The answer's threads, or nil when it is not the shape the service answers with. A
     /// thread without a reference is left out, and so is a reply from anyone but `kainor` or
     /// `you`, or without text.
-    static func parse(_ data: Data) -> [FeedbackThread]? {
+    public static func parse(_ data: Data) -> [FeedbackThread]? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let threads = object["threads"] as? [[String: Any]] else { return nil }
         return threads.compactMap { thread in
@@ -173,8 +186,8 @@ nonisolated struct FeedbackThread: Equatable, Sendable {
 
 /// The service's times: ISO 8601 with an offset, as .NET writes a `DateTimeOffset`, with or
 /// without fractional seconds (up to seven digits, which `ISO8601DateFormatter` does not read).
-nonisolated enum FeedbackTime {
-    static func parse(_ raw: String) -> Date? {
+public enum FeedbackTime {
+    public static func parse(_ raw: String) -> Date? {
         var text = raw
         if let dot = text.firstIndex(of: ".") {
             let end = text[text.index(after: dot)...].firstIndex { !$0.isNumber } ?? text.endIndex
@@ -187,11 +200,11 @@ nonisolated enum FeedbackTime {
 }
 
 /// At most 50 tokens to a call (`MaxTokens` in the service's `FeedbackRequest.cs`).
-nonisolated enum FeedbackThreadsPage {
-    static let size = 50
+public enum FeedbackThreadsPage {
+    public static let size = 50
 
     /// The tokens without repeats, in order, in pages of `size`. Empty for no tokens.
-    static func pages(_ tokens: [String]) -> [[String]] {
+    public static func pages(_ tokens: [String]) -> [[String]] {
         var seen = Set<String>()
         let unique = tokens.filter { !$0.isEmpty && seen.insert($0).inserted }
         return stride(from: 0, to: unique.count, by: size).map { Array(unique[$0..<min($0 + size, unique.count)]) }
@@ -201,14 +214,20 @@ nonisolated enum FeedbackThreadsPage {
 /// What a read of the threads returned: the threads, the tokens whose page was answered (so a
 /// request missing from an answered page is known to be no longer on record), and the failure
 /// that stopped it, if one did.
-nonisolated struct FeedbackThreadsRead: Equatable, Sendable {
-    var threads: [FeedbackThread] = []
-    var answered: Set<String> = []
-    var failure: FeedbackFailure?
+public struct FeedbackThreadsRead: Equatable, Sendable {
+    public var threads: [FeedbackThread] = []
+    public var answered: Set<String> = []
+    public var failure: FeedbackFailure?
+
+    public init(threads: [FeedbackThread] = [], answered: Set<String> = [], failure: FeedbackFailure? = nil) {
+        self.threads = threads
+        self.answered = answered
+        self.failure = failure
+    }
 }
 
 /// What became of an answer.
-nonisolated enum FeedbackAnswerOutcome: Equatable, Sendable {
+public enum FeedbackAnswerOutcome: Equatable, Sendable {
     case sent
     /// `409 thread_closed`: the issue takes no more comments.
     case closed
@@ -219,7 +238,7 @@ nonisolated enum FeedbackAnswerOutcome: Equatable, Sendable {
     case failed(FeedbackFailure)
 
     /// The kind recorded for the diagnostic report, or nil when it went.
-    var recordedKind: FeedbackFailure? {
+    public var recordedKind: FeedbackFailure? {
         switch self {
         case .sent: nil
         case .closed, .gone, .notOnRecord: .service
@@ -231,13 +250,19 @@ nonisolated enum FeedbackAnswerOutcome: Equatable, Sendable {
 /// The body of `POST /feedback/threads/{ref}/reply`, `{"replyId","text","token"}`. `replyId` is
 /// this answer's own random value, the same on each try of it, so the service can tell a try
 /// whose answer was lost from a new answer (F4b, review note R1-8 of F4).
-nonisolated struct FeedbackReplyBody: Encodable, Equatable {
-    let text: String
-    let token: String
-    let replyId: String
+public struct FeedbackReplyBody: Encodable, Equatable {
+    public let text: String
+    public let token: String
+    public let replyId: String
+
+    public init(text: String, token: String, replyId: String) {
+        self.text = text
+        self.token = token
+        self.replyId = replyId
+    }
 
     /// The bytes sent, and the bytes the assertion signs. Encoded once, so the two are the same.
-    func encoded() throws -> Data {
+    public func encoded() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return try encoder.encode(self)
@@ -245,18 +270,18 @@ nonisolated struct FeedbackReplyBody: Encodable, Equatable {
 }
 
 /// An answer's text, under the same limits as a request's.
-nonisolated enum FeedbackAnswerText {
-    static func isTooLong(_ text: String) -> Bool {
+public enum FeedbackAnswerText {
+    public static func isTooLong(_ text: String) -> Bool {
         text.count > FeedbackLimits.textCharacters || text.utf16.count > FeedbackLimits.textUnits
     }
 
-    static func canSend(_ text: String) -> Bool {
+    public static func canSend(_ text: String) -> Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isTooLong(text)
     }
 }
 
 /// Why a request's answer box is closed, in one line each.
-nonisolated enum FeedbackAnswerBlock: Equatable, Sendable {
+public enum FeedbackAnswerBlock: Equatable, Sendable {
     case closed
     case gone
     case notOnRecord
@@ -265,7 +290,7 @@ nonisolated enum FeedbackAnswerBlock: Equatable, Sendable {
     /// Answers cannot leave the phone: the organization, the build or the device.
     case route(FeedbackEmailReason)
 
-    var line: String {
+    public var line: String {
         switch self {
         case .closed:
             "This request no longer takes answers."
@@ -285,7 +310,7 @@ nonisolated enum FeedbackAnswerBlock: Equatable, Sendable {
 
 extension FeedbackFailure {
     /// The line under My Requests when a read of the threads failed.
-    var readLine: String {
+    public var readLine: String {
         switch self {
         case .attestRefused: "Couldn't check for replies: the feedback service couldn't confirm this is the genuine app."
         case .rateLimited: "Couldn't check for replies: this phone has asked too often. Try again later."
@@ -296,7 +321,7 @@ extension FeedbackFailure {
     }
 
     /// The line under the answer box when an answer was not sent.
-    var answerLine: String {
+    public var answerLine: String {
         switch self {
         case .attestRefused: "The feedback service couldn't confirm this is the genuine app, so the answer wasn't sent."
         case .rateLimited: "This phone has sent too much for now, so the answer wasn't sent. Try again later."
@@ -314,9 +339,11 @@ extension FeedbackFailure {
 /// the kept send tokens at once, so a process ended straight after leaves none, and again
 /// through the gate once any call out is done (`UnansweredFeedback`, loop F3e).
 @MainActor
-final class FeedbackCallGate {
+public final class FeedbackCallGate {
     nonisolated deinit {} // DeinitPathTests
-    static let shared = FeedbackCallGate()
+    public static let shared = FeedbackCallGate()
+
+    public init() {}
 
     private var busy = false
     /// Those in line, each answered true when the gate is handed to it, or false when it gave
@@ -324,7 +351,7 @@ final class FeedbackCallGate {
     private var waiting: [(id: Int, turn: CheckedContinuation<Bool, Never>)] = []
     private var lastId = 0
 
-    func enter() async {
+    public func enter() async {
         _ = await queue(giveUpAfter: nil)
     }
 
@@ -332,7 +359,7 @@ final class FeedbackCallGate {
     /// when it entered, and must `leave()`; false when it did not, and holds nothing. Given
     /// up, it is out of the line, so the gate is never handed to it later. For an
     /// organization's erase, which waits a bounded time for a call out (W2 item 7).
-    func enter(within limit: Duration) async -> Bool {
+    public func enter(within limit: Duration) async -> Bool {
         await queue(giveUpAfter: limit)
     }
 
@@ -361,7 +388,7 @@ final class FeedbackCallGate {
     }
 
     /// Hands the gate to the next in line, or opens it.
-    func leave() {
+    public func leave() {
         if waiting.isEmpty {
             busy = false
         } else {

@@ -35,7 +35,7 @@ import Foundation
 // Nothing here logs. A failure is recorded by kind in `FeedbackFailureLog`, never the text.
 
 /// Why a send did not go, by kind. The only thing about a failed send that is recorded.
-nonisolated enum FeedbackFailure: String, CaseIterable, Sendable {
+public enum FeedbackFailure: String, CaseIterable, Sendable {
     /// App Attest, or the service's check of it, refused.
     case attestRefused
     /// The service's limit for this install or address.
@@ -47,7 +47,7 @@ nonisolated enum FeedbackFailure: String, CaseIterable, Sendable {
     /// The Keychain item could not be read, so nothing was sent.
     case keychain
 
-    var line: String {
+    public var line: String {
         switch self {
         case .attestRefused:
             "The feedback service couldn't confirm this is the genuine app, so email it to Kainor instead."
@@ -63,7 +63,7 @@ nonisolated enum FeedbackFailure: String, CaseIterable, Sendable {
     }
 }
 
-nonisolated enum FeedbackSendOutcome: Equatable, Sendable {
+public enum FeedbackSendOutcome: Equatable, Sendable {
     /// Sent, with the service's reference. `kept` is false when the Keychain would not take it.
     case sent(reference: String, kept: Bool)
     case failed(FeedbackFailure)
@@ -71,18 +71,18 @@ nonisolated enum FeedbackSendOutcome: Equatable, Sendable {
 
 /// The service's routes (`feedback/README.md`), written without the leading slash, which the
 /// address and the signed client data add.
-nonisolated enum FeedbackPath {
-    static let send = "feedback"
-    static let threads = "feedback/threads"
-    static let challenge = "feedback/attest/challenge"
-    static let attest = "feedback/attest"
-    static let recoverStart = "feedback/recover/start"
-    static let recoverFinish = "feedback/recover/finish"
-    static let push = "feedback/push"
+public enum FeedbackPath {
+    public static let send = "feedback"
+    public static let threads = "feedback/threads"
+    public static let challenge = "feedback/attest/challenge"
+    public static let attest = "feedback/attest"
+    public static let recoverStart = "feedback/recover/start"
+    public static let recoverFinish = "feedback/recover/finish"
+    public static let push = "feedback/push"
 
     /// `feedback/threads/{ref}/reply`, for a reference as the service hands them out (TK and
     /// digits) only, so nothing kept can put anything else in the path. Nil otherwise.
-    static func reply(_ reference: String) -> String? {
+    public static func reply(_ reference: String) -> String? {
         guard FeedbackReference.isValid(reference) else { return nil }
         // Joined, so no literal here starts with "/" and a name, which the Graph manifest
         // scan (GraphManifestTests) would take for a Graph path.
@@ -90,14 +90,16 @@ nonisolated enum FeedbackPath {
     }
 }
 
-protocol FeedbackTransport: Sendable {
+public protocol FeedbackTransport: Sendable {
     /// The answer's body and HTTP status. Throws when there was no answer.
     func perform(_ request: URLRequest) async throws -> (Data, Int)
 }
 
 /// An ephemeral session: no cookies, no cache, nothing kept on disk.
-nonisolated struct URLSessionFeedbackTransport: FeedbackTransport {
-    static let session: URLSession = {
+public struct URLSessionFeedbackTransport: FeedbackTransport {
+    public init() {}
+
+    public static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
@@ -106,7 +108,7 @@ nonisolated struct URLSessionFeedbackTransport: FeedbackTransport {
         return URLSession(configuration: configuration)
     }()
 
-    func perform(_ request: URLRequest) async throws -> (Data, Int) {
+    public func perform(_ request: URLRequest) async throws -> (Data, Int) {
         let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return (data, http.statusCode)
@@ -114,12 +116,12 @@ nonisolated struct URLSessionFeedbackTransport: FeedbackTransport {
 }
 
 @MainActor
-final class FeedbackSender {
+public final class FeedbackSender {
     nonisolated deinit {} // DeinitPathTests
 
-    static let tokensHeader = "X-Feedback-Tokens"
-    static let keyHeader = "X-Attest-Key-Id"
-    static let assertionHeader = "X-Attest-Assertion"
+    public static let tokensHeader = "X-Feedback-Tokens"
+    public static let keyHeader = "X-Attest-Key-Id"
+    public static let assertionHeader = "X-Attest-Assertion"
 
     private let base: URL
     private let transport: any FeedbackTransport
@@ -147,15 +149,15 @@ final class FeedbackSender {
     /// Whether the last send made a token and was not answered with a reference, so the
     /// token is kept for trying the same draft again. Any failure after the Keychain read,
     /// not only a lost answer (review note R1-3 of F3c).
-    var hasUnansweredSend: Bool { pending != nil }
+    public var hasUnansweredSend: Bool { pending != nil }
 
     /// For each request, by `FeedbackReference.key`, the last answer that did not get a
     /// settled answer from the service and the reply ID it went with, so the same text tried
     /// again goes with the same ID and the service does not post it twice. In memory only.
     private var pendingReplies: [String: (text: String, replyId: String)] = [:]
 
-    init(base: URL, transport: any FeedbackTransport = URLSessionFeedbackTransport(), attest: any FeedbackAttesting = DeviceAppAttest(),
-         store: any FeedbackRecordStoring = KeychainFeedbackStore(), failures: FeedbackFailureLog = .shared, now: @escaping () -> Date = Date.init,
+    public init(base: URL, transport: any FeedbackTransport = URLSessionFeedbackTransport(), attest: any FeedbackAttesting = DeviceAppAttest(),
+         store: any FeedbackRecordStoring, failures: FeedbackFailureLog = .shared, now: @escaping () -> Date = Date.init,
          gate: FeedbackCallGate? = nil) {
         self.base = base
         self.transport = transport
@@ -181,7 +183,7 @@ final class FeedbackSender {
         func string(_ name: String) -> String? { (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?[name] as? String }
     }
 
-    func send(_ draft: FeedbackDraft) async -> FeedbackSendOutcome {
+    public func send(_ draft: FeedbackDraft) async -> FeedbackSendOutcome {
         await gate.enter()
         defer { gate.leave() }
         do {
@@ -294,7 +296,7 @@ final class FeedbackSender {
     /// pages one after another. Nothing is sent for an empty list. A page that fails stops
     /// the read: what earlier pages returned is kept, and the failure is recorded by kind
     /// and status, never a token.
-    func threads(tokens: [String]) async -> FeedbackThreadsRead {
+    public func threads(tokens: [String]) async -> FeedbackThreadsRead {
         let pages = FeedbackThreadsPage.pages(tokens)
         guard !pages.isEmpty else { return FeedbackThreadsRead() }
         await gate.enter()
@@ -341,7 +343,7 @@ final class FeedbackSender {
     /// route with the reference as in the path, a line feed and the body. Never retried after
     /// an answer from the service but `401 not_genuine`, which the service refuses before it
     /// writes anything. A failure is recorded by kind and status, never the text or the token.
-    func reply(reference: String, token: String, text: String) async -> FeedbackAnswerOutcome {
+    public func reply(reference: String, token: String, text: String) async -> FeedbackAnswerOutcome {
         await gate.enter()
         defer { gate.leave() }
         let outcome: FeedbackAnswerOutcome
@@ -409,7 +411,7 @@ final class FeedbackSender {
     /// assertion over the route, a line feed and the body. The service answers the same whether
     /// or not any request has the address. A failure is recorded by kind and status, never the
     /// address.
-    func recoverStart(email: String) async -> FeedbackRecoveryStart {
+    public func recoverStart(email: String) async -> FeedbackRecoveryStart {
         await gate.enter()
         defer { gate.leave() }
         do {
@@ -432,7 +434,7 @@ final class FeedbackSender {
     /// service answers with each request it found and a new reply token for it, and they are
     /// merged into the Keychain item (`FeedbackKeychainRecord.merge(recovered:)`). A failure is
     /// recorded by kind and status, never the address or the code.
-    func recoverFinish(email: String, code: String) async -> FeedbackRecoveryFinish {
+    public func recoverFinish(email: String, code: String) async -> FeedbackRecoveryFinish {
         await gate.enter()
         defer { gate.leave() }
         do {
@@ -520,14 +522,14 @@ final class FeedbackSender {
     /// `token`, with `address` (this launch's push address, lowercase hex) and `environment`,
     /// or off when `address` is nil. A failure is recorded by kind and status, never the token
     /// or the address.
-    func push(token: String, address: String?, environment: String) async -> FeedbackPushOutcome {
+    public func push(token: String, address: String?, environment: String) async -> FeedbackPushOutcome {
         await push(tokenAtSend: { token }, address: address, environment: environment) ?? .failed(.notOnRecord)
     }
 
     /// As `push(token:address:environment:)`, with the token read once this call holds the
     /// gate, so what was decided before waiting there cannot go out stale (F7b R1-1). Nil,
     /// with nothing sent or recorded, when `tokenAtSend` gives none.
-    func push(tokenAtSend: @MainActor () -> String?, address: String?, environment: String) async -> FeedbackPushOutcome? {
+    public func push(tokenAtSend: @MainActor () -> String?, address: String?, environment: String) async -> FeedbackPushOutcome? {
         await gate.enter()
         defer { gate.leave() }
         guard let token = tokenAtSend() else { return nil }
@@ -684,7 +686,7 @@ final class FeedbackSender {
 
 /// Which call to the feedback service failed: a send, a read of the threads, an answer, or
 /// either step of finding requests by email.
-nonisolated enum FeedbackOperation: String, Sendable {
+public enum FeedbackOperation: String, Sendable {
     case send
     case read
     case answer
@@ -696,33 +698,33 @@ nonisolated enum FeedbackOperation: String, Sendable {
 /// Failed sends, reads and answers, by kind and HTTP status, for the diagnostic report. In
 /// memory only, like `DiagnosticsRecorder`, and never the text, a reply, the report, the email,
 /// a recovery code or a token.
-actor FeedbackFailureLog {
-    static let shared = FeedbackFailureLog()
+public actor FeedbackFailureLog {
+    public static let shared = FeedbackFailureLog()
 
-    nonisolated struct Entry: Equatable, Sendable {
-        let time: Date
-        let failure: FeedbackFailure
-        let httpStatus: Int?
-        var operation: FeedbackOperation = .send
+    public struct Entry: Equatable, Sendable {
+        public let time: Date
+        public let failure: FeedbackFailure
+        public let httpStatus: Int?
+        public var operation: FeedbackOperation = .send
         /// For a failure to find requests by email, its own kind, which the report names;
         /// `failure` then holds the nearest kind of a send's.
-        var recovery: FeedbackRecoveryFailure? = nil
+        public var recovery: FeedbackRecoveryFailure? = nil
         /// For a failure to turn Notify me of replies on or off, its own kind, as `recovery`.
-        var push: FeedbackPushFailure? = nil
+        public var push: FeedbackPushFailure? = nil
     }
 
-    private(set) var entries: [Entry] = []
+    public private(set) var entries: [Entry] = []
     private let capacity: Int
 
-    init(capacity: Int = 20) { self.capacity = max(1, capacity) }
+    public init(capacity: Int = 20) { self.capacity = max(1, capacity) }
 
-    func record(_ failure: FeedbackFailure, httpStatus: Int?, operation: FeedbackOperation = .send) {
+    public func record(_ failure: FeedbackFailure, httpStatus: Int?, operation: FeedbackOperation = .send) {
         entries.append(Entry(time: Date(), failure: failure, httpStatus: httpStatus, operation: operation))
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
     }
 
     /// A failure to find requests by email, by kind and status. Never the address or the code.
-    func record(recovery: FeedbackRecoveryFailure, httpStatus: Int?, operation: FeedbackOperation) {
+    public func record(recovery: FeedbackRecoveryFailure, httpStatus: Int?, operation: FeedbackOperation) {
         let nearest: FeedbackFailure = switch recovery {
         case .attestRefused: .attestRefused
         case .rateLimited: .rateLimited
@@ -736,7 +738,7 @@ actor FeedbackFailureLog {
 
     /// A failure to turn Notify me of replies on or off, by kind and status. Never the token or
     /// the push address.
-    func record(push: FeedbackPushFailure, httpStatus: Int?) {
+    public func record(push: FeedbackPushFailure, httpStatus: Int?) {
         let nearest: FeedbackFailure = switch push {
         case .attestRefused: .attestRefused
         case .rateLimited: .rateLimited
@@ -749,7 +751,7 @@ actor FeedbackFailureLog {
     }
 
     /// The report's section, or nothing when no call failed.
-    func reportLines() -> [String] {
+    public func reportLines() -> [String] {
         guard !entries.isEmpty else { return [] }
         let formatter = ISO8601DateFormatter()
         return ["Send Feedback failures"] + entries.map { entry in

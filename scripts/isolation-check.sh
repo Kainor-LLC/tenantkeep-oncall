@@ -28,6 +28,12 @@
 #                  inventory, so this is what keeps the code that reads a password out of
 #                  the Mac binary (decision 6, OPTIMIZATION-PLAN.md step J).
 #
+#   FeedbackKit    must import Foundation + CryptoKit + Security + DeviceCheck + Observation
+#                  + UserNotifications only, and must not depend on CredentialKit or AuthKit
+#                  in Package.swift; CredentialKit must not import or depend on it. It sends
+#                  what a person writes to Kainor's feedback service, so it must never be able
+#                  to reach a credential, a token or the signed-in account (loop F6a).
+#
 # AND WHAT EACH APP TARGET LINKS, read from the Xcode project:
 #
 #   TenantKeepMac               no CredentialKit
@@ -121,6 +127,7 @@ check_module "CredentialKit" "Foundation|AuthKit" \
   "LicensingKit" \
   "PrivilegedAccessKit" \
   "DiagnosticsKit" \
+  "FeedbackKit" \
   "${COMMON_FORBIDDEN[@]}"
 
 # PrivilegedAccessKit requests a privilege ESCALATION. Keeping it structurally unable to
@@ -307,6 +314,19 @@ check_module "InventoryKit" "Foundation|AuthKit" \
   "PrivilegedAccessKit" \
   "${COMMON_FORBIDDEN[@]}"
 
+# FeedbackKit sends what a person writes, and the diagnostic report they attach, to Kainor's
+# feedback service, which is not Microsoft Graph. Capped like ThreatDigestKit: nothing of the
+# tenant's, no token and no credential can be reached from it (loop F6a).
+check_module "FeedbackKit" "Foundation|CryptoKit|Security|DeviceCheck|Observation|UserNotifications" \
+  "AuthKit" \
+  "CredentialKit" \
+  "LicensingKit" \
+  "InventoryKit" \
+  "PrivilegedAccessKit" \
+  "DiagnosticsKit" \
+  "ManagedConfigKit" \
+  "${COMMON_FORBIDDEN[@]}"
+
 # check_package_deps <target> <forbidden dependencies...>
 #
 # An import is not the only way into a link graph: a dependency in Package.swift links the
@@ -334,6 +354,8 @@ check_package_deps () {
 }
 
 check_package_deps "InventoryKit" "CredentialKit" "LicensingKit" "PrivilegedAccessKit"
+check_package_deps "FeedbackKit" "CredentialKit" "AuthKit"
+check_package_deps "CredentialKit" "FeedbackKit"
 
 # target_products <app target>: the package products an app target links, one a line, from
 # its packageProductDependencies in the Xcode project.
@@ -471,6 +493,6 @@ fi
 echo "✅ isolation-check passed: CredentialKit imports only Foundation + AuthKit,"
 echo "   LicensingKit cannot reach CredentialKit, and PrivilegedAccessKit, which requests"
 echo "   privilege escalation, cannot reach a credential. The inventory and the Mac menu"
-echo "   bar app cannot reach one either, and the watch and the notification extension"
-echo "   link only their own kits. Microsoft's Intune App SDK is linked by the app alone"
-echo "   and imported by one file."
+echo "   bar app cannot reach one either, nor can FeedbackKit, and the watch and the"
+echo "   notification extension link only their own kits. Microsoft's Intune App SDK is"
+echo "   linked by the app alone and imported by one file."

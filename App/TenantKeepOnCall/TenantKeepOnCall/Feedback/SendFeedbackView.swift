@@ -76,7 +76,7 @@ final class SendFeedbackModel {
         let turnedOff: @MainActor () -> Bool
         if let config { turnedOff = { config.feedbackDisabled } } else { turnedOff = organizationSetting }
         return opened(buildRoute: buildRoute, organizationTurnedOff: turnedOff, shelf: .shared, inbox: .shared) { base in
-            FeedbackSender(base: base, attest: attest)
+            FeedbackSender(base: base, attest: attest, store: KeychainFeedbackStore())
         }
     }
 
