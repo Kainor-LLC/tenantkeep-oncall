@@ -348,8 +348,10 @@ final class DemoActivateTests: XCTestCase {
         }
         let offered = try await roles.eligibleAccess().map(\.label)
         XCTAssertTrue(offered.contains("Global Administrator"), "\(offered)")
+        // The roles held for the session show as active beside Intune Administrator (C11-d
+        // item 1); Global Administrator does not.
         let active = await roles.activeAccess().map(\.name)
-        XCTAssertEqual(active, ["Intune Administrator"])
+        XCTAssertEqual(active, ["Intune Administrator", "Privileged Authentication Administrator", "Security Administrator"])
     }
 
     /// The demo wrappers' resume runs the role check too (C11-b's review R3-2): with no role
@@ -460,7 +462,9 @@ final class DemoActivateTests: XCTestCase {
         let handlers = WatchHandlers.demo(approvals: DemoApprovalsProvider(latency: .zero), privileged: provider)
 
         let first = await handlers.glance()
-        XCTAssertEqual(first.activeRoles.map(\.name), ["Intune Administrator"])
+        // The roles held for the demo session show on the wrist too (C11-d item 1).
+        XCTAssertEqual(first.activeRoles.map(\.name),
+                       ["Intune Administrator", "Privileged Authentication Administrator", "Security Administrator"])
         XCTAssertEqual(first.eligible.map(\.name),
                        ["Cloud Device Administrator", "Global Administrator", "Intune Administrator", "Ops On-Call (PIM)"])
         XCTAssertEqual(first.eligible.map(\.isGroup), [false, false, false, true])
@@ -472,7 +476,8 @@ final class DemoActivateTests: XCTestCase {
         _ = await view.activate(access, "On-call work", nil, "PT2H", .unknown)
 
         let after = await handlers.glance()
-        XCTAssertEqual(Set(after.activeRoles.map(\.name)), ["Intune Administrator", "Cloud Device Administrator"])
+        XCTAssertEqual(Set(after.activeRoles.map(\.name)), ["Intune Administrator", "Privileged Authentication Administrator",
+                                                             "Security Administrator", "Cloud Device Administrator"])
     }
 
     func testTheWatchActivatesInDemoAndSaysNothingWasSent() async throws {

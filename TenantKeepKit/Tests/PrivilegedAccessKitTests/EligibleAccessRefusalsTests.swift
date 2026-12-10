@@ -5,9 +5,10 @@ import AuthKit
 // L8-c, from L8-b's review (R2-1, R2-2): what the watch's copy of the service throws, run
 // against `eligibleAccess()` and `activate` on the plain service with the same failure, so
 // both sides of the difference are held. `tellingRefusalsApart()` keeps a token request
-// that failed on the phone and a plain 401 apart from Microsoft refusing; the plain service,
-// which the iPhone, the Mac and the role gate use, is unchanged. Uses the stand-ins from
-// PrivilegedAccessServiceTests.swift.
+// that failed on the phone apart from Microsoft refusing; the plain service, which the
+// iPhone, the Mac and the role gate use, is unchanged there. A plain 401 is its own status
+// from both since Q1, so every surface words it as the watch does (L8-c's review, R2-3,
+// R1-4). Uses the stand-ins from PrivilegedAccessServiceTests.swift.
 
 final class EligibleAccessRefusalsTests: XCTestCase {
 
@@ -88,14 +89,38 @@ final class EligibleAccessRefusalsTests: XCTestCase {
         XCTAssertEqual(plain, .notAuthorized)
     }
 
-    /// A 401 with no claims challenge: the token was not accepted, not a missing permission.
-    func test_aPlain401IsItsOwnStatusOnlyWhenToldApart() async {
+    /// A 401 with no claims challenge: the token was not accepted, not a missing permission,
+    /// from the plain service too since Q1 (L8-c's review, R1-4).
+    func test_aPlain401IsItsOwnStatusEitherWay() async {
         both(401)
         let told = await thrown { try await service.eligibleAccessTellingRefusalsApart() }
         XCTAssertEqual(told, .serviceError(status: 401, code: nil))
         both(401)
         let plain = await thrown { try await service.eligibleAccess() }
-        XCTAssertEqual(plain, .notAuthorized)
+        XCTAssertEqual(plain, .serviceError(status: 401, code: nil))
+        XCTAssertEqual(MenuBarActivation.eligibleReadLine(for: plain!), ActivationLines.readSignInNotAccepted)
+    }
+
+    /// A silent token request that failed because it could not reach Microsoft (the sign-in
+    /// noted a URL system code) is a connection failure from the told-apart copy, so the
+    /// glance says to check the connection only then; one that failed otherwise stays
+    /// `signInDidNotFinish`. The plain service is unchanged (L8-c's review, R1-5).
+    func test_aTokenRequestThatFailedOnTheNetworkIsAConnectionFailureWhenToldApart() async {
+        for scope in readScopes { auth.failures[scope] = .underlying("MSAL error -50000") }
+        auth.failureURLErrorCode = URLError.notConnectedToInternet.rawValue
+        let told = await thrown { try await service.eligibleAccessTellingRefusalsApart() }
+        XCTAssertEqual(told, .transport)
+        let plain = await thrown { try await service.eligibleAccess() }
+        XCTAssertEqual(plain, .notAuthorized, "the plain service is unchanged")
+        // Consent and an ended session are what they are, even with a code noted.
+        for scope in readScopes { auth.failures[scope] = .interactionRequired }
+        let consent = await thrown { try await service.eligibleAccessTellingRefusalsApart() }
+        XCTAssertEqual(consent, .consentRequired)
+        auth.failureURLErrorCode = nil
+        for scope in readScopes { auth.failures[scope] = .underlying("MSAL error -50000") }
+        let noCode = await thrown { try await service.eligibleAccessTellingRefusalsApart() }
+        XCTAssertEqual(noCode, .signInDidNotFinish(.underlying("MSAL error -50000")))
+        XCTAssertTrue(StubProtocol.requests.isEmpty, "no token, nothing sent")
     }
 
     func test_aServerErrorIsTheSameEitherWay() async {
@@ -149,7 +174,7 @@ final class EligibleAccessRefusalsTests: XCTestCase {
         XCTAssertTrue(StubProtocol.requests.isEmpty, "nothing reaches the network")
     }
 
-    func test_anActivationAnswered401IsItsOwnStatusOnlyWhenToldApart() async {
+    func test_anActivationAnswered401IsItsOwnStatusEitherWay() async {
         StubProtocol.replies = ["roleAssignmentScheduleRequests": [.init(status: 401, body: "{}")]]
         let told = await thrown {
             try await service.tellingRefusalsApart().activate(role, justification: "j", ticketNumber: nil, duration: "PT1H", policy: nil)
@@ -157,8 +182,38 @@ final class EligibleAccessRefusalsTests: XCTestCase {
         XCTAssertEqual(told, .serviceError(status: 401, code: nil))
         StubProtocol.replies = ["roleAssignmentScheduleRequests": [.init(status: 401, body: "{}")]]
         let plain = await thrown { try await service.activate(role, justification: "j", ticketNumber: nil, duration: "PT1H", policy: nil) }
-        XCTAssertEqual(plain, .notAuthorized)
+        XCTAssertEqual(plain, .serviceError(status: 401, code: nil))
         XCTAssertEqual(StubProtocol.requests.filter { $0.method == "POST" }.count, 2, "each sent once, never again")
+    }
+
+    /// The Mac, through the plain service: a plain 401 says the sign-in was not accepted, a
+    /// server error says Microsoft could not complete it and to check My roles first, and a
+    /// 403 says Microsoft refused, each sent once, none of them the ticket-number line
+    /// (L8-c's review, R1-4). A 400 keeps it.
+    func test_theMacWordsA401AServerErrorAndA403AsWhatTheyAre() async {
+        func line(_ status: Int) async -> String {
+            StubProtocol.reset()
+            StubProtocol.replies = ["roleAssignmentScheduleRequests": [.init(status: status, body: "{}")]]
+            return await MenuBarActivation.activate(role, justification: "j", duration: "PT1H", through: service,
+                                                    signIn: {}, check: { .go })
+        }
+        let unauthorized = await line(401)
+        XCTAssertEqual(unauthorized, ActivationLines.activationSignInNotAccepted)
+        XCTAssertEqual(StubProtocol.requests.filter { $0.method == "POST" }.count, 1)
+        for status in [500, 502, 503, 504] {
+            let said = await line(status)
+            XCTAssertEqual(said, "Microsoft couldn't complete the activation just now (HTTP " + String(status) + "). "
+                           + ActivationLines.activationServerErrorExplanation)
+            XCTAssertFalse(said.contains("Nothing was activated"), "it may have arrived")
+            XCTAssertEqual(StubProtocol.requests.filter { $0.method == "POST" }.count, 1, "not sent again")
+        }
+        let refused = await line(403)
+        XCTAssertEqual(refused, MenuBarActivation.refusedLine)
+        for said in [unauthorized, refused] {
+            XCTAssertFalse(said.contains("ticket number"), said)
+        }
+        let badRequest = await line(400)
+        XCTAssertEqual(badRequest, MenuBarActivation.ticketNumberLine)
     }
 }
 

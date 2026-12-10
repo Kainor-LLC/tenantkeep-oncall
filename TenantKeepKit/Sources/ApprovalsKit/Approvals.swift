@@ -456,6 +456,26 @@ public actor ApprovalsService: ApprovalsProviding {
 
     private static let fromSettings = "from Settings."
 
+    /// What a decision refused at the organization's write app says, before anything was
+    /// sent: the write switches' words, with the decision's own ending, as every other
+    /// lookup line ends (A5e item 2, A5d-b's review R1-4). The app has not passed the checks.
+    public static let writeAppNotSetUpLine = "Your organization's write app isn't set up in its tenant yet, so your decision wasn't sent. Once an Entra administrator has added it, sign out and sign in again."
+    /// The same, when the organization's app registrations name no write app at all
+    /// (`AuthError.noWriteApp`, A5e item 1). It said the cut-off line until A5e.
+    public static let noWriteAppLine = "Your organization's app registrations for TenantKeep have no write app, so your decision wasn't sent. Your organization can add one."
+
+    /// The decision's line for a refusal at the write app, from the error a token request
+    /// threw or from the reason `ActionRunner` gave the write, nil for anything else.
+    static func writeAppLine(for error: Error) -> String? {
+        if WriteAppRefusal.isNoWriteApp(error) { return noWriteAppLine }
+        return RegistrationChecksPassed.refusalLine(for: error) == nil ? nil : writeAppNotSetUpLine
+    }
+
+    static func writeAppLine(forReason reason: String) -> String? {
+        if reason == WriteAppRefusal.noWriteAppLine { return noWriteAppLine }
+        return reason == RegistrationCheckResult.writeAppNotSetUpLine ? writeAppNotSetUpLine : nil
+    }
+
     /// A refusal's reason as the Apple Watch shows it, whose Settings are on the iPhone: a
     /// reason that ends by pointing at Settings (`lookupUnexpectedLine`, today the only one)
     /// says "Settings on your iPhone", as the watch's own lines do; any other reason is left
@@ -477,9 +497,10 @@ public actor ApprovalsService: ApprovalsProviding {
     /// screen shows as it is.
     static func lookupOutcome(_ error: Error) -> ActionOutcome {
         // The lookup's token refused at the organization's write app, unchecked or not set up
-        // in its tenant: nothing was sent, and the decision says the plain line the write
-        // switches say, not that the connection failed (A5d item 1).
-        if let line = RegistrationChecksPassed.refusalLine(for: error) { return .failed(.refused(reason: line)) }
+        // in its tenant, or not named by its app registrations (A5e): nothing was sent, and
+        // the decision says the plain line the write switches say, with that the decision
+        // wasn't sent, not that the connection failed (A5d item 1).
+        if let line = writeAppLine(for: error) { return .failed(.refused(reason: line)) }
         guard let error = error as? GraphError else { return .failed(.refused(reason: lookupCutOffLine)) }
         switch error {
         case .notFound:                       return .failed(.notFound)
@@ -584,6 +605,12 @@ public actor ApprovalsService: ApprovalsProviding {
         // The decision's own token met the end: the runner logged it; every decision after
         // fails with it without asking (loop task 43b).
         if case .failed(.sessionEnded(let heard)) = outcome { heardEnd = heard }
+        // The decision's own token refused at the write app, after a lookup made while it
+        // was still allowed: the decision's words, as the lookup's refusal says (A5e item 2).
+        // The shift log keeps the runner's line.
+        if case .failed(.refused(let reason)) = outcome, let line = Self.writeAppLine(forReason: reason) {
+            return .failed(.refused(reason: line))
+        }
         return outcome
     }
 

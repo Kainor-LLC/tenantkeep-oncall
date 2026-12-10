@@ -66,10 +66,14 @@ final class DemoRoleCheckTests: XCTestCase {
 
     func testIntuneAdministratorIsActiveForTheWholeSession() async throws {
         let (demo, clock) = provider(sessionRoles: true)
+        let start = clock.now
+        let period: TimeInterval = 2 * 3600 + 14 * 60
         clock.advance(12 * 3600)
         let active = await demo.activeAccess()
-        XCTAssertEqual(active.map(\.name), ["Intune Administrator"])
-        XCTAssertEqual(active.first?.endsAt, clock.now.addingTimeInterval(2 * 3600 + 14 * 60))
+        XCTAssertEqual(active.map(\.name), ["Intune Administrator", "Privileged Authentication Administrator", "Security Administrator"])
+        // Twelve hours in, the sixth whole period from the start: an end still to come.
+        XCTAssertEqual(active.first?.endsAt, start.addingTimeInterval(6 * period))
+        XCTAssertGreaterThan(try XCTUnwrap(active.first?.endsAt), clock.now)
         let intune = try XCTUnwrap(DemoPrivilegedAccessProvider.samples().first { $0.label == "Intune Administrator" })
         do {
             _ = try await demo.activate(intune, justification: "Why", ticketNumber: "CHG-1", duration: "PT1H", policy: nil)
@@ -79,12 +83,45 @@ final class DemoRoleCheckTests: XCTestCase {
         }
     }
 
-    /// The held roles are a permanent assignment, not PIM: never listed, never shown active.
-    func testTheHeldRolesAreNotListedOrShownActive() async throws {
-        let (demo, _) = provider(sessionRoles: true)
+    /// The held roles are never listed as eligible, so Activate never offers them, and are
+    /// shown as active with the session's end, beside Intune Administrator, so App Review
+    /// sees why every person action passes (C11-d item 1; until then they showed nowhere).
+    func testTheHeldRolesAreShownActiveWithTheSessionsEndAndNotListed() async throws {
+        let (demo, clock) = provider(sessionRoles: true)
         let eligible = try await demo.eligibleAccess()
         XCTAssertEqual(eligible.map(\.label),
                        ["Cloud Device Administrator", "Global Administrator", "Intune Administrator", "Ops On-Call (PIM)"])
+        let active = await demo.activeAccess()
+        XCTAssertEqual(active.map(\.name), ["Intune Administrator", "Privileged Authentication Administrator", "Security Administrator"])
+        let end = clock.now.addingTimeInterval(2 * 3600 + 14 * 60)
+        XCTAssertEqual(active.map(\.endsAt), [end, end, end])
+        XCTAssertFalse(active.map(\.name).contains("Global Administrator"), "Global Administrator stays eligible, not active")
+    }
+
+    /// The end shown for the session is fixed when the demo starts: reads minutes apart show
+    /// the same end, where it moved forward at every read (C11-c's review, R1-3). Once it has
+    /// passed, the next whole period is shown, never an end in the past.
+    func testTheSessionsEndIsFixedAtTheStartAndNeverShownPast() async throws {
+        let (demo, clock) = provider(sessionRoles: true)
+        let start = clock.now
+        let period: TimeInterval = 2 * 3600 + 14 * 60
+        let first = await demo.activeAccess().map(\.endsAt)
+        clock.advance(5 * 60)
+        let later = await demo.activeAccess().map(\.endsAt)
+        clock.advance(period - 5 * 60 - 1)
+        let lastSecond = await demo.activeAccess().map(\.endsAt)
+        XCTAssertEqual(first, Array(repeating: start.addingTimeInterval(period), count: 3))
+        XCTAssertEqual(later, first, "a refresh five minutes on shows the same end")
+        XCTAssertEqual(lastSecond, first)
+        clock.advance(2)
+        let next = await demo.activeAccess().map(\.endsAt)
+        XCTAssertEqual(next, Array(repeating: start.addingTimeInterval(2 * period), count: 3))
+        XCTAssertTrue(next.allSatisfy { $0 > clock.now })
+    }
+
+    /// Without the session roles nothing is held, so nothing extra is shown.
+    func testWithoutTheSessionRolesNothingHeldIsShown() async {
+        let (demo, _) = provider(sessionRoles: false)
         let active = await demo.activeAccess()
         XCTAssertEqual(active.map(\.name), ["Intune Administrator"])
     }

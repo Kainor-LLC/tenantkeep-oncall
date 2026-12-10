@@ -85,18 +85,22 @@ final class SecurityListModel {
     /// How many times the filter has changed, so a load that answered knows whether a change
     /// made after it set `hasLoaded` has started a load of its own (L12 review R1-1).
     @ObservationIgnored private var filterChanges = 0
-    /// Where each load records its line: the diagnostics recorder (`record`). A test puts a
-    /// stand-in here, to act at the moment a load records (L15 review R1-2).
-    @ObservationIgnored var recordLoad: @MainActor (DiagnosticOutcome, Int?, Date, GraphCallRecord?) async -> Void
+    /// Where each load records its line: the diagnostics recorder (`record`). A test passes a
+    /// stand-in to `init`, to act at the moment a load records (L15 review R1-2); fixed once
+    /// made (L2 leftover, Q1).
+    private let recordLoad: @MainActor (DiagnosticOutcome, Int?, Date, GraphCallRecord?) async -> Void
     /// True over the demo incidents, so every load it records says demo (C10c item 3, W2 R1-1).
     /// From the provider itself, so no screen that builds the model can leave it out.
     let isDemo: Bool
 
-    init(provider: any SecurityProviding) {
+    /// - Parameter recordLoad: a test's stand-in for the recorder; nil, as every screen
+    ///   passes it, records through `record`.
+    init(provider: any SecurityProviding,
+         recordLoad: (@MainActor (DiagnosticOutcome, Int?, Date, GraphCallRecord?) async -> Void)? = nil) {
         self.provider = provider
         let isDemo = provider is DemoSecurityProvider
         self.isDemo = isDemo
-        self.recordLoad = { outcome, urlErrorCode, started, call in
+        self.recordLoad = recordLoad ?? { outcome, urlErrorCode, started, call in
             await SecurityListModel.record(outcome, urlErrorCode: urlErrorCode, since: started, call: call, demo: isDemo)
         }
         let defaults = UserDefaults.standard

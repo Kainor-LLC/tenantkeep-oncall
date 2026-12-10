@@ -272,7 +272,10 @@ final class WatchPrivilegedAccessLinesTests: XCTestCase {
         auth.fails = .underlying("offline")
         let glance = await handlers.glance()
         auth.fails = nil
-        XCTAssertEqual(glance.problem, "Your iPhone couldn't refresh your sign-in to check what you can activate. Check its connection, then update now to try again.")
+        // The stand-in notes no URL system code, so this is not known to be the connection,
+        // and the line does not say to check it (L8-c's review, R1-5; Q1).
+        XCTAssertEqual(glance.problem, "Your iPhone couldn't refresh your sign-in to check what you can activate. Open TenantKeep on your iPhone, then update now to try again.")
+        XCTAssertFalse(glance.problem?.contains("connection") ?? true)
         XCTAssertFalse(glance.problem?.contains("refused") ?? true)
         XCTAssertFalse(glance.problem?.contains("permission") ?? true)
     }
@@ -306,7 +309,8 @@ final class WatchPrivilegedAccessLinesTests: XCTestCase {
         let handlers = liveWatch()
         WristGraph.reset(both(.status(401)))
         let reply = await handlers.activate("s1", "On-call work", 1)
-        XCTAssertEqual(reply.message, "Couldn't check what you can activate, so nothing was activated. Try again.")
+        // The sign-in not accepted, as the activation's own 401 says it (L8-c's review, R2-3).
+        XCTAssertEqual(reply.message, "Microsoft didn't accept the sign-in to check what you can activate, so nothing was activated. Sign out and sign in again on your iPhone, then try again.")
         XCTAssertFalse(reply.message.contains("permission"))
         XCTAssertEqual(WristGraph.writes, 0)
     }
@@ -315,8 +319,11 @@ final class WatchPrivilegedAccessLinesTests: XCTestCase {
         let handlers = liveWatch()
         WristGraph.reset(both(.status(401)))
         let glance = await handlers.glance()
-        XCTAssertEqual(glance.problem, "Microsoft refused to list what you can activate (HTTP 401). Try again shortly; if it persists, send a diagnostics report from Settings on your iPhone.")
+        // The sign-in not accepted, as the activation's line says, not a refusal (L8-c's
+        // review, R2-3).
+        XCTAssertEqual(glance.problem, "Microsoft didn't accept the sign-in to check what you can activate. Sign out and sign in again on your iPhone, then try again.")
         XCTAssertFalse(glance.problem?.contains("permission") ?? true)
+        XCTAssertFalse(glance.problem?.contains("refused") ?? true)
     }
 
     func testAPlain401OnTheActivationNamesNoPermission() async {
@@ -324,7 +331,7 @@ final class WatchPrivilegedAccessLinesTests: XCTestCase {
         WristGraph.reset(["roleAssignmentScheduleRequests": [.status(401)]])
         let reply = await handlers.activate("s1", "On-call work", 1)
         XCTAssertEqual(reply.outcome, .failed)
-        XCTAssertEqual(reply.message, "Microsoft didn't accept the sign-in for activating Cloud Device Administrator, so it was not activated. Open TenantKeep on your iPhone and activate it there.")
+        XCTAssertEqual(reply.message, "Microsoft didn't accept the sign-in for activating Cloud Device Administrator, so it was not activated. Sign out and sign in again on your iPhone, then try again.")
         XCTAssertFalse(reply.message.contains("permission"))
         XCTAssertFalse(reply.message.contains("ticket number"))
         XCTAssertEqual(WristGraph.writes, 1, "sent once, not again")

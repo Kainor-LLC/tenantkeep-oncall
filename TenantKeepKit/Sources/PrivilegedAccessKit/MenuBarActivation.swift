@@ -86,10 +86,22 @@ public enum MenuBarActivation {
             return cutOffLine
         case .notSent:
             return notSentLine
+        // A 401 with no claims challenge, a server error and a 403 each say what they are,
+        // as the iPhone says them, not that a ticket number may be needed (L8-c's review,
+        // R1-4). The ticket-number line stays for what is left, a 400 most of all.
+        case .serviceError(401, _):
+            return ActivationLines.activationSignInNotAccepted
+        case .serviceError(let status, _) where status >= 500:
+            return "Microsoft couldn't complete the activation just now (HTTP " + String(status) + "). " + ActivationLines.activationServerErrorExplanation
+        case .notAuthorized:
+            return refusedLine
         default:
             return ticketNumberLine
         }
     }
+
+    /// An activation Microsoft refused with a 403: the iPhone's explanation for the same.
+    static let refusedLine = "Microsoft refused the activation, so nothing was activated. The most likely reason is that role activation's permissions have not been approved for your organization. They need an Entra administrator."
 
     /// An activation cut off before Microsoft answered. It may have arrived, so this does
     /// not say nothing was activated, and nothing sends it again (loop task 37). The
@@ -136,6 +148,10 @@ public enum MenuBarActivation {
             return "Couldn't read eligible roles. Turn on role activation in the iPhone or iPad app once, in this tenant."
         case .notAuthorized?:
             return "Microsoft refused to list your eligible roles. The most likely reason is that role activation's permissions have not been approved for your organization. They need an Entra administrator."
+        // A 401 with no claims challenge: the sign-in was not accepted, as the iPhone says it
+        // (L8-c's review, R1-4). It was the 403's line until Q1.
+        case .serviceError(401, _)?:
+            return ActivationLines.readSignInNotAccepted
         case .transport?:
             return "Couldn't reach Microsoft to read eligible roles. Check your connection."
         default:

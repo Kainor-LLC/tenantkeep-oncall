@@ -335,10 +335,19 @@ enum WatchHandlers {
             return "Microsoft refused to list what you can activate, so nothing was activated. The permissions may not be approved for your organization; open Privileged Access on your iPhone to see who can approve them."
         case .signInRenewal?:
             return "Checking what you can activate needs a fresh sign-in, so nothing was activated. Open Privileged Access on your iPhone."
+        // A plain 401: the sign-in was not accepted, worded as the activation's own 401 and the
+        // iPhone's say it (L8-c's review, R2-3).
+        case .serviceError(401, _)?:
+            return "Microsoft didn't accept the sign-in to check what you can activate, so nothing was activated. " + signInAgainOnPhone
         default:
             return eligibleReadFailedMessage
         }
     }
+
+    /// What every wrist line for a plain 401 says to do: the iPhone's own words for it
+    /// (`ActivationLines.activationSignInNotAccepted`), on the iPhone.
+    static let signInAgainOnPhone = "Sign out and sign in again on your iPhone, then try again."
+
 
     /// The glance's line when a read of what can be activated failed other than by being cut
     /// off: a dropped connection, a server error, an answer that could not be read, a claims
@@ -354,15 +363,25 @@ enum WatchHandlers {
         switch error as? PrivilegedAccessError {
         case .signInDidNotFinish(.noAccount)?:
             return "Nobody is signed in to TenantKeep on your iPhone. Sign in there to see what you can activate."
+        // Not a connection failure: one is `transport` from the told-apart read, which knows
+        // it from the URL system's code, so this does not tell the person to check the
+        // connection (L8-c's review, R1-5).
         case .signInDidNotFinish?:
-            return "Your iPhone couldn't refresh your sign-in to check what you can activate. Check its connection, then update now to try again."
+            return "Your iPhone couldn't refresh your sign-in to check what you can activate. Open TenantKeep on your iPhone, then update now to try again."
+        // A connection failure, the read's own or its token request's (the told-apart read
+        // knows the latter from the URL system's code): the one line that says to check the
+        // connection (L8-c's review, R1-5).
         case .transport?:
-            return "Couldn't reach Microsoft to check what you can activate. Update now to try again."
+            return "Couldn't reach Microsoft to check what you can activate. Check your iPhone's connection, then update now to try again."
         case .signInRenewal?:
             return "Checking what you can activate needs a fresh sign-in. Open Privileged Access on your iPhone."
         case .serviceError(let status, _)? where status >= 500:
             // A server error is Microsoft not answering, not a refusal (L8, from L1's review R2-3).
             return "Microsoft couldn't list what you can activate just now (HTTP " + String(status) + "). Try again shortly; if it persists, send a diagnostics report from Settings on your iPhone."
+        // A plain 401: the sign-in was not accepted, as the activation's line says, not that
+        // Microsoft refused (L8-c's review, R2-3).
+        case .serviceError(401, _)?:
+            return "Microsoft didn't accept the sign-in to check what you can activate. " + signInAgainOnPhone
         case .serviceError(let status, _)?:
             return "Microsoft refused to list what you can activate (HTTP " + String(status) + "). Try again shortly; if it persists, send a diagnostics report from Settings on your iPhone."
         case .consentRequired?:
@@ -621,17 +640,22 @@ enum WatchHandlers {
     /// A sign-in that did not finish said "Your policy may need a ticket number" until fix 6
     /// (fix 3's last review, R2-3): nothing was sent then, and a ticket number would not
     /// help. Nobody signed in, a server error and a plain 401 have their own lines since
-    /// L8-c (L8-b's review, R1-4, R2-2, R2-3); a missing object ID is `notSent`. Every other
-    /// failure says what it said before.
+    /// L8-c (L8-b's review, R1-4, R2-2, R2-3); a missing object ID is `notSent`. Access
+    /// already active, and no write app at all, have theirs since Q1. Every other failure
+    /// says what it said before.
     static func activationFailed(_ error: Error, name: String) -> WatchReply {
         switch error as? PrivilegedAccessError {
         case .signInDidNotFinish(.sessionEnded(let heard))?, .sessionEnded(_, let heard)?:
             return WatchReply(outcome: .failed, message: endedLine(heard))
-        case .signInDidNotFinish(let auth)? where RegistrationChecksPassed.refusalLine(for: auth) != nil:
-            // Refused by TenantKeep through the organization's unchecked write app, so the
-            // iPhone would refuse it too: the write switches' line, not "activate it on your
-            // iPhone" (A5c item 5, R1-1).
-            return WatchReply(outcome: .failed, message: (RegistrationChecksPassed.refusalLine(for: auth) ?? "") + " " + name + " was not activated.")
+        case .signInDidNotFinish(let auth)? where WriteAppRefusal.line(for: auth) != nil:
+            // Refused by TenantKeep through the organization's unchecked write app, or because
+            // its app registrations name no write app (A5e item 1), so the iPhone would refuse
+            // it too: the plain line, not "activate it on your iPhone" (A5c item 5, R1-1).
+            return WatchReply(outcome: .failed, message: (WriteAppRefusal.line(for: auth) ?? "") + " " + name + " was not activated.")
+        case .alreadyActive?:
+            // Microsoft says it is already active: nothing to do, and not "Couldn't activate",
+            // as the demo and the iPhone say it (L8-c's review).
+            return WatchReply(outcome: .failed, message: name + " is already active.")
         case .signInDidNotFinish(.noAccount)?:
             return WatchReply(outcome: .failed, message: "Nobody is signed in to TenantKeep on your iPhone, so " + name + " was not activated. Sign in on your iPhone first.")
         case .signInDidNotFinish?:
@@ -657,7 +681,7 @@ enum WatchHandlers {
         case .serviceError(401, _)?:
             // A 401 with no claims challenge: the token was not accepted, which is not a
             // missing permission (L8-b's review, R2-2).
-            return WatchReply(outcome: .failed, message: "Microsoft didn't accept the sign-in for activating " + name + ", so it was not activated. Open TenantKeep on your iPhone and activate it there.")
+            return WatchReply(outcome: .failed, message: "Microsoft didn't accept the sign-in for activating " + name + ", so it was not activated. " + signInAgainOnPhone)
         default:
             return WatchReply(outcome: .failed, message: "Couldn't activate " + name + ". Your policy may need a ticket number; use your iPhone.")
         }

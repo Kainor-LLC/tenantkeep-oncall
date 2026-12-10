@@ -475,14 +475,15 @@ final class ConsentAndCancelLeftoversTests: XCTestCase {
     /// second time (L14 item 4, and L15 review R1-2 for the stand-in).
     func testAFilterChangedWhileTheAnswerIsRecordedIsReadOnce() async {
         let provider = FilteredSecurity()
-        let model = SecurityListModel(provider: provider)
+        var recorded: [DiagnosticOutcome] = []
+        weak var made: SecurityListModel?
+        let model = SecurityListModel(provider: provider, recordLoad: { outcome, _, _, _ in
+            recorded.append(outcome)
+            if recorded.count == 1 { made?.openOnly = false }
+        })
+        made = model
         model.openOnly = true
         model.severity = .all
-        var recorded: [DiagnosticOutcome] = []
-        model.recordLoad = { [weak model] outcome, _, _, _ in
-            recorded.append(outcome)
-            if recorded.count == 1 { model?.openOnly = false }
-        }
 
         await model.load()
         await settle { provider.fullAsked.count >= 2 && !model.isLoading }

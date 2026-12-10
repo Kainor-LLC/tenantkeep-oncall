@@ -21,4 +21,18 @@ public enum ActivationLines {
 
     /// The first read of what can be activated cut off before Microsoft answered (C3).
     public static let readInterrupted = "Checking what you can activate was cut off before Microsoft answered, so TenantKeep doesn't know yet. Try again."
+
+    /// An activation Microsoft answered 401 with no claims challenge: the token was not
+    /// accepted, which is not a missing permission. The iPhone and the Mac said a permission
+    /// was missing, or that a ticket number might be needed, until Q1; the watch says the
+    /// same in its own words (L8-c's review, R2-3, R1-4).
+    public static let activationSignInNotAccepted = "Microsoft didn't accept the sign-in for this activation, so nothing was activated. Sign out and sign in again, then try again."
+
+    /// The read of what can be activated, answered 401 with no claims challenge.
+    public static let readSignInNotAccepted = "Microsoft didn't accept the sign-in to check what you can activate. Sign out and sign in again, then try again."
+
+    /// An activation Microsoft answered with a server error. A 502 or 504 can come back after
+    /// the request arrived, so this does not say nothing was activated, and nothing sends it
+    /// again (L8-c's review, R1-3, R1-4). The watch says the same in its own words.
+    public static let activationServerErrorExplanation = "An activation can still go through after an error like this, so check My roles in Privileged Identity Management, in the Microsoft Entra admin center, before you try again."
 }

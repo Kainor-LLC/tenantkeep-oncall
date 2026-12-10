@@ -1,5 +1,6 @@
 import SwiftUI
 import AuthKit
+import ActionGateKit
 import PrivilegedAccessKit
 
 // Just-in-time role activation.
@@ -43,6 +44,9 @@ struct PrivilegedAccessView: View {
     /// Re-reads a request PIM already created, for the "Check again" button. Optional so a
     /// preview or a caller that cannot re-check simply does not offer one.
     var recheck: ((String, EligibleAccess) async -> Result<ActivationOutcome, PrivilegedAccessError>)?
+    /// Demo data only: what is active now, listed above what can be activated, so the demo
+    /// shows the roles it holds for the session and why its actions pass (C11-d item 1).
+    var loadActive: (() async -> [DemoActiveAccess])? = nil
     /// After a read or Activate's own sign-in met Microsoft's end of the session: what the
     /// session check gives, the window's `signInAfterSessionEnded()`. The window ends, the
     /// sign-in screen says why, and a disabled or deleted account is erased. Nil where
@@ -97,7 +101,7 @@ struct PrivilegedAccessView: View {
 
     /// The reads the form makes, handed to it so it holds the work and a test can run it.
     private var reads: ActivateFormReads {
-        ActivateFormReads(eligible: loadEligible, policy: policy, recheck: recheck)
+        ActivateFormReads(eligible: loadEligible, policy: policy, recheck: recheck, active: loadActive)
     }
 
     private func load() async {
@@ -119,6 +123,7 @@ struct PrivilegedAccessView: View {
                 Section { HStack { ProgressView(); Text("Checking what you can activate").padding(.leading, 6) } }
             case .ready, .activating:
                 if let failure = s.failure { failureSection(failure) }
+                if !s.activeNow.isEmpty { activeSection }
                 if !s.eligible.isEmpty {
                     rolesSection
                     justificationSection
@@ -161,6 +166,27 @@ struct PrivilegedAccessView: View {
             }
         }
     }
+
+    /// Demo data only: what is active now and when it ends, the roles held for the demo
+    /// session among them (C11-d item 1).
+    private var activeSection: some View {
+        Section {
+            ForEach(s.activeNow, id: \.name) { access in
+                LabeledContent(access.name, value: "Ends " + SettingsView.relative(access.endsAt))
+                    .accessibilityElement(children: .combine)
+            }
+        } header: {
+            Text(Self.demoActiveHeader)
+        } footer: {
+            Text(Self.demoActiveFooter)
+        }
+    }
+
+    /// The header and footer of the demo's active roles. The footer names no role and says
+    /// nothing of what is not active, so it stays true of whatever the list holds: after an
+    /// activation in the demo, and for the second sample customer (Q1 review R1-1).
+    static let demoActiveHeader = "Active Now"
+    static let demoActiveFooter = "Demo data: these are active in the demo now. A device or person action that needs one of them is allowed while it is active."
 
     // MARK: - choosing
 
@@ -545,6 +571,7 @@ extension PrivilegedAccessView {
                 catch let error as PrivilegedAccessError { return .failure(error) }
                 catch { return .failure(.transport) }
             },
+            loadActive: { await provider.activeAccess() },
             signInAfterEnd: nil,
             isEmbedded: true,
             isDemo: true
@@ -665,6 +692,9 @@ final class ActivateFormState {
     /// column shows what was there rather than reading it again. Pull to refresh reads it
     /// again. A read that was cancelled does not count.
     var hasLoaded = false
+    /// What the demo shows as active now, with when each ends (C11-d item 1). Empty for a
+    /// live form, which is given no read of it.
+    var activeNow: [DemoActiveAccess] = []
     @ObservationIgnored private var loads = LoadOrder()
     /// What the form said before the loads that are out, for a cancelled one to go back to.
     @ObservationIgnored private var beforeLoad: (phase: Phase, failure: PrivilegedFailure?, recheckEnded: [String]?) = (.loading, nil, nil)
@@ -703,7 +733,7 @@ final class ActivateFormState {
             outcome = value
             phase = .finished
         case .failure(let error):
-            failure = PrivilegedFailure(error)
+            failure = PrivilegedFailure(error, activation: true)
             phase = .ready
         }
     }
@@ -780,11 +810,13 @@ final class ActivateFormState {
         case .failure(let error):
             if let endedBefore {
                 failure = PrivilegedFailure(endedBefore)
-            } else if error == .consentRequired || error == .notAuthorized, let heard = signInAgain.windowEnd() {
+            } else if Self.readFollowsAnEnd(error), let heard = signInAgain.windowEnd() {
                 // Nobody signed in after the window heard Microsoft's end elsewhere, which
                 // the eligibility read reports as a permission not granted, or for no account
                 // as a refusal (`PrivilegedAccessService.attemptList`): the end, with Sign in,
-                // not "Permission not granted yet" (W1).
+                // not "Permission not granted yet" (W1). A plain 401 was a refusal here until
+                // Q1 and is its own status since, so it is matched too, as the watch matches
+                // it (`WatchHandlers.followsAnEnd`).
                 failure = PrivilegedFailure(.sessionEnded(scopes: PrivilegedAccessGraph.readScopes, heard: heard))
             } else if let line = signInAgain.readFailed(error, readAgain: { [weak self] in
                 await self?.load(reads, defaultJustification: defaultJustification)
@@ -795,8 +827,20 @@ final class ActivateFormState {
             }
             phase = .ready
         }
+        // Demo data only: the access active now, with when it ends, so the demo shows why
+        // its device and person actions pass (C11-d item 1). The live form reads none.
+        if let active = reads.active, phase == .ready { activeNow = await active() }
         // Not when the rules' read, above, was cut off: they are then unknown, not read.
         if !Task.isCancelled { hasLoaded = true }
+    }
+
+    /// A read's failure that, once the window has heard Microsoft's end, is the end: consent
+    /// required, a refusal, or a plain 401, each what a read finds with nobody signed in.
+    static func readFollowsAnEnd(_ error: PrivilegedAccessError) -> Bool {
+        switch error {
+        case .consentRequired, .notAuthorized, .serviceError(401, _): return true
+        default: return false
+        }
     }
 
     /// Reads the policy for the chosen access and clamps the duration into it.
@@ -875,6 +919,8 @@ struct ActivateFormReads {
     let eligible: () async -> Result<[EligibleAccess], PrivilegedAccessError>
     let policy: (EligibleAccess) async -> ActivationPolicy
     var recheck: ((String, EligibleAccess) async -> Result<ActivationOutcome, PrivilegedAccessError>)?
+    /// Demo data only: what is active now (`DemoPrivilegedAccessProvider.activeAccess()`).
+    var active: (() async -> [DemoActiveAccess])? = nil
 }
 
 /// A failure in the user's terms, with what to do about it.
@@ -923,8 +969,10 @@ struct PrivilegedFailure: Equatable {
         // The sign-in manager refused a token through the organization's write app, which
         // the checks did not find set up: nothing reached Microsoft. Said in the write
         // switches' words, not as Microsoft's error (A5c item 5).
-        case .underlying where RegistrationChecksPassed.refusalLine(for: error) != nil:
-            return (RegistrationChecksPassed.refusalLine(for: error) ?? "") + " Nothing was activated."
+        // The organization's app registrations name no write app at all (A5e item 1): said
+        // as plainly, not as Microsoft's error.
+        case .underlying where WriteAppRefusal.line(for: error) != nil:
+            return (WriteAppRefusal.line(for: error) ?? "") + " Nothing was activated."
         case .underlying:
             return "Microsoft stopped the sign-in with an error, so nothing was activated. That happens when an account is blocked from signing in, and when the connection drops. A diagnostics report from Settings carries Microsoft's error details."
         }
@@ -991,7 +1039,9 @@ struct PrivilegedFailure: Equatable {
         isConsent = false
     }
 
-    init(_ error: PrivilegedAccessError) {
+    /// `activation` is true for Activate's own failure, false for a read's: a server error
+    /// and a plain 401 say different things for the two (L8-c's review, R1-3, R1-4).
+    init(_ error: PrivilegedAccessError, activation: Bool = false) {
         isConsent = (error == .consentRequired)
         switch error {
         case .noEligibleAccess:
@@ -1055,6 +1105,14 @@ struct PrivilegedFailure: Equatable {
         case .notAuthorized:
             title = "Microsoft refused the request"
             explanation = "The most likely reason is that these permissions have not been approved for your organization. They need an Entra administrator, and an Intune Administrator cannot grant them. A diagnostics report from Settings carries the Microsoft error code, which says exactly which."
+        case .serviceError(401, let code):
+            // No claims challenge came with it: the sign-in was not accepted, which is not a
+            // missing permission. Worded as the watch and the Mac word it (L8-c's review,
+            // R2-3, R1-4); it was "The most likely reason is that these permissions have not
+            // been approved" until Q1.
+            title = "Microsoft didn't accept the sign-in"
+            explanation = (activation ? ActivationLines.activationSignInNotAccepted : ActivationLines.readSignInNotAccepted)
+                + (code.map { PrivilegedFailure.codeSuffix($0) } ?? "")
         case .serviceError(let status, let code):
             // A server error is Microsoft not answering, not a refusal (L8-b's review, R1-4),
             // as the watch words it.
@@ -1062,7 +1120,13 @@ struct PrivilegedFailure: Equatable {
                 ? "Microsoft couldn't complete the request just now (HTTP \(status))"
                 : "Microsoft refused the request (HTTP \(status))"
             let codeLine = code.map { PrivilegedFailure.codeSuffix($0) } ?? ""
-            if status == 400 {
+            if status >= 500, activation {
+                // A 502 or 504 can come back after the activation arrived: not "Nothing was
+                // changed", and check before trying again, as the watch says (L8-c's review,
+                // R1-3).
+                explanation = ActivationLines.activationServerErrorExplanation
+                    + " If it keeps happening, send a diagnostics report from Settings." + codeLine
+            } else if status == 400 {
                 // A 400 means the request was rejected, not that the service is down,
                 // and the commonest reason by far is an activation longer than the
                 // tenant PIM policy allows. Naming that first saves a support round trip.

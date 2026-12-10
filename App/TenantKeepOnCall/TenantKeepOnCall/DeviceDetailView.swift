@@ -1393,7 +1393,8 @@ struct DeviceDetailView: View {
             if let makeActionsModel {
                 DeviceActionsContainer(
                     make: { [model] in model.linked(makeActionsModel()) },
-                    activate: privilegedSheet != nil && settings.privilegedActivationEnabled
+                    // In demo data the demo's own switch, not the signed-in one (C11-d item 2).
+                    activate: privilegedSheet != nil && settings.roleActivationOn(demo: model.isDemo)
                         ? { privilegedSheetEntry = .deviceAction } : nil)
             } else {
                 DeviceActionsDisabledSection()
@@ -1578,7 +1579,7 @@ struct DeviceDetailView: View {
                 // produces a second failure they cannot act on either.
                 if model.lastFailureWasMissingRole,
                    privilegedSheet != nil,
-                   settings.privilegedActivationEnabled {
+                   settings.roleActivationOn(demo: model.isDemo) {
                     Button {
                         privilegedSheetEntry = .refusedReveal
                     } label: {

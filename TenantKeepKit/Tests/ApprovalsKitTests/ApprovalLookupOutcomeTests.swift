@@ -164,11 +164,44 @@ final class ApprovalLookupOutcomeTests: XCTestCase {
 
     /// A5d item 1: the lookup's token refused at the organization's write app, unchecked or
     /// not set up in its tenant (`MSALAuthManager` refuses it with `writeAppNotChecked`), says
-    /// the plain line the write switches say, not that the connection failed. Nothing is sent.
+    /// the plain line the write switches say, not that the connection failed, and since A5e
+    /// item 2 that the decision wasn't sent, as every other lookup line ends. Nothing is sent.
     func testALookupRefusedAtTheWriteAppSaysThePlainLine() async {
         let outcome = await decide(answering: .init(status: 200), auth: [RegistrationChecksPassed.writeAppNotChecked])
-        XCTAssertEqual(outcome, .failed(.refused(reason: RegistrationCheckResult.writeAppNotSetUpLine)))
+        XCTAssertEqual(outcome, .failed(.refused(reason: ApprovalsService.writeAppNotSetUpLine)))
+        XCTAssertEqual(ApprovalsService.writeAppNotSetUpLine,
+                       "Your organization's write app isn't set up in its tenant yet, so your decision wasn't sent. Once an Entra administrator has added it, sign out and sign in again.")
         XCTAssertEqual(StageStub.sent, [], "refused at the token")
+    }
+
+    /// A5e item 1: with no write client ID at all the lookup's token is refused with
+    /// `AuthError.noWriteApp`, which said the cut-off line ("The connection failed before
+    /// TenantKeep could read ..."). It says the plain no-write-app line, with that the
+    /// decision wasn't sent. Nothing is sent.
+    func testALookupWithNoWriteAppSaysThePlainLine() async {
+        let outcome = await decide(answering: .init(status: 200), auth: [AuthError.noWriteApp])
+        XCTAssertEqual(outcome, .failed(.refused(reason: ApprovalsService.noWriteAppLine)))
+        XCTAssertEqual(ApprovalsService.noWriteAppLine,
+                       "Your organization's app registrations for TenantKeep have no write app, so your decision wasn't sent. Your organization can add one.")
+        XCTAssertEqual(StageStub.sent, [], "refused at the token")
+    }
+
+    /// A5e item 2: a decision whose lookup was made while the write app was still allowed,
+    /// and whose own token is then refused there, says the decision's words too, not the
+    /// write switches' bare line. Nothing but the lookup is sent, and the shift log keeps the
+    /// runner's line.
+    func testADecisionRefusedAtTheWriteAppAfterItsLookupSaysTheDecisionWasntSent() async {
+        let body = #"{"value":[{"id":"stage-1","assignedToMe":true,"status":"InProgress"}]}"#
+        for (refusal, said) in [(RegistrationChecksPassed.writeAppNotChecked, ApprovalsService.writeAppNotSetUpLine),
+                                (AuthError.noWriteApp, ApprovalsService.noWriteAppLine)] {
+            StageStub.lock.withLock { StageStub.reply = .init(status: 200, body: body); StageStub.methods = [] }
+            let log = InMemoryShiftLog()
+            let outcome = await service(ScriptedAuth([nil, refusal]), log: log).decide(request, .approve, justification: "Covering the rota")
+            XCTAssertEqual(outcome, .failed(.refused(reason: said)))
+            XCTAssertEqual(StageStub.sent, ["GET"], "the lookup only")
+            let entries = await log.entries(tenantId: "t")
+            XCTAssertEqual(entries.map(\.outcome), ["refused"], "the runner logged the write it refused")
+        }
     }
 
     /// Any other sign-in failure at the lookup's token keeps the cut-off line.

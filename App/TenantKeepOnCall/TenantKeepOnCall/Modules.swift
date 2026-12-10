@@ -456,15 +456,18 @@ struct ModuleShell: View {
 
     /// In demo data, a device's screen and a person's actions get the demo column's own
     /// Activate screen as their sheet, so "Activate your role" is offered where the live app
-    /// offers it: after a role refusal, with role activation switched on, unless the
-    /// organization turned Privileged Access off. The column is the demo provider's
-    /// (`PrivilegedAccessView.demo`), which holds no sign-in and sends nothing, and the sheet
-    /// shares its in-memory activations. The refusal that draws the button comes from the
-    /// demo action providers checking that same provider's roles
-    /// (`DemoDeviceActionsProvider.checkingRoles(in:)` and the user actions' one). The root
-    /// does not pass those in yet: that wiring in `TenantKeepOnCallApp.swift` is W1 item 7's,
-    /// and until it lands the demo shows no refusal and so no button. Outside demo the root
-    /// gives the live sheet and this changes nothing; a sheet the caller already gave is kept.
+    /// offers it: after a role refusal, with the demo's own role activation switch on (the
+    /// device screen reads it from its demo model, a person's actions from the People
+    /// column's demo flag, C11-d item 2), unless the organization turned Privileged Access
+    /// off. The column is the demo provider's (`PrivilegedAccessView.demo`), which holds no
+    /// sign-in and sends nothing, and the sheet shares its in-memory activations. The refusal
+    /// that draws the button comes from the demo action providers checking that same
+    /// provider's roles (`DemoDeviceActionsProvider.checkingRoles(in:)` and the user actions'
+    /// one), which the root passes in. As the demo ships, the roles it has active and holds for
+    /// the session let every demo action through, so no refusal and no button shows. The root
+    /// gives its own demo sheets today (`demoActivateSheet`), so this fills in only where a
+    /// caller gave none. Outside demo the root gives the live sheet and this
+    /// changes nothing; a sheet the caller already gave is kept.
     static func withDemoActivation(
         _ credentials: CredentialsColumns,
         _ people: PeopleColumns,

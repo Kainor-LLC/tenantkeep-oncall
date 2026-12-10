@@ -228,12 +228,43 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
             let failure = try XCTUnwrap(state.failure)
             XCTAssertEqual(failure.title, "Microsoft couldn't complete the request just now (HTTP " + String(status) + ")")
             XCTAssertFalse(failure.title.contains("refused"))
+            // A 502 or 504 can come back after it arrived: not "Nothing was changed", and
+            // check My roles first, as the watch says (L8-c's review, R1-3).
+            XCTAssertEqual(failure.explanation, ActivationLines.activationServerErrorExplanation
+                           + " If it keeps happening, send a diagnostics report from Settings.")
+            XCTAssertFalse(failure.explanation.contains("Nothing was changed"))
             XCTAssertEqual(CutOffGraph.posts, 1, "sent once, not again")
         }
         CutOffGraph.reset([activation: [.status(400)]])
         let state = readyForm()
         await state.activate(using: send)
         XCTAssertEqual(state.failure?.title, "Microsoft refused the request (HTTP 400)")
+    }
+
+    /// A server error on a read keeps its words: only the read went out, so nothing changed.
+    func testAServerErrorOnAReadKeepsNothingWasChanged() {
+        XCTAssertTrue(PrivilegedFailure(.serviceError(status: 503, code: nil)).explanation.hasPrefix("Nothing was changed."))
+    }
+
+    /// A plain 401 on Activate, and on the read of what can be activated, says the sign-in
+    /// was not accepted, as the watch and the Mac say it, not that a permission is missing
+    /// (L8-c's review, R2-3, R1-4). Sent once.
+    func testAPlain401SaysTheSignInWasNotAcceptedNotAMissingPermission() async throws {
+        CutOffGraph.reset([activation: [.status(401)]])
+        let state = readyForm()
+        await state.activate(using: send)
+        let failure = try XCTUnwrap(state.failure)
+        XCTAssertEqual(failure.title, "Microsoft didn't accept the sign-in")
+        XCTAssertEqual(failure.explanation, ActivationLines.activationSignInNotAccepted)
+        XCTAssertFalse(failure.explanation.contains("permission"))
+        XCTAssertEqual(CutOffGraph.posts, 1, "sent once, not again")
+
+        CutOffGraph.reset(["roleEligibilitySchedules": [.status(401)], "group/eligibilitySchedules": [.status(401)]])
+        let reading = ActivateFormState()
+        reading.signInAgain.windowEnd = { nil }
+        await reading.load(reads, defaultJustification: "On-call work")
+        XCTAssertEqual(reading.failure?.title, "Microsoft didn't accept the sign-in")
+        XCTAssertEqual(reading.failure?.explanation, ActivationLines.readSignInNotAccepted)
     }
 
     /// L8-c (L8-b's review, R1-3): a sign-in with no object ID sends nothing, and the form
@@ -600,7 +631,7 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         CutOffGraph.reset(["roleEligibilitySchedules": [.fail(.networkConnectionLost)], "group/eligibilitySchedules": [.fail(.networkConnectionLost)]])
         let dropped = await handlers.glance()
         XCTAssertEqual(dropped.eligible.map(\.id), ["s1"], "kept, where it used to be emptied")
-        XCTAssertEqual(dropped.problem, "Couldn't reach Microsoft to check what you can activate. Update now to try again.")
+        XCTAssertEqual(dropped.problem, "Couldn't reach Microsoft to check what you can activate. Check your iPhone's connection, then update now to try again.")
 
         CutOffGraph.reset(bothCutOff)
         let cutOff = await handlers.glance()

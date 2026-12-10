@@ -103,7 +103,8 @@ final class DemoPrivilegedAccessProviderTests: XCTestCase {
         XCTAssertNil(outcome.recheckableRequestId)
 
         let active = await demo.activeAccess()
-        XCTAssertEqual(active.map(\.name), ["Intune Administrator", "Cloud Device Administrator"])
+        XCTAssertEqual(active.map(\.name), ["Intune Administrator", "Privileged Authentication Administrator",
+                                            "Security Administrator", "Cloud Device Administrator"])
         XCTAssertEqual(active.last?.endsAt, start.addingTimeInterval(4 * 3600))
 
         // Once it ends it is no longer shown, and can be activated again.

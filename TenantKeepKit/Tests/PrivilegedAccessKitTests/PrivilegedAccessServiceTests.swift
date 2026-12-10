@@ -14,6 +14,9 @@ final class RecordingAuth: AuthManaging, @unchecked Sendable {
 
     /// Scopes that should throw, keyed by the first scope requested.
     var failures: [String: AuthError] = [:]
+    /// The URL system's code a failing token request notes, as the sign-in notes one that
+    /// failed on the network (`TokenRequestNote`). Nil notes nothing.
+    var failureURLErrorCode: Int?
     private(set) var calls: [(scopes: [String], claims: String?, interactive: Bool)] = []
     private let lock = NSLock()
 
@@ -33,7 +36,10 @@ final class RecordingAuth: AuthManaging, @unchecked Sendable {
 
     func token(scopes: [String], claims: String?, allowInteractive: Bool) async throws -> String {
         lock.lock(); calls.append((scopes, claims, allowInteractive)); lock.unlock()
-        if let first = scopes.first, let error = failures[first] { throw error }
+        if let first = scopes.first, let error = failures[first] {
+            if let failureURLErrorCode { TokenRequestNote.current?.noteFailure(urlErrorCode: failureURLErrorCode) }
+            throw error
+        }
         return "token-for-\(scopes.joined(separator: "+"))"
     }
 
@@ -375,9 +381,10 @@ final class PrivilegedAccessServiceTests: XCTestCase {
             .init(status: 401, body: "{}", headers: ["WWW-Authenticate": "Bearer error=\"invalid_token\""])]]
         do {
             _ = try await service.activate(role, justification: "j", ticketNumber: nil, duration: "PT1H")
-            XCTFail("expected notAuthorized")
+            XCTFail("expected a refusal")
         } catch {
-            XCTAssertEqual(error as? PrivilegedAccessError, .notAuthorized)
+            // Its own status since Q1, not a missing permission (L8-c's review, R1-4).
+            XCTAssertEqual(error as? PrivilegedAccessError, .serviceError(status: 401, code: nil))
         }
         XCTAssertTrue(auth.calls.allSatisfy { $0.claims == nil }, "no claims retry for a plain 401")
     }

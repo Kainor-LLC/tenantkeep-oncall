@@ -264,7 +264,9 @@ public enum PrivilegedAccessError: Error, Sendable, Equatable, SignInRenewalCarr
     /// says it cannot tell, and is never sent again on its own.
     case cancelled
     /// An activation stopped before it was sent: the session's connection had ended (a
-    /// sign-out or a switch), or the task was cancelled while its sign-in was asked for.
+    /// sign-out or a switch), the task was cancelled while its sign-in was asked for, or the
+    /// person signed in has no object ID in the organization, so there is no principal to
+    /// activate for (L8-c; nobody signed in is `signInDidNotFinish(.noAccount)` instead).
     /// Nothing reached Microsoft, so nothing was activated. Thrown by `activate` only; a read
     /// stopped the same way stays `cancelled`. Until 2.2 loop C3 this was `cancelled`, and the
     /// screen said Microsoft may have received it.

@@ -541,6 +541,30 @@ final class GraphCallRecordTests: XCTestCase {
         XCTAssertEqual(kept.all.last?.neverSent, true)
     }
 
+    /// The same for a write: nothing went, so it ends as cancelled, as at every check before
+    /// a write's first send, not as the "no answer" of a write cut off while out, which says it
+    /// may have arrived while its record said never sent (L2's review, R1-3).
+    func testAWriteCutOffBeforeItsFirstSendIsCancelledNotNoAnswer() async {
+        auth.onToken = { withUnsafeCurrentTask { $0?.cancel() } }
+        let client = client()
+        let write = GraphRequest(method: .post, path: "/deviceManagement/managedDevices/dev-1/rebootNow",
+                                 template: "/deviceManagement/managedDevices/{id}/rebootNow",
+                                 scopes: ["DeviceManagementManagedDevices.PrivilegedOperations.All"])
+        let call = Task { () -> GraphError? in
+            do {
+                _ = try await client.sendUnvalidated(write)
+                return nil
+            } catch {
+                return error as? GraphError
+            }
+        }
+        let thrown = await call.value
+        auth.onToken = nil
+        XCTAssertEqual(thrown, .cancelled, "not transport(0), which says it may have arrived")
+        XCTAssertEqual(CallRecordStub.sent, 0)
+        XCTAssertEqual(kept.all.last?.neverSent, true)
+    }
+
     /// A call made inside `unwatched` within a watch is kept aside by that watch, not among
     /// its calls, and is weighed only as one ended session: an extra that heard the end, or
     /// found nobody signed in after it, is named with the card's own calls, in the order

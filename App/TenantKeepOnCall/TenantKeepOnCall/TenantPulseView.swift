@@ -161,6 +161,17 @@ final class TenantPulseModel {
             return outcomes.failures[kind].map { (read: String(describing: kind), failure: $0) }
         }
         _ = signInAgain.readsEnded(ended) { [weak self] in await self?.load() }
+        // A card that answered does not stop the end reaching the others. The Expiring card
+        // can load on a cached token while one of its quiet extras hears Microsoft's end; the
+        // cards read beside it then find nobody signed in, which reaches here as consent
+        // required, and an answered card kept them saying so until the next load (L7's
+        // review, R1-2). When a failed card follows an end and the window has heard one, the
+        // failed cards alone are handed on, so the end, and its Sign in, are said now.
+        if signInAgain.endHeard == nil,
+           ended.contains(where: { $0.failure.map(Self.followsTheEnd) ?? false }),
+           signInAgain.windowEnd() != nil {
+            _ = signInAgain.readsEnded(ended.filter { $0.failure != nil }) { [weak self] in await self?.load() }
+        }
         // Only the first read Microsoft refuses hears why; the cards read beside it or after
         // it find nobody signed in, which reaches here as consent required. Once the end is
         // heard they say it too, and ask for no permission (M4's first review, R1-2).

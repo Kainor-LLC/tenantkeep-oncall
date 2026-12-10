@@ -363,15 +363,16 @@ struct SettingsActionsPage: View {
     /// Whether the role activation switch is shown. With an account, when the root gives the
     /// permission request, which it does only while the organization has Privileged Access
     /// on. In demo data, which asks for no permission, by the same switch, so the switch
-    /// works as the other actions' switches do there and a demo device or person offers
-    /// Activate where the live app does.
+    /// works as the other actions' switches do there: a demo device and a demo person's
+    /// actions read it (`AppSettings.roleActivationOn(demo:)`) to offer "Activate your role"
+    /// after a role refusal, as the live app reads its own (C11-d item 2).
     var offersRoleActivation: Bool {
         requestPrivilegedConsent != nil || (isDemo && AppModule.privilegedAccess.isEnabled)
     }
 
     /// The switch's value: in demo data its own, kept apart from the signed-in setting.
     private var roleActivationIsOn: Bool {
-        isDemo ? settings.demoPrivilegedActivationEnabled : settings.privilegedActivationEnabled
+        settings.roleActivationOn(demo: isDemo)
     }
 
     /// Turns role activation off: in demo data only the demo's own value.
@@ -475,5 +476,14 @@ struct SettingsActionsPage: View {
         } else {
             settings.macOSRevealEnabled = true
         }
+    }
+}
+
+extension AppSettings {
+    /// Whether role activation is switched on: in demo data the demo's own switch, kept in
+    /// memory and apart from the signed-in setting (C11-c, R3-4), otherwise the signed-in
+    /// one. Read by the switch itself and by every "Activate your role" (C11-d item 2).
+    func roleActivationOn(demo: Bool) -> Bool {
+        demo ? demoPrivilegedActivationEnabled : privilegedActivationEnabled
     }
 }

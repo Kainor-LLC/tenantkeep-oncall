@@ -40,14 +40,19 @@ public actor DemoPrivilegedAccessProvider: PrivilegedAccessProviding {
     /// Access id to the moment its activation ends. In memory only.
     private var active: [String: Date]
     /// Eligible access active for the whole demo session: it never runs out, and its end is
-    /// always shown `sessionEndShownAfter` from now.
+    /// shown as `shownSessionEnd(at:)` gives it.
     private let activeForTheSession: Set<String>
-    /// Role template ids the demo person holds active for the whole session without PIM,
-    /// as a permanent assignment: never listed as eligible and never shown as activated.
+    /// Role template ids the demo person holds active for the whole session without PIM:
+    /// never listed as eligible, so never offered to activate, and shown as active with the
+    /// session's end (`activeAccess()`), so App Review sees why every person action passes
+    /// (C11-d item 1, taken on the standing word: "start with a role active").
     private let heldForTheSession: Set<String>
+    /// When the demo started: when this provider was made.
+    private let sessionStart: Date
 
     /// How far ahead the end of access active for the whole session is shown, on the watch
-    /// glance and the Mac: the 2 hours 14 minutes the glance has always shown.
+    /// glance, the Mac and the iPhone's Privileged Access: the 2 hours 14 minutes the glance
+    /// has always shown.
     static let sessionEndShownAfter: TimeInterval = 2 * 3600 + 14 * 60
 
     /// Role template ids the first sample customer's person holds for the whole demo session,
@@ -58,6 +63,12 @@ public actor DemoPrivilegedAccessProvider: PrivilegedAccessProviding {
     static let rolesHeldForTheSession = [
         "7be44c8a-adaf-4e2a-84d6-ab2649e08a13", // Privileged Authentication Administrator
         "194ae4cb-b126-40b2-bd5b-6091b380977d"  // Security Administrator
+    ]
+
+    /// The names the held roles are shown by, as Microsoft names them.
+    static let heldRoleNames = [
+        "7be44c8a-adaf-4e2a-84d6-ab2649e08a13": "Privileged Authentication Administrator",
+        "194ae4cb-b126-40b2-bd5b-6091b380977d": "Security Administrator"
     ]
 
     /// - Parameter sessionRoles: true for the demo as it ships: in the first sample customer
@@ -71,6 +82,7 @@ public actor DemoPrivilegedAccessProvider: PrivilegedAccessProviding {
         self.latency = latency
         self.quiet = quiet
         self.now = now
+        self.sessionStart = now()
         // The first sample customer starts with Intune Administrator active, as the watch
         // glance has always shown, so the wrist and Activate tell the same story.
         if quiet {
@@ -90,9 +102,20 @@ public actor DemoPrivilegedAccessProvider: PrivilegedAccessProviding {
 
     /// When `id`'s activation ends, if it is active at `moment`.
     private func end(of id: String, at moment: Date) -> Date? {
-        if activeForTheSession.contains(id) { return moment.addingTimeInterval(Self.sessionEndShownAfter) }
+        if activeForTheSession.contains(id) { return shownSessionEnd(at: moment) }
         guard let until = active[id], until > moment else { return nil }
         return until
+    }
+
+    /// The end shown at `moment` for access active for the whole session. Fixed when the demo
+    /// starts, `sessionEndShownAfter` after it, so a glance refreshed every few minutes shows
+    /// the same end each time; it moved forward at every read until C11-d (C11-c's review,
+    /// R1-3). The access never runs out, so once that end has passed the next one, a whole
+    /// `sessionEndShownAfter` later, is shown, and an end in the past never is.
+    func shownSessionEnd(at moment: Date) -> Date {
+        let period = Self.sessionEndShownAfter
+        let passed = max(0, moment.timeIntervalSince(sessionStart))
+        return sessionStart.addingTimeInterval((floor(passed / period) + 1) * period)
     }
 
     // MARK: - samples
@@ -195,16 +218,21 @@ public actor DemoPrivilegedAccessProvider: PrivilegedAccessProviding {
 
     // MARK: - what is active
 
-    /// The demo access active now, soonest to end first.
+    /// The demo access active now, soonest to end first, then by name: what was activated,
+    /// what is active for the whole session, and the roles held for it (C11-d item 1), each
+    /// of the last two with the session's end.
     public func activeAccess() -> [DemoActiveAccess] {
         let moment = now()
         let names = Dictionary(Self.samples(quiet: quiet).map { ($0.id, $0.label) }, uniquingKeysWith: { first, _ in first })
-        return Set(active.keys).union(activeForTheSession)
-            .compactMap { id in
+        let activated = Set(active.keys).union(activeForTheSession)
+            .compactMap { id -> DemoActiveAccess? in
                 guard let name = names[id], let until = end(of: id, at: moment) else { return nil }
                 return DemoActiveAccess(name: name, endsAt: until)
             }
-            .sorted { $0.endsAt < $1.endsAt }
+        let held = heldForTheSession.compactMap { id in
+            Self.heldRoleNames[id].map { DemoActiveAccess(name: $0, endsAt: shownSessionEnd(at: moment)) }
+        }
+        return (activated + held).sorted { ($0.endsAt, $0.name) < ($1.endsAt, $1.name) }
     }
 
     // MARK: - the write gate's role check

@@ -168,9 +168,10 @@ public actor ActionRunner {
             return await record(action, .failed(Self.failure(for: error)), requestId: nil)
         } catch {
             // The write's token was refused because the organization's write app has not
-            // passed the checks: nothing was sent, so it is refused with the line the write
-            // switches say, never a transport failure that may have arrived (A5c item 5).
-            if let line = RegistrationChecksPassed.refusalLine(for: error) {
+            // passed the checks, or because its app registrations name no write app (A5e):
+            // nothing was sent, so it is refused with the plain line, never a transport
+            // failure that may have arrived (A5c item 5).
+            if let line = WriteAppRefusal.line(for: error) {
                 return await record(action, .failed(.refused(reason: line)), requestId: nil)
             }
             return await record(action, .failed(.transport(status: -1)), requestId: nil)
@@ -324,5 +325,28 @@ extension GraphError {
     /// before, so no write behaves differently.
     var isConsentAsBefore: Bool {
         self == .consentRequired || self == .unauthorized || signInRenewal?.status == 401 || sessionEndHeard != nil
+    }
+}
+
+/// The plain line for a write's token refused at the organization's write app, before
+/// anything was sent: the app has not passed the checks (`RegistrationChecksPassed`'s line,
+/// the words the write switches say), or the organization's app registrations name no write
+/// app at all (`AuthError.noWriteApp`, A5e). Every screen that words such a refusal reads it
+/// here and adds its own ending, so neither is said as a connection failure or as
+/// Microsoft's error. Until A5e only the first had a line, and the second read as either.
+public enum WriteAppRefusal {
+    /// The organization's app registrations for TenantKeep name no write app.
+    public static let noWriteAppLine = "Your organization's app registrations for TenantKeep have no write app, so changes stay off. Your organization can add one."
+
+    /// The line for `error` when it is one of the two refusals, nil for anything else.
+    public static func line(for error: Error) -> String? {
+        if let line = RegistrationChecksPassed.refusalLine(for: error) { return line }
+        guard isNoWriteApp(error) else { return nil }
+        return noWriteAppLine
+    }
+
+    /// Whether `error` is `AuthError.noWriteApp`.
+    public static func isNoWriteApp(_ error: Error) -> Bool {
+        (error as? AuthError) == AuthError.noWriteApp
     }
 }

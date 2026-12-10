@@ -80,17 +80,19 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         try await eligibleAccess(tokenFailuresAsSignIn: tellsRefusalsApart)
     }
 
-    /// This service, except that what it throws tells a refusal from Microsoft apart from
-    /// the rest. A silent token request that failed other than on consent, a needed prompt
-    /// or an ended session (nobody signed in, a refresh that could not reach Microsoft, the
-    /// sign-in library's own error) throws `signInDidNotFinish` with why, not
-    /// `notAuthorized`; and a 401 with no claims challenge, from a read or the activation,
-    /// throws `serviceError(status: 401, ...)`, not `notAuthorized`, since it says the token
-    /// was not accepted rather than that a permission is missing. `notAuthorized` is then
-    /// only Microsoft's 403. The watch reads and activates through this, so its lines say
-    /// Microsoft refused only when it did (L8-b's review, R1-1, R1-2, R2-2). The iPhone, the
-    /// Mac and the role gate keep the service as it is: they word `notAuthorized` themselves,
-    /// and the iPhone's form finds nobody signed in after an end by it. Shares what this
+    /// This service, except that what it throws tells a failure on the phone apart from
+    /// Microsoft refusing. A silent token request of a read that failed other than on
+    /// consent, a needed prompt or an ended session throws `transport` when the request
+    /// could not reach Microsoft (the URL system's code the sign-in notes, `TokenRequestNote`),
+    /// so a screen says to check the connection only then (L8-c's review, R1-5), and
+    /// otherwise `signInDidNotFinish` with why (nobody signed in, the sign-in library's own
+    /// error), not `notAuthorized`. The watch reads and activates through this, so its lines
+    /// say Microsoft refused only when it did (L8-b's review, R1-1, R1-2). The iPhone, the Mac
+    /// and the role gate keep the service as it is: they word `notAuthorized` themselves, and
+    /// the iPhone's form finds nobody signed in after an end by it. A 401 with no claims
+    /// challenge is `serviceError(status: 401, ...)` from every copy since Q1, not only from
+    /// this one: it says the token was not accepted, not that a permission is missing, and
+    /// every surface words it the same way (L8-c's review, R2-3, R1-4). Shares what this
     /// service learned and its connection.
     public func tellingRefusalsApart() -> PrivilegedAccessService {
         var told = self
@@ -201,7 +203,20 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
             // Reading eligibility never needs interaction: it is a plain read, and a consent
             // prompt here would appear before the user has asked to activate anything.
             try ensureOpen()
-            let token = try await auth.token(scopes: [surface.scope], allowInteractive: false)
+            // The sign-in notes here the URL system's code of a token request that failed on
+            // the network, for the told-apart copy's `transport` (L8-c's review, R1-5).
+            let note = TokenRequestNote()
+            let token: String
+            do {
+                token = try await TokenRequestNote.$current.withValue(note) {
+                    try await auth.token(scopes: [surface.scope], allowInteractive: false)
+                }
+            } catch let error as AuthError where tokenFailuresAsSignIn && note.urlErrorCode != nil {
+                switch error {
+                case .consentRequired, .interactionRequired, .sessionEnded: throw error
+                default: return .failure(.transport)
+                }
+            }
             let request = Request.get(
                 url(surface.path, [URLQueryItem(name: "$expand", value: surface.expand(trimmed: trimmed))]),
                 token: token)
@@ -291,10 +306,11 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         guard let principalId = principal, !principalId.isEmpty else {
             // The oid claim, not the MSAL account identifier. Without it there is no
             // principal to activate for, and guessing would target a nonexistent object.
-            // Nobody signed in is said as the token request would say it, since the sign-in
-            // manager has no object ID exactly when it has no account and this guard comes
-            // first: the screens then say to sign in (L8-c's review, R1-1). Signed in with no
-            // object ID, nothing is sent, so the screens say it was not sent. Both were
+            // Nobody signed in is said as the token request would say it: the sign-in manager
+            // has no object ID when it has no account, and this guard comes before any token
+            // is asked for, so the screens then say to sign in (L8-c's review, R1-1). An
+            // account can also be signed in with no object ID, rarely; nothing is sent then
+            // either, and the screens say it was not sent. Both were
             // `notAuthorized` until L8-c, worded as Microsoft refusing a request it never saw
             // (L8-b's review, R1-3).
             if await auth.currentAccount == nil {
@@ -509,11 +525,12 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
                 throw PrivilegedAccessError.decodeFailure
             }
             return json
-        case 401 where tellsRefusalsApart:
+        case 401:
             // No claims challenge came with it: the token was not accepted, which is not a
-            // missing permission (L8-b's review, R2-2).
+            // missing permission (L8-b's review, R2-2). From every copy of the service since
+            // Q1, so the iPhone and the Mac word it as the watch does (L8-c's review, R1-4).
             throw PrivilegedAccessError.serviceError(status: 401, code: Self.graphErrorCode(data))
-        case 401, 403:
+        case 403:
             throw PrivilegedAccessError.notAuthorized
         case 400:
             let haystack = Self.graphErrorHaystack(data)

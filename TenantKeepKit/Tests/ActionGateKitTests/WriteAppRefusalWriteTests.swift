@@ -140,4 +140,61 @@ final class WriteAppRefusalWriteTests: XCTestCase {
         XCTAssertEqual(records.all.last?.refusal, .signInFailed)
         XCTAssertEqual(CountsSends.count, 0)
     }
+
+    // MARK: - no write app at all (A5e item 1)
+
+    /// With no write client ID in the organization's app registrations the sign-in refuses a
+    /// write's token with `AuthError.noWriteApp`. Nothing is sent. Until A5e the Graph client
+    /// turned that into a transport failure, and the runner said the request may still have
+    /// arrived. Now it is refused with the plain no-write-app line, recorded as a sign-in that
+    /// failed and never sent.
+    func testAWriteWithNoWriteAppSaysThePlainLineAndNothingMayHaveHappened() async {
+        let auth = WriteAppRefusingAuth(refusal: AuthError.noWriteApp)
+        let log = InMemoryShiftLog()
+        let outcome = await runner(auth, log: log).run(restart, checkingRoles: false)
+        XCTAssertEqual(outcome, .failed(.refused(reason: WriteAppRefusal.noWriteAppLine)))
+        XCTAssertEqual(WriteAppRefusal.noWriteAppLine,
+                       "Your organization's app registrations for TenantKeep have no write app, so changes stay off. Your organization can add one.")
+        guard case .failed(let failure) = outcome else { return XCTFail("not a failure") }
+        XCTAssertFalse(failure.mayHaveHappened, "nothing was sent")
+        XCTAssertEqual(auth.asked, 1)
+        XCTAssertEqual(CountsSends.count, 0, "nothing sent")
+        let entries = await log.entries(tenantId: tenant)
+        XCTAssertEqual(entries.map(\.outcome), ["refused"])
+        XCTAssertEqual(records.all.last?.refusal, .signInFailed)
+        XCTAssertEqual(records.all.last?.endedBeforeSending, true)
+    }
+
+    /// A read with no write app keeps the transport failure, as for the unchecked app, unless
+    /// it asked for the refusal (`carriesWriteAppRefusal`), when it gets it as it is.
+    func testAReadWithNoWriteAppThrowsTheRefusalOnlyWhenItAskedForIt() async {
+        let auth = WriteAppRefusingAuth(refusal: AuthError.noWriteApp)
+        var read = GraphRequest(path: "/deviceManagement/managedDevices/dev-1",
+                                template: "/deviceManagement/managedDevices/{id}",
+                                scopes: ["DeviceManagementManagedDevices.ReadWrite.All"])
+        do {
+            _ = try await graph(auth).send(read)
+            XCTFail("expected a refusal")
+        } catch {
+            XCTAssertEqual(error as? GraphError, .transport(status: -1))
+        }
+        read.carriesWriteAppRefusal = true
+        do {
+            _ = try await graph(auth).send(read)
+            XCTFail("expected a refusal")
+        } catch {
+            XCTAssertEqual(error as? AuthError, AuthError.noWriteApp)
+            XCTAssertEqual(WriteAppRefusal.line(for: error), WriteAppRefusal.noWriteAppLine)
+        }
+        XCTAssertEqual(CountsSends.count, 0)
+    }
+
+    /// The helper knows the two refusals and nothing else.
+    func testTheHelperKnowsTheTwoRefusalsOnly() {
+        XCTAssertEqual(WriteAppRefusal.line(for: RegistrationChecksPassed.writeAppNotChecked), RegistrationCheckResult.writeAppNotSetUpLine)
+        XCTAssertEqual(WriteAppRefusal.line(for: AuthError.noWriteApp), WriteAppRefusal.noWriteAppLine)
+        for other: Error in [AuthError.underlying("library"), AuthError.noAccount, GraphError.transport(status: -1)] {
+            XCTAssertNil(WriteAppRefusal.line(for: other), String(describing: other))
+        }
+    }
 }

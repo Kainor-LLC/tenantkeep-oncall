@@ -188,17 +188,18 @@ final class ExpiringCardWatchTests: XCTestCase {
         XCTAssertTrue(seen.all.allSatisfy { $0.neverSent }, "none was sent")
     }
 
-    /// Today's behaviour, pinned on purpose (L7's review, R1-2). The registrations' token
+    /// The package's part, pinned on purpose (L7's review, R1-2). The registrations' token
     /// comes from the cache and their read is answered, and an Intune extra's token request
     /// is the one that hears Microsoft's end. The Expiring card loads, so it carries no end,
     /// and `expiringItems()` throws nothing; an extra's end is turned into the card's only
-    /// when the card fails. Service Health, read next, finds nobody signed in and says
-    /// consent required, not that the session ended. On the iPhone screen
-    /// (`TenantPulseModel`, in TenantPulseView.swift) the other cards then say consent
-    /// required until the next load, which reads the window's end and corrects them. Making
-    /// the end heard here reach the whole screen needs that view, so this pins the
-    /// package's part of it instead. Whether MSAL can serve one scope from its cache while
-    /// another hears the end on a real device is not known.
+    /// when the card fails. Service Health, read next, finds nobody signed in and fails as
+    /// consent required, not as the end. The iPhone screen (`TenantPulseModel.load`, in
+    /// TenantPulseView.swift) turns that into the end since Q1: a failed card that follows an
+    /// end, with the window's end heard, says the end in the same load even though the
+    /// Expiring card answered; until then the other cards said consent required until the
+    /// next load (TenantKeepOnCallTests' `TenantPulseEndReachesEveryCardTests`). Whether MSAL
+    /// can serve one scope from its cache while another hears the end on a real device is not
+    /// known.
     func testAnExtraThatHearsTheEndBesideALoadedCardLeavesTheOtherCardsSayingConsent() async throws {
         ExpiringStub.lock.withLock {
             ExpiringStub.replies = [
@@ -220,7 +221,7 @@ final class ExpiringCardWatchTests: XCTestCase {
             XCTFail("Service Health found nobody signed in and still read")
         } catch {
             XCTAssertEqual(error as? TenantPulseError, .consentRequired,
-                           "today the next card says consent required, not the end")
+                           "the next card's read fails as consent required; the screen says the end")
         }
     }
 

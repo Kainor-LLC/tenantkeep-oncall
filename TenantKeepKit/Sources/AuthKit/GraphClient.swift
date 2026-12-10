@@ -468,8 +468,9 @@ public enum GraphCallRefusal: Sendable, Equatable {
     /// the app treats as nothing to say: what the other window did is what shows. Until
     /// loop task 42c that last was consent required, and a screen said a permission was
     /// missing. A write cut
-    /// off is not one: it may have reached Microsoft, so it ends as no answer (`cutOff(_:)`)
-    /// and stays a transport failure with its -999.
+    /// off while out is not one: it may have reached Microsoft, so it ends as no answer
+    /// (`cutOff(_:)`) and stays a transport failure with its -999. A write whose task was
+    /// cut off before its first send is one: nothing went (L2's review, R1-3).
     case cancelled
     /// Thrown as `GraphError.consentRequired`: the sign-in had no token for the request
     /// without asking (consent or interaction required, or no account).
@@ -935,8 +936,11 @@ public final class GraphClient: Sendable {
                 lastRequestId = nil
                 // A task already cut off when its first send begins sends nothing: it ends
                 // here, recorded as never sent, as a cut-off at any earlier check is (L7
-                // review, R1-3). It went to the connection and was recorded as sent.
-                if !sentOnce, Task.isCancelled { throw Self.cutOff(request) }
+                // review, R1-3). It went to the connection and was recorded as sent. A write
+                // too is `cancelled` here, as at every check before its first send, not the
+                // "no answer" of a write cut off while out, which says it may have arrived:
+                // nothing went, as its record says (L2's review, R1-3).
+                if !sentOnce, Task.isCancelled { throw GraphError.cancelled }
                 // A retry follows an answer, so an earlier send went out whatever this one meets.
                 let sentBefore = sentOnce
                 sentOnce = true
@@ -1029,10 +1033,11 @@ public final class GraphClient: Sendable {
                    refusal: refusal ?? (error == .cancelled ? .cancelled : nil), requestId: lastRequestId,
                    endedBeforeSending: !sentOnce)
             throw error
-        } catch let error as AuthError where error == RegistrationChecksPassed.writeAppNotChecked {
-            // A write's token refused at the organization's unchecked write app, or a read's
-            // that asked for the refusal (`token(for:)`): recorded as a sign-in that failed,
-            // never sent, and thrown as it is (A5c item 5, A5d item 1).
+        } catch let error as AuthError where Self.isWriteAppRefusal(error) {
+            // A write's token refused at the organization's unchecked write app, or at a
+            // write app its app registrations do not name (A5e), or a read's that asked for
+            // the refusal (`token(for:)`): recorded as a sign-in that failed, never sent, and
+            // thrown as it is (A5c item 5, A5d item 1).
             record(request, status: nil, started: started, retries: retries, urlErrorCode: nil,
                    refusal: .signInFailed, requestId: nil, endedBeforeSending: true)
             throw error
@@ -1091,12 +1096,13 @@ public final class GraphClient: Sendable {
                 throw GraphError.differentAccount
             case .tenantMismatch, .underlying:
                 // A write's token refused because the organization's write app has not
-                // passed the checks: nothing was sent. Carried through as it is, so
-                // `ActionRunner` says the plain line instead of a transport failure's "may
+                // passed the checks, or because its app registrations name no write app
+                // (`AuthError.noWriteApp`, A5e): nothing was sent. Carried through as it is,
+                // so `ActionRunner` says the plain line instead of a transport failure's "may
                 // still have arrived" (A5c item 5). A read keeps the transport failure,
                 // unless it asked for the refusal (`carriesWriteAppRefusal`, A5d item 1).
                 if !request.isRetryable || request.carriesWriteAppRefusal,
-                   error == RegistrationChecksPassed.writeAppNotChecked { throw error }
+                   Self.isWriteAppRefusal(error) { throw error }
                 throw GraphError.transport(status: -1)
             }
         } catch is CancellationError {
@@ -1159,6 +1165,12 @@ public final class GraphClient: Sendable {
     /// sign-out or a switch of organization was shown and logged as cancelled.
     static func cutOff(_ request: GraphRequest) -> GraphError {
         request.isRetryable ? .cancelled : .transport(status: 0)
+    }
+
+    /// The two refusals of a token at the organization's write app, before anything is
+    /// sent: not passed the checks, or not named by its app registrations at all (A5e).
+    static func isWriteAppRefusal(_ error: AuthError) -> Bool {
+        error == RegistrationChecksPassed.writeAppNotChecked || error == AuthError.noWriteApp
     }
 
     /// Seconds from `Retry-After`. Graph sends an integer; the HTTP-date form is ignored

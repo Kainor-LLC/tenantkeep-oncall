@@ -3221,7 +3221,11 @@ final class AppRootModel {
         duration: String,
         policy: ActivationPolicy? = nil
     ) async -> Result<ActivationOutcome, PrivilegedAccessError> {
-        guard let session = liveSession else { return .failure(.notAuthorized) }
+        // No live session: nobody is signed in in this window, so nothing is sent, and the
+        // form says so ("You're signed out"), as the service says it for nobody signed in.
+        // It was `notAuthorized`, worded as Microsoft refusing a request it never saw (L8-c's
+        // review, R1-2).
+        guard let session = liveSession else { return .failure(.signInDidNotFinish(.noAccount)) }
         // The URL system's code for a request cut off or dropped, carried to the event as
         // the reveals and the device list carry theirs (loop task 37, review R1-1).
         let capture = URLErrorCodeCapture()

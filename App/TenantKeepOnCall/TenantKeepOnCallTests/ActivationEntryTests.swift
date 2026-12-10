@@ -268,6 +268,19 @@ final class ActivationEntryTests: XCTestCase {
         try await body()
     }
 
+    /// The demo's own role activation switch set to `demo` and the signed-in one to `live`,
+    /// both put back after: a demo screen reads the demo's (C11-d item 2).
+    private func withSwitches(demo: Bool, live: Bool, _ body: () async throws -> Void) async throws {
+        let was = (AppSettings.shared.demoPrivilegedActivationEnabled, AppSettings.shared.privilegedActivationEnabled)
+        AppSettings.shared.demoPrivilegedActivationEnabled = demo
+        AppSettings.shared.privilegedActivationEnabled = live
+        defer {
+            AppSettings.shared.demoPrivilegedActivationEnabled = was.0
+            AppSettings.shared.privilegedActivationEnabled = was.1
+        }
+        try await body()
+    }
+
     /// A device screen with both "Activate your role" buttons showing: under a reveal refused
     /// for a missing role, and in the actions after an action refused for one.
     private func deviceScreen() async throws -> UIWindow {
@@ -276,9 +289,10 @@ final class ActivationEntryTests: XCTestCase {
         let actions = DeviceActionsModel(target: target, provider: DeviceActionNeedsRole(role: role), authenticate: { _ in .authenticated })
         await actions.run(.sync, confirmedAt: Date())
         XCTAssertFalse(actions.eligibleForActivation.isEmpty, "the action was refused for a role")
+        // Not demo data, so the signed-in switch is the one read (C11-d item 2).
         let model = DeviceDetailModel(device: DemoInventoryProvider.fleet[0],
                                       provider: DemoLapsProvider(platform: .windows, latency: .milliseconds(1)),
-                                      bitLocker: DemoBitLockerService(), isDemo: true)
+                                      bitLocker: DemoBitLockerService(), isDemo: false)
         model.errorMessage = "Refused."
         model.lastFailureWasMissingRole = true
         let sheet = finishedSheet()
@@ -419,7 +433,9 @@ final class ActivationEntryTests: XCTestCase {
     /// ended, the action is refused for a role, nothing is logged, and "Activate your role"
     /// opens the demo screen; activating Intune Administrator there lets the action through.
     func testADemoDeviceOffersActivateOnceItsRoleHasEnded() async throws {
-        try await withActivationOn {
+        // The demo's own switch on and the signed-in one off, App Review's state on a fresh
+        // install: the demo device offers the button by the demo's switch (C11-d item 2).
+        try await withSwitches(demo: true, live: false) {
             try await withAccessibility {
                 let clock = DemoClock()
                 let roles = DemoPrivilegedAccessProvider(latency: .zero, sessionRoles: false, now: { clock.now })
@@ -463,7 +479,7 @@ final class ActivationEntryTests: XCTestCase {
     /// is activated there the action goes through. The sign-in method wipe is held the same
     /// way, and nothing held is logged.
     func testADemoPersonOffersActivateUntilTheRoleIsActive() async throws {
-        try await withActivationOn {
+        try await withSwitches(demo: true, live: false) {
             try await withAccessibility {
                 let roles = DemoPrivilegedAccessProvider(latency: .zero, sessionRoles: false)
                 let demoUsers = DemoUserActionsProvider(latency: .zero)
@@ -484,7 +500,7 @@ final class ActivationEntryTests: XCTestCase {
 
                 let sheet = try XCTUnwrap(demoShell(roles, actions: nil).person, "the demo person has a sheet")
                 let window = try hostCaller(PersonActionsPage(make: { model }, mode: .actions, makeDeviceActions: nil,
-                                                              privilegedSheet: sheet))
+                                                              privilegedSheet: sheet, isDemo: true))
                 await settle { (try? buttons("Activate your role", in: window).count) == 1 }
                 let button = try XCTUnwrap(try buttons("Activate your role", in: window).first)
                 let read = try await sheetWords(after: button, in: window, showing: PrivilegedAccessView.demoActivateFooter)
@@ -500,6 +516,124 @@ final class ActivationEntryTests: XCTestCase {
                 let logged = await demoUsers.lastLogEntry(userId: demoPerson.userId)
                 XCTAssertNotNil(logged)
             }
+        }
+    }
+
+    /// The demo's own switch off and the signed-in one on: a demo device and a demo person,
+    /// refused for a role, offer no "Activate your role", where until C11-d they read the
+    /// signed-in switch and offered it (C11-c's review, R1-1).
+    func testADemoDeviceAndPersonFollowTheDemosSwitchNotTheSignedInOne() async throws {
+        try await withSwitches(demo: false, live: true) {
+            try await withAccessibility {
+                let clock = DemoClock()
+                let roles = DemoPrivilegedAccessProvider(latency: .zero, sessionRoles: false, now: { clock.now })
+                clock.advance(3 * 3600)
+                let actions = DeviceActionsModel(target: demoTarget, provider: DemoDeviceActionsProvider(latency: .zero).checkingRoles(in: roles),
+                                                 authenticate: { _ in .authenticated })
+                await actions.run(.sync, confirmedAt: Date())
+                XCTAssertFalse(actions.eligibleForActivation.isEmpty, "refused for a role")
+                // A demo device whose reveal was refused for a role too, so both places would
+                // offer the button, given the demo sheet as the shell gives it.
+                let model = DeviceDetailModel(device: DemoInventoryProvider.fleet[0],
+                                              provider: DemoLapsProvider(platform: .windows, latency: .milliseconds(1)),
+                                              bitLocker: DemoBitLockerService(), isDemo: true)
+                model.errorMessage = "Refused for a role."
+                model.lastFailureWasMissingRole = true
+                let (credentials, _) = ModuleShell.withDemoActivation(
+                    CredentialsColumns(
+                        makeListModel: { DeviceListModel(inventory: DemoInventoryProvider(latency: .zero)) },
+                        detailBuilder: { _ in DeviceDetailView(model: model, makeActionsModel: { actions }) }),
+                    PeopleColumns(makeModel: { SignInTriageModel(provider: DemoSignInTriageProvider()) },
+                                  makeDirectory: { PeopleDirectoryModel(provider: DemoSignInTriageProvider()) }),
+                    isDemo: true,
+                    column: { PrivilegedAccessView.demo(roles) })
+                let screen = credentials.detailBuilder(DemoInventoryProvider.fleet[0])
+                XCTAssertNotNil(screen.privilegedSheet, "the demo device has the sheet")
+                let device = try hostCaller(screen)
+                let deviceRoot = try XCTUnwrap(device.rootViewController?.view)
+                await settle { labels(deviceRoot).contains("Refused for a role.") }
+                try? await Task.sleep(for: .seconds(1))
+                XCTAssertEqual(try buttons("Activate your role", in: device).count, 0, "\(labels(deviceRoot))")
+
+                let users = UserActionsModel(target: demoPerson, provider: DemoUserActionsProvider(latency: .zero).checkingRoles(in: roles),
+                                             tapIssuer: DemoTemporaryAccessPassService(), authenticate: { _ in .authenticated })
+                users.tapped(.revokeSessions)
+                await settle { !users.eligibleForActivation.isEmpty }
+                XCTAssertFalse(users.eligibleForActivation.isEmpty, "refused for a role")
+                let sheet = try XCTUnwrap(demoShell(roles, actions: nil).person)
+                let person = try hostCaller(PersonActionsPage(make: { users }, mode: .actions, makeDeviceActions: nil,
+                                                              privilegedSheet: sheet, isDemo: true))
+                try? await Task.sleep(for: .seconds(1))
+                let personRoot = try XCTUnwrap(person.rootViewController?.view)
+                XCTAssertEqual(try buttons("Activate your role", in: person).count, 0, "\(labels(personRoot))")
+            }
+        }
+    }
+
+    /// The demo's Privileged Access lists what is active now with when it ends: Intune
+    /// Administrator and the two roles held for the session, so App Review sees why the
+    /// demo's actions pass, and Global Administrator stays offered to activate (C11-d item 1).
+    func testTheDemoColumnShowsTheRolesActiveForTheSession() async throws {
+        try await withAccessibility {
+            let roles = DemoPrivilegedAccessProvider(latency: .zero)
+            let window = try host(PrivilegedAccessView.demo(roles), embedded: true)
+            defer { windows.removeLast().isHidden = true }
+            let root = try XCTUnwrap(window.rootViewController?.view)
+            await settle { labels(root).contains(PrivilegedAccessView.demoActiveFooter) }
+            let read = labels(root)
+            XCTAssertTrue(read.contains(PrivilegedAccessView.demoActiveFooter), "\(read)")
+            for name in ["Intune Administrator", "Privileged Authentication Administrator", "Security Administrator"] {
+                XCTAssertTrue(read.contains { $0.hasPrefix(name) && $0.contains("Ends") }, name + ": \(read)")
+            }
+            XCTAssertFalse(read.contains { $0.hasPrefix("Global Administrator") && $0.contains("Ends") }, "\(read)")
+            XCTAssertTrue(read.contains { $0.hasPrefix("Global Administrator, ") }, "still offered: \(read)")
+        }
+    }
+
+    /// The footer under Active Now stays true of the list after an activation in the demo:
+    /// Global Administrator activated in the first sample customer, and Helpdesk Administrator
+    /// in the second, which starts with nothing active. Each is then listed with its end, and
+    /// the footer names no role, so it cannot call one active or not active that the list
+    /// shows otherwise (Q1 review R1-1).
+    func testTheActiveFooterStaysTrueAfterADemoActivation() async throws {
+        try await withAccessibility {
+            for (quiet, name, ticket, duration) in [(false, "Global Administrator", "DEMO-1", "PT1H"),
+                                                    (true, "Helpdesk Administrator", nil, "PT2H")] {
+                let roles = DemoPrivilegedAccessProvider(latency: .zero, quiet: quiet)
+                let access = try XCTUnwrap(DemoPrivilegedAccessProvider.samples(quiet: quiet).first { $0.label == name })
+                _ = try await roles.activate(access, justification: "Demo", ticketNumber: ticket,
+                                             duration: duration, policy: nil)
+                let window = try host(PrivilegedAccessView.demo(roles), embedded: true)
+                let root = try XCTUnwrap(window.rootViewController?.view)
+                await settle { labels(root).contains(PrivilegedAccessView.demoActiveFooter) }
+                let read = labels(root)
+                windows.removeLast().isHidden = true
+                XCTAssertTrue(read.contains(PrivilegedAccessView.demoActiveFooter), "\(name): \(read)")
+                XCTAssertTrue(read.contains { $0.hasPrefix(name) && $0.contains("Ends") }, "\(name) listed active: \(read)")
+                let shown = await roles.activeAccess().map(\.name)
+                    + DemoPrivilegedAccessProvider.samples(quiet: quiet).map(\.label)
+                for role in shown {
+                    XCTAssertFalse(PrivilegedAccessView.demoActiveFooter.contains(role), "the footer names \(role)")
+                }
+            }
+        }
+    }
+
+    /// The live column is given no read of what is active, so it draws no such section.
+    func testTheLiveColumnShowsNoActiveSection() async throws {
+        try await withAccessibility {
+            let view = PrivilegedAccessView(
+                deviceName: nil,
+                loadEligible: { .success([self.role]) },
+                activate: { _, _, _, _, _ in .failure(.noEligibleAccess) },
+                requestConsent: nil,
+                policy: { _ in .unknown },
+                isEmbedded: true)
+            let window = try host(view, embedded: true)
+            defer { windows.removeLast().isHidden = true }
+            let root = try XCTUnwrap(window.rootViewController?.view)
+            await settle { labels(root).contains { $0.hasPrefix("Global Administrator") } }
+            XCTAssertFalse(labels(root).contains(PrivilegedAccessView.demoActiveFooter))
         }
     }
 

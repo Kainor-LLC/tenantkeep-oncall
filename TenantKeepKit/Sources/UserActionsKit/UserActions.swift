@@ -819,11 +819,16 @@ public struct DemoRoleCheckedUserActions: UserActionsProviding {
         return await base.run(kind, on: target)
     }
 
-    /// The role is checked here too, so a demo role that ended between the confirmation and
-    /// the resume is refused before the demo send. (The live `ActionRunner.resume` does not
-    /// check again: its first send already passed the check.) Nothing reaches this today,
+    /// In the live runner's order: the confirmation's window first, so a resume after it ran
+    /// out says so, as `ActionRunner.resume` does, whatever the role (C11-c's review, R1-4),
+    /// and only then the role, so a demo role that ended between the confirmation and the
+    /// resume is refused before the demo send. (The live `ActionRunner.resume` does not check
+    /// the role again: its first send already passed the check.) Nothing reaches this today,
     /// because the demo never asks for a step-up sign-in.
     public func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
+        guard ResumeWindow.isOpen(confirmedAt: confirmedAt, now: Date()) else {
+            return await base.resume(kind, on: target, satisfying: challenge, confirmedAt: confirmedAt)
+        }
         if let gate = await checkRoles(kind, on: target) { return gate }
         return await base.resume(kind, on: target, satisfying: challenge, confirmedAt: confirmedAt)
     }
@@ -832,7 +837,12 @@ public struct DemoRoleCheckedUserActions: UserActionsProviding {
         try await base.methods(of: target)
     }
 
+    /// A resumed wipe, as the live service orders it: the confirmation's window first, then
+    /// the role (C11-c's review, R1-4).
     public func authenticationWipe(_ target: UserActionTarget, satisfying challenge: ClaimsChallenge?, confirmedAt: Date) async -> AuthenticationWipeResult {
+        if challenge != nil, !ResumeWindow.isOpen(confirmedAt: confirmedAt, now: Date()) {
+            return await base.authenticationWipe(target, satisfying: challenge, confirmedAt: confirmedAt)
+        }
         if let gate = await checkRoles(.authenticationWipe, on: target) {
             return AuthenticationWipeResult(outcome: gate)
         }
