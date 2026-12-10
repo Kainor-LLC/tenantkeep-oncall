@@ -8,16 +8,20 @@ import Foundation
 /// The line goes away by itself at `endsAt`, so no app update is needed to take it down.
 public enum EarlyPrice {
 
-    /// When the line stops showing: 31 January 2027 at 12:00 UTC, one instant for everyone.
+    /// When the line stops showing: 31 January 2027 at 10:00 UTC, one instant for everyone.
     /// The one place the end is written.
     ///
-    /// **Not midnight in the person's own time zone, on purpose** (PR3b, R1-4). 12:00 UTC is
-    /// February 1 00:00 in UTC+12, and the line must never sit beside a price that is no
-    /// longer the early one. Ending at local midnight would keep it up for most of a day in
-    /// the western zones after February 1 had begun in the eastern ones, where the full price
-    /// may already be in force. Losing the line for some hours of January 31 costs less than
-    /// labelling a higher price "Early price".
-    public static let endsAt = Date(timeIntervalSince1970: 1_801_396_800)
+    /// **Not midnight in the person's own time zone, on purpose** (PR3b, R1-4). The line must
+    /// never sit beside a price that is no longer the early one. Ending at local midnight would
+    /// keep it up for most of a day in the western zones after February 1 had begun in the
+    /// eastern ones, where the full price may already be in force. Losing the line for some
+    /// hours of January 31 costs less than labelling a higher price "Early price".
+    ///
+    /// **10:00 UTC, not 12:00** (PR3c, PR3b's R2-1). 10:00 UTC is February 1 00:00 in UTC+14
+    /// (Kiritimati), the first zone on Earth to reach February 1. 12:00 UTC is midnight only in
+    /// UTC+12, and UTC+13 (New Zealand daylight time, Tonga, Samoa) and UTC+14 begin February 1
+    /// one and two hours before it.
+    public static let endsAt = Date(timeIntervalSince1970: 1_801_389_600)
 
     /// The words under each plan while the early price runs.
     public static let line = "Early price. Subscribe by January 31 and keep this price for as long as you stay subscribed."

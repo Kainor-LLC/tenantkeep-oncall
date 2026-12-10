@@ -96,16 +96,16 @@ final class EarlyPriceLineTests: XCTestCase {
         "TenantKeep MSP, $49.99 per year",
     ]
 
-    func testAt1159UTCVoiceOverReadsEachPriceThenTheLine() throws {
-        XCTAssertEqual(try rows(at: try utc(31, 11, 59)), withoutLine.map { $0 + ", " + earlyLine })
+    func testAt0959UTCVoiceOverReadsEachPriceThenTheLine() throws {
+        XCTAssertEqual(try rows(at: try utc(31, 9, 59)), withoutLine.map { $0 + ", " + earlyLine })
     }
 
-    func testAt1200UTCTheLineIsGone() throws {
-        XCTAssertEqual(try rows(at: try utc(31, 12, 0)), withoutLine)
+    func testAt1000UTCTheLineIsGone() throws {
+        XCTAssertEqual(try rows(at: try utc(31, 10, 0)), withoutLine)
     }
 
     func testASubscriberIsNotShownTheLine() throws {
-        let before = try utc(31, 11, 59)
+        let before = try utc(31, 9, 59)
         for product in SubscriptionProduct.allCases {
             let read = try rows(subscription: SubscriptionEntitlement(activeProducts: [product]), at: before)
             XCTAssertEqual(read, withoutLine, product.rawValue)
@@ -113,11 +113,11 @@ final class EarlyPriceLineTests: XCTestCase {
     }
 
     func testSomeoneProThroughAnOrganizationLicenceSeesTheRowsWithoutTheLine() throws {
-        XCTAssertEqual(try rows(isPro: true, at: try utc(31, 11, 59)), withoutLine)
+        XCTAssertEqual(try rows(isPro: true, at: try utc(31, 9, 59)), withoutLine)
     }
 
     func testTheLineWaitsForTheAppStoresAnswer() throws {
-        XCTAssertEqual(try rows(answered: false, at: try utc(31, 11, 59)), withoutLine)
+        XCTAssertEqual(try rows(answered: false, at: try utc(31, 9, 59)), withoutLine)
     }
 
     /// A screen left open across the end: nothing outside the rows redraws them, and the line
@@ -212,17 +212,17 @@ final class EarlyPriceLineTests: XCTestCase {
     }
 
     func testTheLineIsDrawnUntilTheEnd() throws {
-        let before = try drawn(list(at: try utc(31, 11, 59)))
+        let before = try drawn(list(at: try utc(31, 9, 59)))
         XCTAssertTrue(before.contains("TenantKeep MSP"), before)
         XCTAssertTrue(before.contains("Early price"), before)
         XCTAssertTrue(before.contains("January 31"), before)
-        let after = try drawn(list(at: try utc(31, 12, 0)))
+        let after = try drawn(list(at: try utc(31, 10, 0)))
         XCTAssertTrue(after.contains("TenantKeep MSP"), after)
         XCTAssertFalse(after.contains("Early price"), after)
         let subscriber = try drawn(list(subscription: SubscriptionEntitlement(activeProducts: [.proMonthly]),
-                                        at: try utc(31, 11, 59)))
+                                        at: try utc(31, 9, 59)))
         XCTAssertFalse(subscriber.contains("Early price"), subscriber)
-        let organization = try drawn(list(isPro: true, at: try utc(31, 11, 59)))
+        let organization = try drawn(list(isPro: true, at: try utc(31, 9, 59)))
         XCTAssertTrue(organization.contains("TenantKeep MSP"), organization)
         XCTAssertFalse(organization.contains("Early price"), organization)
     }
