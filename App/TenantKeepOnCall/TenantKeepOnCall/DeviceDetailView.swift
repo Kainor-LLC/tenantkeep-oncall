@@ -1078,6 +1078,11 @@ final class DeviceDetailModel {
         case .differentAccount:
             let sentence = subject.named.prefix(1).uppercased() + subject.named.dropFirst()
             return "Microsoft signed in a different account, so TenantKeep did not use it and removed it from this device. \(sentence) wasn't shown."
+        case .underlying where error == AuthError.noWriteApp:
+            // The organization's own app registrations name no write app, so there is no app
+            // to ask the Mac reveals' permission through: Microsoft was never asked (A5d
+            // item 4). The Mac menu bar app's words for the same configuration.
+            return "Your organization's app registrations for TenantKeep have no write app, so \(subject.named) wasn't shown. Your organization can add one."
         case .underlying where RegistrationChecksPassed.refusalLine(for: error) != nil:
             // The Mac password and FileVault key reveals ask for their permission through
             // the organization's write app, which TenantKeep refused itself because the app

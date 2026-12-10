@@ -80,6 +80,13 @@ public struct GraphRequest: Sendable, Equatable {
     /// that POST a GET's retries. Set by the Kit that builds such a read and by nothing
     /// else: `ActionRunner` refuses any request carrying it, so a write cannot borrow it.
     public var readOnly: Bool
+    /// A read whose caller is written for `RegistrationChecksPassed.writeAppNotChecked`: when
+    /// its token is refused at the organization's unchecked write app, the refusal is thrown
+    /// as it is, as a write's is, rather than as `GraphError.transport(status: -1)`. Off by
+    /// default, so no other reader's catch meets an error it was not written for (A5c). Set
+    /// by an approval's stage lookup, so its decision says the write switches' plain line
+    /// rather than that the connection failed (A5d item 1).
+    public var carriesWriteAppRefusal = false
 
     /// Whether this client may send it again: a GET, or a POST marked `readOnly`. Never a
     /// PATCH or DELETE, whatever the flag says.
@@ -699,7 +706,10 @@ public final class GraphClient: Sendable {
 
     // MARK: - sending
 
-    /// One call, with the 429 policy applied. Throws `GraphError` and nothing else.
+    /// One call, with the 429 policy applied. Throws `GraphError`, or
+    /// `RegistrationChecksPassed.writeAppNotChecked` as it is when a write's token, or the
+    /// token of a read marked `carriesWriteAppRefusal`, was refused at the organization's
+    /// unchecked write app, before anything was sent.
     public func send(_ request: GraphRequest) async throws -> GraphResponse {
         try await perform(url: url(for: request), request: request)
     }
@@ -1014,8 +1024,9 @@ public final class GraphClient: Sendable {
                    endedBeforeSending: !sentOnce)
             throw error
         } catch let error as AuthError where error == RegistrationChecksPassed.writeAppNotChecked {
-            // A write's token refused at the organization's unchecked write app (`token(for:)`):
-            // recorded as a sign-in that failed, never sent, and thrown as it is (A5c item 5).
+            // A write's token refused at the organization's unchecked write app, or a read's
+            // that asked for the refusal (`token(for:)`): recorded as a sign-in that failed,
+            // never sent, and thrown as it is (A5c item 5, A5d item 1).
             record(request, status: nil, started: started, retries: retries, urlErrorCode: nil,
                    refusal: .signInFailed, requestId: nil, endedBeforeSending: true)
             throw error
@@ -1076,8 +1087,10 @@ public final class GraphClient: Sendable {
                 // A write's token refused because the organization's write app has not
                 // passed the checks: nothing was sent. Carried through as it is, so
                 // `ActionRunner` says the plain line instead of a transport failure's "may
-                // still have arrived" (A5c item 5). A read keeps the transport failure.
-                if !request.isRetryable, error == RegistrationChecksPassed.writeAppNotChecked { throw error }
+                // still have arrived" (A5c item 5). A read keeps the transport failure,
+                // unless it asked for the refusal (`carriesWriteAppRefusal`, A5d item 1).
+                if !request.isRetryable || request.carriesWriteAppRefusal,
+                   error == RegistrationChecksPassed.writeAppNotChecked { throw error }
                 throw GraphError.transport(status: -1)
             }
         } catch is CancellationError {

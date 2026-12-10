@@ -544,12 +544,15 @@ final class MacModel {
         // is no moment, after the sign-in library keeps the new person and before this goes
         // on, when an earlier pass still stands for them (A7d, A7c R1-2 and R2-1). The earlier
         // pass of the configuration in use is held here, and put back when the sign-in fails
-        // or is cancelled, so a kept sign-in from before is still restored (A7 R2-1).
+        // or is cancelled, so a kept sign-in from before is still restored (A7 R2-1). Only
+        // when the sign-in library keeps nobody it did not keep before: a sign-in that fails
+        // after Microsoft returned someone new leaves no pass standing for them (A5d item 7).
         let earlierPass = source.organization.flatMap { organization in
             checksPassed.passed(organization)
                 ? (organization: organization, writeAppSetUp: checksPassed.writeAppChecked(organization)) : nil
         }
         if source.organization != nil { checksPassed.clear() }
+        let keptBefore: Set<String>? = earlierPass == nil ? nil : await auth.keptPeople
         do {
             let signed = try await auth.signIn()
             // Under TenantKeep's app registrations, cleared only once Microsoft has returned
@@ -579,9 +582,16 @@ final class MacModel {
         } catch {
             // The earlier pass is put back, unless the configuration in use changed while
             // Microsoft's page was open, as an erase changes it: the erase removed the record,
-            // and it stays removed.
-            if let earlierPass, registrations == source {
-                checksPassed.record(earlierPass.organization, writeAppSetUp: earlierPass.writeAppSetUp)
+            // and it stays removed. Nor when the sign-in library now keeps someone it did not
+            // before the sign-in began, or either read could not tell: the earlier pass is not
+            // theirs. The caches are read first and the configuration compared after, with no
+            // suspension between the comparison and the record, so an erase that finishes
+            // during the read is seen (A5d-b R1-1).
+            if let earlierPass, let keptBefore {
+                let keptNow = await auth.keptPeople
+                if registrations == source, let keptNow, keptNow.isSubset(of: keptBefore) {
+                    checksPassed.record(earlierPass.organization, writeAppSetUp: earlierPass.writeAppSetUp)
+                }
             }
             // The iPhone's words for each failure, worded for the Mac, never the error's own
             // description; nothing for a cancel, as on the iPhone. A decline on Microsoft's
@@ -1325,6 +1335,11 @@ nonisolated protocol MacSignInSource: AuthManaging {
     var lastAuthFailure: AuthFailureDetail? { get async }
     func refuseSignIn(account: AdminAccount) async throws
     func forgetEveryone() async -> Bool
+    /// Everyone the sign-in caches hold, by the sign-in library's account identifier: read
+    /// before a sign-in and after one that fails, so an earlier pass is put back only when
+    /// the failed sign-in kept nobody new (A5d item 7). Nil when the caches could not tell,
+    /// and then no pass is put back.
+    var keptPeople: Set<String>? { get async }
 }
 
 /// What the launch's restore (`MacModel.start()`) asks of the sign-in manager besides: the

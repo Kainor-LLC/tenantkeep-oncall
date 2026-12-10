@@ -162,6 +162,22 @@ final class ApprovalLookupOutcomeTests: XCTestCase {
         }
     }
 
+    /// A5d item 1: the lookup's token refused at the organization's write app, unchecked or
+    /// not set up in its tenant (`MSALAuthManager` refuses it with `writeAppNotChecked`), says
+    /// the plain line the write switches say, not that the connection failed. Nothing is sent.
+    func testALookupRefusedAtTheWriteAppSaysThePlainLine() async {
+        let outcome = await decide(answering: .init(status: 200), auth: [RegistrationChecksPassed.writeAppNotChecked])
+        XCTAssertEqual(outcome, .failed(.refused(reason: RegistrationCheckResult.writeAppNotSetUpLine)))
+        XCTAssertEqual(StageStub.sent, [], "refused at the token")
+    }
+
+    /// Any other sign-in failure at the lookup's token keeps the cut-off line.
+    func testALookupWhoseTokenFailedOtherwiseKeepsTheCutOffLine() async {
+        let outcome = await decide(answering: .init(status: 200), auth: [.underlying("something else")])
+        XCTAssertEqual(outcome, .failed(.refused(reason: ApprovalsService.lookupCutOffLine)))
+        XCTAssertEqual(StageStub.sent, [])
+    }
+
     func testALookupCutOffOnTheNetworkSaysTheDecisionWasntSent() async {
         let outcome = await decide(answering: nil)
         XCTAssertEqual(outcome, .failed(.refused(reason: ApprovalsService.lookupCutOffLine)))

@@ -35,6 +35,7 @@ private actor FailingSignIn: MacSignInSource {
     func signOut(account: AdminAccount) async throws {}
     func refuseSignIn(account: AdminAccount) async throws {}
     func forgetEveryone() async -> Bool { true }
+    var keptPeople: Set<String>? { [] }
 }
 
 /// Eligible access read from a script: each read takes the next answer.

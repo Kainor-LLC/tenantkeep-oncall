@@ -202,7 +202,9 @@ organization also controls by which app it approves.
   client IDs and whether the write app was found, nothing about the person. Under your own app
   registrations that record is removed when a sign-in begins, before Microsoft's sign-in page
   opens, so it never stands for a person the checks have not seen. If the sign-in fails or is
-  cancelled, the earlier pass of the configuration in use is put back. If the app quits or the
+  cancelled, the earlier pass of the configuration in use is put back, unless the sign-in
+  library now keeps someone it did not keep when the sign-in began, or the app cannot tell;
+  then it stays removed and the next launch asks for a new sign-in. If the app quits or the
   Mac restarts while Microsoft's page is open, it is not put back, and at the next launch a kept
   sign-in is emptied and the menu asks for a new sign-in. Under TenantKeep's app registrations
   the record is replaced only once Microsoft returns an account.

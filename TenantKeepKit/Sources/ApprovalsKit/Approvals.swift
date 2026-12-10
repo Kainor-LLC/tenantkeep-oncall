@@ -476,6 +476,10 @@ public actor ApprovalsService: ApprovalsProviding {
     /// it temporary (`lookupUnexpectedLine`, L1). Those are `refused`, whose reason every
     /// screen shows as it is.
     static func lookupOutcome(_ error: Error) -> ActionOutcome {
+        // The lookup's token refused at the organization's write app, unchecked or not set up
+        // in its tenant: nothing was sent, and the decision says the plain line the write
+        // switches say, not that the connection failed (A5d item 1).
+        if let line = RegistrationChecksPassed.refusalLine(for: error) { return .failed(.refused(reason: line)) }
         guard let error = error as? GraphError else { return .failed(.refused(reason: lookupCutOffLine)) }
         switch error {
         case .notFound:                       return .failed(.notFound)
@@ -497,10 +501,12 @@ public actor ApprovalsService: ApprovalsProviding {
     /// The stage or step assigned to me that is still in progress.
     private func lookUpStage(_ approval: PendingApproval) async -> StageLookup {
         let route = Self.route(approval)
-        let lookup = GraphRequest(version: route.version, path: route.base + "/" + route.collection,
+        var lookup = GraphRequest(version: route.version, path: route.base + "/" + route.collection,
                                   template: approval.kind == .role ? "/roleManagement/directory/roleAssignmentApprovals/{id}/steps"
                                                                    : "/identityGovernance/privilegedAccess/group/assignmentApprovals/{id}/stages",
                                   scopes: [route.scope])
+        // An unchecked write app's refusal comes back as it is, for `lookupOutcome`'s line.
+        lookup.carriesWriteAppRefusal = true
         let stages: [StageRecord]
         do {
             stages = try await graph.collection(StageRecord.self, from: lookup, maxPages: 1).items

@@ -239,22 +239,44 @@ struct MacRolesView: View {
     @State private var duration = ActivationRequest.defaultDuration
     @State private var outcome: String?
 
+    /// What the view says above the list (L8 item 5, so a test sees what it shows).
+    enum Notice: Equatable {
+        case reading
+        /// The read failed with this line; `tryAgain` when a first read was cut off.
+        case failed(String, tryAgain: Bool)
+        /// A read found nothing eligible.
+        case nothingToActivate
+        case none
+    }
+
+    static func notice(for model: MacModel) -> Notice {
+        if model.rolesLoading { return .reading }
+        if let error = model.rolesError {
+            // A first read cut off: nothing is known yet, so a way to read it again (C3).
+            return .failed(error, tryAgain: error == MenuBarActivation.interruptedReadLine)
+        }
+        // The iPhone's words for a check that found nothing (L1).
+        if model.roles.saysNothingToActivate { return .nothingToActivate }
+        return .none
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if model.rolesLoading {
+            switch Self.notice(for: model) {
+            case .reading:
                 ProgressView("Reading eligible roles").controlSize(.small)
-            } else if let error = model.rolesError {
+            case .failed(let error, let tryAgain):
                 Text(error).font(.caption).foregroundStyle(.secondary)
                 MacSignInAgain(model: model, read: .roles)
-                // A first read cut off: nothing is known yet, so a way to read it again (C3).
-                if error == MenuBarActivation.interruptedReadLine {
+                if tryAgain {
                     Button("Try again") { Task { await model.loadRoles() } }
                 }
-            } else if model.roles.saysNothingToActivate {
-                // The iPhone's words for a check that found nothing (L1).
+            case .nothingToActivate:
                 Text(ActivationLines.nothingToActivateTitle).font(.caption.weight(.semibold))
                 Text(ActivationLines.nothingToActivateExplanation).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            case .none:
+                EmptyView()
             }
             ForEach(model.eligible, id: \.id) { access in
                 Button {

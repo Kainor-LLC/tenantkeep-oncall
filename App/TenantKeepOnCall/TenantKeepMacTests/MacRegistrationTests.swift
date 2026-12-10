@@ -20,7 +20,7 @@ import PrivilegedAccessKit
 // held-back sign-in and says why.
 //
 // What no test here reaches: `MSALAuthManager` itself (the sign-in at the organization's tenant
-// authority, its `forgetEveryone`, `keepsAnyone`, its refusal of a restore or of a write-app
+// authority, its `forgetEveryone`, `keepsAnyone`, `keptPeople`, its refusal of a restore or of a write-app
 // token under the record it is handed), going live after a restore (that needs the real
 // sign-in manager), and the menu's SwiftUI, "Try the demo" disabled while signing in included.
 // The sign-in manager is stood in for by `StandInSignIn`, as the C9 tests do. That `prepare()`
@@ -105,20 +105,46 @@ private actor StandInSignIn: MacRestoreSource {
     func refuseRestore(account: AdminAccount) async throws { refusedRestores.append(account) }
     var lastSessionStanding: SessionStanding? { nil }
     var keepsAnyone: Bool { kept }
+    var keptPeople: Set<String>? { kept ? [account.id] : [] }
 }
 
 /// A sign-in that fails with `error`, after running `during` where Microsoft's page would be
-/// open.
+/// open. Its caches hold `keeping`, and `caching`, when given, is kept by the sign-in before it
+/// fails, as the sign-in library keeps a person Microsoft returned. A read of the caches after
+/// the sign-in runs `whileReading` before it answers, where an erase can finish, and answers
+/// nil (could not tell) before the sign-in when `unreadableBefore` and after it when
+/// `unreadableAfter`.
 private actor RefusedSignIn: MacSignInSource {
     let error: Error
     let during: (@Sendable () async -> Void)?
-    init(_ error: Error, during: (@Sendable () async -> Void)? = nil) {
+    let caching: String?
+    let whileReading: (@Sendable () async -> Void)?
+    let unreadableBefore: Bool
+    let unreadableAfter: Bool
+    private var people: Set<String>
+    private var signedIn = false
+    init(_ error: Error, during: (@Sendable () async -> Void)? = nil, keeping: Set<String> = [], caching: String? = nil,
+         whileReading: (@Sendable () async -> Void)? = nil, unreadableBefore: Bool = false, unreadableAfter: Bool = false) {
         self.error = error
         self.during = during
+        self.people = keeping
+        self.caching = caching
+        self.whileReading = whileReading
+        self.unreadableBefore = unreadableBefore
+        self.unreadableAfter = unreadableAfter
     }
     func signIn() async throws -> AdminAccount {
         if let during { await during() }
+        if let caching { people.insert(caching) }
+        signedIn = true
         throw error
+    }
+    var keptPeople: Set<String>? {
+        get async {
+            guard signedIn else { return unreadableBefore ? nil : people }
+            if let whileReading { await whileReading() }
+            return unreadableAfter ? nil : people
+        }
     }
     var lastAuthFailure: AuthFailureDetail? { nil }
     var currentAccount: AdminAccount? { nil }
@@ -1084,6 +1110,73 @@ final class MacRegistrationTests: XCTestCase {
 
         XCTAssertEqual(model.registrations, .kainor)
         XCTAssertFalse(model.checksPassed.passed(organization))
+    }
+
+    /// A5d item 7 (A7d R2-1): a sign-in that fails after the sign-in library kept someone it
+    /// did not keep before does not put the earlier pass back, so no pass stands for a person
+    /// the checks have not seen, and the next launch does not restore them.
+    func testAFailedSignInThatKeptSomeoneNewLeavesThePassRemoved() async throws {
+        let (model, _, account) = try await heldModel(write: writeApp)
+        let organization = try XCTUnwrap(model.registrations.organization)
+        model.checksPassed.record(organization, writeAppSetUp: true)
+        model.signInStandIn = RefusedSignIn(AuthError.tenantMismatch, keeping: [account.id], caching: "someone.new")
+
+        await model.signIn()
+
+        XCTAssertFalse(model.checksPassed.passed(organization))
+        XCTAssertFalse(model.checksPassed.writeAppChecked(organization))
+    }
+
+    /// The same failure when the sign-in library keeps nobody new, the person kept before
+    /// signing in again included, puts the earlier pass back as it was.
+    func testAFailedSignInThatKeptNobodyNewPutsThePassBack() async throws {
+        let (model, _, account) = try await heldModel(write: writeApp)
+        let organization = try XCTUnwrap(model.registrations.organization)
+        for caching in [nil, account.id] {
+            model.checksPassed.record(organization, writeAppSetUp: true)
+            model.signInStandIn = RefusedSignIn(AuthError.tenantMismatch, keeping: [account.id], caching: caching)
+
+            await model.signIn()
+
+            XCTAssertTrue(model.checksPassed.passed(organization))
+            XCTAssertTrue(model.checksPassed.writeAppChecked(organization))
+        }
+    }
+
+    /// A5d-b R1-1: an erase that finishes while the caches are read after a failed sign-in
+    /// (the read queues behind the erase's emptying on the sign-in manager) removes the record
+    /// and puts TenantKeep's back in use, and the earlier pass stays removed.
+    func testAnEraseDuringTheReadAfterAFailedSignInKeepsThePassRemoved() async throws {
+        let (model, _, account) = try await heldModel(write: writeApp)
+        let organization = try XCTUnwrap(model.registrations.organization)
+        model.checksPassed.record(organization, writeAppSetUp: true)
+        let record = model.checksPassed
+        let inUse = model.registrationsInUse
+        model.signInStandIn = RefusedSignIn(AuthError.userCancelled, keeping: [account.id], whileReading: {
+            record.clear()
+            inUse.adopt(.kainor)
+        })
+
+        await model.signIn()
+
+        XCTAssertEqual(model.registrations, .kainor)
+        XCTAssertFalse(model.checksPassed.passed(organization), "the pass was put back after the erase")
+    }
+
+    /// A5d-b R1-2: when the caches cannot tell who they hold, before the sign-in or after it,
+    /// the earlier pass is not put back.
+    func testAFailedSignInWhoseCachesCannotTellLeavesThePassRemoved() async throws {
+        let (model, _, account) = try await heldModel(write: writeApp)
+        let organization = try XCTUnwrap(model.registrations.organization)
+        for unreadableBefore in [true, false] {
+            model.checksPassed.record(organization, writeAppSetUp: true)
+            model.signInStandIn = RefusedSignIn(AuthError.tenantMismatch, keeping: [account.id],
+                                                unreadableBefore: unreadableBefore, unreadableAfter: !unreadableBefore)
+
+            await model.signIn()
+
+            XCTAssertFalse(model.checksPassed.passed(organization), unreadableBefore ? "unreadable before" : "unreadable after")
+        }
     }
 
     /// Under TenantKeep's registrations no pass is read, and a sign-in that does not finish

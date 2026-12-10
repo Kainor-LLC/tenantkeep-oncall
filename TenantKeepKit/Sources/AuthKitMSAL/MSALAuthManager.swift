@@ -244,7 +244,7 @@ public actor MSALAuthManager: AuthManaging {
         // Under an organization's configuration with no write app there is nothing to sign
         // into for a write, and Kainor's write registration is not used in its place.
         guard let resolved = registrations().resolve(registration) else {
-            throw AuthError.underlying("the organization's configuration has no write app")
+            throw AuthError.noWriteApp
         }
         if let existing = applications[resolved] { return existing }
         let made = try Self.makeApplication(resolved, config: config)
@@ -1054,6 +1054,24 @@ public actor MSALAuthManager: AuthManaging {
     /// restore, so the sign-in screen can say that a kept sign-in was ended by it (A4, R1-1).
     public var keepsAnyone: Bool {
         AppRegistration.allCases.contains { !cachedPeople(on: $0).isEmpty }
+    }
+
+    /// Everyone any registration's cache holds, by MSAL's account identifier. Read by the Mac
+    /// menu bar app before a sign-in and after one that fails, so it puts an earlier pass of
+    /// the checks back only when the sign-in kept nobody new (A5d item 7, from A7d R2-1).
+    /// Nil when that cannot be told: a cache that could not be read, or an account with no
+    /// identifier, which could be someone new. A registration the configuration in use has
+    /// no app for (no write app) has no cache, and holds nobody (A5d-b R1-2).
+    public var keptPeople: Set<String>? {
+        var people = Set<String>()
+        for registration in AppRegistration.allCases where registrations().resolve(registration) != nil {
+            guard let app = try? application(for: registration), let accounts = try? app.allAccounts() else { return nil }
+            for account in accounts {
+                guard let person = account.identifier, !person.isEmpty else { return nil }
+                people.insert(person)
+            }
+        }
+        return people
     }
 
     /// Deletes everything left in the Keychain group the sign-in cache has to itself, and

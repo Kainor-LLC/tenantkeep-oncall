@@ -39,6 +39,7 @@ private actor FailingSignIn: MacSignInSource {
     func signOut(account: AdminAccount) async throws {}
     func refuseSignIn(account: AdminAccount) async throws {}
     func forgetEveryone() async -> Bool { true }
+    var keptPeople: Set<String>? { [] }
 }
 
 /// A sign-in to `tenant` whose read token holds `granted`, in Microsoft's shape.
@@ -60,6 +61,7 @@ private actor GrantingSignIn: MacSignInSource {
     func signOut(account: AdminAccount) async throws {}
     func refuseSignIn(account: AdminAccount) async throws {}
     func forgetEveryone() async -> Bool { true }
+    var keptPeople: Set<String>? { [] }
 }
 
 /// Eligible access that answers `read`, and whose activation throws `activation`.

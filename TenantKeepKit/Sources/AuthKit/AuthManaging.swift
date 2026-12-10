@@ -102,6 +102,12 @@ public enum AuthError: Error, Sendable, Equatable, SessionEndCarrying {
         if case .sessionEnded(let heard) = self { return heard }
         return nil
     }
+
+    /// What a token through a write registration is refused with under an organization's
+    /// own app registrations that name no write app: there is nothing to sign into, and
+    /// Kainor's write registration is not used in its place, so Microsoft is never asked.
+    /// Named so a screen can say so in plain words, as the Mac reveals do (A5d item 4).
+    public static let noWriteApp = AuthError.underlying("the organization's configuration has no write app")
 }
 
 /// Where a refused refresh that ended the session was heard: in the person's own
