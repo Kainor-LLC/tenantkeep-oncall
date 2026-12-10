@@ -45,7 +45,10 @@ final class DiagnosticsSendAsTests: XCTestCase {
     func test_aLongReportIsNotTrimmedInTheFile() async throws {
         guard #available(iOS 18.2, *) else { throw XCTSkip("exported(as:) needs iOS 18.2") }
         let r = DiagnosticsRecorder(failureCapacity: 200, successCapacity: 200)
-        for i in 0..<120 { await r.record(.graphRead, .throttled, httpStatus: 429, durationMs: i) }
+        // Each on its own endpoint, so no two are alike and none folds into another (C10c).
+        for i in 0..<120 {
+            await r.record(.graphRead, .throttled, httpStatus: 429, endpointTemplate: "/v1.0/users?page\(i)", durationMs: i)
+        }
         let env = DiagnosticEnvironment(appVersion: "2.1", buildNumber: "1", osVersion: "iOS 27.1",
                                         deviceModel: "iPhone18,1", tenantId: nil)
         let full = await r.buildReport(environment: env, includeTenantId: false)

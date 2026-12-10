@@ -118,13 +118,19 @@ public final class GraphResponseTracer: @unchecked Sendable {
 /// binds one of these around each token request; the sign-in manager, which keeps the
 /// allowlisted detail of every failure it meets, notes the code in whichever is bound. A
 /// task-local, so a code is never given to a call other than the one whose token request met
-/// it, however many reads ask for tokens at once. A number only: nothing else of the failure
-/// crosses.
+/// it, however many reads ask for tokens at once. A number only crosses to the Graph call.
+///
+/// The sign-in manager notes the failure's whole allowlisted detail too (`detail`), for a
+/// caller that records the token request itself: the Mac menu bar app's session line reads
+/// it, so it never carries the codes of an earlier request the manager kept for its last
+/// failure (C10c, C10b's review R2-1). Nil when no request made in the bound task failed, as
+/// when the token request threw before asking Microsoft anything.
 public final class TokenRequestNote: @unchecked Sendable {
     @TaskLocal public static var current: TokenRequestNote?
 
     private let lock = NSLock()
     private var code: Int?
+    private var noted: AuthFailureDetail?
 
     public init() {}
 
@@ -135,9 +141,24 @@ public final class TokenRequestNote: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// The allowlisted detail of the token request's failure, and with it its URL system code.
+    public func noteFailure(_ detail: AuthFailureDetail) {
+        lock.lock()
+        noted = detail
+        code = detail.urlErrorCode
+        lock.unlock()
+    }
+
     public var urlErrorCode: Int? {
         lock.lock()
         defer { lock.unlock() }
         return code
+    }
+
+    /// The detail noted by `noteFailure(_:)`, or nil when none was.
+    public var detail: AuthFailureDetail? {
+        lock.lock()
+        defer { lock.unlock() }
+        return noted
     }
 }

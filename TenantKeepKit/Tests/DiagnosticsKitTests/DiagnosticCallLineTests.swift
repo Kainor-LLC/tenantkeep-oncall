@@ -161,8 +161,9 @@ final class DiagnosticCallLineTests: XCTestCase {
         let r = DiagnosticsRecorder(failureCapacity: 10, successCapacity: 10)
         let screen = screenLine(.claimsChallenge, http: 401, call: 20)
         await r.record(screen)
-        for _ in 0..<10 {
-            await r.record(DiagnosticEvent(operation: .graphRead, outcome: .throttled, httpStatus: 429))
+        // Ten different lines: a full ring folds identical ones rather than let a line go (C10c).
+        for i in 0..<10 {
+            await r.record(DiagnosticEvent(operation: .graphRead, outcome: .throttled, httpStatus: 429, endpointTemplate: "/v1.0/f\(i)"))
         }
         await r.record(clientLine(.notAuthorized, http: 401, call: 20))
         let calls = await r.calls(under: screen.id)
@@ -225,8 +226,9 @@ final class DiagnosticCallLineTests: XCTestCase {
         let screen = DiagnosticEvent(operation: .graphRead, outcome: .notAuthorized, endpointTemplate: Self.screenEndpoint,
                                      outcomeOfGraphCall: 50, outcomeOfOtherGraphCalls: [51])
         await r.record(screen)
-        for _ in 0..<10 {
-            await r.record(DiagnosticEvent(operation: .graphRead, outcome: .throttled, httpStatus: 429))
+        // Ten different lines: a full ring folds identical ones rather than let a line go (C10c).
+        for i in 0..<10 {
+            await r.record(DiagnosticEvent(operation: .graphRead, outcome: .throttled, httpStatus: 429, endpointTemplate: "/v1.0/f\(i)"))
         }
         await r.record(clientLine(.notAuthorized, http: nil, call: 50))
         await r.record(clientLine(.consentRequired, http: nil, call: 51))

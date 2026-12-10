@@ -140,7 +140,8 @@ final class DiagnosticReportShapeTests: XCTestCase {
         await r.record(.graphRead, .success, durationMs: 3)
         await r.record(.graphRead, .throttled, durationMs: 4)
         await r.record(.graphRead, .success, durationMs: 5)
-        let report = await r.buildReport(environment: environment, includeTenantId: false)
+        // The two graphRead successes would fold into one entry; this pins the order of each event.
+        let report = await r.buildReport(environment: environment, includeTenantId: false, foldingRepeats: false)
         let all = lines(report)
         let headerIndex = all.firstIndex { $0.hasPrefix("== Recent events") }!
         let events = Array(all[(headerIndex + 1)...])
@@ -173,7 +174,7 @@ final class DiagnosticReportShapeTests: XCTestCase {
     /// length the tester saw is the next test.
     func test_aClippedEmailWithoutLineBreaksStillHoldsTheSummary() async {
         let r = await testersRecorder()
-        let report = await r.buildReport(environment: environment, includeTenantId: false)
+        let report = await r.buildReport(environment: environment, includeTenantId: false, foldingRepeats: false)
         let body = DiagnosticReportText.emailBody(fromFullReport: report, eventLimit: 40)
         let runTogether = body.replacingOccurrences(of: "\n", with: "")
         let clipAt = runTogether.range(of: "[F1]")!.lowerBound
@@ -292,6 +293,9 @@ final class DiagnosticReportShapeTests: XCTestCase {
 
     // MARK: - trimming for email
 
+    /// Every event alike apart from its duration, so the reports built from it pass
+    /// `foldingRepeats: false` to pin the list and the trim one event per line. Folding
+    /// itself is pinned in DiagnosticLeftoversTests.
     private func recorder(failures: Int, successes: Int) async -> DiagnosticsRecorder {
         let r = DiagnosticsRecorder(failureCapacity: 200, successCapacity: 200)
         // Interleaved, so trimming by position in the old way would mix them.
@@ -304,7 +308,7 @@ final class DiagnosticReportShapeTests: XCTestCase {
 
     func test_trimmingKeepsFailuresBeforeSuccessesAndSaysWhatItLeftOut() async {
         let r = await recorder(failures: 30, successes: 30)
-        let report = await r.buildReport(environment: environment, includeTenantId: false)
+        let report = await r.buildReport(environment: environment, includeTenantId: false, foldingRepeats: false)
             + "\n\nLast sign-in or token failure\n  auth=silent  msal=-50002"
         let trimmed = DiagnosticReportText.trimmedForEmail(report, eventLimit: 40)
         let all = lines(trimmed)
@@ -328,7 +332,7 @@ final class DiagnosticReportShapeTests: XCTestCase {
 
     func test_trimmingWithMoreFailuresThanTheLimitKeepsTheNewestFailuresOnly() async {
         let r = await recorder(failures: 50, successes: 5)
-        let report = await r.buildReport(environment: environment, includeTenantId: false)
+        let report = await r.buildReport(environment: environment, includeTenantId: false, foldingRepeats: false)
         let trimmed = DiagnosticReportText.trimmedForEmail(report, eventLimit: 40)
         let all = lines(trimmed)
         XCTAssertEqual(all.filter { $0.hasPrefix("[F") }.count, 40)
@@ -398,7 +402,7 @@ final class DiagnosticReportShapeTests: XCTestCase {
     /// A trimmed email moves the summary too, and keeps the trimming note and the tail.
     func test_aTrimmedEmailBodyAlsoPutsTheSummaryFirst() async {
         let r = await recorder(failures: 50, successes: 5)
-        let report = await r.buildReport(environment: environment, includeTenantId: false)
+        let report = await r.buildReport(environment: environment, includeTenantId: false, foldingRepeats: false)
             + "\n\nLast sign-in or token failure\n  auth=silent  msal=-50002"
         let all = lines(DiagnosticReportText.emailBody(fromFullReport: report, eventLimit: 40))
         let g1 = all.firstIndex { $0.hasPrefix("[G1] 50x") }!

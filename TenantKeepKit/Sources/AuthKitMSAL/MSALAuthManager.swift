@@ -779,8 +779,9 @@ public actor MSALAuthManager: AuthManaging {
             kept.keep(detail)
             // The Graph call this token was asked for, if one was, records the code with its
             // own outcome: a silent renewal that dropped during a module read recorded none
-            // (item 20).
-            TokenRequestNote.current?.noteFailure(urlErrorCode: detail.urlErrorCode)
+            // (item 20). The whole detail goes with it, for a caller that records the request
+            // itself, such as the Mac's session line (C10c).
+            TokenRequestNote.current?.noteFailure(detail)
             // A silent request whose refresh token Entra refused, read by the session check's
             // own rules where it was asked (`SilentRequest`): the session has ended and has
             // been ended, whichever request heard it first (fix 5a), and the screen that

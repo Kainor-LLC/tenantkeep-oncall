@@ -4,6 +4,7 @@ import AuthKit
 import DiagnosticsKit
 import InventoryKit
 import PrivilegedAccessKit
+import TenantPulseKit
 @testable import TenantKeep_Menu_Bar
 
 // C10b, the Mac menu bar app's diagnostics. These run `MacModel` itself, as M1's tests do: a
@@ -14,8 +15,10 @@ import PrivilegedAccessKit
 // iPhone's report is checked (DiagnosticsKitTests' `test_reportContainsNoFreeText`).
 //
 // What no test here reaches: `MSALAuthManager` (`checkSession()` asks it alone, so its call
-// is not run here; the line it records is built by `MacDiagnostics.sessionTokenEvent`, run
-// by value below; the session check's own recording is run
+// is not run here; the request is run through `MacDiagnostics.sessionTokenFailure` and the
+// line it records is built by `MacDiagnostics.sessionTokenEvent`, both run below with a
+// stand-in that notes its failure where the manager does; that the manager notes it is not
+// run; the session check's own recording is run
 // through `MacDiagnostics.recordingSessionCheck`, and `prepare()`'s use of it is not),
 // a live activation (it needs the session check `prepare()` makes; the demo path runs the
 // same recording wrapper), opening the mail app, and the menu's SwiftUI.
@@ -325,7 +328,7 @@ final class MacDiagnosticsTests: XCTestCase {
     /// network failure as `.underlying` and keeps the URL system's code with the request.
     func testTheSessionLinesNetworkFailureCarriesTheKeptCode() {
         let kept = AuthFailureDetail(step: .tokenSilent, urlErrorCode: -1009)
-        let event = MacDiagnostics.sessionTokenEvent(for: AuthError.underlying("offline"), kept: kept)
+        let event = MacDiagnostics.sessionTokenEvent(for: AuthError.underlying("offline"), noted: kept)
         XCTAssertEqual(event.operation, .tokenSilent)
         XCTAssertEqual(event.outcome, .transportError)
         XCTAssertEqual(event.urlErrorCode, -1009)
@@ -333,7 +336,7 @@ final class MacDiagnosticsTests: XCTestCase {
 
     func testTheSessionLineNeverTakesAnotherStepsDetail() {
         let kept = AuthFailureDetail(step: .signIn, aadErrorCode: "AADSTS50076", urlErrorCode: -1009)
-        let event = MacDiagnostics.sessionTokenEvent(for: AuthError.underlying("offline"), kept: kept)
+        let event = MacDiagnostics.sessionTokenEvent(for: AuthError.underlying("offline"), noted: kept)
         XCTAssertEqual(event.outcome, .unknown)
         XCTAssertNil(event.urlErrorCode)
         XCTAssertNil(event.aadErrorCode)
@@ -342,7 +345,7 @@ final class MacDiagnosticsTests: XCTestCase {
     func testTheSessionLinesInteractionRequiredCarriesTheKeptCodes() {
         let kept = AuthFailureDetail(step: .tokenSilent, msalErrorCode: -50002, aadErrorCode: "AADSTS50076",
                                      correlationId: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0")
-        let event = MacDiagnostics.sessionTokenEvent(for: AuthError.interactionRequired, kept: kept)
+        let event = MacDiagnostics.sessionTokenEvent(for: AuthError.interactionRequired, noted: kept)
         XCTAssertEqual(event.outcome, .notAuthorized)
         XCTAssertEqual(event.aadErrorCode, "AADSTS50076")
         XCTAssertEqual(event.msalErrorCode, -50002)
@@ -352,14 +355,91 @@ final class MacDiagnosticsTests: XCTestCase {
 
     func testTheSessionLinesNoAccountTakesNoEarlierRequestsDetail() {
         let kept = AuthFailureDetail(step: .tokenSilent, aadErrorCode: "AADSTS50076", urlErrorCode: -1009)
-        let event = MacDiagnostics.sessionTokenEvent(for: AuthError.noAccount, kept: kept)
+        let event = MacDiagnostics.sessionTokenEvent(for: AuthError.noAccount, noted: kept)
         XCTAssertEqual(event.outcome, .missingIdentifier)
         XCTAssertNil(event.aadErrorCode)
         XCTAssertNil(event.urlErrorCode)
     }
 
+    /// The session line's request, as `checkSession()` makes it (C10c, R2-1). `Manager` stands
+    /// in for the sign-in manager: it keeps the detail of the last request that failed, as
+    /// `lastAuthFailure` does, and notes a failing request's detail in the bound note, where
+    /// `MSALAuthManager.recording` notes it.
+    private actor Manager {
+        var lastAuthFailure: AuthFailureDetail?
+        /// A request to Microsoft that fails with `detail`.
+        func failingRequest(_ detail: AuthFailureDetail) throws {
+            lastAuthFailure = detail
+            TokenRequestNote.current?.noteFailure(detail)
+            throw AuthError.underlying("offline")
+        }
+        /// Thrown before any request: nobody held by the registration.
+        func nothingAsked() throws { throw AuthError.interactionRequired }
+        /// A request that succeeded, then refused: another organization answered.
+        func answeredByAnother() throws { throw AuthError.tenantMismatch }
+    }
+
+    private let earlier = AuthFailureDetail(step: .tokenSilent, msalErrorCode: -50002, aadErrorCode: "AADSTS50076",
+                                            correlationId: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", urlErrorCode: -1005)
+
+    func testTheSessionLineNeverCarriesAnEarlierRequestsCodes() async throws {
+        let manager = Manager()
+        // An earlier silent request failed, and the manager kept it.
+        _ = await MacDiagnostics.sessionTokenFailure { try await manager.failingRequest(self.earlier) }
+        let kept = await manager.lastAuthFailure
+        XCTAssertEqual(kept, earlier)
+
+        for request in [{ try await manager.nothingAsked() }, { try await manager.answeredByAnother() }] as [@Sendable () async throws -> Void] {
+            let answer = await MacDiagnostics.sessionTokenFailure(request)
+            let failed = try XCTUnwrap(answer)
+            XCTAssertNil(failed.noted, "nothing was noted for this request")
+            let event = MacDiagnostics.sessionTokenEvent(for: failed.error, noted: failed.noted)
+            XCTAssertNil(event.aadErrorCode, event.reportLine)
+            XCTAssertNil(event.msalErrorCode, event.reportLine)
+            XCTAssertNil(event.correlationId, event.reportLine)
+            XCTAssertNil(event.urlErrorCode, event.reportLine)
+            // What the old line read, the manager's kept detail, would have carried them.
+            XCTAssertEqual(MacDiagnostics.sessionTokenEvent(for: failed.error, noted: kept).aadErrorCode, "AADSTS50076")
+        }
+    }
+
+    func testTheSessionLineCarriesItsOwnRequestsCodes() async throws {
+        let manager = Manager()
+        let own = AuthFailureDetail(step: .tokenSilent, msalErrorCode: -50000, correlationId: "11111111-2222-4333-8444-555555555555",
+                                    urlErrorCode: -1009)
+        let answer = await MacDiagnostics.sessionTokenFailure { try await manager.failingRequest(own) }
+        let failed = try XCTUnwrap(answer)
+        XCTAssertEqual(failed.noted, own)
+        let event = MacDiagnostics.sessionTokenEvent(for: failed.error, noted: failed.noted)
+        XCTAssertEqual(event.outcome, .transportError)
+        XCTAssertEqual(event.urlErrorCode, -1009)
+        XCTAssertEqual(event.msalErrorCode, -50000)
+        XCTAssertEqual(event.correlationId, "11111111-2222-4333-8444-555555555555")
+
+        let succeeded = await MacDiagnostics.sessionTokenFailure {}
+        XCTAssertNil(succeeded, "a request that succeeded")
+    }
+
+    /// A request that fails beside the session line's, with a note of its own, never lends
+    /// the session line its detail, though the manager keeps it as its last failure.
+    func testARequestBesideTheSessionLinesLendsItNothing() async throws {
+        let manager = Manager()
+        let earlier = self.earlier
+        async let beside = MacDiagnostics.sessionTokenFailure { try await manager.failingRequest(earlier) }
+        async let own = MacDiagnostics.sessionTokenFailure {
+            try await Task.sleep(for: .milliseconds(50))
+            try await manager.nothingAsked()
+        }
+        let (besideAnswer, ownAnswer) = await (beside, own)
+        XCTAssertEqual(besideAnswer?.noted, earlier)
+        let failed = try XCTUnwrap(ownAnswer)
+        XCTAssertNil(failed.noted)
+        let kept = await manager.lastAuthFailure
+        XCTAssertEqual(kept, earlier)
+    }
+
     func testTheSessionLinesOwnURLErrorIsATransportError() {
-        let event = MacDiagnostics.sessionTokenEvent(for: URLError(.notConnectedToInternet), kept: nil)
+        let event = MacDiagnostics.sessionTokenEvent(for: URLError(.notConnectedToInternet), noted: nil)
         XCTAssertEqual(event.outcome, .transportError)
         XCTAssertEqual(event.urlErrorCode, -1009)
     }
@@ -451,11 +531,14 @@ final class MacDiagnosticsTests: XCTestCase {
     }
 
     /// More events than the emailed body holds (R1-2): the trimmed line names the Mac's own
-    /// menu item, not the iPhone's Share full report.
+    /// menu item, not the iPhone's Share full report, and DiagnosticsKit is given the name
+    /// rather than its words being swapped afterwards (C10c, R2-2). The events differ, so none
+    /// fold.
     func testATrimmedEmailNamesTheMacsOwnMenuItem() async throws {
         let model = demoModel()
-        for _ in 0..<(MacDiagnostics.emailedEventLimit + 5) {
-            await model.diagnostics.record(DiagnosticEvent(operation: .tokenSilent, outcome: .transportError, urlErrorCode: -1009))
+        for code in 0..<(MacDiagnostics.emailedEventLimit + 5) {
+            await model.diagnostics.record(DiagnosticEvent(operation: .tokenSilent, outcome: .transportError,
+                                                           urlErrorCode: -1000 - code))
         }
         var opened: [URL] = []
         let pasteboard = NSPasteboard(name: NSPasteboard.Name("TenantKeepMacTests." + UUID().uuidString))
@@ -467,10 +550,102 @@ final class MacDiagnosticsTests: XCTestCase {
         XCTAssertTrue(text.contains("Trimmed for email"), text)
         XCTAssertTrue(text.contains("Use Copy Diagnostic Report for the complete list."), text)
         XCTAssertFalse(text.contains("Share full report"), text)
+        XCTAssertEqual(MacDiagnostics.fullReportAction, "Copy Diagnostic Report")
         // The iPhone's body is DiagnosticsKit's and still names its own button.
         let full = await model.diagnosticReport()
         XCTAssertTrue(DiagnosticReportText.emailBody(fromFullReport: full, eventLimit: MacDiagnostics.emailedEventLimit)
-            .contains(MacDiagnostics.phoneFullReportSentence))
+            .contains("Use Share full report for the complete list."))
+        // The Mac's body is DiagnosticsKit's, given the Mac's name, with nothing done after.
+        XCTAssertEqual(MacDiagnostics.emailBody(report: full),
+                       DiagnosticReportText.emailBody(fromFullReport: full, eventLimit: MacDiagnostics.emailedEventLimit,
+                                                      fullReportAction: "Copy Diagnostic Report"))
+    }
+
+    // MARK: - repeats folded (C10c)
+
+    /// A Mac left offline records the same failure at every status read. Its report and its
+    /// email list a run of them as one entry with the count and the first and last time.
+    func testTheMacsReportFoldsRepeatsInARow() async throws {
+        let model = demoModel()
+        for _ in 0..<60 {
+            await model.diagnostics.record(DiagnosticEvent(operation: .tokenSilent, outcome: .transportError, urlErrorCode: -1009))
+        }
+        await model.diagnostics.record(DiagnosticEvent(operation: .signIn, outcome: .userCancelled))
+
+        let report = await model.diagnosticReport()
+        let failures = report.split(separator: "\n").filter { $0.hasPrefix("[F") }
+        XCTAssertEqual(failures.count, 2, report)
+        XCTAssertTrue(failures[0].hasSuffix("  signIn  userCancelled"), String(failures[0]))
+        XCTAssertTrue(failures[1].contains(", 60 times  tokenSilent  transportError  urlError=-1009"), String(failures[1]))
+        XCTAssertTrue(report.contains("[G1] 60x  tokenSilent  transportError  urlError=-1009"), report)
+
+        var opened: [URL] = []
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("TenantKeepMacTests." + UUID().uuidString))
+        defer { pasteboard.releaseGlobally() }
+        _ = await model.emailDiagnosticReport(open: { opened.append($0); return true }, pasteboard: pasteboard)
+        let text = try XCTUnwrap(opened.first?.absoluteString.removingPercentEncoding)
+        XCTAssertFalse(text.contains("Trimmed for email"), "61 events are two entries, under the limit")
+        XCTAssertTrue(text.contains(", 60 times  tokenSilent"), text)
+    }
+
+    // MARK: - demo marked (C10c, R1-5)
+
+    func testDemoReadsAndActivationsAreMarkedAsDemo() async {
+        let refused = PrivilegedAccessError.serviceError(status: 400, code: "RoleAssignmentExists")
+        let model = demoModel(ScriptedAccess(read: .success([helpdesk]), activation: refused))
+
+        await model.devicesTabOpened()
+        await model.loadRoles()
+        _ = await model.activate(helpdesk, justification: "x", duration: "PT1H")
+
+        let recorded = await events(model)
+        XCTAssertEqual(recorded.map(\.operation), [.deviceListFirstPage, .graphRead, .roleActivation])
+        XCTAssertEqual(recorded.map(\.demo), [true, true, true])
+        let report = await model.diagnosticReport()
+        XCTAssertEqual(report.split(separator: "\n").filter { $0.hasPrefix("[F") || $0.hasPrefix("[S") }
+            .filter { !$0.hasSuffix("  demo=yes") && !$0.contains("  demo=yes  ") }, [], report)
+        XCTAssertTrue(report.contains("[G1] 1x  roleActivation  badRequest  http=400  endpoint="), report)
+        XCTAssertTrue(report.contains("graph-error=RoleAssignmentExists  demo=yes  newest="), report)
+    }
+
+    /// Service health read from demo data, through `loadPulse()` (C10c review R1-4).
+    func testADemoServiceHealthReadIsMarkedAsDemo() async {
+        let model = MacModel(demoInventory: DemoInventoryProvider(latency: .zero, pageSize: 5),
+                             privileged: ScriptedAccess(read: .success([])),
+                             pulse: DemoTenantPulseProvider(latency: .zero))
+
+        await model.loadPulse()
+
+        let recorded = await events(model)
+        XCTAssertEqual(recorded.map(\.endpointTemplate), ["/v1.0/admin/serviceAnnouncement"])
+        XCTAssertEqual(recorded.map(\.outcome), [.success])
+        XCTAssertEqual(recorded.map(\.demo), [true])
+        let report = await model.diagnosticReport()
+        XCTAssertTrue(report.contains("graphRead  success  endpoint=/v1.0/admin/serviceAnnouncement"), report)
+        XCTAssertTrue(report.split(separator: "\n").contains { $0.hasPrefix("[S1] ") && $0.hasSuffix("  demo=yes") }, report)
+    }
+
+    func testALiveSessionsReadsAreNotMarked() async {
+        let (model, _) = liveModel(auth: TokenAuth())
+
+        await model.loadPulse()
+        await model.devicesTabOpened()
+
+        let recorded = await events(model)
+        XCTAssertFalse(recorded.isEmpty)
+        XCTAssertTrue(recorded.allSatisfy { $0.demo == nil }, "\(recorded.map(\.reportLine))")
+        await model.signOut()
+    }
+
+    func testTheDemoActivationRecorderMarksItsLineAndALiveOneDoesNot() async {
+        for demo in [true, false] {
+            let recorder = DiagnosticsRecorder()
+            let wrapped = MacActivationRecording(inner: ScriptedAccess(read: .success([]), activation: URLError(.timedOut)),
+                                                 recorder: recorder, detail: { nil }, demo: demo)
+            _ = try? await wrapped.activate(helpdesk, justification: "x", ticketNumber: nil, duration: "PT1H", policy: nil)
+            let recorded = await recorder.recentEvents()
+            XCTAssertEqual(recorded.map(\.demo), [demo ? true : nil])
+        }
     }
 
     func testEmailWithNoMailAppCopiesTheReportAndSaysSo() async {

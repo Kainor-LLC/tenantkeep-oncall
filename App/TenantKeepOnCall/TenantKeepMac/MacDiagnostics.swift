@@ -58,8 +58,8 @@ nonisolated enum MacDiagnostics {
     }
 
     /// The full report: DiagnosticsKit's, never with the tenant ID, under the Mac's title,
-    /// with the last sign-in or token failure's allowlisted fields after it, as the iPhone
-    /// adds them.
+    /// with identical events in a row folded into one entry (C10c), and the last sign-in or
+    /// token failure's allowlisted fields after it, as the iPhone adds them.
     static func report(from recorder: DiagnosticsRecorder, environment: DiagnosticEnvironment,
                        lastAuthFailure: AuthFailureDetail?) async -> String {
         var text = await recorder.buildReport(environment: environment, includeTenantId: false)
@@ -80,16 +80,15 @@ nonisolated enum MacDiagnostics {
             body: emailBody(report: report))
     }
 
-    /// The iPhone's sentence on a trimmed body names its Share full report button, which the
-    /// Mac does not have. The Mac's names its own menu item instead.
-    static let phoneFullReportSentence = "Use Share full report for the complete list."
-    static let fullReportSentence = "Use Copy Diagnostic Report for the complete list."
+    /// The Mac's control for the whole report, which a trimmed email body names: the iPhone's
+    /// Share full report button is not here.
+    static let fullReportAction = "Copy Diagnostic Report"
 
     /// The emailed body: DiagnosticsKit's, trimmed to `emailedEventLimit` events, with the
-    /// trimmed line naming the Mac's menu item.
+    /// trimmed line naming the Mac's menu item, passed to DiagnosticsKit by name (C10c).
     static func emailBody(report: String) -> String {
-        DiagnosticReportText.emailBody(fromFullReport: report, eventLimit: emailedEventLimit)
-            .replacingOccurrences(of: phoneFullReportSentence, with: fullReportSentence)
+        DiagnosticReportText.emailBody(fromFullReport: report, eventLimit: emailedEventLimit,
+                                       fullReportAction: fullReportAction)
     }
 
     /// What the menu says after Copy Diagnostic Report.
@@ -99,20 +98,37 @@ nonisolated enum MacDiagnostics {
         "No mail app opened, so the report is copied. Paste it into an email to " + DiagnosticReportText.supportAddress + "."
     }
 
-    /// The line for the silent token request the session line makes (`MacModel.checkSession()`),
-    /// when it failed with `error`, and `kept`, what the sign-in manager kept for its last
-    /// failure, read after this one. The kept detail is used only when a silent token request
-    /// kept it (`.tokenSilent`), so a sign-in's or an activation's earlier code is never put on
-    /// this line, and not for `noAccount`, which is thrown before any request is made. A
-    /// failure of the sign-in library held only as text with the URL system's code kept is a
+    /// The session line's silent token request, run by `request` (`MacModel.checkSession()`):
+    /// nil when it succeeded, and otherwise the error and the allowlisted detail the sign-in
+    /// manager noted for a request made in this call (`TokenRequestNote`). Never the manager's
+    /// last failure (`lastAuthFailure`): that can be an earlier request's, and a token request
+    /// can throw without asking Microsoft anything (nobody held by the registration, no
+    /// registration for the scope) or after a request that succeeded (another organization
+    /// answered), so the line would carry that earlier request's codes (C10c, C10b's review
+    /// R2-1). Each call binds a note of its own, so a request made beside it never lends one.
+    static func sessionTokenFailure(_ request: @Sendable () async throws -> Void) async -> (error: Error, noted: AuthFailureDetail?)? {
+        let note = TokenRequestNote()
+        do {
+            try await TokenRequestNote.$current.withValue(note) { try await request() }
+            return nil
+        } catch {
+            return (error, note.detail)
+        }
+    }
+
+    /// The line for the silent token request the session line makes, when it failed with
+    /// `error`, and `noted`, the detail the sign-in manager noted for that request
+    /// (`sessionTokenFailure`). The detail is used only when a silent token request noted it
+    /// (`.tokenSilent`), and not for `noAccount`, which is thrown before any request is made. A
+    /// failure of the sign-in library held only as text with the URL system's code noted is a
     /// transport error with that code, as a tenant switch's is (`tenantSwitchEvent`).
-    static func sessionTokenEvent(for error: Error, kept: AuthFailureDetail?) -> DiagnosticEvent {
+    static func sessionTokenEvent(for error: Error, noted: AuthFailureDetail?) -> DiagnosticEvent {
         guard let auth = error as? AuthError else {
             return SignInDiagnostics.event(
                 .tokenSilent, SignInDiagnostics.outcome(ofSignInOrConnection: error) ?? .unknown,
                 detail: nil, urlErrorCode: DiagnosticEvent.urlErrorCode(of: error))
         }
-        let detail = (kept?.step == .tokenSilent && auth != .noAccount) ? kept : nil
+        let detail = (noted?.step == .tokenSilent && auth != .noAccount) ? noted : nil
         let code = SignInDiagnostics.urlErrorCode(for: auth, kept: detail, from: [.tokenSilent])
         return SignInDiagnostics.event(
             .tokenSilent, SignInDiagnostics.outcome(for: auth, urlErrorCode: code), detail: detail, urlErrorCode: code)
@@ -142,6 +158,8 @@ nonisolated struct MacActivationRecording: PrivilegedAccessProviding {
     let recorder: DiagnosticsRecorder
     /// What the sign-in manager kept for its last failure, read when an activation fails.
     let detail: @Sendable () async -> AuthFailureDetail?
+    /// An activation of demo data's access: its line is marked as demo (C10c).
+    var demo = false
 
     func eligibleAccess() async throws -> [EligibleAccess] {
         try await inner.eligibleAccess()
@@ -161,7 +179,8 @@ nonisolated struct MacActivationRecording: PrivilegedAccessProviding {
             }
         } catch {
             await recorder.record(ActivationDiagnostics.event(
-                forThrown: error, activationPath: access.activationPath, detail: await detail(), capturedCode: capture.code))
+                forThrown: error, activationPath: access.activationPath, detail: await detail(), capturedCode: capture.code)
+                .markedDemo(demo))
             throw error
         }
     }

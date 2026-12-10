@@ -189,6 +189,14 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
     /// What `registrationRefusal` may look like: up to three words of letters, joined by dots.
     static let registrationRefusalShape = "^[A-Za-z]{3,40}(\\.[A-Za-z]{3,40}){0,2}$"
 
+    /// True when the read or activation was made on demo data: nothing was sent to Microsoft
+    /// and no tenant was involved (C10c, from C10b's review R1-5). Nil otherwise, so a live
+    /// event and one encoded before this field read the same. Said as `demo=yes`, and part of
+    /// what makes two failures the same kind, so demo and live never group or fold together.
+    ///
+    /// `private(set)` only so `markedDemo(_:)` can set it on an event a mapper built.
+    public private(set) var demo: Bool?
+
     public init(
         operation: DiagnosticOperation,
         outcome: DiagnosticOutcome,
@@ -208,7 +216,8 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         outcomeOfGraphCall: Int? = nil,
         outcomeOfOtherGraphCalls: [Int] = [],
         sentToGraph: Bool? = nil,
-        registrationRefusal: RegistrationRefusal? = nil
+        registrationRefusal: RegistrationRefusal? = nil,
+        demo: Bool = false
     ) {
         self.id = UUID()
         self.timestamp = Date()
@@ -238,6 +247,17 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         // Only ever said when it was not sent.
         self.sentToGraph = sentToGraph == false ? false : nil
         self.registrationRefusal = Self.sanitizedShape(registrationRefusal?.diagnosticsKind, Self.registrationRefusalShape)
+        self.demo = demo ? true : nil
+    }
+
+    /// A copy marked as made on demo data when `isDemo` is true, with `id` and `timestamp`
+    /// preserved; otherwise the event unchanged. For an event a mapper built
+    /// (`SignInDiagnostics`, `ActivationDiagnostics`, `GraphDiagnostics`).
+    public func markedDemo(_ isDemo: Bool = true) -> DiagnosticEvent {
+        guard isDemo else { return self }
+        var copy = self
+        copy.demo = true
+        return copy
     }
 
     /// The URL system's code for an error that is a `URLError`, or an `NSError` in
@@ -306,8 +326,18 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         line(saying: "call-for=" + marker)
     }
 
-    private func line(saying outcomeToken: String) -> String {
-        let time = ISO8601DateFormatter().string(from: timestamp)
+    /// The line for a run of `count` events identical to this one, the newest
+    /// (`DiagnosticReportText.FoldKey`): the first and last times and the count where the
+    /// time would be, then this event's fields, so its duration and request identifiers are
+    /// the newest's. "2026-12-09T08:10:00Z to 2026-12-09T14:55:00Z, 212 times  tokenSilent ...".
+    func foldedLine(count: Int, first: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        let span = formatter.string(from: first) + " to " + formatter.string(from: timestamp) + ", \(count) times"
+        return line(saying: outcome.rawValue, time: span)
+    }
+
+    private func line(saying outcomeToken: String, time: String? = nil) -> String {
+        let time = time ?? ISO8601DateFormatter().string(from: timestamp)
         var parts = ["\(time)", operation.rawValue, outcomeToken]
         if let httpStatus { parts.append("http=\(httpStatus)") }
         if let urlErrorCode { parts.append("urlError=\(urlErrorCode)") }
@@ -323,6 +353,7 @@ public struct DiagnosticEvent: Sendable, Codable, Identifiable {
         if let correlationId { parts.append("correlation-id=\(correlationId)") }
         if let graphErrorCode { parts.append("graph-error=\(graphErrorCode)") }
         if let registrationRefusal { parts.append("refused=\(registrationRefusal)") }
+        if demo == true { parts.append("demo=yes") }
         return parts.joined(separator: "  ")
     }
 }
@@ -452,12 +483,22 @@ public struct DiagnosticRegistrations: Sendable, Codable, Equatable {
 /// so one busy screen (a person's groups, a Tenant Pulse load beside the watch's glance)
 /// made hundreds of successes, and in a single ring they pushed out the failure somebody
 /// was trying to report.
+///
+/// A full ring folds repeats before it lets anything go (C10c, decided by Connor
+/// 2026-12-09, from C10b's review R1-4): when an event arrives at a full ring, the oldest
+/// two neighbours in it that are identical (`DiagnosticReportText.FoldKey`) become one
+/// entry, the newer of the two with the count of both and the older's first time, and only
+/// a ring with no such pair drops its oldest entry. So a long run of one failure keeps its
+/// count and first time and does not push an older, different failure out. Until a ring is
+/// full it keeps each event as its own entry, as before.
 public actor DiagnosticsRecorder {
     public static let shared = DiagnosticsRecorder()
 
-    /// Each event with the order it was recorded in, which merging the two rings goes by.
-    private var failures: [(order: Int, event: DiagnosticEvent)] = []
-    private var successes: [(order: Int, event: DiagnosticEvent)] = []
+    /// Each entry with the order it was recorded in, which merging the two rings goes by. An
+    /// entry is one event, or, once its ring has been full, a run of identical ones folded
+    /// into the newest (`foldOrDropOldest`).
+    private var failures: [(order: Int, entry: DiagnosticReportText.Entry)] = []
+    private var successes: [(order: Int, entry: DiagnosticReportText.Entry)] = []
     private var recorded = 0
     /// The client's lines for calls whose outcome is a screen's line, by that line's id,
     /// listed under it and counted nowhere (C2, item 18f).
@@ -488,28 +529,45 @@ public actor DiagnosticsRecorder {
         // A screen's line for a call whose own line is already here takes it out of the
         // rings and lists it under itself; otherwise it waits for it.
         for call in event.namedGraphCalls {
-            if let index = failures.firstIndex(where: { $0.event.graphCallId == call }) {
-                callsOf[event.id, default: []].append(failures.remove(at: index).event)
-            } else if let index = successes.firstIndex(where: { $0.event.graphCallId == call }) {
-                callsOf[event.id, default: []].append(successes.remove(at: index).event)
+            if let index = failures.firstIndex(where: { $0.entry.event.graphCallId == call }) {
+                callsOf[event.id, default: []].append(failures.remove(at: index).entry.event)
+            } else if let index = successes.firstIndex(where: { $0.entry.event.graphCallId == call }) {
+                callsOf[event.id, default: []].append(successes.remove(at: index).entry.event)
             } else {
                 claimedBy[call] = event.id
             }
         }
         recorded += 1
+        let entry = DiagnosticReportText.Entry(event: event, count: 1, first: event.timestamp)
         if event.outcome == .success {
-            successes.append((recorded, event))
-            if successes.count > successCapacity {
-                forget(successes.prefix(successes.count - successCapacity).map(\.event))
-                successes.removeFirst(successes.count - successCapacity)
-            }
+            successes.append((recorded, entry))
+            while successes.count > successCapacity { foldOrDropOldest(&successes) }
         } else {
-            failures.append((recorded, event))
-            if failures.count > failureCapacity {
-                forget(failures.prefix(failures.count - failureCapacity).map(\.event))
-                failures.removeFirst(failures.count - failureCapacity)
-            }
+            failures.append((recorded, entry))
+            while failures.count > failureCapacity { foldOrDropOldest(&failures) }
         }
+    }
+
+    /// Makes a ring one entry shorter: the oldest two neighbours that are identical
+    /// (`DiagnosticReportText.FoldKey`) become one, the newer with both counts and the
+    /// older's first time; with no such pair, the oldest entry goes.
+    private func foldOrDropOldest(_ ring: inout [(order: Int, entry: DiagnosticReportText.Entry)]) {
+        var previous = ring.first.flatMap { DiagnosticReportText.FoldKey($0.entry.event) }
+        for index in ring.indices.dropFirst() {
+            let key = DiagnosticReportText.FoldKey(ring[index].entry.event)
+            if let key, key == previous {
+                let older = ring[index - 1].entry
+                let newer = ring[index].entry
+                ring[index].entry = DiagnosticReportText.Entry(event: newer.event, count: older.count + newer.count,
+                                                               first: older.first)
+                forget([older.event])
+                ring.remove(at: index - 1)
+                return
+            }
+            previous = key
+        }
+        forget([ring[0].entry.event])
+        ring.removeFirst()
     }
 
     /// Lines leaving a ring take their calls, and their claims on calls not yet heard, with
@@ -539,10 +597,11 @@ public actor DiagnosticsRecorder {
     /// worse than putting none, because they will go and look it up.
     ///
     /// Not for a line that names a client's call, as the client's own or as a screen's that
-    /// carries it: the call's own request id, or its lack of one, is the call's (C2).
+    /// carries it: the call's own request id, or its lack of one, is the call's (C2). Nor for
+    /// a demo line, which sent nothing to Graph: a live call's id would be someone else's.
     static func withGraphRequestId(_ event: DiagnosticEvent) -> DiagnosticEvent {
         guard event.graphRequestId == nil, event.outcome != .success,
-              event.graphCallId == nil, event.outcomeOfGraphCall == nil,
+              event.graphCallId == nil, event.outcomeOfGraphCall == nil, event.demo == nil,
               let requestId = GraphResponseTracer.shared
                   .attributableRequestId(httpStatus: event.httpStatus)
         else { return event }
@@ -558,7 +617,8 @@ public actor DiagnosticsRecorder {
         endpointTemplate: String? = nil,
         devicePlatform: String? = nil,
         durationMs: Int? = nil,
-        urlErrorCode: Int? = nil
+        urlErrorCode: Int? = nil,
+        demo: Bool = false
     ) {
         record(DiagnosticEvent(
             operation: operation,
@@ -568,11 +628,13 @@ public actor DiagnosticsRecorder {
             endpointTemplate: endpointTemplate,
             devicePlatform: devicePlatform,
             durationMs: durationMs,
-            urlErrorCode: urlErrorCode
+            urlErrorCode: urlErrorCode,
+            demo: demo
         ))
     }
 
-    /// Both rings, oldest first. Each ring is already in order, so this merges them.
+    /// Both rings, oldest first. Each ring is already in order, so this merges them. One event
+    /// for each entry: a run a full ring folded is its newest event.
     public func recentEvents() -> [DiagnosticEvent] {
         var merged: [DiagnosticEvent] = []
         merged.reserveCapacity(failures.count + successes.count)
@@ -580,10 +642,10 @@ public actor DiagnosticsRecorder {
         var s = 0
         while f < failures.count || s < successes.count {
             if s == successes.count || (f < failures.count && failures[f].order < successes[s].order) {
-                merged.append(failures[f].event)
+                merged.append(failures[f].entry.event)
                 f += 1
             } else {
-                merged.append(successes[s].event)
+                merged.append(successes[s].entry.event)
                 s += 1
             }
         }
@@ -599,7 +661,16 @@ public actor DiagnosticsRecorder {
 
     /// Builds the text a user shares with support. Every line is assembled from typed
     /// fields, so there is no path by which arbitrary text enters the report.
-    public func buildReport(environment: DiagnosticEnvironment, includeTenantId: Bool) -> String {
+    ///
+    /// `foldingRepeats` (C10c, decided by Connor 2026-12-09): identical events in a row in the
+    /// failures, or in the successes, are listed as one entry with the count and the first and
+    /// last time (`DiagnosticReportText.folded(newestFirst:)`), and the entry counts as one
+    /// entry where the email trims. The summary and the heading count each event, those a
+    /// full ring folded included, and the heading says how many entries hold them when that
+    /// is fewer. On for every caller, so the phone and the Mac read the same; `false` lists
+    /// each entry the rings hold on its own line, a run a full ring folded still as one.
+    public func buildReport(environment: DiagnosticEnvironment, includeTenantId: Bool,
+                            foldingRepeats: Bool = true) -> String {
         var lines: [String] = []
         lines.append("TenantKeep On-Call diagnostic report")
         lines.append("Generated: \(ISO8601DateFormatter().string(from: Date()))")
@@ -618,29 +689,46 @@ public actor DiagnosticsRecorder {
         lines.append("")
         // The failure summary comes before any event line. A mail app that clips the body
         // keeps the top, and the failures are what support needs.
-        let newestFailuresFirst = failures.reversed().map(\.event)
-        let newestSuccessesFirst = successes.reversed().map(\.event)
+        let newestFailuresFirst = failures.reversed().map(\.entry)
+        let newestSuccessesFirst = successes.reversed().map(\.entry)
         lines.append(contentsOf: DiagnosticReportText.failureSummary(newestFirst: newestFailuresFirst))
         lines.append("")
-        lines.append("\(DiagnosticReportText.heading) Recent events: \(failures.count) failures of max \(failureCapacity), \(successes.count) successes of max \(successCapacity) \(DiagnosticReportText.heading)")
+        lines.append("\(DiagnosticReportText.heading) Recent events: \(Self.held(newestFailuresFirst, "failures", failureCapacity)), \(Self.held(newestSuccessesFirst, "successes", successCapacity)) \(DiagnosticReportText.heading)")
         if failures.isEmpty && successes.isEmpty {
             lines.append(DiagnosticReportText.noneRecorded)
         }
         if !newestFailuresFirst.isEmpty {
             lines.append(DiagnosticReportText.failuresHeading)
-            for (index, event) in newestFailuresFirst.enumerated() {
-                lines.append("[F\(index + 1)] " + event.reportLine)
-                lines.append(contentsOf: callLines(under: event, marker: "F\(index + 1)"))
-            }
+            lines.append(contentsOf: eventLines(newestFailuresFirst, prefix: "F", folding: foldingRepeats))
         }
         if !newestSuccessesFirst.isEmpty {
             lines.append(DiagnosticReportText.successesHeading)
-            for (index, event) in newestSuccessesFirst.enumerated() {
-                lines.append("[S\(index + 1)] " + event.reportLine)
-                lines.append(contentsOf: callLines(under: event, marker: "S\(index + 1)"))
-            }
+            lines.append(contentsOf: eventLines(newestSuccessesFirst, prefix: "S", folding: foldingRepeats))
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// The heading's words for one ring: "212 failures of max 150", and once the ring has
+    /// folded repeats to fit, "212 failures in 150 entries of max 150".
+    private static func held(_ entries: [DiagnosticReportText.Entry], _ word: String, _ capacity: Int) -> String {
+        let events = entries.reduce(0) { $0 + $1.count }
+        return events == entries.count
+            ? "\(events) \(word) of max \(capacity)"
+            : "\(events) \(word) in \(entries.count) entries of max \(capacity)"
+    }
+
+    /// One list's lines, newest first, each marked `[F1]` or `[S1]` with the client's call
+    /// lines under it; a folded run is one entry with one marker.
+    private func eventLines(_ newestFirst: [DiagnosticReportText.Entry], prefix: String, folding: Bool) -> [String] {
+        let entries = folding ? DiagnosticReportText.folded(newestFirst: newestFirst) : newestFirst
+        var lines: [String] = []
+        for (index, entry) in entries.enumerated() {
+            let marker = prefix + "\(index + 1)"
+            let text = entry.count > 1 ? entry.event.foldedLine(count: entry.count, first: entry.first) : entry.event.reportLine
+            lines.append("[" + marker + "] " + text)
+            lines.append(contentsOf: callLines(under: entry.event, marker: marker))
+        }
+        return lines
     }
 
     /// The client's lines for the calls `event` is the outcome of, each marked `[>F1]` (or
@@ -677,6 +765,10 @@ public enum DiagnosticReportText {
     /// How many failure groups the summary names before it says how many more there are.
     public static let summaryGroupLimit = 5
 
+    /// The iPhone's control for the whole report, which a trimmed email body names unless it
+    /// is given another (`trimmedForEmail(_:eventLimit:fullReportAction:)`).
+    public static let phoneFullReportAction = "Share full report"
+
     /// The line the emailed body starts with, for the sender to answer.
     public static let emailQuestion = "What were you doing? Write it here:"
 
@@ -698,6 +790,7 @@ public enum DiagnosticReportText {
         let oauthError: String?
         let sentToGraph: Bool?
         let registrationRefusal: String?
+        let demo: Bool?
 
         init(_ event: DiagnosticEvent) {
             operation = event.operation
@@ -711,6 +804,7 @@ public enum DiagnosticReportText {
             oauthError = event.oauthError
             sentToGraph = event.sentToGraph
             registrationRefusal = event.registrationRefusal
+            demo = event.demo
         }
 
         var description: String {
@@ -724,15 +818,70 @@ public enum DiagnosticReportText {
             if let msalErrorCode { parts.append("msal=\(msalErrorCode)") }
             if let oauthError { parts.append("oauth=\(oauthError)") }
             if let registrationRefusal { parts.append("refused=\(registrationRefusal)") }
+            if demo == true { parts.append("demo=yes") }
             return parts.joined(separator: "  ")
         }
     }
 
+    // MARK: folding repeats (C10c, decided by Connor 2026-12-09)
+
+    /// What makes two events identical, for folding: the same kind (operation, endpoint
+    /// template, device platform, demo or not), the same outcome, and the same codes (HTTP
+    /// status, URL system code, Graph's code, the Entra, MSAL and OAuth codes, whether it was
+    /// sent, whether the broker answered, the registration refusal). Only the time, the
+    /// duration, Graph's request id and the correlation ID may differ, and the entry shows the
+    /// newest's.
+    ///
+    /// An event that names a client's call, as the call's own line or as the outcome of one,
+    /// is never folded: the call lines listed under it belong to it alone (C2).
+    struct FoldKey: Hashable {
+        let failure: FailureKey
+        let devicePlatform: String?
+        let brokerInvolved: Bool?
+
+        /// Nil for an event that is never folded.
+        init?(_ event: DiagnosticEvent) {
+            guard event.graphCallId == nil, event.namedGraphCalls.isEmpty else { return nil }
+            failure = FailureKey(event)
+            devicePlatform = event.devicePlatform
+            brokerInvolved = event.brokerInvolved
+        }
+    }
+
+    /// One entry in an event list: an event, or a run of `count` identical ones of which
+    /// `event` is the newest and `first` the oldest one's time.
+    struct Entry {
+        let event: DiagnosticEvent
+        let count: Int
+        let first: Date
+    }
+
+    /// `newestFirst` with each run of identical events in a row (`FoldKey`) made one entry.
+    /// "In a row" means next to each other in this list: the report lists failures and
+    /// successes apart, so a success between two identical failures does not part them, and
+    /// any different failure does. Older, different events stay as they are. An entry a full
+    /// ring already folded brings its count and first time into the run.
+    static func folded(newestFirst given: [Entry]) -> [Entry] {
+        var entries: [Entry] = []
+        var runKey: FoldKey?
+        for entry in given {
+            let key = FoldKey(entry.event)
+            if let key, key == runKey, let last = entries.last {
+                entries[entries.count - 1] = Entry(event: last.event, count: last.count + entry.count, first: entry.first)
+            } else {
+                entries.append(entry)
+            }
+            runKey = key
+        }
+        return entries
+    }
+
     /// The failure summary: a heading with the count, then one line for each kind of
     /// failure with its count and the time of its newest occurrence, most frequent first.
-    /// `newestFirst` is the failures with the most recent first.
-    static func failureSummary(newestFirst failures: [DiagnosticEvent]) -> [String] {
-        guard !failures.isEmpty else {
+    /// `newestFirst` is the failures with the most recent first; an entry a full ring folded
+    /// counts as its count.
+    static func failureSummary(newestFirst entries: [Entry]) -> [String] {
+        guard !entries.isEmpty else {
             return ["\(heading) Failure summary: no failures recorded this session \(heading)"]
         }
         // Grouped in the order of each kind's newest occurrence, so a tie in count puts the
@@ -740,14 +889,15 @@ public enum DiagnosticReportText {
         var order: [FailureKey] = []
         var counts: [FailureKey: Int] = [:]
         var newest: [FailureKey: Date] = [:]
-        for event in failures {
-            let key = FailureKey(event)
+        for entry in entries {
+            let key = FailureKey(entry.event)
             if counts[key] == nil {
                 order.append(key)
-                newest[key] = event.timestamp
+                newest[key] = entry.event.timestamp
             }
-            counts[key, default: 0] += 1
+            counts[key, default: 0] += entry.count
         }
+        let total = entries.reduce(0) { $0 + $1.count }
         let ranked = order.enumerated()
             .sorted { lhs, rhs in
                 let l = counts[lhs.element] ?? 0
@@ -756,9 +906,9 @@ public enum DiagnosticReportText {
             }
             .map(\.element)
 
-        let failureWord = failures.count == 1 ? "failure" : "failures"
+        let failureWord = total == 1 ? "failure" : "failures"
         let groupWord = ranked.count == 1 ? "kind" : "kinds"
-        var lines = ["\(heading) Failure summary: \(failures.count) \(failureWord) of \(ranked.count) \(groupWord), most frequent first \(heading)"]
+        var lines = ["\(heading) Failure summary: \(total) \(failureWord) of \(ranked.count) \(groupWord), most frequent first \(heading)"]
         let formatter = ISO8601DateFormatter()
         for (index, key) in ranked.prefix(summaryGroupLimit).enumerated() {
             let count = counts[key] ?? 0
@@ -797,8 +947,14 @@ public enum DiagnosticReportText {
     /// report trimmed to fit a mailto link, with the failure summary moved above the safety
     /// sentence and its group lines without their newest times. The shared report, the
     /// preview and the file keep the report's own order and the times.
-    public static func emailBody(fromFullReport full: String, eventLimit: Int) -> String {
-        emailQuestion + "\n\n" + summaryWithoutNewestTimes(summaryBeforeSafetySentence(trimmedForEmail(full, eventLimit: eventLimit)))
+    ///
+    /// `fullReportAction` is the name of the control that gives the whole report, which the
+    /// trimmed line tells the reader to use: the iPhone's Share full report button by default,
+    /// the Mac's Copy Diagnostic Report menu item (C10c, C10b's review R2-2).
+    public static func emailBody(fromFullReport full: String, eventLimit: Int,
+                                 fullReportAction: String = phoneFullReportAction) -> String {
+        emailQuestion + "\n\n" + summaryWithoutNewestTimes(summaryBeforeSafetySentence(
+            trimmedForEmail(full, eventLimit: eventLimit, fullReportAction: fullReportAction)))
     }
 
     /// Drops `  newest=<time>` from each summary group line. A mail app that clips the body
@@ -841,11 +997,26 @@ public enum DiagnosticReportText {
         return out.joined(separator: "\n")
     }
 
-    /// Trims a report to `eventLimit` events, failures before successes and each newest
-    /// first, and says plainly what it left out, so nobody reading it assumes they have the
-    /// whole picture. The header, the summary and anything after the events (the app adds
-    /// the last sign-in failure and configuration clashes there) are kept whole.
-    public static func trimmedForEmail(_ full: String, eventLimit: Int) -> String {
+    /// The number of events an event line stands for: the count of a folded run
+    /// (`DiagnosticEvent.foldedLine`, "[F1] <first> to <last>, 212 times  ..."), otherwise one.
+    static func foldedCount(of line: String) -> Int {
+        guard let close = line.firstIndex(of: "]") else { return 1 }
+        let afterMarker = line[line.index(after: close)...].dropFirst()
+        guard let time = afterMarker.components(separatedBy: "  ").first,
+              time.contains(" to "), time.hasSuffix(" times"),
+              let comma = time.range(of: ", ", options: .backwards),
+              let count = Int(time[comma.upperBound...].dropLast(" times".count)) else { return 1 }
+        return count
+    }
+
+    /// Trims a report to `eventLimit` entries (a folded run is one), failures before
+    /// successes and each newest first, and says plainly what it left out, counted in events
+    /// as the heading counts them, so nobody reading it assumes they have the whole picture.
+    /// The header, the summary and anything after the events (the app adds the last sign-in
+    /// failure and configuration clashes there) are kept whole.
+    /// `fullReportAction` is named in that line, as in `emailBody`.
+    public static func trimmedForEmail(_ full: String, eventLimit: Int,
+                                       fullReportAction: String = phoneFullReportAction) -> String {
         let lines = full.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         guard let eventsHeaderIndex = lines.firstIndex(where: { $0.hasPrefix("\(heading) Recent events") }) else {
             return full
@@ -883,7 +1054,11 @@ public enum DiagnosticReportText {
         let keptSuccesses = successLines.prefix(limit - keptFailures.count)
 
         var out = Array(lines[...eventsHeaderIndex])
-        out.append("[!] Trimmed for email: showing \(keptFailures.count) of \(failureLines.count) failures and \(keptSuccesses.count) of \(successLines.count) successes, newest first. Use Share full report for the complete list.")
+        // Counted in events, as the heading counts them: a folded entry is its count (C10c R1-2).
+        func events(_ entries: some Sequence<[String]>) -> Int {
+            entries.reduce(0) { $0 + foldedCount(of: $1[0]) }
+        }
+        out.append("[!] Trimmed for email: showing \(events(keptFailures)) of \(events(failureLines)) failures and \(events(keptSuccesses)) of \(events(successLines)) successes, newest first. Use \(fullReportAction) for the complete list.")
         if !keptFailures.isEmpty {
             out.append(failuresHeading)
             out.append(contentsOf: keptFailures.joined())
