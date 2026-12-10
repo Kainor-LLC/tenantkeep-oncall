@@ -10,6 +10,7 @@ import SignInTriageKit
 import WatchBridgeKit
 import DeviceActionsKit
 import UserActionsKit
+import ActionGateKit
 @testable import TenantKeepOnCall
 
 // Privileged Access, Activate, in demo data (V2.1-PLAN.md, item 14). Until 2.1 the demo
@@ -316,6 +317,77 @@ final class DemoActivateTests: XCTestCase {
         }
     }
 
+    /// The demo as it ships (decided by Connor 2026-12-09, C11-c): in the first sample
+    /// customer every device and person action passes the role check through the real demo
+    /// wrappers, at launch and hours later, and goes through; Global Administrator is still
+    /// offered by Activate.
+    func testEveryDemoActionPassesTheRoleCheckAtLaunchAndHoursLater() async throws {
+        let clock = DemoNow()
+        let roles = DemoPrivilegedAccessProvider(latency: .zero, now: { clock.now })
+        let device = DemoDeviceActionsProvider(latency: .zero).checkingRoles(in: roles)
+        let users = DemoUserActionsProvider(latency: .zero).checkingRoles(in: roles)
+        let target = DeviceActionTarget(managedDeviceId: "md-1", deviceName: "LT-FIELD-207", platform: .windows,
+                                        ownerType: "company", hasEntraIdentity: true)
+        let person = UserActionTarget(userId: "u1", userPrincipalName: "jane@contoso.example", displayName: "Jane")
+        for hours in [0.0, 3, 10, 30] {
+            clock.set(hours * 3600)
+            for kind in DeviceActionKind.allCases {
+                let check = await device.checkRoles(kind, on: target)
+                XCTAssertNil(check, "\(kind) at \(hours) hours")
+                if case .needsActivation = await device.run(kind, on: target) { XCTFail("\(kind) refused at \(hours) hours") }
+            }
+            for kind in UserActionKind.allCases {
+                let check = await users.checkRoles(kind, on: person)
+                XCTAssertNil(check, "\(kind) at \(hours) hours")
+            }
+            guard case .requested = await users.run(.revokeSessions, on: person) else {
+                return XCTFail("revoke did not go through at \(hours) hours")
+            }
+            let wipe = await users.authenticationWipe(person, satisfying: nil, confirmedAt: Date())
+            guard case .requested? = wipe.outcome else { return XCTFail("the wipe at \(hours) hours: \(wipe)") }
+        }
+        let offered = try await roles.eligibleAccess().map(\.label)
+        XCTAssertTrue(offered.contains("Global Administrator"), "\(offered)")
+        let active = await roles.activeAccess().map(\.name)
+        XCTAssertEqual(active, ["Intune Administrator"])
+    }
+
+    /// The demo wrappers' resume runs the role check too (C11-b's review R3-2): with no role
+    /// held for the session, a resume after Intune Administrator has ended is refused before
+    /// the demo send and logs nothing, and a person action's resume is refused for Global
+    /// Administrator.
+    func testTheDemoWrappersCheckTheRoleOnResume() async throws {
+        let clock = DemoNow()
+        let roles = DemoPrivilegedAccessProvider(latency: .zero, sessionRoles: false, now: { clock.now })
+        let demoDevices = DemoDeviceActionsProvider(latency: .zero)
+        let demoUsers = DemoUserActionsProvider(latency: .zero)
+        let device = demoDevices.checkingRoles(in: roles)
+        let users = demoUsers.checkingRoles(in: roles)
+        let target = DeviceActionTarget(managedDeviceId: "md-1", deviceName: "LT-FIELD-207", platform: .windows,
+                                        ownerType: "company", hasEntraIdentity: true)
+        let person = UserActionTarget(userId: "u1", userPrincipalName: "jane@contoso.example", displayName: "Jane")
+        let challenge = try XCTUnwrap(ClaimsChallenge(json: #"{"access_token":{"acrs":{"essential":true,"value":"c1"}}}"#))
+
+        guard case .requested = await device.resume(.sync, on: target, satisfying: challenge, confirmedAt: Date()) else {
+            return XCTFail("Intune Administrator is active at the start")
+        }
+        let first = await demoDevices.lastLogEntry(managedDeviceId: target.managedDeviceId)
+        clock.set(3 * 3600)
+        guard case .needsActivation(let eligible) = await device.resume(.sync, on: target, satisfying: challenge, confirmedAt: Date()) else {
+            return XCTFail("a resume after the role ended goes through")
+        }
+        XCTAssertEqual(Set(eligible.map(\.label)), ["Intune Administrator", "Global Administrator"])
+        let after = await demoDevices.lastLogEntry(managedDeviceId: target.managedDeviceId)
+        XCTAssertEqual(after?.at, first?.at, "a refused resume logs nothing")
+
+        guard case .needsActivation(let personEligible) = await users.resume(.revokeSessions, on: person, satisfying: challenge, confirmedAt: Date()) else {
+            return XCTFail("a person resume with no active role goes through")
+        }
+        XCTAssertEqual(personEligible.map(\.label), ["Global Administrator"])
+        let logged = await demoUsers.lastLogEntry(userId: person.userId)
+        XCTAssertNil(logged, "a refused resume logs nothing")
+    }
+
     /// The organization's switch holds in demo as it does live: Privileged Access off, no
     /// sheet on a device or a person, and no role activation switch in Settings.
     func testTheDemoShellObeysPrivilegedAccessOff() async throws {
@@ -339,9 +411,13 @@ final class DemoActivateTests: XCTestCase {
     /// Microsoft for anything and says so, as the other actions' switches do there. With an
     /// account the switch is shown only when the root gives the permission request.
     func testTheDemoSwitchIsShownAndAsksForNothing() async throws {
-        let was = AppSettings.shared.privilegedActivationEnabled
-        defer { AppSettings.shared.privilegedActivationEnabled = was }
+        let was = (AppSettings.shared.privilegedActivationEnabled, AppSettings.shared.demoPrivilegedActivationEnabled)
+        defer {
+            AppSettings.shared.privilegedActivationEnabled = was.0
+            AppSettings.shared.demoPrivilegedActivationEnabled = was.1
+        }
         AppSettings.shared.privilegedActivationEnabled = false
+        AppSettings.shared.demoPrivilegedActivationEnabled = false
 
         let demoPage = SettingsActionsPage(settings: AppSettings.shared, isDemo: true, requestDeviceActionsConsent: { nil })
         XCTAssertTrue(demoPage.offersRoleActivation)
@@ -351,9 +427,9 @@ final class DemoActivateTests: XCTestCase {
         let line = await SettingsActionsPage.enablePrivilegedActivation(
             settings: AppSettings.shared, isDemo: true, request: { XCTFail("demo asks for nothing"); return nil })
         XCTAssertEqual(line, "Demo mode: no permission was actually requested.")
-        XCTAssertTrue(AppSettings.shared.privilegedActivationEnabled)
+        XCTAssertTrue(AppSettings.shared.demoPrivilegedActivationEnabled)
+        XCTAssertFalse(AppSettings.shared.privilegedActivationEnabled, "the demo's switch is its own (C11-c)")
 
-        AppSettings.shared.privilegedActivationEnabled = false
         let refused = await SettingsActionsPage.enablePrivilegedActivation(
             settings: AppSettings.shared, isDemo: false, request: { "Refused." })
         XCTAssertEqual(refused, "Refused.")
@@ -428,4 +504,13 @@ final class DemoActivateTests: XCTestCase {
         let reply = await handlers.activate(group.id, "Covering the rota", 2)
         XCTAssertEqual(reply.message, WatchHandlers.privilegedAccessOffMessage)
     }
+}
+
+/// A clock a test sets, for the demo provider's sense of now.
+private final class DemoNow: @unchecked Sendable {
+    private let lock = NSLock()
+    private let start = Date()
+    private var offset: TimeInterval = 0
+    var now: Date { lock.withLock { start.addingTimeInterval(offset) } }
+    func set(_ seconds: TimeInterval) { lock.withLock { offset = seconds } }
 }

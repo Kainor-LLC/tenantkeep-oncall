@@ -413,7 +413,8 @@ final class ActivationEntryTests: XCTestCase {
         }
     }
 
-    /// A demo device, with the demo providers the shell is given: while the demo's Intune
+    /// A demo device, with the demo providers the shell is given, in a demo customer without
+    /// the roles the shipped demo holds for the whole session (C11-c): while Intune
     /// Administrator is active the action goes through, as it would live. Once that has
     /// ended, the action is refused for a role, nothing is logged, and "Activate your role"
     /// opens the demo screen; activating Intune Administrator there lets the action through.
@@ -421,7 +422,7 @@ final class ActivationEntryTests: XCTestCase {
         try await withActivationOn {
             try await withAccessibility {
                 let clock = DemoClock()
-                let roles = DemoPrivilegedAccessProvider(latency: .zero, now: { clock.now })
+                let roles = DemoPrivilegedAccessProvider(latency: .zero, sessionRoles: false, now: { clock.now })
                 let demoActions = DemoDeviceActionsProvider(latency: .zero)
                 let provider = demoActions.checkingRoles(in: roles)
                 let actions = DeviceActionsModel(target: demoTarget, provider: provider, authenticate: { _ in .authenticated })
@@ -455,7 +456,8 @@ final class ActivationEntryTests: XCTestCase {
         }
     }
 
-    /// A demo person, with the demo providers the shell is given: the demo's Global
+    /// A demo person, with the demo providers the shell is given, in a demo customer without
+    /// the roles the shipped demo holds for the whole session (C11-c): the demo's Global
     /// Administrator is eligible and not active, so an action is refused for it and the page
     /// offers "Activate your role", which opens the demo screen; once Global Administrator
     /// is activated there the action goes through. The sign-in method wipe is held the same
@@ -463,7 +465,7 @@ final class ActivationEntryTests: XCTestCase {
     func testADemoPersonOffersActivateUntilTheRoleIsActive() async throws {
         try await withActivationOn {
             try await withAccessibility {
-                let roles = DemoPrivilegedAccessProvider(latency: .zero)
+                let roles = DemoPrivilegedAccessProvider(latency: .zero, sessionRoles: false)
                 let demoUsers = DemoUserActionsProvider(latency: .zero)
                 let provider = demoUsers.checkingRoles(in: roles)
                 let model = UserActionsModel(target: demoPerson, provider: provider,
@@ -501,10 +503,18 @@ final class ActivationEntryTests: XCTestCase {
         }
     }
 
-    /// Demo Settings with "Allow role activation" on: the Settings the shell gives carries
-    /// the demo sheet, and "Activate a role now" opens the demo screen (review R1-2).
+    /// Demo Settings with the demo's own "Allow role activation" on and the signed-in one
+    /// off: the Settings the shell gives carries the demo sheet, and "Activate a role now"
+    /// opens the demo screen (review R1-2; C11-c, R3-4).
     func testDemoSettingsOffersActivateARoleNow() async throws {
-        try await withActivationOn {
+        let was = (AppSettings.shared.demoPrivilegedActivationEnabled, AppSettings.shared.privilegedActivationEnabled)
+        AppSettings.shared.demoPrivilegedActivationEnabled = true
+        AppSettings.shared.privilegedActivationEnabled = false
+        defer {
+            AppSettings.shared.demoPrivilegedActivationEnabled = was.0
+            AppSettings.shared.privilegedActivationEnabled = was.1
+        }
+        do {
             try await withAccessibility {
                 let roles = DemoPrivilegedAccessProvider(latency: .zero)
                 let settings = ModuleShell.withDemoActivation(

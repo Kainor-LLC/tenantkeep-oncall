@@ -819,8 +819,13 @@ public struct DemoRoleCheckedUserActions: UserActionsProviding {
         return await base.run(kind, on: target)
     }
 
+    /// The role is checked here too, so a demo role that ended between the confirmation and
+    /// the resume is refused before the demo send. (The live `ActionRunner.resume` does not
+    /// check again: its first send already passed the check.) Nothing reaches this today,
+    /// because the demo never asks for a step-up sign-in.
     public func resume(_ kind: UserActionKind, on target: UserActionTarget, satisfying challenge: ClaimsChallenge, confirmedAt: Date) async -> ActionOutcome {
-        await base.resume(kind, on: target, satisfying: challenge, confirmedAt: confirmedAt)
+        if let gate = await checkRoles(kind, on: target) { return gate }
+        return await base.resume(kind, on: target, satisfying: challenge, confirmedAt: confirmedAt)
     }
 
     public func methods(of target: UserActionTarget) async throws -> [AuthenticationMethodRef] {

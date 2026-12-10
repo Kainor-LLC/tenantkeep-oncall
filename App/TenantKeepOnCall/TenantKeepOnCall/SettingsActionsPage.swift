@@ -318,7 +318,7 @@ struct SettingsActionsPage: View {
         if offersRoleActivation {
             Section {
                 Toggle("Allow role activation", isOn: Binding(
-                    get: { settings.privilegedActivationEnabled },
+                    get: { roleActivationIsOn },
                     set: { newValue in
                         if newValue {
                             // Ask at the moment of the decision, like rotation. Discovering
@@ -326,14 +326,14 @@ struct SettingsActionsPage: View {
                             // machine is the wrong time to find out.
                             Task { await enablePrivilegedActivation() }
                         } else {
-                            settings.privilegedActivationEnabled = false
+                            Self.turnOffPrivilegedActivation(settings: settings, isDemo: isDemo)
                             privilegedConsentError = nil
                         }
                     }
                 ))
                 .disabled(isRequestingPrivilegedConsent)
 
-                if settings.privilegedActivationEnabled, privilegedSheet != nil {
+                if roleActivationIsOn, privilegedSheet != nil {
                     Button {
                         showingPrivilegedSheet = true
                     } label: {
@@ -369,6 +369,20 @@ struct SettingsActionsPage: View {
         requestPrivilegedConsent != nil || (isDemo && AppModule.privilegedAccess.isEnabled)
     }
 
+    /// The switch's value: in demo data its own, kept apart from the signed-in setting.
+    private var roleActivationIsOn: Bool {
+        isDemo ? settings.demoPrivilegedActivationEnabled : settings.privilegedActivationEnabled
+    }
+
+    /// Turns role activation off: in demo data only the demo's own value.
+    static func turnOffPrivilegedActivation(settings: AppSettings, isDemo: Bool) {
+        if isDemo {
+            settings.demoPrivilegedActivationEnabled = false
+        } else {
+            settings.privilegedActivationEnabled = false
+        }
+    }
+
     private func enablePrivilegedActivation() async {
         privilegedConsentError = nil
         isRequestingPrivilegedConsent = true
@@ -378,12 +392,13 @@ struct SettingsActionsPage: View {
     }
 
     /// Turns role activation on, asking for its permission first with an account. Returns
-    /// the line to show under the switch, or nil. Demo data asks for nothing and says so.
+    /// the line to show under the switch, or nil. Demo data asks for nothing, says so, and
+    /// turns on only the demo's own value.
     static func enablePrivilegedActivation(
         settings: AppSettings, isDemo: Bool, request: (() async -> String?)?
     ) async -> String? {
         if isDemo {
-            settings.privilegedActivationEnabled = true
+            settings.demoPrivilegedActivationEnabled = true
             return "Demo mode: no permission was actually requested."
         }
         guard let request else { return nil }

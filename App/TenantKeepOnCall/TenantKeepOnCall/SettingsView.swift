@@ -43,6 +43,11 @@ final class AppSettings {
         didSet { UserDefaults.standard.set(privilegedActivationEnabled, forKey: Keys.privilegedActivation) }
     }
 
+    /// Demo data's own "Allow role activation", in memory only and off when the app starts.
+    /// The switch in demo Settings reads and writes this, never `privilegedActivationEnabled`,
+    /// so signing in after the demo finds that setting as the person left it (C11-c, R3-4).
+    var demoPrivilegedActivationEnabled = false
+
     /// Whether Mac admin passwords can be revealed. Off by default: the function is a
     /// Microsoft beta, and its permission is the one remote actions use.
     var macOSRevealEnabled: Bool {

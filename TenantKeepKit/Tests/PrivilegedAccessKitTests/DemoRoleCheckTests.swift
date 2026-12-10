@@ -21,10 +21,99 @@ final class DemoRoleCheckTests: XCTestCase {
     private let cloudDevice = "7698a772-787b-4ac8-901f-60d6b08affd2"
     private let helpdesk = "729827e3-9c14-49f7-bb1b-9608f156bbb8"
 
-    private func provider(quiet: Bool = false) -> (DemoPrivilegedAccessProvider, RoleCheckClock) {
+    private let userAdministrator = "fe930be7-5e62-47db-91af-98c3a49a38b1"
+    private let authenticationAdministrator = "c4e39bd9-1100-46d3-8c65-fb160da0071f"
+    private let privilegedAuthenticationAdministrator = "7be44c8a-adaf-4e2a-84d6-ab2649e08a13"
+    private let securityAdministrator = "194ae4cb-b126-40b2-bd5b-6091b380977d"
+
+    /// `sessionRoles: false` is the demo customer without the roles held for the session,
+    /// so the refusal can be reached.
+    private func provider(quiet: Bool = false, sessionRoles: Bool = false) -> (DemoPrivilegedAccessProvider, RoleCheckClock) {
         let clock = RoleCheckClock(Date(timeIntervalSince1970: 1_800_000_000))
-        return (DemoPrivilegedAccessProvider(latency: .zero, quiet: quiet, now: { clock.now }), clock)
+        return (DemoPrivilegedAccessProvider(latency: .zero, quiet: quiet, sessionRoles: sessionRoles, now: { clock.now }), clock)
     }
+
+    /// Each role list the device and person actions carry, as `DeviceActionRoles.known` and
+    /// `UserActionKind.requiredRoles` give them (this bundle cannot import those Kits; the app
+    /// tests run the same through the real demo wrappers).
+    private var everyActionsRoles: [[String]] {
+        [[intune, global],
+         [global, userAdministrator, privilegedAuthenticationAdministrator],
+         [global, authenticationAdministrator, privilegedAuthenticationAdministrator],
+         [global, securityAdministrator]]
+    }
+
+    // MARK: - the demo as it ships (C11-c, decided by Connor 2026-12-09)
+
+    func testEveryActionPassesAtLaunchAndHoursLater() async {
+        let (demo, clock) = provider(sessionRoles: true)
+        for hours in [0.0, 2.5, 10, 48] {
+            clock.advance(hours * 3600 - (clock.now.timeIntervalSince1970 - 1_800_000_000))
+            for roles in everyActionsRoles {
+                let answer = await demo.roleCheck(roles)
+                XCTAssertNil(answer, "\(roles) at \(hours) hours")
+            }
+        }
+    }
+
+    func testTheDefaultIsTheDemoAsItShips() async {
+        let demo = DemoPrivilegedAccessProvider(latency: .zero, now: { Date().addingTimeInterval(30 * 3600) })
+        for roles in everyActionsRoles {
+            let answer = await demo.roleCheck(roles)
+            XCTAssertNil(answer, "\(roles)")
+        }
+    }
+
+    func testIntuneAdministratorIsActiveForTheWholeSession() async throws {
+        let (demo, clock) = provider(sessionRoles: true)
+        clock.advance(12 * 3600)
+        let active = await demo.activeAccess()
+        XCTAssertEqual(active.map(\.name), ["Intune Administrator"])
+        XCTAssertEqual(active.first?.endsAt, clock.now.addingTimeInterval(2 * 3600 + 14 * 60))
+        let intune = try XCTUnwrap(DemoPrivilegedAccessProvider.samples().first { $0.label == "Intune Administrator" })
+        do {
+            _ = try await demo.activate(intune, justification: "Why", ticketNumber: "CHG-1", duration: "PT1H", policy: nil)
+            XCTFail("expected already active")
+        } catch let error as PrivilegedAccessError {
+            XCTAssertEqual(error, .alreadyActive)
+        }
+    }
+
+    /// The held roles are a permanent assignment, not PIM: never listed, never shown active.
+    func testTheHeldRolesAreNotListedOrShownActive() async throws {
+        let (demo, _) = provider(sessionRoles: true)
+        let eligible = try await demo.eligibleAccess()
+        XCTAssertEqual(eligible.map(\.label),
+                       ["Cloud Device Administrator", "Global Administrator", "Intune Administrator", "Ops On-Call (PIM)"])
+        let active = await demo.activeAccess()
+        XCTAssertEqual(active.map(\.name), ["Intune Administrator"])
+    }
+
+    /// Global Administrator stays eligible and not active, so Activate offers it and it
+    /// activates.
+    func testActivateIsOfferedForGlobalAdministrator() async throws {
+        let (demo, _) = provider(sessionRoles: true)
+        let offered = await demo.roleCheck([global])
+        XCTAssertEqual(offered?.map(\.label), ["Global Administrator"])
+        let activeNames = await demo.activeAccess().map(\.name)
+        XCTAssertFalse(activeNames.contains("Global Administrator"))
+        let role = try XCTUnwrap(DemoPrivilegedAccessProvider.samples().first { $0.label == "Global Administrator" })
+        let outcome = try await demo.activate(role, justification: "Demo", ticketNumber: "1", duration: "PT1H", policy: nil)
+        guard case .activated = outcome else { return XCTFail("\(outcome)") }
+        let after = await demo.roleCheck([global])
+        XCTAssertNil(after)
+    }
+
+    func testTheSecondCustomerRefusesNoActionAsItShips() async {
+        let (demo, clock) = provider(quiet: true, sessionRoles: true)
+        clock.advance(10 * 3600)
+        for roles in everyActionsRoles {
+            let answer = await demo.roleCheck(roles)
+            XCTAssertNil(answer, "\(roles)")
+        }
+    }
+
+    // MARK: - the refusal, with no role held for the session
 
     func testARequiredRoleThatIsActiveAllowsTheWrite() async {
         let (demo, _) = provider()
