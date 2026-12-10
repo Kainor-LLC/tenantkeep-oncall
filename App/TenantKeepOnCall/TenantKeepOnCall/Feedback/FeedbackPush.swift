@@ -203,11 +203,6 @@ final class FeedbackPush {
     }
 
     static func live() -> FeedbackPush {
-        // The app makes this at every launch, a background one included, before any session
-        // can end in it: Send Feedback's shelf is made here too, so it hears every session end
-        // and removes a failed send's token kept for a relaunch (loop F3d), even in a launch
-        // where Send Feedback is never opened.
-        UnansweredFeedback.startListening()
         let attest = DeviceAppAttest()
         let supported = attest.isSupported
         return FeedbackPush(store: KeychainFeedbackStore(), route: {

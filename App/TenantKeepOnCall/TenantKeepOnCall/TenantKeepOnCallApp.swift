@@ -109,6 +109,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // Alerts while the app is open, and a tap routed to its module; a notification of
         // Kainor's reply to a request opens its thread (loop F7b) and goes no further.
         UNUserNotificationCenter.current().delegate = AppNotificationDelegate.shared
+        // Send Feedback's shelf, made at every launch, a background one included, before any
+        // session can end in it, so it hears every session end and removes a failed send's
+        // token kept for a relaunch (loop F3d), even in a launch where Send Feedback is never
+        // opened (W2 item 5: here, where the app's launch is, rather than in FeedbackPush).
+        UnansweredFeedback.startListening()
         // Here rather than from a screen: a request from the watch can launch the app in the
         // background, and no screen is built then.
         WatchConnector.shared.start()
@@ -227,7 +232,8 @@ struct OrganizationErase {
     var preferences: @MainActor () -> Bool
     /// The seventh Keychain item, `com.kainor.tenantkeep.oncall.feedback`: the reply tokens
     /// of requests sent from the managed app, and the App Attest key ID (F3b). No default, so
-    /// an erase cannot be built without saying what this step does.
+    /// an erase cannot be built without saying what this step does. The last step: it may
+    /// wait for a call to the feedback service, and nothing else waits behind it (W2 item 7).
     var feedback: @MainActor () async -> Bool
     /// The shift log and saved searches as held in memory, so nothing writes itself back.
     var heldInMemory: @MainActor () async -> Void
@@ -241,11 +247,16 @@ struct OrganizationErase {
         if !entitlement() { complete = false }
         if !tenants() { complete = false }
         if !preferences() { complete = false }
-        if !(await feedback()) { complete = false }
         await heldInMemory()
         if !filesAndSettings() { complete = false }
+        if !(await feedback()) { complete = false }
         return complete
     }
+
+    /// How long the feedback step waits for a call to the feedback service already out
+    /// before it removes the item anyway (W2 item 7, decided by Connor 2026-12-09). Each call
+    /// may take 30 seconds, so without a limit a wipe could wait a minute or more.
+    static let feedbackWaitLimit: Duration = .seconds(5)
 
     /// The erase over the app's own stores, with `signIns` for the sign-in step: a window's
     /// manager, or with no window `SessionAuth`'s. One list for both, so a store added to a
@@ -265,7 +276,8 @@ struct OrganizationErase {
         alerts: RelayCoordinator, signIns: @escaping @MainActor () async -> Bool, meter: RevealMeter,
         licence: EntitlementManager, tenants: any TenantStoring, preferences: any NotificationPreferencesStoring,
         shiftLog: FileShiftLog, searches: SavedSearchLibrary, filesAndSettings: @escaping @MainActor () -> Bool,
-        tours: TourWindows, feedback: KeychainFeedbackStore, inbox: FeedbackInbox, feedbackGate: FeedbackCallGate
+        tours: TourWindows, feedback: KeychainFeedbackStore, inbox: FeedbackInbox, feedbackGate: FeedbackCallGate,
+        feedbackWait: Duration = feedbackWaitLimit, eraseOwed: FeedbackEraseOwed = .standard
     ) -> OrganizationErase {
         OrganizationErase(
             // Instant alerts first: unregistering needs the sign-in that goes next.
@@ -275,23 +287,46 @@ struct OrganizationErase {
             // not be emptied, nor with no sign-in system to empty it.
             signIns: signIns,
             // The rest of the Keychain: the reveal count, the licence record, the customer
-            // organizations, the notification choices with the break-glass accounts, and the
-            // feedback item with its reply tokens.
+            // organizations, the notification choices with the break-glass accounts, and,
+            // last of all, the feedback item with its reply tokens.
             revealMeter: { meter.resetLedger() },
             entitlement: { licence.remove() },
             tenants: { (try? tenants.clear()) != nil },
             preferences: { (try? preferences.clear()) != nil },
-            // The feedback item waits its turn behind any call to the feedback service in
+            // The feedback item, after everything else (W2 item 7, decided by Connor
+            // 2026-12-09). It waits its turn behind any call to the feedback service in
             // flight: a send, a Notify me change or an attestation loaded the record before
             // its call and saves it after the answer, so deleting first would let that save
-            // write the item back, reply tokens and key ID included. Then the list held in
-            // memory is read again from the item, now empty, so no request's reference or
-            // token stays on screen.
+            // write the item back, reply tokens and key ID included. At most five seconds:
+            // then it is removed anyway and the erase is recorded as owed, so a late write is
+            // removed once that call is done, or at the next launch with no session if the
+            // process ends first (`FeedbackAtLaunch`). Then the list held in memory is read
+            // again from the item, now empty, so no request's reference or token stays on
+            // screen.
+            //
+            // Nothing is sent to the feedback service (W1 R1-4, decided by Connor 2026-12-09):
+            // a wipe must not wait on or fail for a network call. A request with Notify me of
+            // replies on keeps its push address there, so a reply can still be announced on
+            // this phone, with no content, until the service's retention removes it. The list
+            // of what a wipe removes in `docs/APP-PROTECTION.md`, and the privacy page, are to
+            // say so (loop F8b).
             feedback: {
-                await feedbackGate.enter()
-                defer { feedbackGate.leave() }
+                if await feedbackGate.enter(within: feedbackWait) {
+                    defer { feedbackGate.leave() }
+                    let gone = feedback.erase()
+                    inbox.reload()
+                    return gone
+                }
+                eraseOwed.owe()
                 let gone = feedback.erase()
                 inbox.reload()
+                // Once the calls that were out are done: anything they wrote back goes too.
+                Task { @MainActor in
+                    await feedbackGate.enter()
+                    defer { feedbackGate.leave() }
+                    if feedback.erase() { eraseOwed.settle() }
+                    inbox.reload()
+                }
                 return gone
             },
             // What is held in memory over a file, so nothing writes itself back.
@@ -315,6 +350,83 @@ extension KeychainFeedbackStore {
     func erase() -> Bool {
         let status = SecItemDelete(baseQuery as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
+    }
+}
+
+/// Whether an organization's erase still owes the removal of the feedback item: set when the
+/// erase stopped waiting for a call to the feedback service that was out, which could write
+/// the item back once answered (W2 item 7). One flag in the app's settings, written after the
+/// erase removed them, and nothing else: no reference, token or account.
+struct FeedbackEraseOwed {
+    static let key = "feedback.eraseOwed"
+    static let standard = FeedbackEraseOwed(defaults: .standard)
+
+    let defaults: UserDefaults
+
+    var isOwed: Bool { defaults.bool(forKey: Self.key) }
+    func owe() { defaults.set(true, forKey: Self.key) }
+    func settle() { defaults.removeObject(forKey: Self.key) }
+}
+
+/// What the first launch restore in a process does to the feedback item when nobody is kept
+/// signed in (W2 item 7, F3e R1-2). An erase still owed is carried out: the whole item goes,
+/// so a write that came back after an organization's erase stopped waiting does not outlive
+/// it. Otherwise only the tokens of sends with no answer (`pendingSends`) go: they belong to
+/// a session, and every session ends with them removed, so any left are from a process that
+/// ended before that removal was written. The requests and their reply tokens stay, as they
+/// do at a sign-out.
+///
+/// The launch restore never waits for it (W2 review, R1-1): a launch-time call to the
+/// feedback service (an owed push off, a changed push address) holds the call gate for as
+/// long as the service takes to answer, and the sign-in screen must not wait on that. The
+/// work runs in a task of its own, in line at the gate, and only when there is any. In line
+/// first, it comes before any call a sign-in that follows can make.
+@MainActor
+final class FeedbackAtLaunch {
+    nonisolated deinit {} // DeinitPathTests
+    static let shared = FeedbackAtLaunch(item: KeychainFeedbackStore(), owed: .standard, gate: .shared, inbox: { .shared })
+
+    private let item: KeychainFeedbackStore
+    private let owed: FeedbackEraseOwed
+    private let gate: FeedbackCallGate
+    private let inbox: @MainActor () -> FeedbackInbox?
+    /// Whether this process has looked already: once, at the first launch restore.
+    private(set) var looked = false
+
+    init(item: KeychainFeedbackStore, owed: FeedbackEraseOwed, gate: FeedbackCallGate,
+         inbox: @escaping @MainActor () -> FeedbackInbox?) {
+        self.item = item
+        self.owed = owed
+        self.gate = gate
+        self.inbox = inbox
+    }
+
+    /// The work started by `settle`, when there was any, for tests to wait on.
+    private(set) var work: Task<Void, Never>?
+
+    /// Called by the first launch restore in the process, with whether the sign-in library
+    /// keeps anyone. Does nothing at any later call, or when someone is kept. Returns at
+    /// once: the work, when there is any, waits its turn at the gate in a task of its own.
+    func settle(keepsAnyone: Bool) {
+        guard !looked else { return }
+        looked = true
+        guard !keepsAnyone, hasWork else { return }
+        work = Task { @MainActor [self] in
+            await gate.enter()
+            defer { gate.leave() }
+            if owed.isOwed {
+                if item.erase() { owed.settle() }
+                inbox()?.reload()
+            } else if var record = try? item.load(), !record.pendingSends.isEmpty {
+                record.pendingSends = []
+                try? item.save(record)
+            }
+        }
+    }
+
+    /// An erase owed, or a send's token left behind.
+    private var hasWork: Bool {
+        owed.isOwed || ((try? item.load())?.pendingSends.isEmpty == false)
     }
 }
 
@@ -1186,6 +1298,14 @@ final class AppRootModel {
         // (A3). Refused, it restores through the source in use, which the caches are for.
         _ = await settleRegistrations(duringOwnRestore: true)
         guard case .signedOut = mode else { return }
+        // The first launch restore in the process, with nobody kept signed in: the feedback
+        // item an organization's erase still owes, or a send's token a session end left
+        // behind (W2 item 7, F3e R1-2). Started here, not waited for: a feedback call out
+        // must not hold back the sign-in screen (R1-1).
+        if !feedbackAtLaunch.looked {
+            feedbackAtLaunch.settle(keepsAnyone: await auth.keepsAnyone)
+            guard case .signedOut = mode else { return }
+        }
         isRestoringSession = true
         // Under way for the whole process, so no window changes the configuration while
         // this restore reads it (A2, R1-2).
@@ -1992,9 +2112,10 @@ final class AppRootModel {
     /// saved searches, as a sign-in that has expired does.
     private func endSession(forgetting: Bool = true) {
         // Leaving the demo ends no session in the ledger, which is what lets a kept Send
-        // Feedback draft go at every other session end (`UnansweredFeedback`), so it is let go
-        // here, with its token (F3d item 1).
-        if mode == .demo { dropKeptFeedback() }
+        // Feedback draft go at every other session end (`UnansweredFeedback`), so the shelf is
+        // told here: every kept draft is let go, and a demo send's token kept in the Keychain
+        // item for a relaunch is removed with it (F3d item 1, W2 items 5 and 11).
+        if mode == .demo { feedbackShelf.demoLeft() }
         sessionCheck?.cancel()
         sessionCheck = nil
         isSigningOut = false
@@ -2375,8 +2496,10 @@ final class AppRootModel {
     /// reply tokens are for requests sent from the managed app, F3b), every file the app
     /// wrote and every setting but one, the record that Microsoft ended a session
     /// (`SessionEndRecord`), which names nobody and which the sign-in after an ended session
-    /// is to read (fix 5b). Microsoft's SDK removes its own state and ends the enrolment
-    /// itself, so it is not asked to here.
+    /// is to read (fix 5b), and, when the erase stopped waiting for a feedback call that was
+    /// out, a second: `feedback.eraseOwed` (`FeedbackEraseOwed`), one flag that names nobody,
+    /// so a late write of the feedback item is removed too (W2 item 7). Microsoft's SDK
+    /// removes its own state and ends the enrolment itself, so it is not asked to here.
     ///
     /// Nothing waits on a person. The one network call tells Kainor's alert service this
     /// phone has left, while a token can still say so, and gives up after eight seconds.
@@ -2466,6 +2589,9 @@ final class AppRootModel {
     func enterDemoMode() {
         isRestoringSession = false
         demoCustomer = .contoso
+        // The demo's own "Allow role activation" starts off each time demo starts, as at
+        // launch, not as an earlier demo in this launch left it (C11-c, W2 item 6).
+        AppSettings.shared.demoPrivilegedActivationEnabled = false
         demoSavedSearches = SavedSearchLibrary(store: MemorySavedSearchStore(SavedSearch.demoExamples))
         mode = .demo
     }
@@ -2605,10 +2731,16 @@ final class AppRootModel {
     /// the app's one. A test gives its own.
     @ObservationIgnored var feedbackShelf: UnansweredFeedback = .shared
 
-    /// Lets go of the Send Feedback screen kept on the shelf, with the person's text, email,
-    /// report and token, so the screen next opens empty.
+    /// What the first launch restore does to the feedback item with nobody kept signed in:
+    /// the app's one. A test gives its own.
+    @ObservationIgnored var feedbackAtLaunch: FeedbackAtLaunch = .shared
+
+    /// Lets go of every Send Feedback screen kept on the shelf, with the person's text, email,
+    /// report and token, and removes the tokens kept in the Keychain item for a relaunch
+    /// (F3d-b), so the screen next opens empty and a retry cannot carry a token into another
+    /// organization or out of the demo (W2 items 5, 9 and 11).
     private func dropKeptFeedback() {
-        if let kept = feedbackShelf.model { feedbackShelf.release(kept) }
+        feedbackShelf.letGoOfEverything()
     }
 
     /// Kainor's replies to the requests kept on this phone, asked for at launch and each time
@@ -3125,7 +3257,9 @@ final class AppRootModel {
         // the request's own or a sign-in's for the activation: `ActivationDiagnostics` in
         // DiagnosticsKit (C10a, C10c). Which endpoint, so role and group failures are told
         // apart at a glance; a template, so no group or tenant identifier rides along.
-        // Not yet marked as demo: C10c-b has not added the demo mark to DiagnosticsKit (C10c item 3).
+        // Live only, so never marked as demo (C10c item 3): `activatePrivilegedAccess` needs
+        // the live session, and the demo's Activate screens use the demo provider, which
+        // records nothing here.
         await DiagnosticsRecorder.shared.record(ActivationDiagnostics.event(
             forThrown: error, activationPath: access.activationPath, detail: detail, capturedCode: capturedCode))
     }
@@ -3510,10 +3644,11 @@ struct AppRootView: View {
                                     : nil,
                                 fileVaultRevealEnabled: { AppSettings.macOSRevealIsOn() }
                             ),
-                            // Activate, where the live device screen offers it (C11).
-                            privilegedSheet: Self.demoActivateSheet(quiet ? demoQuietPrivileged : demoPrivileged),
+                            // Activate, where the live device screen offers it (C11), naming
+                            // the device as the live sheet does (W2 item 9).
+                            privilegedSheet: Self.demoActivateSheet(Self.demoRoles(quiet: quiet), deviceName: device.deviceName),
                             makeActionsModel: AppSettings.shared.deviceActionsEffective
-                                ? { DeviceActionsModel(target: DeviceActionTarget(summary: device), provider: demoDeviceActions) }
+                                ? { DeviceActionsModel(target: DeviceActionTarget(summary: device), provider: Self.demoCheckedDeviceActions(quiet: quiet)) }
                                 : nil
                         )
                     }
@@ -3528,10 +3663,10 @@ struct AppRootView: View {
                     makeModel: { SignInTriageModel(provider: DemoSignInTriageProvider(quiet: quiet)) },
                     makeDirectory: { PeopleDirectoryModel(provider: DemoSignInTriageProvider(quiet: quiet, large: PerfProbe.largeDemo)) },
                     makeUserActions: AppSettings.shared.userActionsEffective
-                        ? { target in UserActionsModel(target: target, provider: demoUserActions, tapIssuer: DemoTemporaryAccessPassService()) }
+                        ? { target in UserActionsModel(target: target, provider: Self.demoCheckedUserActions(quiet: quiet), tapIssuer: DemoTemporaryAccessPassService()) }
                         : nil,
                     makeDeviceActions: AppSettings.shared.deviceActionsEffective
-                        ? { target in DeviceActionsModel(target: target, provider: demoDeviceActions) }
+                        ? { target in DeviceActionsModel(target: target, provider: Self.demoCheckedDeviceActions(quiet: quiet)) }
                         : nil,
                     snapshot: AppSettings.shared.userActionsEffective
                         ? { target in await demoUserActions.snapshot(of: target) }
@@ -3545,7 +3680,7 @@ struct AppRootView: View {
                         }
                         : nil,
                     // Activate, where the live person screen offers it (C11).
-                    privilegedSheet: Self.demoActivateSheet(quiet ? demoQuietPrivileged : demoPrivileged)
+                    privilegedSheet: Self.demoActivateSheet(Self.demoRoles(quiet: quiet))
                 ),
                 groups: GroupsColumns(
                     makeDirectory: { GroupDirectoryModel(provider: demoGroupWrites) },
@@ -3800,15 +3935,29 @@ struct AppRootView: View {
     /// Activate from a demo device or person (C11): the demo's Privileged Access screen as a
     /// sheet, with the demo provider behind every closure, so nothing reaches Microsoft. Nil,
     /// as in the live app, when the organization turned Privileged Access off.
-    static func demoActivateSheet(_ provider: DemoPrivilegedAccessProvider,
+    static func demoActivateSheet(_ provider: DemoPrivilegedAccessProvider, deviceName: String? = nil,
                                   moduleOn: Bool = AppModule.privilegedAccess.isEnabled) -> (() -> PrivilegedAccessView)? {
         guard moduleOn else { return nil }
-        return {
-            var sheet = PrivilegedAccessView.demo(provider)
-            // A sheet, not the module's column: it has its own Cancel and Done.
-            sheet.isEmbedded = false
-            return sheet
-        }
+        // A sheet, not the module's column: it has its own Cancel and Done, and names the
+        // device it is opened from, if any.
+        return { PrivilegedAccessView.demo(provider).asSheet(deviceName: deviceName) }
+    }
+
+    /// The demo customer's eligible and active roles: the sample customer's, or the quiet
+    /// second one's. The same provider the demo's Privileged Access column shows.
+    static func demoRoles(quiet: Bool) -> DemoPrivilegedAccessProvider {
+        quiet ? demoQuietPrivileged : demoPrivileged
+    }
+
+    /// The demo's device actions, refused as the live gate refuses them while none of their
+    /// roles is active in the demo customer's roles (C11-c item 2, W2 item 3).
+    static func demoCheckedDeviceActions(quiet: Bool) -> DemoRoleCheckedDeviceActions {
+        demoDeviceActions.checkingRoles(in: demoRoles(quiet: quiet))
+    }
+
+    /// The demo's person actions, under the same check.
+    static func demoCheckedUserActions(quiet: Bool) -> DemoRoleCheckedUserActions {
+        demoUserActions.checkingRoles(in: demoRoles(quiet: quiet))
     }
 
     /// One construction for the three places PIM activation appears: the module column,

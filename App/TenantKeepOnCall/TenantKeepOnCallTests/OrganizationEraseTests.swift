@@ -86,8 +86,9 @@ final class OrganizationEraseTests: XCTestCase {
             filesAndSettings: { steps.ran.append("filesAndSettings"); return true })
     }
 
+    /// The feedback item last, after the files and settings (W2 item 7).
     private let every = ["alertKey", "signIns", "revealMeter", "entitlement", "tenants", "preferences",
-                         "feedback", "heldInMemory", "filesAndSettings"]
+                         "heldInMemory", "filesAndSettings", "feedback"]
 
     // MARK: - each of the three says whether its item is gone
 

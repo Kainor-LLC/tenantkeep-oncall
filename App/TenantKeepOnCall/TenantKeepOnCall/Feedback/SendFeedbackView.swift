@@ -232,7 +232,7 @@ final class UnansweredFeedback {
     /// Makes the app's shelf, so it hears every session end in this launch, a background one
     /// included, and removes a failed send's token kept for a relaunch even in a launch where
     /// Send Feedback is never opened. Called at every launch, before any session can end in
-    /// it: today from `FeedbackPush.live()`, which `didFinishLaunching` reaches.
+    /// it: from `didFinishLaunching` (W2 item 5).
     static func startListening() {
         _ = shared
         listening = true
@@ -292,11 +292,18 @@ final class UnansweredFeedback {
         return kept[(index + 1) % kept.count].model
     }
 
-    /// The demo was left. It ends no session in the ledger, so the app says so here: every
-    /// model kept is let go, and the tokens kept in the Keychain item are removed, as at a
-    /// session end. A send made in the demo goes to Kainor's service as any other does, so its
-    /// token is kept too until then.
+    /// The demo was left. It ends no session in the ledger, so the app says so here, from
+    /// `AppRootModel.endSession()` as the demo signs out: every model kept is let go, and the
+    /// tokens kept in the Keychain item are removed, as at a session end. A send made in the
+    /// demo goes to Kainor's service as any other does, so its token is kept too until then.
     func demoLeft() {
+        letGoOfEverything()
+    }
+
+    /// Lets go of every model kept and removes the tokens kept in the Keychain item, as at a
+    /// session end: leaving the demo, and a switch to another organization, which ends no
+    /// session either (W2 item 9).
+    func letGoOfEverything() {
         kept.removeAll()
         forgetKeptTokens()
     }

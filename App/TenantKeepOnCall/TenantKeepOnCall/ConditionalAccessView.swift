@@ -69,6 +69,9 @@ final class ConditionalAccessListModel {
 
     static let recentWindowDays = 7
 
+    /// True over the demo policies, so every read it records says demo (C10c item 3, W2 R1-1).
+    /// From the provider itself, so no screen that builds the model can leave it out.
+    let isDemo: Bool
     private let provider: any ConditionalAccessProviding
     /// The query `visible` was searched with: `query` once typing pauses.
     @ObservationIgnored private var appliedQuery = ""
@@ -76,6 +79,7 @@ final class ConditionalAccessListModel {
 
     init(provider: any ConditionalAccessProviding) {
         self.provider = provider
+        self.isDemo = provider is DemoConditionalAccessProvider
         self.sortOrder = SortOrder(rawValue: UserDefaults.standard.string(forKey: Self.sortKey) ?? "") ?? .lastChanged
     }
 
@@ -125,7 +129,7 @@ final class ConditionalAccessListModel {
             failure = nil
             hasAnswered = true
             signInAgain.readAnswered()
-            await Self.record(.success, since: started)
+            await Self.record(.success, since: started, demo: isDemo)
             await resolveNames()
         } catch {
             guard loads.ended(mine) else { return }
@@ -137,7 +141,7 @@ final class ConditionalAccessListModel {
             // again below, so it is never left loading with nothing in flight (review R1-2).
             if Self.isCancellation(error), !policies.isEmpty || failure != nil || hasAnswered {
                 await Self.record(.userCancelled, urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started,
-                                  call: GraphDiagnostics.call(behind: .userCancelled, in: watch))
+                                  call: GraphDiagnostics.call(behind: .userCancelled, in: watch), demo: isDemo)
                 return
             }
             let typed = error as? ConditionalAccessError
@@ -148,7 +152,7 @@ final class ConditionalAccessListModel {
                        consent: typed == .consentRequired && signInAgain.endHeard == nil)
             let outcome = Self.outcome(for: error)
             await Self.record(outcome, urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started,
-                              call: GraphDiagnostics.call(behind: outcome, in: watch))
+                              call: GraphDiagnostics.call(behind: outcome, in: watch), demo: isDemo)
         }
     }
 
@@ -175,12 +179,12 @@ final class ConditionalAccessListModel {
 
     /// The screen's line for a read, the outcome of `call` when one failed (C2, item 18f).
     static func record(_ outcome: DiagnosticOutcome, urlErrorCode: Int? = nil, since started: Date,
-                       call: GraphCallRecord? = nil) async {
+                       call: GraphCallRecord? = nil, demo: Bool) async {
         await DiagnosticsRecorder.shared.record(GraphDiagnostics.screenEvent(
             outcome,
             endpointTemplate: "/v1.0" + ConditionalAccessService.policiesPath,
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
-            urlErrorCode: urlErrorCode, call: call))
+            urlErrorCode: urlErrorCode, call: call).markedDemo(demo))
     }
 
     /// The sign-in's refusals, the URL system's errors and a cancelled task by what the app

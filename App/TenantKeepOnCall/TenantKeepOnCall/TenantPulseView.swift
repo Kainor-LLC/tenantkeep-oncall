@@ -89,9 +89,13 @@ final class TenantPulseModel {
     static let scoreWindows = SecureScoreSummary.windows
 
     private let provider: any TenantPulseProviding
+    /// True over the demo data, so the load it records says demo (C10c item 3, W2 R1-1). From
+    /// the provider itself, so no screen that builds the model can leave it out.
+    let isDemo: Bool
 
     init(provider: any TenantPulseProviding) {
         self.provider = provider
+        self.isDemo = provider is DemoTenantPulseProvider
         let stored = UserDefaults.standard.integer(forKey: Self.scoreWindowKey)
         self.scoreWindowDays = Self.scoreWindows.contains(stored) ? stored : 7
     }
@@ -181,7 +185,7 @@ final class TenantPulseModel {
                 await DiagnosticsRecorder.shared.record(GraphDiagnostics.screenEvent(
                     .notAuthorized,
                     endpointTemplate: "/v1.0/admin/serviceAnnouncement", durationMs: durationMs,
-                    call: named?.call, others: named?.others ?? []))
+                    call: named?.call, others: named?.others ?? []).markedDemo(isDemo))
                 return
             }
         }
@@ -198,7 +202,7 @@ final class TenantPulseModel {
             hasLoadedAnything ? .success : (reason?.outcome ?? .unknown),
             endpointTemplate: "/v1.0/admin/serviceAnnouncement",
             durationMs: durationMs,
-            urlErrorCode: reason?.urlErrorCode, call: named?.call, others: named?.others ?? []))
+            urlErrorCode: reason?.urlErrorCode, call: named?.call, others: named?.others ?? []).markedDemo(isDemo))
     }
 
     /// The call a card's failure was, from the watch around its read, for any failure but the

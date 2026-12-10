@@ -104,6 +104,9 @@ final class PeopleDirectoryModel {
         return isPartial ? .nobodyLoadedOrInGraph : .nobody
     }
 
+    /// True over the demo directory, so every fill it records says demo (C10c item 3, W2 R1-1).
+    /// From the provider itself, so no screen that builds the model can leave it out.
+    let isDemo: Bool
     private let provider: any SignInTriageProviding
     @ObservationIgnored private var byId: [String: DirectoryEntry] = [:]
     /// The directory read again by a pull to refresh, until it replaces `entries`.
@@ -151,6 +154,7 @@ final class PeopleDirectoryModel {
 
     init(provider: any SignInTriageProviding, maxPeople: Int = DirectoryFill.defaultMaxPeople) {
         self.provider = provider
+        self.isDemo = provider is DemoSignInTriageProvider
         self.maxPeople = maxPeople
     }
 
@@ -288,7 +292,7 @@ final class PeopleDirectoryModel {
                 fill = .complete
             }
             signInAgain.readAnswered()
-            await Self.record(.success, since: started)
+            await Self.record(.success, since: started, demo: isDemo)
         case .cancelled:
             return
         case .failed(let error, let next):
@@ -323,7 +327,7 @@ final class PeopleDirectoryModel {
                 lastFailureWasConsent = error == .consentRequired && signInAgain.endHeard == nil
             }
             let recorded = SignInTriageModel.outcome(for: error)
-            await Self.record(recorded, since: started, call: GraphDiagnostics.call(behind: recorded, in: watch))
+            await Self.record(recorded, since: started, call: GraphDiagnostics.call(behind: recorded, in: watch), demo: isDemo)
         }
     }
 
@@ -606,12 +610,12 @@ final class PeopleDirectoryModel {
     // MARK: - diagnostics and copy
 
     /// The screen's line for a fill, the outcome of `call` when one failed (C2, item 18f).
-    static func record(_ outcome: DiagnosticOutcome, since started: Date, call: GraphCallRecord? = nil) async {
+    static func record(_ outcome: DiagnosticOutcome, since started: Date, call: GraphCallRecord? = nil, demo: Bool) async {
         await DiagnosticsRecorder.shared.record(GraphDiagnostics.screenEvent(
             outcome,
             endpointTemplate: "/v1.0" + SignInTriageService.usersPath + "?directory",
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
-            call: call))
+            call: call).markedDemo(demo))
     }
 
     static func describe(_ error: SignInTriageError) -> String {
@@ -648,11 +652,15 @@ final class SignInTriageModel {
     }
 
     let glossary = ErrorGlossary.bundled
+    /// True over the demo sign-ins, so every read it records says demo (C10c item 3, W2 R1-1).
+    /// From the provider itself, so no screen that builds the model can leave it out.
+    let isDemo: Bool
     private let provider: any SignInTriageProviding
     @ObservationIgnored private var signInsTask: Task<Void, Never>?
 
     init(provider: any SignInTriageProviding) {
         self.provider = provider
+        self.isDemo = provider is DemoSignInTriageProvider
     }
 
     deinit { signInsTask?.cancel() }
@@ -703,7 +711,7 @@ final class SignInTriageModel {
                 guard !Task.isCancelled else { return }
                 signIns = events
                 signInAgain.readAnswered()
-                await Self.record(.success, since: started)
+                await Self.record(.success, since: started, demo: isDemo)
             } catch {
                 guard !Task.isCancelled else { return }
                 let line = signInAgain.readFailed(error) { [weak self] in self?.reloadSignIns() }
@@ -713,19 +721,19 @@ final class SignInTriageModel {
                 lastFailureWasConsent = (error as? SignInTriageError) == .consentRequired && signInAgain.endHeard == nil
                 let outcome = Self.outcome(for: error)
                 await Self.record(outcome, urlErrorCode: DiagnosticEvent.urlErrorCode(of: error), since: started,
-                                  call: GraphDiagnostics.call(behind: outcome, in: watch))
+                                  call: GraphDiagnostics.call(behind: outcome, in: watch), demo: isDemo)
             }
         }
     }
 
     /// The screen's line for a read, the outcome of `call` when one failed (C2, item 18f).
     static func record(_ outcome: DiagnosticOutcome, urlErrorCode: Int? = nil, since started: Date,
-                       call: GraphCallRecord? = nil) async {
+                       call: GraphCallRecord? = nil, demo: Bool) async {
         await DiagnosticsRecorder.shared.record(GraphDiagnostics.screenEvent(
             outcome,
             endpointTemplate: "/v1.0" + SignInTriageService.signInsPath,
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
-            urlErrorCode: urlErrorCode, call: call))
+            urlErrorCode: urlErrorCode, call: call).markedDemo(demo))
     }
 
     /// The sign-in's refusals, the URL system's errors and a cancelled task by what the app

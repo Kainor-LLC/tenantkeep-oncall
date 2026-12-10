@@ -1,19 +1,22 @@
 import Foundation
 import Observation
+import AuthKit
 import ManagedConfigKit
 
 // My Requests (release 2.1, loop F4): the requests kept in the seventh Keychain item, their
 // status and replies from the feedback service, the badge, and answers.
 //
-// When it asks: each time Help or Send Feedback opens, and otherwise at most once a day while
-// the app is in front (`refresh(.daily)`). Nothing calls the daily one yet: asking at launch and
-// while in front needs the app's scene, `TenantKeepOnCallApp.swift`, which is loop F3d's. Never
-// while the organization has turned feedback off, while the build has no service address, or
-// while the device cannot use App Attest (the same `FeedbackRoute` as Send Feedback), and
-// nothing is sent when no request is kept.
+// When it asks: each time Help or Send Feedback opens, at least a minute apart in the app, and
+// otherwise at most once a day while the app is in front (`refresh(.daily)`, which
+// `AppRootModel.askForFeedbackReplies` calls after the launch restore and on each return to the
+// front), or a quarter of an hour after a daily ask that failed. Never while the organization
+// has turned feedback off, while the build has no service address, or while the device cannot
+// use App Attest (the same `FeedbackRoute` as Send Feedback), and nothing is sent when no
+// request is kept.
 //
 // What is kept: the requests and which of Kainor's replies were opened, in the Keychain item.
-// Replies, answers and status are in memory only, read again each time.
+// Replies, answers and status are in memory only, read again each time, and dropped at every
+// session end (loop F3d item 8).
 
 @MainActor
 @Observable
@@ -30,6 +33,11 @@ final class FeedbackInbox {
         case opened
         /// While the app is in front, at most once a day.
         case daily
+        /// A recovery found requests: their threads, whenever the last ask was.
+        case recovered
+        /// A notification of Kainor's reply opened its thread: never held by the gap on opening,
+        /// since the reply it announced is what the person came to read (W2 R1-2).
+        case notified
     }
 
     /// The kept requests, newest first.
@@ -65,14 +73,33 @@ final class FeedbackInbox {
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private var sender: (base: URL, sender: FeedbackSender)?
     @ObservationIgnored private var lastAsked: Date?
+    /// Whether the last read came back with a failure, so the next daily ask need not wait a day.
+    @ObservationIgnored private var lastAskFailed = false
     /// The read that is out, which a second ask waits for.
     @ObservationIgnored private var inFlight: Task<Void, Never>?
+    /// The least time between two asks on opening (`openedGap`); none for the tests' inboxes.
+    @ObservationIgnored private let openedGapInUse: TimeInterval
+    /// Counts the session ends heard, so a read or an answer that comes back after one does
+    /// not put what it carried back in memory.
+    @ObservationIgnored private var sessionEnds = 0
+    @ObservationIgnored private var observer: ObserverToken?
 
     static let day: TimeInterval = 24 * 60 * 60
+    /// After a daily ask whose read failed (offline at that moment, say), the next daily one
+    /// is made this long after it rather than a day (loop F3d item 7, from F4's review R1-5).
+    static let retryAfterFailure: TimeInterval = 15 * 60
+    /// The least time between two asks on opening Help or Send Feedback in the app, which a
+    /// list redrawn by scrolling can ask for many times a minute (loop F3d item 7, from F4's
+    /// review R1-7). The service takes 60 reads a key in ten minutes.
+    static let openedGap: TimeInterval = 60
 
+    /// `ledger` is the process's sessions, whose every end drops the replies held in memory
+    /// (loop F3d item 8); nil hears none. `openedGap` is the least time between two asks on
+    /// opening.
     init(store: any FeedbackRecordStoring, route: @escaping @MainActor () -> FeedbackRoute,
          makeSender: @escaping @MainActor (URL) -> FeedbackSender, gate: FeedbackCallGate? = nil,
-         now: @escaping () -> Date = Date.init, isDemo: Bool = false, push: FeedbackPush? = nil) {
+         now: @escaping () -> Date = Date.init, isDemo: Bool = false, push: FeedbackPush? = nil,
+         ledger: SharedSessionLedger? = nil, openedGap: TimeInterval = 0) {
         self.push = push
         self.store = store
         self.route = route
@@ -80,6 +107,14 @@ final class FeedbackInbox {
         self.gate = gate ?? .shared
         self.now = now
         self.isDemo = isDemo
+        self.openedGapInUse = openedGap
+        if let ledger {
+            observer = ObserverToken(NotificationCenter.default.addObserver(
+                forName: SharedSessionLedger.endedNotification, object: ledger, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.sessionEnded() }
+            })
+        }
     }
 
     /// The organization's `feedback.disabled` read each time, this build's address and the
@@ -90,7 +125,24 @@ final class FeedbackInbox {
         return FeedbackInbox(store: KeychainFeedbackStore(), route: {
             FeedbackRoute.decide(feedbackDisabled: ManagedConfigStore.shared.config.feedbackDisabled,
                                  serviceAddress: FeedbackRoute.bundledAddress, attestSupported: supported)
-        }, makeSender: { FeedbackSender(base: $0, attest: attest) }, push: .shared)
+        }, makeSender: { FeedbackSender(base: $0, attest: attest) }, push: .shared,
+        ledger: .process, openedGap: Self.openedGap)
+    }
+
+    /// A session ended (a sign-out, an organization's erase, Microsoft's end): the replies,
+    /// answers, statuses and refusals held in memory go, as the kept Send Feedback draft does,
+    /// and the next ask is made whenever it is next due. The list of requests is the Keychain
+    /// item's, which belongs to the install and stays (loop F3d item 8, from F4's review R1-8).
+    func sessionEnded() {
+        sessionEnds += 1
+        threads = [:]
+        notOnRecord = []
+        sentAnswers = [:]
+        answerBlocks = [:]
+        answerFailures = [:]
+        readFailure = nil
+        lastAsked = nil
+        lastAskFailed = false
     }
 
     // MARK: - the list
@@ -108,7 +160,8 @@ final class FeedbackInbox {
     }
 
     /// Reads the list, then asks the service for every kept request's thread when it may:
-    /// `.opened` each time, `.daily` once a day. Returns whether a call was made.
+    /// `.opened` once `openedGap` has passed, `.daily` once a day, `.recovered` and `.notified`
+    /// whenever the last ask was. Returns whether a call was made.
     ///
     /// The read runs in a task of its own, not the caller's: Help and Send Feedback ask from a
     /// view's `.task`, which SwiftUI cancels when the view goes, and a read cut off that way
@@ -122,24 +175,39 @@ final class FeedbackInbox {
             await inFlight.value
             return false
         }
-        if asking == .daily, let lastAsked, now().timeIntervalSince(lastAsked) < Self.day { return false }
+        if let lastAsked, now().timeIntervalSince(lastAsked) < wait(before: asking) { return false }
         guard case .inApp(let base) = route() else { return false }
         let tokens = requests.map(\.token)
         guard !tokens.isEmpty else { return false }
         reading = true
         lastAsked = now()
         let sender = sender(for: base)
+        let session = sessionEnds
         let read = Task { [weak self] in
             let result = await sender.threads(tokens: tokens)
             guard let self else { return }
             self.inFlight = nil
             self.reading = false
+            // Asked in a session that has ended since: nothing it read is kept.
+            guard self.sessionEnds == session else { return }
+            self.lastAskFailed = result.failure != nil
             self.apply(result)
             await self.keepCountsAsMarks()
         }
         inFlight = read
         await read.value
         return true
+    }
+
+    /// How long after the last ask `asking` waits: a day for the daily one, or a quarter of an
+    /// hour when the last read failed; `openedGap` on opening; nothing after a recovery or a
+    /// reply's notification.
+    private func wait(before asking: Asking) -> TimeInterval {
+        switch asking {
+        case .daily: lastAskFailed ? Self.retryAfterFailure : Self.day
+        case .opened: openedGapInUse
+        case .recovered, .notified: 0
+        }
     }
 
     private func apply(_ read: FeedbackThreadsRead) {
@@ -303,8 +371,14 @@ final class FeedbackInbox {
               case .inApp(let base) = route() else { return false }
         answering.insert(key)
         answerFailures[key] = nil
+        let session = sessionEnds
         let outcome = await sender(for: base).reply(reference: request.reference, token: request.token, text: text)
         answering.remove(key)
+        // Answered after the session ended: what it says is not kept in memory.
+        guard sessionEnds == session else {
+            if case .sent = outcome { return true }
+            return false
+        }
         switch outcome {
         case .sent:
             sentAnswers[key, default: []].append(FeedbackReply(from: .you, text: text, at: now()))
@@ -385,7 +459,7 @@ final class FeedbackInbox {
                 // read with the new ones, as `refresh` alone would make no call of its own
                 // while one is out (review finding R1-5).
                 if let inFlight { await inFlight.value }
-                await refresh(.opened)
+                await refresh(.recovered)
             }
         }
         return outcome

@@ -166,7 +166,7 @@ final class SendFeedbackPendingTokenTests: XCTestCase {
 
     /// The launch made the app's shelf, which is what hears a session end in a launch where
     /// Send Feedback never opens. The test host has launched as the app does, through
-    /// `didFinishLaunching`; take the call out of `FeedbackPush.live()` and this fails.
+    /// `didFinishLaunching`; take the call out of `didFinishLaunching` and this fails.
     func testTheLaunchStartedTheAppsShelf() {
         XCTAssertTrue(UnansweredFeedback.listening)
     }

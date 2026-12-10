@@ -319,14 +319,45 @@ final class FeedbackCallGate {
     static let shared = FeedbackCallGate()
 
     private var busy = false
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    /// Those in line, each answered true when the gate is handed to it, or false when it gave
+    /// up waiting (`enter(within:)`).
+    private var waiting: [(id: Int, turn: CheckedContinuation<Bool, Never>)] = []
+    private var lastId = 0
 
     func enter() async {
+        _ = await queue(giveUpAfter: nil)
+    }
+
+    /// Enters when the calls before it are done, or gives up once `limit` has passed: true
+    /// when it entered, and must `leave()`; false when it did not, and holds nothing. Given
+    /// up, it is out of the line, so the gate is never handed to it later. For an
+    /// organization's erase, which waits a bounded time for a call out (W2 item 7).
+    func enter(within limit: Duration) async -> Bool {
+        await queue(giveUpAfter: limit)
+    }
+
+    private func queue(giveUpAfter limit: Duration?) async -> Bool {
         guard busy else {
             busy = true
-            return
+            return true
         }
-        await withCheckedContinuation { waiting.append($0) }
+        lastId += 1
+        let id = lastId
+        let timer = limit.map { limit in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: limit)
+                guard !Task.isCancelled else { return }
+                self?.giveUp(id)
+            }
+        }
+        let entered = await withCheckedContinuation { waiting.append((id, $0)) }
+        timer?.cancel()
+        return entered
+    }
+
+    private func giveUp(_ id: Int) {
+        guard let index = waiting.firstIndex(where: { $0.id == id }) else { return }
+        waiting.remove(at: index).turn.resume(returning: false)
     }
 
     /// Hands the gate to the next in line, or opens it.
@@ -334,7 +365,7 @@ final class FeedbackCallGate {
         if waiting.isEmpty {
             busy = false
         } else {
-            waiting.removeFirst().resume()
+            waiting.removeFirst().turn.resume(returning: true)
         }
     }
 }

@@ -88,10 +88,17 @@ final class SecurityListModel {
     /// Where each load records its line: the diagnostics recorder (`record`). A test puts a
     /// stand-in here, to act at the moment a load records (L15 review R1-2).
     @ObservationIgnored var recordLoad: @MainActor (DiagnosticOutcome, Int?, Date, GraphCallRecord?) async -> Void
-        = SecurityListModel.record
+    /// True over the demo incidents, so every load it records says demo (C10c item 3, W2 R1-1).
+    /// From the provider itself, so no screen that builds the model can leave it out.
+    let isDemo: Bool
 
     init(provider: any SecurityProviding) {
         self.provider = provider
+        let isDemo = provider is DemoSecurityProvider
+        self.isDemo = isDemo
+        self.recordLoad = { outcome, urlErrorCode, started, call in
+            await SecurityListModel.record(outcome, urlErrorCode: urlErrorCode, since: started, call: call, demo: isDemo)
+        }
         let defaults = UserDefaults.standard
         self.openOnly = defaults.object(forKey: Self.openOnlyKey) as? Bool ?? true
         self.severity = SecurityFilter.SeverityFloor(rawValue: defaults.string(forKey: Self.severityKey) ?? "") ?? .all
@@ -248,12 +255,12 @@ final class SecurityListModel {
 
     /// The screen's line for a read, the outcome of `call` when one failed (C2, item 18f).
     static func record(_ outcome: DiagnosticOutcome, urlErrorCode: Int? = nil, since started: Date,
-                       call: GraphCallRecord? = nil) async {
+                       call: GraphCallRecord? = nil, demo: Bool) async {
         await DiagnosticsRecorder.shared.record(GraphDiagnostics.screenEvent(
             outcome,
             endpointTemplate: "/v1.0" + SecurityService.incidentsPath,
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
-            urlErrorCode: urlErrorCode, call: call))
+            urlErrorCode: urlErrorCode, call: call).markedDemo(demo))
     }
 
     /// The sign-in's refusals, the URL system's errors and a cancelled task by what the app

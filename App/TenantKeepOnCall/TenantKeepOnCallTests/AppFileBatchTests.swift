@@ -131,6 +131,8 @@ private actor StandInSignIn: AppSignIn {
         try await token(scopes: scopes, allowInteractive: allowInteractive)
     }
     func holdsOwnOrganizationSignIn(for scopes: [String]) async -> Bool? { true }
+    /// Whoever the shared cache holds, as the real manager reads its registrations' caches.
+    var keepsAnyone: Bool { cache.account != nil }
 
     private func removeEveryone() {
         cache.account = nil
@@ -277,6 +279,11 @@ class AppFileBatchTestCase: XCTestCase {
         root.appProtectionSigningOutStandIn = { _ in }
         root.askForFeedbackRepliesNow = {}
         root.feedbackShelf = UnansweredFeedback(ledger: ledger)
+        // A launch's look at the feedback item, over an item and settings of the test's own.
+        let item = KeychainFeedbackStore(service: KeychainFeedbackStore.service + ".tests.w2.window", account: UUID().uuidString)
+        addTeardownBlock { item.remove() }
+        root.feedbackAtLaunch = FeedbackAtLaunch(item: item, owed: FeedbackEraseOwed(defaults: defaults),
+                                                 gate: FeedbackCallGate(), inbox: { nil })
         root.observeSessionEnds()
         roots.append(root)
         return (root, signIn)
@@ -348,7 +355,9 @@ final class FeedbackItemEraseTests: AppFileBatchTestCase {
     /// builds its own: `item` as the feedback item, `inbox` as the list on screen and `gate`
     /// as the feedback service's one-call-at-a-time gate.
     private func erase(signIns: @escaping @MainActor () async -> Bool = { true }, item: KeychainFeedbackStore,
-                       inbox: FeedbackInbox? = nil, gate: FeedbackCallGate? = nil) throws -> OrganizationErase {
+                       inbox: FeedbackInbox? = nil, gate: FeedbackCallGate? = nil,
+                       feedbackWait: Duration = OrganizationErase.feedbackWaitLimit, owed: FeedbackEraseOwed? = nil,
+                       filesAndSettings: @escaping @MainActor () -> Bool = { true }) throws -> OrganizationErase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("W1Erase." + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
@@ -359,8 +368,17 @@ final class FeedbackItemEraseTests: AppFileBatchTestCase {
             licence: EntitlementManager(store: InMemoryEntitlementStore(), client: NoLicenceService()),
             tenants: InMemoryTenantStore(), preferences: InMemoryNotificationPreferencesStore(),
             shiftLog: FileShiftLog(directory: folder), searches: SavedSearchLibrary(store: MemorySavedSearchStore([])),
-            filesAndSettings: { true }, tours: TourWindows(),
-            feedback: item, inbox: inbox ?? self.inbox(item, gate: gate), feedbackGate: gate)
+            filesAndSettings: filesAndSettings, tours: TourWindows(),
+            feedback: item, inbox: inbox ?? self.inbox(item, gate: gate), feedbackGate: gate,
+            feedbackWait: feedbackWait, eraseOwed: owed ?? self.owed())
+    }
+
+    /// Where the erase records it owes the item, in settings of the test's own.
+    private func owed() -> FeedbackEraseOwed {
+        let suite = "TenantKeepOnCallTests.appFileBatch.owed." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return FeedbackEraseOwed(defaults: defaults)
     }
 
     func testTheEraseRemovesTheFeedbackItemAndIsComplete() async throws {
@@ -421,20 +439,73 @@ final class FeedbackItemEraseTests: AppFileBatchTestCase {
         XCTAssertTrue(isGone(item), "not written back by the send that was in flight")
     }
 
+    /// W2 item 7: the feedback step comes after every other, the files and settings included.
+    func testTheFeedbackItemIsErasedAfterEverythingElse() async throws {
+        let item = try feedbackItem()
+        var itemThereAtFilesAndSettings: Bool?
+        let complete = try await erase(item: item, filesAndSettings: {
+            itemThereAtFilesAndSettings = !self.isGone(item)
+            return true
+        }).run()
+        XCTAssertTrue(complete)
+        XCTAssertEqual(itemThereAtFilesAndSettings, true, "still there when the files and settings went")
+        XCTAssertTrue(isGone(item))
+    }
+
+    /// W2 item 7, decided by Connor 2026-12-09: a call to the feedback service is out and its
+    /// answer does not come. The erase waits no longer than its limit, removes the item and
+    /// answers, and records that it owes the item. When the call is answered and writes the
+    /// item back, that write is removed too, and nothing is owed any more.
+    func testTheEraseWaitsAtMostItsLimitForACallOut() async throws {
+        let item = try feedbackItem()
+        let gate = FeedbackCallGate()
+        let service = HeldSendService()
+        let sender = FeedbackSender(base: F4.base, transport: service, attest: F4Attest(), store: item,
+                                    failures: FeedbackFailureLog(), gate: gate)
+        let send = Task { await sender.send(FeedbackDraft(kind: .bug, text: "The list is empty", report: nil, email: "")) }
+        await waitUntil { service.calls == 1 }
+        let owed = owed()
+
+        let began = Date()
+        let complete = try await erase(item: item, gate: gate, feedbackWait: .milliseconds(300), owed: owed).run()
+
+        let waited = Date().timeIntervalSince(began)
+        XCTAssertTrue(complete)
+        XCTAssertGreaterThanOrEqual(waited, 0.29, "it waited for the call first")
+        XCTAssertLessThan(waited, 3, "and no longer than its limit")
+        XCTAssertTrue(isGone(item), "removed without the call's turn")
+        XCTAssertTrue(owed.isOwed, "a late write is still to be removed")
+
+        service.release()
+        let outcome = await send.value
+        XCTAssertEqual(outcome, .sent(reference: "TK-43", kept: true), "the late answer wrote the item back")
+        await waitUntil { self.isGone(item) && !owed.isOwed }
+        XCTAssertTrue(isGone(item), "and that write was removed once the call was done")
+        XCTAssertFalse(owed.isOwed)
+    }
+
+    /// The limit the app's erase uses.
+    func testTheLimitIsFiveSeconds() {
+        XCTAssertEqual(OrganizationErase.feedbackWaitLimit, .seconds(5))
+    }
+
     func testRemovingAnItemThatIsNotThereCountsAsGone() throws {
         let store = KeychainFeedbackStore(service: KeychainFeedbackStore.service + ".tests.w1", account: UUID().uuidString)
         XCTAssertTrue(store.erase())
     }
 
     /// An Intune selective wipe that finds a window: that window's erase, which runs over
-    /// the stores it is given, and the item goes.
+    /// the stores it is given, and the item goes. The person has no object ID, so Microsoft's
+    /// Intune App SDK is not asked to enrol them and the session's end does not wait out its
+    /// un-enrolment (W2 item 10, from W1's review R2-3).
     func testAWipeThroughAWindowRemovesTheFeedbackItem() async throws {
         let item = try feedbackItem()
         let ledger = SharedSessionLedger()
-        let (root, _) = window(ledger: ledger, cache: SharedCache(person), signOuts: SignOutsUnderWay(),
+        let noObjectId = AdminAccount(id: person.id, tenantId: home, username: person.username)
+        let (root, _) = window(ledger: ledger, cache: SharedCache(noObjectId), signOuts: SignOutsUnderWay(),
                                relay: try alerts(AlertService(holdsRemovals: false)))
         await root.restoreSession()
-        XCTAssertEqual(root.mode, .live(person))
+        XCTAssertEqual(root.mode, .live(noObjectId))
         root.eraseStandIn = nil
         root.eraseStoresStandIn = { signIns in (try? self.erase(signIns: signIns, item: item))! }
         var withoutWindow = 0
@@ -587,6 +658,57 @@ final class KeptFeedbackDraftTests: AppFileBatchTestCase {
         XCTAssertNil(root.feedbackShelf.model)
     }
 
+    // MARK: W2 items 5, 9 and 11: the kept tokens go with the drafts
+
+    /// The Keychain item, in memory, holding one failed send's token for a relaunch.
+    private func itemWithAPendingToken() -> InMemoryFeedbackStore {
+        var record = FeedbackKeychainRecord(requests: [], attestKeyId: "kept-key", attestKeyAttested: true)
+        record.keepPending(token: "pending-token-w2", draft: FeedbackDraft(kind: .bug, text: "The list is empty", report: nil, email: ""))
+        XCTAssertEqual(record.pendingSends.count, 1)
+        return InMemoryFeedbackStore(record)
+    }
+
+    /// Items 5 and 11: leaving the demo lets go of every kept draft, a second window's too,
+    /// and removes a demo send's token kept in the item for a relaunch.
+    func testLeavingTheDemoRemovesEveryKeptDraftAndItsToken() async throws {
+        let ledger = SharedSessionLedger()
+        let (root, _) = window(ledger: ledger, cache: SharedCache(nil), signOuts: SignOutsUnderWay(),
+                               relay: try alerts(AlertService(holdsRemovals: false)))
+        let item = itemWithAPendingToken()
+        root.feedbackShelf = UnansweredFeedback(ledger: ledger, store: item, gate: FeedbackCallGate())
+        root.enterDemoMode()
+        let first = keep(on: root.feedbackShelf)
+        let second = SendFeedbackModel(route: .emailOnly(.notInThisBuild), sender: nil)
+        root.feedbackShelf.keep(second)
+        XCTAssertIdentical(root.feedbackShelf.other(than: first), second)
+
+        await root.signOut()
+
+        XCTAssertEqual(root.mode, .signedOut)
+        XCTAssertNil(root.feedbackShelf.model, "neither window's draft is kept")
+        XCTAssertNil(root.feedbackShelf.other(than: second))
+        XCTAssertEqual(try item.load().pendingSends, [], "the demo send's token is gone, written before sign-out returned")
+    }
+
+    /// Item 9: a switch to another organization removes the kept token too, and lets go of a
+    /// second window's draft, which would otherwise open in the new organization.
+    func testASwitchRemovesEveryKeptDraftAndItsToken() async throws {
+        let ledger = SharedSessionLedger()
+        let (root, _) = window(ledger: ledger, cache: SharedCache(person), signOuts: SignOutsUnderWay(),
+                               relay: try alerts(AlertService(holdsRemovals: false)))
+        let item = itemWithAPendingToken()
+        root.feedbackShelf = UnansweredFeedback(ledger: ledger, store: item, gate: FeedbackCallGate())
+        await root.restoreSession()
+        _ = keep(on: root.feedbackShelf)
+        root.feedbackShelf.keep(SendFeedbackModel(route: .emailOnly(.notInThisBuild), sender: nil))
+
+        let switched = await root.switchTenant(to: customer)
+
+        XCTAssertEqual(switched, .switched)
+        XCTAssertNil(root.feedbackShelf.model, "no kept draft opens in the other organization")
+        XCTAssertEqual(try item.load().pendingSends, [])
+    }
+
     /// Items 6 and 7: replies are asked for when the app asks (at launch and on coming to the
     /// front), signed in or out, and never in the demo.
     func testRepliesAreAskedForOutsideTheDemoOnly() async throws {
@@ -617,6 +739,172 @@ final class KeptFeedbackDraftTests: AppFileBatchTestCase {
         root.askForFeedbackReplies()
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(asked, 2, "not in the demo")
+    }
+}
+
+// MARK: - W2 item 7: the launch with nobody signed in, and the demo's role switch
+
+@MainActor
+final class FeedbackAtLaunchTests: AppFileBatchTestCase {
+
+    /// A feedback item of the test's own: one request, and one send's token kept for a relaunch.
+    private func item() throws -> KeychainFeedbackStore {
+        let store = KeychainFeedbackStore(service: KeychainFeedbackStore.service + ".tests.w2", account: UUID().uuidString)
+        addTeardownBlock { store.remove() }
+        var record = FeedbackKeychainRecord(requests: [], attestKeyId: "kept-key", attestKeyAttested: true)
+        record.add(FeedbackKeychainRecord.Request(reference: "TK-42", token: "reply-token-42", sent: Date(), push: false))
+        record.keepPending(token: "pending-token-w2", draft: FeedbackDraft(kind: .bug, text: "The list is empty", report: nil, email: ""))
+        try store.save(record)
+        return store
+    }
+
+    private func owed() -> FeedbackEraseOwed {
+        let suite = "TenantKeepOnCallTests.appFileBatch.launchOwed." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return FeedbackEraseOwed(defaults: defaults)
+    }
+
+    private func isGone(_ store: KeychainFeedbackStore) -> Bool {
+        (try? store.load()) == FeedbackKeychainRecord()
+    }
+
+    /// An erase that stopped waiting left the item owed: the first launch restore with nobody
+    /// kept signed in removes the item, and nothing is owed after.
+    func testALaunchWithNobodySignedInCarriesOutAnEraseStillOwed() async throws {
+        let item = try item()
+        let owed = owed()
+        owed.owe()
+        let (root, _) = window(ledger: SharedSessionLedger(), cache: SharedCache(nil), signOuts: SignOutsUnderWay(),
+                               relay: try alerts(AlertService(holdsRemovals: false)))
+        root.feedbackAtLaunch = FeedbackAtLaunch(item: item, owed: owed, gate: FeedbackCallGate(), inbox: { nil })
+
+        await root.restoreSession()
+        await root.feedbackAtLaunch.work?.value
+
+        XCTAssertEqual(root.mode, .signedOut)
+        XCTAssertTrue(isGone(item), "the request and its reply token went with the erase")
+        XCTAssertFalse(owed.isOwed)
+    }
+
+    /// Nothing owed (F3e R1-2): the first launch restore with nobody kept signed in removes a
+    /// send's token a session end left behind, and keeps the requests, as a sign-out does.
+    func testALaunchWithNobodySignedInRemovesAStaleSendToken() async throws {
+        let item = try item()
+        let (root, _) = window(ledger: SharedSessionLedger(), cache: SharedCache(nil), signOuts: SignOutsUnderWay(),
+                               relay: try alerts(AlertService(holdsRemovals: false)))
+        root.feedbackAtLaunch = FeedbackAtLaunch(item: item, owed: owed(), gate: FeedbackCallGate(), inbox: { nil })
+
+        await root.restoreSession()
+        await root.feedbackAtLaunch.work?.value
+
+        let record = try item.load()
+        XCTAssertEqual(record.pendingSends, [])
+        XCTAssertEqual(record.requests.map(\.token), ["reply-token-42"], "the person's requests stay")
+    }
+
+    /// W2 review R1-1: a feedback call out at launch holds the gate and does not answer. The
+    /// launch restore with nobody kept signed in does not wait for it: the window leaves
+    /// "Restoring your session" for the sign-in screen at once. The erase owed is carried out
+    /// once the call is done, and the token left behind goes too.
+    func testALaunchRestoreDoesNotWaitForAFeedbackCallOut() async throws {
+        let item = try item()
+        let owed = owed()
+        owed.owe()
+        let gate = FeedbackCallGate()
+        await gate.enter()
+        var held = true
+        defer { if held { gate.leave() } }
+        let (root, _) = window(ledger: SharedSessionLedger(), cache: SharedCache(nil), signOuts: SignOutsUnderWay(),
+                               relay: try alerts(AlertService(holdsRemovals: false)))
+        let atLaunch = FeedbackAtLaunch(item: item, owed: owed, gate: gate, inbox: { nil })
+        root.feedbackAtLaunch = atLaunch
+
+        let restored = Flag()
+        let restore = Task { @MainActor in
+            await root.restoreSession()
+            restored.done = true
+        }
+        await waitUntil { restored.done }
+
+        XCTAssertTrue(restored.done, "the restore returned while the call held the gate")
+        XCTAssertEqual(root.mode, .signedOut)
+        XCTAssertFalse(root.isRestoringSession, "the sign-in screen, not Restoring your session")
+        XCTAssertFalse(isGone(item), "not while the call out holds the gate")
+        XCTAssertTrue(owed.isOwed)
+
+        gate.leave()
+        held = false
+        _ = await restore.value
+        await atLaunch.work?.value
+        XCTAssertTrue(isGone(item), "removed once the call was done")
+        XCTAssertFalse(owed.isOwed)
+    }
+
+    /// Nothing owed and no token left behind: nothing waits at the gate at all.
+    func testALaunchWithNothingToSettleStartsNoWork() async throws {
+        let store = KeychainFeedbackStore(service: KeychainFeedbackStore.service + ".tests.w2", account: UUID().uuidString)
+        addTeardownBlock { store.remove() }
+        let gate = FeedbackCallGate()
+        await gate.enter()
+        defer { gate.leave() }
+        let atLaunch = FeedbackAtLaunch(item: store, owed: owed(), gate: gate, inbox: { nil })
+
+        atLaunch.settle(keepsAnyone: false)
+
+        XCTAssertTrue(atLaunch.looked)
+        XCTAssertNil(atLaunch.work)
+    }
+
+    /// Someone kept signed in: the session goes on, with its token for a retry, and an erase
+    /// owed waits for a launch with nobody. Only the first launch restore in the process looks.
+    func testALaunchWithSomeoneSignedInLeavesTheItemAndOnlyTheFirstLooks() async throws {
+        let item = try item()
+        let owed = owed()
+        owed.owe()
+        let ledger = SharedSessionLedger()
+        let cache = SharedCache(person)
+        let atLaunch = FeedbackAtLaunch(item: item, owed: owed, gate: FeedbackCallGate(), inbox: { nil })
+        let (root, _) = window(ledger: ledger, cache: cache, signOuts: SignOutsUnderWay(),
+                               relay: try alerts(AlertService(holdsRemovals: false)))
+        root.feedbackAtLaunch = atLaunch
+
+        await root.restoreSession()
+
+        XCTAssertEqual(root.mode, .live(person))
+        XCTAssertEqual(try item.load().pendingSends.count, 1, "kept for the session's retry")
+        XCTAssertTrue(owed.isOwed)
+        XCTAssertTrue(atLaunch.looked)
+
+        // A second window in the same process, with nobody kept by then.
+        cache.account = nil
+        let (second, _) = window(ledger: SharedSessionLedger(), cache: cache, signOuts: SignOutsUnderWay(),
+                                 relay: try alerts(AlertService(holdsRemovals: false)))
+        second.feedbackAtLaunch = atLaunch
+        await second.restoreSession()
+        XCTAssertTrue(owed.isOwed, "not a launch: the process looked once")
+        XCTAssertFalse(isGone(item))
+    }
+}
+
+@MainActor
+final class DemoRoleSwitchResetTests: AppFileBatchTestCase {
+
+    /// C11-c, W2 item 6: the demo's "Allow role activation" starts off each time demo starts
+    /// in a launch, not as an earlier demo left it.
+    func testStartingTheDemoAgainTurnsItsRoleSwitchOff() async throws {
+        let was = AppSettings.shared.demoPrivilegedActivationEnabled
+        addTeardownBlock { @MainActor in AppSettings.shared.demoPrivilegedActivationEnabled = was }
+        let (root, _) = window(ledger: SharedSessionLedger(), cache: SharedCache(nil), signOuts: SignOutsUnderWay(),
+                               relay: try alerts(AlertService(holdsRemovals: false)))
+        root.enterDemoMode()
+        AppSettings.shared.demoPrivilegedActivationEnabled = true
+        await root.signOut()
+        XCTAssertEqual(root.mode, .signedOut)
+
+        root.enterDemoMode()
+
+        XCTAssertFalse(AppSettings.shared.demoPrivilegedActivationEnabled)
     }
 }
 

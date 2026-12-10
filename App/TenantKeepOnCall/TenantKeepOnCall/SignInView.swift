@@ -314,8 +314,9 @@ private struct InfoRow: View {
 /// Opens Microsoft's organization approval in Safari, through the system's `openURL`: not a
 /// sign-in and not MSAL, so nothing in the app waits for it, and the person comes back to the
 /// app on their own. The tour's last page and the sign-in screen both show it, with the link
-/// `AppRootModel.consentURL` builds: the read-only app with every permission On-Call asks it
-/// for, BitLocker's two included, so an organization approved this way is never asked again.
+/// `AppRootModel.readApprovalURL` gives: the read-only app with every permission On-Call asks
+/// it for, BitLocker's two included, so an organization approved this way is never asked
+/// again. None under the organization's own app registrations, where neither shows it.
 struct OrganizationApprovalButton: View {
     /// What is said beside it on the tour.
     static let explanation = "For administrators: an Entra administrator can approve TenantKeep for the whole organization once, and then nobody is asked."

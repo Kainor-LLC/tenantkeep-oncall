@@ -540,7 +540,7 @@ final class DeviceDetailModel {
         case .authenticated:
             break
         case .cancelledByUser, .fallbackDismissed:
-            await Self.record(.biometricGate, .userCancelled, since: started)
+            await Self.record(.biometricGate, .userCancelled, since: started, demo: isDemo)
             return                          // silent: the user chose not to proceed
         case .failed:
             errorMessage = "That didn't match. Try again."
@@ -588,7 +588,7 @@ final class DeviceDetailModel {
             NotificationCenter.default.post(name: .revealMeterDidChange, object: nil)
             await Self.record(.credentialReveal, .success,
                               endpoint: revealEndpoint,
-                              platform: device.platform, since: fetchStarted)
+                              platform: device.platform, since: fetchStarted, demo: isDemo)
         } catch {
             // No charge: a claims challenge is a refusal like any other. Sign in again makes
             // the whole reveal again, meter and gate first. Its line is `credentialSignInLine`.
@@ -601,7 +601,7 @@ final class DeviceDetailModel {
             await Self.record(.credentialReveal, Self.outcome(for: error),
                               urlErrorCode: DiagnosticEvent.urlErrorCode(of: error),
                               endpoint: revealEndpoint,
-                              platform: device.platform, since: fetchStarted)
+                              platform: device.platform, since: fetchStarted, demo: isDemo)
         }
     }
 
@@ -745,7 +745,7 @@ final class DeviceDetailModel {
             NotificationCenter.default.post(name: .revealMeterDidChange, object: nil)
             await Self.record(.credentialReveal, .success,
                               endpoint: "/v1.0/informationProtection/bitlocker/recoveryKeys/{id}",
-                              platform: device.platform, since: started)
+                              platform: device.platform, since: started, demo: isDemo)
         } catch {
             let challenged = credentialSignIn.readFailed(error, read: Self.keyRead) { [weak self] in
                 await self?.revealBitLockerKey(info)
@@ -756,7 +756,7 @@ final class DeviceDetailModel {
             await Self.record(.credentialReveal, Self.outcome(for: error),
                               urlErrorCode: DiagnosticEvent.urlErrorCode(of: error),
                               endpoint: "/v1.0/informationProtection/bitlocker/recoveryKeys/{id}",
-                              platform: device.platform, since: started)
+                              platform: device.platform, since: started, demo: isDemo)
         }
     }
 
@@ -838,7 +838,7 @@ final class DeviceDetailModel {
             NotificationCenter.default.post(name: .revealMeterDidChange, object: nil)
             await Self.record(.credentialReveal, .success,
                               endpoint: DiagnosticEndpoint.macFileVaultKey,
-                              platform: device.platform, since: started)
+                              platform: device.platform, since: started, demo: isDemo)
         } catch {
             // No charge for any failure. Sign in again makes the whole reveal again, meter
             // and gate first.
@@ -850,7 +850,7 @@ final class DeviceDetailModel {
             await Self.record(.credentialReveal, Self.outcome(for: error),
                               urlErrorCode: DiagnosticEvent.urlErrorCode(of: error),
                               endpoint: DiagnosticEndpoint.macFileVaultKey,
-                              platform: device.platform, since: started)
+                              platform: device.platform, since: started, demo: isDemo)
         }
     }
 
@@ -1196,14 +1196,16 @@ final class DeviceDetailModel {
         urlErrorCode: Int? = nil,
         endpoint: String? = nil,
         platform: DevicePlatform? = nil,
-        since started: Date
+        since started: Date,
+        demo: Bool
     ) async {
         await DiagnosticsRecorder.shared.record(
             op, outcome,
             endpointTemplate: endpoint,
             devicePlatform: platform?.rawValue,
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
-            urlErrorCode: urlErrorCode
+            urlErrorCode: urlErrorCode,
+            demo: demo
         )
     }
 
