@@ -538,11 +538,12 @@ final class WindowSessionEndTests: XCTestCase {
 
     func testTheGlanceWithNoEndKeepsItsOwnWords() async {
         // With no end heard, the glance says what its own reads met. Here the read of what can
-        // be activated finds nobody signed in, which Privileged Access refuses as not
-        // authorized; since L1 (its review, R1-2) the glance says that refusal rather than
-        // nothing, after the approvals line when both apply. Not the ended line.
-        let refusedEligible = "Microsoft refused to list what you can activate. The permissions may not be approved for your organization; they need an Entra administrator."
-        XCTAssertEqual(WatchHandlers.glanceEligibleFailedLine(PrivilegedAccessError.notAuthorized), refusedEligible)
+        // be activated finds nobody signed in; since L1 (its review, R1-2) the glance says so
+        // rather than nothing, after the approvals line when both apply. Not the ended line.
+        // Until L8-c it said Microsoft refused, as the read then reported nobody signed in
+        // (L8-b's review, R1-2, R2-3).
+        let refusedEligible = "Nobody is signed in to TenantKeep on your iPhone. Sign in there to see what you can activate."
+        XCTAssertEqual(WatchHandlers.glanceEligibleFailedLine(PrivilegedAccessError.signInDidNotFinish(.noAccount)), refusedEligible)
         failure.error = ApprovalsError.consentRequired
         let refused = await glance(AfterTheEnd(), approvals: FailingApprovals(failure), windowEnd: process.windowEnd)
         XCTAssertEqual(refused.problem, "Couldn't read PIM approvals. " + refusedEligible)

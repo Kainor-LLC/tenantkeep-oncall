@@ -38,6 +38,9 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
     private let base: String
     /// The surfaces whose trimmed `$expand` Graph refused, for the life of this service.
     private let refusals = ExpandRefusals()
+    /// Set by `tellingRefusalsApart()`: what this copy throws keeps a failure on the phone
+    /// and a plain 401 apart from Microsoft refusing.
+    private var tellsRefusalsApart = false
 
     public init(
         auth: any AuthManaging,
@@ -74,19 +77,30 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
     /// except when both fail, which is a real error and is thrown, and when one fails and the
     /// other reads empty, where what the failed one holds is not known and its error is thrown.
     public func eligibleAccess() async throws -> [EligibleAccess] {
-        try await eligibleAccess(tokenFailuresAsSignIn: false)
+        try await eligibleAccess(tokenFailuresAsSignIn: tellsRefusalsApart)
     }
 
-    /// `eligibleAccess()`, except that a silent token request that failed other than on
-    /// consent, a needed prompt or an ended session (nobody signed in, a refresh that could
-    /// not reach Microsoft, the sign-in library's own error) throws `signInDidNotFinish` with
-    /// why, rather than `notAuthorized`. `notAuthorized` is then only Microsoft's own 401 or
-    /// 403. The watch's activation reads this, so its line saying Microsoft refused is said
-    /// only when Microsoft did (L8-b's review, R1-1). Every other caller keeps
-    /// `eligibleAccess()`: the watch's glance finds nobody signed in after an end by its
-    /// `notAuthorized`, and the iPhone, the Mac and the gate word that case themselves.
+    /// This service, except that what it throws tells a refusal from Microsoft apart from
+    /// the rest. A silent token request that failed other than on consent, a needed prompt
+    /// or an ended session (nobody signed in, a refresh that could not reach Microsoft, the
+    /// sign-in library's own error) throws `signInDidNotFinish` with why, not
+    /// `notAuthorized`; and a 401 with no claims challenge, from a read or the activation,
+    /// throws `serviceError(status: 401, ...)`, not `notAuthorized`, since it says the token
+    /// was not accepted rather than that a permission is missing. `notAuthorized` is then
+    /// only Microsoft's 403. The watch reads and activates through this, so its lines say
+    /// Microsoft refused only when it did (L8-b's review, R1-1, R1-2, R2-2). The iPhone, the
+    /// Mac and the role gate keep the service as it is: they word `notAuthorized` themselves,
+    /// and the iPhone's form finds nobody signed in after an end by it. Shares what this
+    /// service learned and its connection.
+    public func tellingRefusalsApart() -> PrivilegedAccessService {
+        var told = self
+        told.tellsRefusalsApart = true
+        return told
+    }
+
+    /// `tellingRefusalsApart().eligibleAccess()`.
     public func eligibleAccessTellingRefusalsApart() async throws -> [EligibleAccess] {
-        try await eligibleAccess(tokenFailuresAsSignIn: true)
+        try await tellingRefusalsApart().eligibleAccess()
     }
 
     private func eligibleAccess(tokenFailuresAsSignIn: Bool) async throws -> [EligibleAccess] {
@@ -277,7 +291,16 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
         guard let principalId = principal, !principalId.isEmpty else {
             // The oid claim, not the MSAL account identifier. Without it there is no
             // principal to activate for, and guessing would target a nonexistent object.
-            throw PrivilegedAccessError.notAuthorized
+            // Nobody signed in is said as the token request would say it, since the sign-in
+            // manager has no object ID exactly when it has no account and this guard comes
+            // first: the screens then say to sign in (L8-c's review, R1-1). Signed in with no
+            // object ID, nothing is sent, so the screens say it was not sent. Both were
+            // `notAuthorized` until L8-c, worded as Microsoft refusing a request it never saw
+            // (L8-b's review, R1-3).
+            if await auth.currentAccount == nil {
+                throw PrivilegedAccessError.signInDidNotFinish(.noAccount)
+            }
+            throw PrivilegedAccessError.notSent
         }
 
         let prepared = ActivationRequest.selfActivate(
@@ -486,6 +509,10 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
                 throw PrivilegedAccessError.decodeFailure
             }
             return json
+        case 401 where tellsRefusalsApart:
+            // No claims challenge came with it: the token was not accepted, which is not a
+            // missing permission (L8-b's review, R2-2).
+            throw PrivilegedAccessError.serviceError(status: 401, code: Self.graphErrorCode(data))
         case 401, 403:
             throw PrivilegedAccessError.notAuthorized
         case 400:

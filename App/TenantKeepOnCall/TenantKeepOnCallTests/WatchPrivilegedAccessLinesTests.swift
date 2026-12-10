@@ -91,11 +91,28 @@ private final class WristAuth: AuthManaging, @unchecked Sendable {
         get { lock.withLock { failure } }
         set { lock.withLock { failure = newValue } }
     }
+    private var withoutObjectId = false
+    /// The sign-in carries no object ID to activate for.
+    var noObjectId: Bool {
+        get { lock.withLock { withoutObjectId } }
+        set { lock.withLock { withoutObjectId = newValue } }
+    }
     let account = AdminAccount(id: "oid-1." + "4470dc21-a4b7-4729-a232-56d4c0eedf73",
                                tenantId: "4470dc21-a4b7-4729-a232-56d4c0eedf73",
                                username: "tech@example.com", objectId: "oid-1")
-    var currentAccount: AdminAccount? { get async { account } }
+    private var nobody = false
+    /// Nobody signed in, as the real sign-in manager answers then: no account, no object ID
+    /// and every token request refused with `noAccount`, all at once, while the session's
+    /// tenant stays pinned, as `SessionPinnedAuth` keeps it (L8-c's review, R1-1).
+    var signedOut: Bool {
+        get { lock.withLock { nobody } }
+        set { lock.withLock { nobody = newValue } }
+    }
+    var currentAccount: AdminAccount? { get async { signedOut ? nil : account } }
+    var operatingTenantId: String? { get async { account.tenantId } }
+    func objectId(inTenant tenantId: String) async -> String? { noObjectId || signedOut ? nil : account.objectId }
     func token(scopes: [String], allowInteractive: Bool) async throws -> String {
+        if signedOut { throw AuthError.noAccount }
         if refuses { throw AuthError.consentRequired }
         if let fails { throw fails }
         return "token"
@@ -128,13 +145,23 @@ final class WatchPrivilegedAccessLinesTests: XCTestCase {
         super.tearDown()
     }
 
-    /// The live watch handlers, nobody's end heard by the window.
-    private func liveWatch() -> WatchConnector.Handlers {
+    /// The live watch handlers, by default nobody's end heard by the window.
+    private func liveWatch(windowEnd: @escaping @MainActor () -> SessionEndHeard? = { nil }) -> WatchConnector.Handlers {
         let graph = GraphClient(auth: auth, session: WristGraph.session(), retryPolicy: .none)
         return WatchHandlers.live(
             graph: graph, privileged: PrivilegedAccessService(auth: auth, session: WristGraph.session()), tenant: "contoso.com",
             approvals: NoPending(), tenantPulse: TenantPulseService(graph: graph), security: SecurityService(graph: graph),
-            activationEnabled: true, windowEnd: { nil })
+            activationEnabled: true, windowEnd: windowEnd)
+    }
+
+    /// The live handlers with Cloud Device Administrator read by a glance, so an activation
+    /// goes straight to the request.
+    private func liveWatchWithTheRoleListed() async -> WatchConnector.Handlers {
+        let handlers = liveWatch()
+        WristGraph.reset(["roleEligibilitySchedules": [.body(roleList)], "group/eligibilitySchedules": [.body(#"{"value":[]}"#)]])
+        let glance = await handlers.glance()
+        XCTAssertEqual(glance.eligible.map(\.id), ["s1"])
+        return handlers
     }
 
     private let roleList = #"{"value":[{"id":"s1","roleDefinitionId":"7698a772-787b-4ac8-901f-60d6b08affd2","directoryScopeId":"/","roleDefinition":{"displayName":"Cloud Device Administrator"}}]}"#
@@ -174,10 +201,10 @@ final class WatchPrivilegedAccessLinesTests: XCTestCase {
     }
 
     /// A token request that failed on the phone (an offline refresh, the sign-in library's
-    /// own error, nobody signed in) is not Microsoft refusing: it keeps the line it had, and
-    /// names no permission (L8-b's review, R1-1).
+    /// own error) is not Microsoft refusing: it keeps the line it had, and names no
+    /// permission (L8-b's review, R1-1). Nobody signed in has its own line, below.
     func testAnActivationWhoseTokenRequestFailedIsNotWordedAsARefusal() async {
-        for failure in [AuthError.underlying("offline"), .noAccount] {
+        for failure in [AuthError.underlying("offline")] {
             let handlers = liveWatch()
             WristGraph.reset()
             auth.fails = failure
@@ -189,6 +216,146 @@ final class WatchPrivilegedAccessLinesTests: XCTestCase {
             XCTAssertEqual(WristGraph.writes, 0, "nothing sent")
         }
         auth.fails = nil
+    }
+
+    // MARK: - L8-c (L8-b's review R2-3): nobody signed in says to sign in on the iPhone
+
+    func testAnActivationWithNobodySignedInSaysToSignInOnTheIPhone() async {
+        let handlers = liveWatch()
+        auth.fails = .noAccount
+        let reply = await handlers.activate("s1", "On-call work", 1)
+        auth.fails = nil
+        XCTAssertEqual(reply.outcome, .failed)
+        XCTAssertEqual(reply.message, "Nobody is signed in to TenantKeep on your iPhone, so nothing was activated. Sign in on your iPhone first.")
+        XCTAssertFalse(reply.message.contains("Try again"))
+        XCTAssertEqual(WristGraph.writes, 0, "nothing sent")
+    }
+
+    /// Signed out between the glance and the activation: the activation's own sign-in finds
+    /// nobody, and says so rather than "Activate it on your iPhone".
+    func testAnActivationWhoseOwnSignInFindsNobodySaysToSignInOnTheIPhone() async {
+        let handlers = await liveWatchWithTheRoleListed()
+        auth.fails = .noAccount
+        let reply = await handlers.activate("s1", "On-call work", 1)
+        auth.fails = nil
+        XCTAssertEqual(reply.message, "Nobody is signed in to TenantKeep on your iPhone, so Cloud Device Administrator was not activated. Sign in on your iPhone first.")
+        XCTAssertEqual(WristGraph.writes, 0, "nothing sent")
+    }
+
+    /// Signed out after a glance listed the role, with no end heard: the activation goes
+    /// straight to the request, whose object ID guard finds nobody before any token is asked
+    /// for, and still says to sign in, not that it was not sent (L8-c's review, R1-1).
+    func testAnActivationOfAListedRoleWithNobodySignedInSaysToSignInOnTheIPhone() async {
+        let handlers = await liveWatchWithTheRoleListed()
+        auth.signedOut = true
+        let reply = await handlers.activate("s1", "On-call work", 1)
+        auth.signedOut = false
+        XCTAssertEqual(reply.outcome, .failed)
+        XCTAssertEqual(reply.message, "Nobody is signed in to TenantKeep on your iPhone, so Cloud Device Administrator was not activated. Sign in on your iPhone first.")
+        XCTAssertEqual(WristGraph.writes, 0, "nothing sent")
+    }
+
+    func testTheGlanceWithNobodySignedInSaysToSignInOnTheIPhone() async {
+        let handlers = liveWatch()
+        auth.fails = .noAccount
+        let glance = await handlers.glance()
+        auth.fails = nil
+        XCTAssertEqual(glance.problem, "Nobody is signed in to TenantKeep on your iPhone. Sign in there to see what you can activate.")
+    }
+
+    // MARK: - L8-c (L8-b's review R1-2): the glance offline is not a refusal
+
+    /// An offline refresh on the glance, with no end heard: the phone could not refresh its
+    /// sign-in, not Microsoft refusing, and no permission named.
+    func testTheGlanceOfflineWithNoEndIsNotARefusal() async {
+        let handlers = liveWatch()
+        auth.fails = .underlying("offline")
+        let glance = await handlers.glance()
+        auth.fails = nil
+        XCTAssertEqual(glance.problem, "Your iPhone couldn't refresh your sign-in to check what you can activate. Check its connection, then update now to try again.")
+        XCTAssertFalse(glance.problem?.contains("refused") ?? true)
+        XCTAssertFalse(glance.problem?.contains("permission") ?? true)
+    }
+
+    /// The same failures after the window heard Microsoft's end still read as the end, as
+    /// `notAuthorized` did before the glance told them apart: `followsAnEnd` keeps its meaning.
+    func testTheGlanceAfterAHeardEndStillSaysTheEnd() async {
+        for failure in [AuthError.noAccount, .underlying("offline")] {
+            let handlers = liveWatch(windowEnd: { .home })
+            auth.fails = failure
+            let glance = await handlers.glance()
+            auth.fails = nil
+            XCTAssertEqual(glance.problem, WatchHandlers.endedLine(.home, so: nil), "\(failure)")
+            XCTAssertTrue(glance.eligible.isEmpty, "\(failure)")
+        }
+        // Each told-apart failure on its own, with the other reads' failures out of it, and
+        // with no end heard none is an end.
+        let toldApart: [PrivilegedAccessError] = [.signInDidNotFinish(.noAccount), .signInDidNotFinish(.underlying("offline")),
+                                                  .serviceError(status: 401, code: nil), .notAuthorized]
+        for error in toldApart {
+            XCTAssertEqual(WatchHandlers.glanceEnd(failures: [error], windowEnd: { .customer("Contoso") }), .customer("Contoso"), "\(error)")
+            XCTAssertNil(WatchHandlers.glanceEnd(failures: [error], windowEnd: { nil }), "\(error)")
+        }
+        // A server error is not how a read finds nobody signed in.
+        XCTAssertNil(WatchHandlers.glanceEnd(failures: [PrivilegedAccessError.serviceError(status: 503, code: nil)], windowEnd: { .home }))
+    }
+
+    // MARK: - L8-c (L8-b's review R2-2): a plain 401 is not a missing permission
+
+    func testAPlain401OnTheActivationsReadNamesNoPermission() async {
+        let handlers = liveWatch()
+        WristGraph.reset(both(.status(401)))
+        let reply = await handlers.activate("s1", "On-call work", 1)
+        XCTAssertEqual(reply.message, "Couldn't check what you can activate, so nothing was activated. Try again.")
+        XCTAssertFalse(reply.message.contains("permission"))
+        XCTAssertEqual(WristGraph.writes, 0)
+    }
+
+    func testAPlain401OnTheGlanceNamesNoPermission() async {
+        let handlers = liveWatch()
+        WristGraph.reset(both(.status(401)))
+        let glance = await handlers.glance()
+        XCTAssertEqual(glance.problem, "Microsoft refused to list what you can activate (HTTP 401). Try again shortly; if it persists, send a diagnostics report from Settings on your iPhone.")
+        XCTAssertFalse(glance.problem?.contains("permission") ?? true)
+    }
+
+    func testAPlain401OnTheActivationNamesNoPermission() async {
+        let handlers = await liveWatchWithTheRoleListed()
+        WristGraph.reset(["roleAssignmentScheduleRequests": [.status(401)]])
+        let reply = await handlers.activate("s1", "On-call work", 1)
+        XCTAssertEqual(reply.outcome, .failed)
+        XCTAssertEqual(reply.message, "Microsoft didn't accept the sign-in for activating Cloud Device Administrator, so it was not activated. Open TenantKeep on your iPhone and activate it there.")
+        XCTAssertFalse(reply.message.contains("permission"))
+        XCTAssertFalse(reply.message.contains("ticket number"))
+        XCTAssertEqual(WristGraph.writes, 1, "sent once, not again")
+    }
+
+    // MARK: - L8-c (L8-b's review R1-4): a server error on the activation
+
+    func testAServerErrorOnTheActivationIsNotATicketNumber() async {
+        for status in [500, 502, 503, 504] {
+            let handlers = await liveWatchWithTheRoleListed()
+            WristGraph.reset(["roleAssignmentScheduleRequests": [.status(status)]])
+            let reply = await handlers.activate("s1", "On-call work", 1)
+            XCTAssertEqual(reply.outcome, .failed)
+            XCTAssertEqual(reply.message, "Microsoft couldn't complete activating Cloud Device Administrator just now (HTTP " + String(status) + "). Check your active roles before you try again; if it persists, send a diagnostics report from Settings on your iPhone.")
+            XCTAssertFalse(reply.message.contains("ticket number"))
+            XCTAssertFalse(reply.message.contains("refused"))
+            XCTAssertEqual(WristGraph.writes, 1, "sent once, not again")
+        }
+    }
+
+    // MARK: - L8-c (L8-b's review R1-3): no object ID is not Microsoft refusing
+
+    func testAnActivationWithNoObjectIdSaysItWasNotSent() async {
+        let handlers = await liveWatchWithTheRoleListed()
+        auth.noObjectId = true
+        let reply = await handlers.activate("s1", "On-call work", 1)
+        auth.noObjectId = false
+        XCTAssertEqual(reply.outcome, .failed)
+        XCTAssertEqual(reply.message, "TenantKeep stopped before sending the activation, so Cloud Device Administrator was not activated.")
+        XCTAssertFalse(reply.message.contains("refused"))
+        XCTAssertEqual(WristGraph.writes, 0, "nothing sent")
     }
 
     /// A failure that trying again can help keeps the line it had.
@@ -264,9 +431,13 @@ final class WatchPrivilegedAccessLinesTests: XCTestCase {
     }
 
     func testTheNewWordsFollowTheRules() {
-        let lines = [PrivilegedAccessError.consentRequired, .notAuthorized, .transport].map { WatchHandlers.eligibleReadFailedMessage(for: $0) }
-            + [WatchHandlers.activationFailed(PrivilegedAccessError.notAuthorized, name: "Reports Reader").message,
-               WatchHandlers.glanceEligibleFailedLine(PrivilegedAccessError.serviceError(status: 503, code: nil)),
+        let lines = [PrivilegedAccessError.consentRequired, .notAuthorized, .transport, .signInDidNotFinish(.noAccount)]
+            .map { WatchHandlers.eligibleReadFailedMessage(for: $0) }
+            + [PrivilegedAccessError.notAuthorized, .signInDidNotFinish(.noAccount), .serviceError(status: 503, code: nil),
+               .serviceError(status: 401, code: nil)].map { WatchHandlers.activationFailed($0, name: "Reports Reader").message }
+            + [PrivilegedAccessError.signInDidNotFinish(.noAccount), .signInDidNotFinish(.underlying("offline"))]
+                .map { WatchHandlers.glanceEligibleFailedLine($0) }
+            + [WatchHandlers.glanceEligibleFailedLine(PrivilegedAccessError.serviceError(status: 503, code: nil)),
                ApprovalsService.onTheWatch(ApprovalsService.lookupUnexpectedLine(status: 418))]
         for line in lines {
             XCTAssertFalse(line.contains("\u{2014}"), "no em dash: " + line)

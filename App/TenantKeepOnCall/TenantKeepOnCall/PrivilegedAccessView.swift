@@ -1056,7 +1056,11 @@ struct PrivilegedFailure: Equatable {
             title = "Microsoft refused the request"
             explanation = "The most likely reason is that these permissions have not been approved for your organization. They need an Entra administrator, and an Intune Administrator cannot grant them. A diagnostics report from Settings carries the Microsoft error code, which says exactly which."
         case .serviceError(let status, let code):
-            title = "Microsoft refused the request (HTTP \(status))"
+            // A server error is Microsoft not answering, not a refusal (L8-b's review, R1-4),
+            // as the watch words it.
+            title = status >= 500
+                ? "Microsoft couldn't complete the request just now (HTTP \(status))"
+                : "Microsoft refused the request (HTTP \(status))"
             let codeLine = code.map { PrivilegedFailure.codeSuffix($0) } ?? ""
             if status == 400 {
                 // A 400 means the request was rejected, not that the service is down,

@@ -83,6 +83,28 @@ private struct TokenAuth: AuthManaging {
     func signOut(account: AdminAccount) async throws {}
 }
 
+/// Gives a token for anything, but the sign-in carries no object ID to activate for.
+private struct NoObjectIdAuth: AuthManaging {
+    let account = AdminAccount(id: "x." + "4470dc21-a4b7-4729-a232-56d4c0eedf73",
+                               tenantId: "4470dc21-a4b7-4729-a232-56d4c0eedf73",
+                               username: "tech@example.com", objectId: nil)
+    var currentAccount: AdminAccount? { get async { account } }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { "token" }
+    func signIn() async throws -> AdminAccount { account }
+    func signOut(account: AdminAccount) async throws {}
+}
+
+/// Nobody signed in, as the real sign-in manager answers then: no account, no object ID and
+/// every token request refused with `noAccount`, the session's tenant still pinned.
+private struct SignedOutAuth: AuthManaging {
+    var currentAccount: AdminAccount? { get async { nil } }
+    var operatingTenantId: String? { get async { "4470dc21-a4b7-4729-a232-56d4c0eedf73" } }
+    func objectId(inTenant tenantId: String) async -> String? { nil }
+    func token(scopes: [String], allowInteractive: Bool) async throws -> String { throw AuthError.noAccount }
+    func signIn() async throws -> AdminAccount { throw AuthError.noAccount }
+    func signOut(account: AdminAccount) async throws {}
+}
+
 @MainActor
 final class PrivilegedAccessCutOffScreenTests: XCTestCase {
 
@@ -193,6 +215,48 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         XCTAssertNotEqual(failure, PrivilegedFailure(.cancelled))
         XCTAssertNil(state.outcome)
         XCTAssertEqual(state.phase, .ready)
+        XCTAssertEqual(CutOffGraph.posts, 0, "nothing sent")
+    }
+
+    /// L8-c (L8-b's review, R1-4): a server error on Activate is titled as Microsoft not
+    /// completing it, not as a refusal. A 400 is still a refusal.
+    func testAServerErrorOnActivateIsNotTitledARefusal() async throws {
+        for status in [500, 503] {
+            CutOffGraph.reset([activation: [.status(status)]])
+            let state = readyForm()
+            await state.activate(using: send)
+            let failure = try XCTUnwrap(state.failure)
+            XCTAssertEqual(failure.title, "Microsoft couldn't complete the request just now (HTTP " + String(status) + ")")
+            XCTAssertFalse(failure.title.contains("refused"))
+            XCTAssertEqual(CutOffGraph.posts, 1, "sent once, not again")
+        }
+        CutOffGraph.reset([activation: [.status(400)]])
+        let state = readyForm()
+        await state.activate(using: send)
+        XCTAssertEqual(state.failure?.title, "Microsoft refused the request (HTTP 400)")
+    }
+
+    /// L8-c (L8-b's review, R1-3): a sign-in with no object ID sends nothing, and the form
+    /// says it was not sent, not that Microsoft refused.
+    func testAnActivationWithNoObjectIdSaysItWasNotSent() async throws {
+        service = PrivilegedAccessService(auth: NoObjectIdAuth(), session: CutOffGraph.session())
+        let state = readyForm()
+        await state.activate(using: send)
+        let failure = try XCTUnwrap(state.failure)
+        XCTAssertEqual(failure.title, "The activation wasn't sent")
+        XCTAssertEqual(failure.explanation, "TenantKeep stopped before sending the activation, so Microsoft did not receive it. Nothing was activated.")
+        XCTAssertEqual(CutOffGraph.posts, 0, "nothing sent")
+    }
+
+    /// L8-c's review, R1-1: nobody signed in says signed out, not that the activation was
+    /// not sent, and sends nothing.
+    func testAnActivationWithNobodySignedInSaysSignedOut() async throws {
+        service = PrivilegedAccessService(auth: SignedOutAuth(), session: CutOffGraph.session())
+        let state = readyForm()
+        await state.activate(using: send)
+        let failure = try XCTUnwrap(state.failure)
+        XCTAssertEqual(failure.title, "The sign-in didn't finish")
+        XCTAssertEqual(failure.explanation, "You're signed out, so nothing was activated.")
         XCTAssertEqual(CutOffGraph.posts, 0, "nothing sent")
     }
 

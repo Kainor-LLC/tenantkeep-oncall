@@ -313,16 +313,22 @@ enum WatchHandlers {
     /// eligible", which would be a guess (L1). Nothing was sent.
     static let eligibleReadFailedMessage = "Couldn't check what you can activate, so nothing was activated. Try again."
 
+    /// An activation from the wrist, or the glance's read, that found nobody signed in on the
+    /// iPhone: trying again from the wrist cannot help (L8-b's review, R2-3).
+    static let signedOutActivationMessage = "Nobody is signed in to TenantKeep on your iPhone, so nothing was activated. Sign in on your iPhone first."
+
     /// What an activation from the wrist says when its read of what can be activated failed
     /// (L8, from L1's review R2-2). Trying again cannot help when the read needs consent, a
-    /// permission or a fresh sign-in, so those say what to do on the iPhone, as the glance's
-    /// lines for them do (`glanceEligibleFailedLine`). Anything else keeps
-    /// `eligibleReadFailedMessage`, a token request that failed included: the activation
-    /// reads with `eligibleAccessTellingRefusalsApart()`, so that is `signInDidNotFinish`
-    /// and `notAuthorized` is only Microsoft's 401 or 403 (L8-b's review, R1-1). Nothing was
-    /// sent either way.
+    /// permission, a fresh sign-in or somebody signed in, so those say what to do on the
+    /// iPhone, as the glance's lines for them do (`glanceEligibleFailedLine`). Anything else
+    /// keeps `eligibleReadFailedMessage`, a token request that failed otherwise and a plain
+    /// 401 included: the watch reads through `tellingRefusalsApart()`, so those are
+    /// `signInDidNotFinish` and `serviceError(401)`, and `notAuthorized` is only Microsoft's
+    /// 403 (L8-b's review, R1-1, R2-2). Nothing was sent either way.
     static func eligibleReadFailedMessage(for error: Error) -> String {
         switch error as? PrivilegedAccessError {
+        case .signInDidNotFinish(.noAccount)?:
+            return signedOutActivationMessage
         case .consentRequired?:
             return "TenantKeep hasn't been granted permission to check what you can activate in this organization, so nothing was activated. Open Privileged Access on your iPhone."
         case .notAuthorized?:
@@ -336,14 +342,20 @@ enum WatchHandlers {
 
     /// The glance's line when a read of what can be activated failed other than by being cut
     /// off: a dropped connection, a server error, an answer that could not be read, a claims
-    /// challenge, or a refusal (consent required, not authorized). The list already read
-    /// stays, as the iPhone's form and the Mac keep theirs (L1); until L1 the wrist emptied
-    /// it and said nothing. A refusal is also how a read finds nobody signed in after an end
-    /// (`followsAnEnd`): when the window heard one, the glance says the end in place of this
-    /// line and lists nothing (`glanceProblem`), so these lines show only when no end was
-    /// heard (L1's review, R1-2).
+    /// challenge, a token request that failed on the phone, or a refusal (consent required,
+    /// not authorized). The list already read stays, as the iPhone's form and the Mac keep
+    /// theirs (L1); until L1 the wrist emptied it and said nothing. A token request that
+    /// failed is also how a read finds nobody signed in after an end (`followsAnEnd`): when
+    /// the window heard one, the glance says the end in place of this line and lists nothing
+    /// (`glanceProblem`), so these lines show only when no end was heard (L1's review, R1-2).
+    /// The glance reads through `tellingRefusalsApart()`, so a token request that failed is
+    /// not worded as Microsoft refusing (L8-b's review, R1-2).
     static func glanceEligibleFailedLine(_ error: Error) -> String {
         switch error as? PrivilegedAccessError {
+        case .signInDidNotFinish(.noAccount)?:
+            return "Nobody is signed in to TenantKeep on your iPhone. Sign in there to see what you can activate."
+        case .signInDidNotFinish?:
+            return "Your iPhone couldn't refresh your sign-in to check what you can activate. Check its connection, then update now to try again."
         case .transport?:
             return "Couldn't reach Microsoft to check what you can activate. Update now to try again."
         case .signInRenewal?:
@@ -489,6 +501,11 @@ enum WatchHandlers {
                      tenantPulse: TenantPulseService, security: SecurityService, activationEnabled: Bool,
                      windowEnd: @escaping @MainActor () -> SessionEndHeard? = SignInAgain.endHeardInProcess) -> WatchConnector.Handlers {
         let gate = GraphRoleGate(graph: graph, privileged: privileged)
+        // From here on `privileged` is the copy that tells a token request that failed on the
+        // phone and a plain 401 apart from Microsoft refusing, for the glance's read, the
+        // activation's read and the activation (L8-b's review, R1-1, R1-2, R2-2). The role
+        // gate, built above, keeps the service as it is.
+        let privileged = privileged.tellingRefusalsApart()
         let memory = Memory()
         return WatchConnector.Handlers(
             glance: {
@@ -560,9 +577,10 @@ enum WatchHandlers {
                 var known = memory.eligible.first(where: { $0.id == id })
                 if known == nil {
                     do {
-                        // Told apart, so a token request that failed here is not worded as
-                        // Microsoft refusing (L8-b's review, R1-1).
-                        known = try await privileged.eligibleAccessTellingRefusalsApart().first(where: { $0.id == id })
+                        // `privileged` is the told-apart copy made above, so a token request
+                        // that failed here is not worded as Microsoft refusing (L8-b's
+                        // review, R1-1).
+                        known = try await privileged.eligibleAccess().first(where: { $0.id == id })
                     } catch PrivilegedAccessError.cancelled {
                         // Cut off before Microsoft answered: not "no longer eligible", which
                         // would be a guess (C3). Nothing was sent.
@@ -602,7 +620,9 @@ enum WatchHandlers {
     /// What the wrist is told when an activation failed, other than a claims challenge.
     /// A sign-in that did not finish said "Your policy may need a ticket number" until fix 6
     /// (fix 3's last review, R2-3): nothing was sent then, and a ticket number would not
-    /// help. Every other failure says what it said before.
+    /// help. Nobody signed in, a server error and a plain 401 have their own lines since
+    /// L8-c (L8-b's review, R1-4, R2-2, R2-3); a missing object ID is `notSent`. Every other
+    /// failure says what it said before.
     static func activationFailed(_ error: Error, name: String) -> WatchReply {
         switch error as? PrivilegedAccessError {
         case .signInDidNotFinish(.sessionEnded(let heard))?, .sessionEnded(_, let heard)?:
@@ -612,6 +632,8 @@ enum WatchHandlers {
             // iPhone would refuse it too: the write switches' line, not "activate it on your
             // iPhone" (A5c item 5, R1-1).
             return WatchReply(outcome: .failed, message: (RegistrationChecksPassed.refusalLine(for: auth) ?? "") + " " + name + " was not activated.")
+        case .signInDidNotFinish(.noAccount)?:
+            return WatchReply(outcome: .failed, message: "Nobody is signed in to TenantKeep on your iPhone, so " + name + " was not activated. Sign in on your iPhone first.")
         case .signInDidNotFinish?:
             return WatchReply(outcome: .failed, message: "The sign-in this needed didn't finish, so " + name + " was not activated. Activate it on your iPhone.")
         case .cancelled?:
@@ -623,11 +645,19 @@ enum WatchHandlers {
             // Microsoft (C3).
             return WatchReply(outcome: .failed, message: "TenantKeep stopped before sending the activation, so " + name + " was not activated.")
         case .notAuthorized?:
-            // Microsoft refused the activation (a 401 or 403), or the sign-in carried no
-            // account to activate for: a missing permission, which a ticket number would not
-            // help, so this says what to do on the iPhone, as its form says for the same
-            // refusal (L8, from L1's review R2-2).
+            // Microsoft refused the activation with a 403: a missing permission, which a
+            // ticket number would not help, so this says what to do on the iPhone, as its
+            // form says for the same refusal (L8, from L1's review R2-2).
             return WatchReply(outcome: .failed, message: "Microsoft refused to activate " + name + ". The permissions may not be approved for your organization; open Privileged Access on your iPhone to see who can approve them.")
+        case .serviceError(let status, _)? where status >= 500:
+            // Microsoft did not answer the activation properly. A gateway error can come after
+            // the request arrived, so this does not say it was not activated, and nothing sends
+            // it again (L8-b's review, R1-4).
+            return WatchReply(outcome: .failed, message: "Microsoft couldn't complete activating " + name + " just now (HTTP " + String(status) + "). Check your active roles before you try again; if it persists, send a diagnostics report from Settings on your iPhone.")
+        case .serviceError(401, _)?:
+            // A 401 with no claims challenge: the token was not accepted, which is not a
+            // missing permission (L8-b's review, R2-2).
+            return WatchReply(outcome: .failed, message: "Microsoft didn't accept the sign-in for activating " + name + ", so it was not activated. Open TenantKeep on your iPhone and activate it there.")
         default:
             return WatchReply(outcome: .failed, message: "Couldn't activate " + name + ". Your policy may need a ticket number; use your iPhone.")
         }
@@ -684,14 +714,25 @@ enum WatchHandlers {
     }
 
     /// A glance read that found nobody signed in after an end: consent required, as the
-    /// modules hand it on (`SignInAgain.followsAnEnd`), or Privileged Access's refusal for no
-    /// account (`PrivilegedAccessService.attemptList`). Or Privileged Access's read stopped
-    /// because the session's connection had ended (`PrivilegedAccessService.ensureOpen`),
+    /// modules hand it on (`SignInAgain.followsAnEnd`), or Privileged Access's token request
+    /// that failed (`PrivilegedAccessService.attemptList`). Or Privileged Access's read
+    /// stopped because the session's connection had ended (`PrivilegedAccessService.ensureOpen`),
     /// which is the end when the window heard one (L1): a first glance then said the check
-    /// was cut off, "Update now to try again", which could not succeed.
+    /// was cut off, "Update now to try again", which could not succeed. The glance reads
+    /// through `tellingRefusalsApart()` since L8-c, so a token request that failed comes as
+    /// `signInDidNotFinish` and a plain 401 as `serviceError(401)` where both were
+    /// `notAuthorized`: each is matched, so an end the window heard reads as it did before
+    /// (L8-b's review, R1-2). With no end heard, `windowEnd` is nil and nothing changes.
     @MainActor
     private static func followsAnEnd(_ error: Error) -> Bool {
-        if let pim = error as? PrivilegedAccessError { return pim == .consentRequired || pim == .notAuthorized || pim == .cancelled }
+        if let pim = error as? PrivilegedAccessError {
+            switch pim {
+            case .consentRequired, .notAuthorized, .cancelled, .signInDidNotFinish, .serviceError(401, _):
+                return true
+            default:
+                return false
+            }
+        }
         return SignInAgain.followsAnEnd(error)
     }
 
