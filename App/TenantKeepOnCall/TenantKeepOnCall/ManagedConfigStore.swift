@@ -20,17 +20,20 @@ final class ManagedConfigStore {
 
     @ObservationIgnored private var cancellable: AnyCancellable?
 
-    private init() {
-        Self.endKeepingWhereDeliveredDisagrees(in: .standard)
-        config = Self.read()
+    /// `defaults` is the app's own (`.standard`) for `shared`; a test gives a suite of its own,
+    /// so the end step run here at the start and at each change is reached by a test (Z1, from
+    /// A6d's review, R1-7).
+    init(defaults: UserDefaults = .standard) {
+        Self.endKeepingWhereDeliveredDisagrees(in: defaults)
+        config = Self.read(from: defaults)
         cancellable = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
                 // A managed devices policy arrives as a change of the defaults: one that
                 // disagrees with keys only kept ends their keeping here (A6d).
-                Self.endKeepingWhereDeliveredDisagrees(in: .standard)
-                let fresh = Self.read()
+                Self.endKeepingWhereDeliveredDisagrees(in: defaults)
+                let fresh = Self.read(from: defaults)
                 if fresh != self.config { self.config = fresh }
             }
     }

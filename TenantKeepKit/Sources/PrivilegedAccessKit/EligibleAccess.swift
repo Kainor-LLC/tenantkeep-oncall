@@ -264,13 +264,17 @@ public enum PrivilegedAccessError: Error, Sendable, Equatable, SignInRenewalCarr
     /// says it cannot tell, and is never sent again on its own.
     case cancelled
     /// An activation stopped before it was sent: the session's connection had ended (a
-    /// sign-out or a switch), the task was cancelled while its sign-in was asked for, or the
-    /// person signed in has no object ID in the organization, so there is no principal to
-    /// activate for (L8-c; nobody signed in is `signInDidNotFinish(.noAccount)` instead).
+    /// sign-out or a switch), or the task was cancelled while its sign-in was asked for.
     /// Nothing reached Microsoft, so nothing was activated. Thrown by `activate` only; a read
     /// stopped the same way stays `cancelled`. Until 2.2 loop C3 this was `cancelled`, and the
     /// screen said Microsoft may have received it.
     case notSent
+    /// An activation stopped before it was sent because the person signed in has no object ID
+    /// in the organization, so there is no principal to activate for (nobody signed in is
+    /// `signInDidNotFinish(.noAccount)` instead). The screens say what they say for `notSent`;
+    /// diagnostics record a missing identifier, not a cancellation. It was `notSent` from L8-c
+    /// until Z1 (L8-c's review, R2-1).
+    case noObjectId
     case decodeFailure
     /// Graph rejected the request or the service failed. `code` is Graph's own error
     /// identifier when it sent one, which is usually the only thing that explains a 400.

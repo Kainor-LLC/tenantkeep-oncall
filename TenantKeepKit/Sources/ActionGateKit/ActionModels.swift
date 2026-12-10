@@ -129,6 +129,10 @@ public enum ActionFailure: Sendable, Equatable {
     case throttled(retryAfter: TimeInterval?)
     case serviceUnavailable(status: Int)
     case transport(status: Int)
+    /// Stopped before the write's first send: its sign-in was closed, or its task cut off
+    /// before the request left (a write cut off while out is `transport(status: 0)`, which may
+    /// have arrived). Nothing was sent, and the screen says so (Z1, taken on the standing word
+    /// 2026-12-10; until then it said "Cancelled." alone).
     case cancelled
     /// The action was not a POST, or was otherwise refused before sending.
     case refused(reason: String)
@@ -182,7 +186,7 @@ public enum ActionFailure: Sendable, Equatable {
         // Microsoft acted, and a connection can drop after the request left the phone.
         case .serviceUnavailable:         return "Microsoft Graph returned an error. The action may not have been carried out: check before sending it again."
         case .transport:                  return "The connection failed before Microsoft answered. The request may still have arrived: check before sending it again."
-        case .cancelled:                  return "Cancelled."
+        case .cancelled:                  return "Cancelled. Nothing was sent."
         case .refused(let reason):        return reason
         case .incomplete(let detail):     return detail
         case .confirmationExpired:        return "Not sent. Your confirmation ran out after five minutes. Start the action again to confirm it."

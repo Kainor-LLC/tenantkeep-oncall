@@ -352,7 +352,15 @@ public enum ActivationDiagnostics {
         // Stopped before it was sent, as when the session ended first: still recorded
         // as a cancellation (C3).
         case .notSent: return .userCancelled
+        // Signed in with no object ID: nothing to activate for, recorded as the identifier
+        // missing, not as a cancellation, which it was until Z1 (L8-c's review, R2-1).
+        case .noObjectId: return .missingIdentifier
         case .decodeFailure: return .decodeFailure
+        // A plain 401, with no claims challenge: the token was not accepted, recorded as not
+        // authorized as `GraphDiagnostics.outcome(for:)` records a 401, on the phone, the Mac
+        // and the watch alike (Z1, taken on the standing word 2026-12-10; it was `badRequest`
+        // with status 401 until then).
+        case .serviceError(401, _): return .notAuthorized
         case .serviceError(let status, _): return status < 500 ? .badRequest : .serviceUnavailable
         }
     }

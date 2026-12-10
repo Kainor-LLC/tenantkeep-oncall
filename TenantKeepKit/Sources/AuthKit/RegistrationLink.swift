@@ -62,13 +62,12 @@ public enum RegistrationLink {
         return given == scheme || given == intuneScheme
     }
 
-    /// The configuration a link carries, entered in the app, or why it cannot be used.
-    ///
-    /// `refusingUnknownParameters` refuses a part this does not know whatever the known ones
-    /// hold. The Mac menu bar app passes it: it runs no Intune App SDK, so nothing adds parts
-    /// to a link pasted there, and it keeps the reading it had before A6b until A7.
-    public static func parse(_ url: URL,
-                             refusingUnknownParameters: Bool = false) -> Result<OrganizationRegistration, Problem> {
+    /// The configuration a link carries, entered in the app, or why it cannot be used. The
+    /// iPhone and the Mac read a link the same way (A6d item 4): a part this does not know is
+    /// ignored beside complete, valid known parts, and refused beside known parts that cannot
+    /// be used on their own. The `refusingUnknownParameters` reading went in Z1, with no caller
+    /// left (A6d's review, R1-4).
+    public static func parse(_ url: URL) -> Result<OrganizationRegistration, Problem> {
         guard isRegistrationScheme(url),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.host?.lowercased() == host,
@@ -82,7 +81,6 @@ public enum RegistrationLink {
         for item in components.queryItems ?? [] {
             let name = item.name.lowercased()
             guard knownParameters.contains(name) else {
-                if refusingUnknownParameters { return .failure(.unknownParameter) }
                 hasUnknown = true
                 continue
             }

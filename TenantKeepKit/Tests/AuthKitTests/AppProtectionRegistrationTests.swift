@@ -355,23 +355,6 @@ final class AppProtectionRegistrationTests: XCTestCase {
         XCTAssertEqual(try parse("tenant=" + Self.tenant + "&read=" + readId + "&read=" + readId + "&extra=1"), .failure(.malformed))
     }
 
-    /// The Mac's reading (it runs no Intune App SDK): a part this does not know is refused
-    /// even beside complete, valid known parts, and a link without one reads as it does on
-    /// the phone, the protection part included.
-    func testRefusingUnknownPartsRefusesEvenBesideCompleteValidKnownOnes() throws {
-        let base = "tenantkeep-oncall://registration?tenant=" + Self.tenant + "&read=" + readId + "&protection=" + protectionId
-        for extra in ["&extra=1", "&flag", "&EXTRA="] {
-            let link = try XCTUnwrap(URL(string: base + extra))
-            XCTAssertEqual(RegistrationLink.parse(link, refusingUnknownParameters: true), .failure(.unknownParameter), extra)
-            XCTAssertEqual(RegistrationLink.parse(link), .success(try organization()), extra)
-        }
-        XCTAssertEqual(RegistrationLink.parse(try XCTUnwrap(URL(string: base)), refusingUnknownParameters: true),
-                       .success(try organization()))
-        XCTAssertEqual(RegistrationLink.parse(try XCTUnwrap(URL(string: "tenantkeep-oncall://registration?tenant=" + Self.tenant + "&read=nope")),
-                                              refusingUnknownParameters: true),
-                       .failure(.invalid(.readClientIdNotGUID)))
-    }
-
     func testKainorsTenantKeepAppProtectionIsNotTheOrganizationsOwn() throws {
         let kainors = try organization(protection: AppRegistration.appProtection.clientId.uppercased())
         XCTAssertEqual(RegistrationChecks.atEntry(kainors, tenantPin: nil), .kainorsOwnRegistration)

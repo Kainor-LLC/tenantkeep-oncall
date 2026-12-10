@@ -136,7 +136,8 @@ code.
   under way and the wipe stopped waiting for it after five seconds, a second setting stays
   too: the date from which the feedback requests are owed a second removal, once that call
   is over, which names nobody. After seven days the app no longer acts on it; it is removed
-  once that removal is done, or at the next sign-in. It tells
+  once that removal is done, at the next sign-in, or when a session kept on the phone is
+  restored and goes live at a launch. It tells
   Kainor's alert service the phone has left first, and shows no Microsoft sign-out page. It
   tells Kainor's feedback service nothing, so a request sent before the wipe with Notify me
   of replies on keeps this phone's push address there: a notification that Kainor replied,

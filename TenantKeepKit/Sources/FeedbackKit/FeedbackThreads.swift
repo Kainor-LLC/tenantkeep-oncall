@@ -359,6 +359,17 @@ public final class FeedbackCallGate {
         erasures += 1
     }
 
+    /// Waits for the gate, as `enter()`, and answers whether no erase has removed the feedback
+    /// item since `asked`, an earlier `erasures` taken when the work began, or since now when
+    /// nil. False: the caller writes nothing, as it would write the item back (W1 R2-2, F7e;
+    /// for the switch, the address's mark and a reply's seen mark since Z1, F7e's review,
+    /// R1-5). The gate is held either way, and left by the caller.
+    public func turn(since asked: Int? = nil) async -> Bool {
+        let asked = asked ?? erasures
+        await enter()
+        return erasures == asked
+    }
+
     private var busy = false
     /// Those in line, each answered true when the gate is handed to it, or false when it gave
     /// up waiting (`enter(within:)`).

@@ -655,6 +655,36 @@ final class FeedbackLaunchLeftoversTests: AppFileBatchTestCase {
         XCTAssertEqual(store.record.pendingSends, [])
     }
 
+    /// Z1 (F7e's review, R2-3): iOS discarding the first window's scene lets go of the draft
+    /// kept there, with its token; the second window's draft and token stay, and a scene the
+    /// shelf never heard of lets go of nothing. Until Z1 only a session end let it go.
+    func testADiscardedWindowsDraftIsLetGoAndAnotherWindowsStays() async throws {
+        let store = PendingItem()
+        let shelf = UnansweredFeedback(ledger: SharedSessionLedger(), store: store, gate: FeedbackCallGate())
+        let first = FirstWindow(), second = FirstWindow()
+        let (ours, theirs) = await keptSends(on: shelf, store: store, windows: (ObjectIdentifier(first), ObjectIdentifier(second)))
+        shelf.window(ObjectIdentifier(first), inScene: "scene-first")
+        shelf.window(ObjectIdentifier(second), inScene: "scene-second")
+        let theirToken = try XCTUnwrap(theirs.unansweredToken)
+        XCTAssertNotNil(ours.unansweredToken)
+        XCTAssertEqual(store.record.pendingSends.count, 2)
+
+        shelf.scenesDiscarded(["scene-unknown"])
+        XCTAssertIdentical(shelf.model, ours, "a scene the shelf never heard of lets go of nothing")
+        XCTAssertEqual(store.record.pendingSends.count, 2)
+
+        shelf.scenesDiscarded(["scene-first"])
+        XCTAssertIdentical(shelf.model, theirs, "the other window's draft stays")
+        XCTAssertNil(shelf.other(than: theirs), "the discarded window's is let go")
+        XCTAssertEqual(store.record.pendingSends.map(\.token), [theirToken], "and only its token is removed")
+
+        shelf.scenesDiscarded(["scene-first"])
+        XCTAssertIdentical(shelf.model, theirs, "discarded again, nothing more goes")
+        shelf.scenesDiscarded(["scene-second"])
+        XCTAssertNil(shelf.model)
+        XCTAssertEqual(store.record.pendingSends, [])
+    }
+
     /// Through a window's root: leaving the demo there keeps a draft kept in another window.
     func testAWindowLeavingTheDemoKeepsAnotherWindowsDraft() async throws {
         let ledger = SharedSessionLedger()
@@ -676,29 +706,38 @@ final class FeedbackLaunchLeftoversTests: AppFileBatchTestCase {
         XCTAssertNil(shelf.other(than: theirs))
     }
 
-    // MARK: - item 12: a failed ask on opening
+    // MARK: - item 12: a failed ask on opening (Z1: it holds the next one off a minute)
 
-    func testAFailedAskOnOpeningDoesNotHoldTheNextOneOff() async {
-        let service = F4Service() // 500 until told otherwise
-        let clock = F4Clock()
-        let store = F4.store([F4.request(1)])
-        let gate = FeedbackCallGate()
-        let inbox = FeedbackInbox(store: store, route: { .inApp(F4.base) }, makeSender: { base in
-            FeedbackSender(base: base, transport: service, attest: F4Attest(), store: store, failures: FeedbackFailureLog(), gate: gate)
-        }, gate: gate, now: { clock.now }, openedGap: FeedbackInbox.openedGap)
+    /// Z1 (F7e's review, R1-3): a read on opening that failed, a 429 or a 500, holds the next
+    /// ask on opening off for a minute, as one that went through does, so a Help row drawn
+    /// again while reads fail does not ask at every redraw. From F7e until Z1 a failed ask held
+    /// nothing off.
+    func testAFailedAskOnOpeningHoldsTheNextOneOffAMinute() async {
+        for failing in [429, 500] {
+            let service = F4Service()
+            service.answer = { _, _ in (failing, ["error": failing == 429 ? "rate_limited" : "internal"]) }
+            let clock = F4Clock()
+            let store = F4.store([F4.request(1)])
+            let gate = FeedbackCallGate()
+            let inbox = FeedbackInbox(store: store, route: { .inApp(F4.base) }, makeSender: { base in
+                FeedbackSender(base: base, transport: service, attest: F4Attest(), store: store, failures: FeedbackFailureLog(), gate: gate)
+            }, gate: gate, now: { clock.now }, openedGap: FeedbackInbox.openedGap)
 
-        let first = await inbox.refresh(.opened)
-        XCTAssertTrue(first)
-        XCTAssertNotNil(inbox.listLine)
-        clock.now += 1
-        service.answer = { request, _ in F4Service.threadsAnswer(["token-1": F4.thread("TK-1")])(request) }
-        let again = await inbox.refresh(.opened)
-        XCTAssertTrue(again, "a failed ask holds nothing off")
-        XCTAssertNil(inbox.listLine)
-        clock.now += 1
-        let tooSoon = await inbox.refresh(.opened)
-        XCTAssertFalse(tooSoon, "one that went through holds the next for a minute")
-        XCTAssertEqual(service.requests(to: "/feedback/threads").count, 2)
+            let first = await inbox.refresh(.opened)
+            XCTAssertTrue(first)
+            XCTAssertNotNil(inbox.listLine, "\(failing)")
+            clock.now += FeedbackInbox.openedGap - 1
+            let tooSoon = await inbox.refresh(.opened)
+            XCTAssertFalse(tooSoon, "a failed ask holds the next one on opening for a minute: \(failing)")
+            XCTAssertEqual(service.requests(to: "/feedback/threads").count, 1)
+
+            service.answer = { request, _ in F4Service.threadsAnswer(["token-1": F4.thread("TK-1")])(request) }
+            clock.now += 1
+            let later = await inbox.refresh(.opened)
+            XCTAssertTrue(later, "a minute on, it asks again: \(failing)")
+            XCTAssertNil(inbox.listLine)
+            XCTAssertEqual(service.requests(to: "/feedback/threads").count, 2)
+        }
     }
 
     // MARK: - item 9: the app's inbox

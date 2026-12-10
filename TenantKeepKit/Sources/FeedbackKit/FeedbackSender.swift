@@ -192,9 +192,7 @@ public final class FeedbackSender {
     /// writes nothing, as it would write the item back, with a new App Attest key ID if
     /// nothing else. The gate is held either way, and left by the caller.
     private func turn() async -> Bool {
-        let asked = gate.erasures
-        await gate.enter()
-        return gate.erasures == asked
+        await gate.turn()
     }
 
     public func send(_ draft: FeedbackDraft) async -> FeedbackSendOutcome {

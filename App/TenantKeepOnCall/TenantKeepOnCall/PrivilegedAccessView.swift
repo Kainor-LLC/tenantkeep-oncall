@@ -683,6 +683,9 @@ final class ActivateFormState {
     /// Sign in again, for a request's status read, and what the screen says about it.
     let recheckSignIn = SignInAgain()
     var recheckSignInLine: String?
+    /// Check again with nobody signed in in this window: shown with "The activation itself is
+    /// unaffected." after it (Z1).
+    static let recheckSignedOutLine = "You're signed out, so TenantKeep couldn't check."
     /// The status read met a refused refresh: its scopes. Set, the form offers what the
     /// session check gives.
     private(set) var recheckEndedScopes: [String]?
@@ -835,10 +838,12 @@ final class ActivateFormState {
     }
 
     /// A read's failure that, once the window has heard Microsoft's end, is the end: consent
-    /// required, a refusal, or a plain 401, each what a read finds with nobody signed in.
+    /// required, a refusal, a plain 401, or nobody signed in in this window (Z1: the root's
+    /// read says that as `signInDidNotFinish(.noAccount)`, where it said `notAuthorized`), each
+    /// what a read finds with nobody signed in.
     static func readFollowsAnEnd(_ error: PrivilegedAccessError) -> Bool {
         switch error {
-        case .consentRequired, .notAuthorized, .serviceError(401, _): return true
+        case .consentRequired, .notAuthorized, .serviceError(401, _), .signInDidNotFinish(.noAccount): return true
         default: return false
         }
     }
@@ -894,6 +899,12 @@ final class ActivateFormState {
                 recheckSignInLine = SessionStanding.endedSentence(heard: heard)
                 recheckEndedScopes = scopes
                 recheckEndedHeard = heard
+            }
+            // Nobody signed in in this window (`AppRootModel.recheckPrivilegedRequest`):
+            // nothing was sent, said as that, not "Couldn't reach Microsoft" (Z1, from L8-c's
+            // review, R1-3).
+            if recheckSignInLine == nil, case .signInDidNotFinish(.noAccount) = error {
+                recheckSignInLine = Self.recheckSignedOutLine
             }
         }
         isChecking = false
@@ -1069,6 +1080,11 @@ struct PrivilegedFailure: Equatable {
             explanation = SessionStanding.endedSentence(heard: heard)
             endedScopes = scopes
             endedHeard = heard
+        case .signInDidNotFinish(.noAccount) where !activation:
+            // A read with nobody signed in in this window (`AppRootModel.loadEligibleAccess`):
+            // nothing was sent, and nothing was being activated (Z1, from L8-c's review, R1-3).
+            title = "You're signed out"
+            explanation = ActivationLines.readSignedOut
         case .signInDidNotFinish(let why):
             // The sign-in Activate needed did not finish, so the request it was for was not
             // sent. It was "Couldn't reach Microsoft" until fix 3.
@@ -1109,9 +1125,10 @@ struct PrivilegedFailure: Equatable {
             // No claims challenge came with it: the sign-in was not accepted, which is not a
             // missing permission. Worded as the watch and the Mac word it (L8-c's review,
             // R2-3, R1-4); it was "The most likely reason is that these permissions have not
-            // been approved" until Q1.
+            // been approved" until Q1. The explanation does not open with the title's clause
+            // again (Z1, from Q1's review, R2-3).
             title = "Microsoft didn't accept the sign-in"
-            explanation = (activation ? ActivationLines.activationSignInNotAccepted : ActivationLines.readSignInNotAccepted)
+            explanation = (activation ? ActivationLines.activationSignInNotAcceptedUnderTitle : ActivationLines.readSignInNotAcceptedUnderTitle)
                 + (code.map { PrivilegedFailure.codeSuffix($0) } ?? "")
         case .serviceError(let status, let code):
             // A server error is Microsoft not answering, not a refusal (L8-b's review, R1-4),
@@ -1136,7 +1153,11 @@ struct PrivilegedFailure: Equatable {
             }
         case .transport:
             title = "Couldn't reach Microsoft"
-            explanation = "Check the connection and try again. Nothing was changed."
+            // Activate's connection can fail after the request left the phone: not "Nothing
+            // was changed", and check before trying again (Z1). A read changed nothing.
+            explanation = activation
+                ? ActivationLines.activationConnectionFailed
+                : "Check the connection and try again. Nothing was changed."
         case .cancelled:
             // Activate's request was cut off before Microsoft answered, as at the Intune App
             // SDK's restart. A write that may have arrived: not "Nothing was changed", and
@@ -1145,9 +1166,10 @@ struct PrivilegedFailure: Equatable {
             title = "The activation was interrupted"
             explanation = Self.activationCutOffLine
             header = "Activation Not Confirmed"
-        case .notSent:
-            // Stopped before it was sent, as when the session ended first: nothing reached
-            // Microsoft, so this says so, not that it may have arrived (C3).
+        case .notSent, .noObjectId:
+            // Stopped before it was sent, as when the session ended first, or for an account
+            // with no object ID (Z1): nothing reached Microsoft, so this says so, not that it
+            // may have arrived (C3).
             title = "The activation wasn't sent"
             explanation = Self.activationNotSentLine
         case .decodeFailure:

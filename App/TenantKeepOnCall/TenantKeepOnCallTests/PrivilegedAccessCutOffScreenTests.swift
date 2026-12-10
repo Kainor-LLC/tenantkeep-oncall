@@ -11,7 +11,8 @@ import WatchBridgeKit
 // Loop task 37: a role activation cut off before Microsoft answered (as at the Intune App
 // SDK's restart) is a cancellation, not a network failure. The Activate form says it was
 // interrupted and that it may or may not have been activated, and sends nothing again; the
-// watch says the same in its words. A dropped connection keeps the line it had. A read cut
+// watch says the same in its words. A dropped connection on Activate does not say nothing was
+// changed since Z1; on a read it keeps the line it had. A read cut
 // off (what can be activated, a request's status) says nothing. Runs the real service over a
 // real URLSession, answered or failed by `CutOffGraph`.
 
@@ -185,15 +186,20 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         XCTAssertEqual(CutOffGraph.posts, 1, "a write cut off is never sent again")
     }
 
-    func testADroppedConnectionKeepsTheLineItHad() async throws {
+    /// Z1: a connection dropped after the activation was sent may still have reached
+    /// Microsoft, so Activate does not say "Nothing was changed" (it did until then). A read's
+    /// dropped connection keeps the line it had.
+    func testADroppedConnectionOnActivateDoesNotSayNothingWasChanged() async throws {
         CutOffGraph.reset([activation: [.fail(.networkConnectionLost)]])
         let state = readyForm()
         await state.activate(using: send)
 
         let failure = try XCTUnwrap(state.failure)
         XCTAssertEqual(failure.title, "Couldn't reach Microsoft")
-        XCTAssertEqual(failure.explanation, "Check the connection and try again. Nothing was changed.")
-        XCTAssertEqual(failure, PrivilegedFailure(.transport))
+        XCTAssertEqual(failure.explanation, ActivationLines.activationConnectionFailed)
+        XCTAssertFalse(failure.explanation.contains("Nothing was changed"))
+        XCTAssertEqual(failure, PrivilegedFailure(.transport, activation: true))
+        XCTAssertEqual(PrivilegedFailure(.transport).explanation, "Check the connection and try again. Nothing was changed.")
         XCTAssertEqual(failure.header, "Couldn't Activate")
         XCTAssertEqual(CutOffGraph.posts, 1)
     }
@@ -255,7 +261,9 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         await state.activate(using: send)
         let failure = try XCTUnwrap(state.failure)
         XCTAssertEqual(failure.title, "Microsoft didn't accept the sign-in")
-        XCTAssertEqual(failure.explanation, ActivationLines.activationSignInNotAccepted)
+        // Z1 (Q1's review, R2-3): the explanation does not open with the title's clause again.
+        XCTAssertEqual(failure.explanation, ActivationLines.activationSignInNotAcceptedUnderTitle)
+        XCTAssertFalse(failure.explanation.hasPrefix("Microsoft didn't accept the sign-in"))
         XCTAssertFalse(failure.explanation.contains("permission"))
         XCTAssertEqual(CutOffGraph.posts, 1, "sent once, not again")
 
@@ -264,7 +272,8 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         reading.signInAgain.windowEnd = { nil }
         await reading.load(reads, defaultJustification: "On-call work")
         XCTAssertEqual(reading.failure?.title, "Microsoft didn't accept the sign-in")
-        XCTAssertEqual(reading.failure?.explanation, ActivationLines.readSignInNotAccepted)
+        XCTAssertEqual(reading.failure?.explanation, ActivationLines.readSignInNotAcceptedUnderTitle)
+        XCTAssertFalse(reading.failure?.explanation.hasPrefix("Microsoft didn't accept the sign-in") ?? true)
     }
 
     /// L8-c (L8-b's review, R1-3): a sign-in with no object ID sends nothing, and the form
@@ -295,7 +304,7 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
     /// Microsoft answered reads "Activation Not Confirmed".
     func testOnlyACutOffActivationIsHeadedNotConfirmed() {
         let refusals: [PrivilegedAccessError] = [
-            .notSent, .transport, .notAuthorized, .consentRequired, .noEligibleAccess, .alreadyActive, .decodeFailure,
+            .notSent, .noObjectId, .transport, .notAuthorized, .consentRequired, .noEligibleAccess, .alreadyActive, .decodeFailure,
             .serviceError(status: 400, code: nil), .serviceError(status: 503, code: nil),
             .signInDidNotFinish(.userCancelled), .sessionEnded(scopes: ["x"], heard: .home),
         ]
@@ -799,8 +808,19 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         XCTAssertEqual(reply.message, "Activating Cloud Device Administrator was interrupted before Microsoft answered, so it may or may not be active. Check your active roles before you try again.")
         XCTAssertEqual(CutOffGraph.posts, 1, "not sent again")
 
-        let dropped = WatchHandlers.activationFailed(PrivilegedAccessError.transport, name: "Reports Reader")
-        XCTAssertEqual(dropped.message, "Couldn't activate Reports Reader. Your policy may need a ticket number; use your iPhone.", "as before")
+        // Z1: a connection dropped after the activation went says it cannot tell, not the
+        // ticket-number line it said until then, and sends nothing again.
+        CutOffGraph.reset(["filterByCurrentUser": [.body(roleList), .body(roleList)],
+                           PrivilegedAccessGraph.policyPath: [.body(#"{"value":[]}"#)],
+                           activation: [.fail(.networkConnectionLost)]])
+        let dropped = await handlers.activate("s1", "On-call work", 1)
+        XCTAssertEqual(dropped.outcome, .failed)
+        XCTAssertEqual(dropped.message, WatchHandlers.activationConnectionFailedMessage("Cloud Device Administrator"))
+        XCTAssertFalse(dropped.message.contains("ticket number"))
+        XCTAssertFalse(dropped.message.contains("was not activated"))
+        XCTAssertEqual(CutOffGraph.posts, 1, "sent once, not again")
+        XCTAssertEqual(WatchHandlers.activationFailed(PrivilegedAccessError.noObjectId, name: "Reports Reader").message,
+                       "TenantKeep stopped before sending the activation, so Reports Reader was not activated.")
     }
 }
 

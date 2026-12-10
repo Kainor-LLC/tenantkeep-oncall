@@ -327,6 +327,23 @@ final class MacDiagnosticsTests: XCTestCase {
         }
     }
 
+    /// Z1: a plain 401 on the Mac's activation is recorded as not authorized with Graph's
+    /// status, and a signed-in account with no object ID as a missing identifier, as the phone
+    /// records both (`ActivationDiagnostics`).
+    func testAPlain401AndNoObjectIdAreRecordedAsWhatTheyAre() async {
+        let recorder = DiagnosticsRecorder()
+        for (error, outcome) in [(PrivilegedAccessError.serviceError(status: 401, code: nil), DiagnosticOutcome.notAuthorized),
+                                 (PrivilegedAccessError.noObjectId, DiagnosticOutcome.missingIdentifier)] {
+            let wrapped = MacActivationRecording(inner: ScriptedAccess(read: .success([]), activation: error),
+                                                 recorder: recorder, detail: { nil })
+            _ = try? await wrapped.activate(helpdesk, justification: "x", ticketNumber: nil, duration: "PT1H", policy: nil)
+            let recorded = await recorder.recentEvents()
+            XCTAssertEqual(recorded.last?.outcome, outcome, "\(error)")
+        }
+        let recorded = await recorder.recentEvents()
+        XCTAssertEqual(recorded.map(\.httpStatus), [401, nil])
+    }
+
     func testTheActivationRecorderThrowsTheErrorOnUnchanged() async {
         let recorder = DiagnosticsRecorder()
         let wrapped = MacActivationRecording(inner: ScriptedAccess(read: .success([]), activation: URLError(.timedOut)),

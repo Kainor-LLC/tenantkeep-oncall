@@ -197,7 +197,8 @@ final class ExpiringCardWatchTests: XCTestCase {
     /// TenantPulseView.swift) turns that into the end since Q1: a failed card that follows an
     /// end, with the window's end heard, says the end in the same load even though the
     /// Expiring card answered; until then the other cards said consent required until the
-    /// next load (TenantKeepOnCallTests' `TenantPulseEndReachesEveryCardTests`). Whether MSAL
+    /// next load (TenantKeepOnCallTests'
+    /// `Q1DemoRolesAndNoWriteAppTests.testAnEndHeardBesideAnAnsweredCardReachesEveryCard`). Whether MSAL
     /// can serve one scope from its cache while another hears the end on a real device is not
     /// known.
     func testAnExtraThatHearsTheEndBesideALoadedCardLeavesTheOtherCardsSayingConsent() async throws {

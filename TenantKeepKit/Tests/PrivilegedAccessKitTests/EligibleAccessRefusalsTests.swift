@@ -137,8 +137,9 @@ final class EligibleAccessRefusalsTests: XCTestCase {
             try await service.tellingRefusalsApart().activate(role, justification: "j", ticketNumber: nil, duration: "PT1H", policy: nil)
         }
         let plain = await thrown { try await service.activate(role, justification: "j", ticketNumber: nil, duration: "PT1H", policy: nil) }
-        XCTAssertEqual(told, .notSent)
-        XCTAssertEqual(plain, .notSent)
+        // `noObjectId` since Z1 (L8-c's review, R2-1): said as not sent, recorded as missing.
+        XCTAssertEqual(told, .noObjectId)
+        XCTAssertEqual(plain, .noObjectId)
         XCTAssertTrue(StubProtocol.requests.isEmpty, "nothing reaches the network")
     }
 

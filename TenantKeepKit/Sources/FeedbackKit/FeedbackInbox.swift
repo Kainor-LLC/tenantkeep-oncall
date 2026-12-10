@@ -4,11 +4,13 @@ import Observation
 // My Requests (release 2.1, loop F4): the requests kept in the seventh Keychain item, their
 // status and replies from the feedback service, the badge, and answers.
 //
-// When it asks: each time Help or Send Feedback opens, at least a minute apart in the app after
-// a read that went through (one that failed holds nothing off, loop F7e), and
-// otherwise at most once a day while the app is in front (`refresh(.daily)`, which
+// When it asks: each time Help or Send Feedback opens, at least a minute after the last ask,
+// whether its read went through or failed, a 429 included (loop Z1; from F7e until then a
+// failed read held nothing off); and otherwise once a day (`refresh(.daily)`, which
 // `AppRootModel.askForFeedbackReplies` calls after the launch restore and on each return to the
-// front), or a quarter of an hour after a daily ask that failed. Never while the organization
+// front), or a quarter of an hour after a daily ask that failed. The minute, the day and the
+// quarter of an hour are kept in memory, so they hold only while the app keeps running: a
+// relaunch asks again whenever it is next asked to. Never while the organization
 // has turned feedback off, while the build has no service address, or while the device cannot
 // use App Attest (the same `FeedbackRoute` as Send Feedback), and nothing is sent when no
 // request is kept.
@@ -91,7 +93,8 @@ public final class FeedbackInbox {
     public static let retryAfterFailure: TimeInterval = 15 * 60
     /// The least time between two asks on opening Help or Send Feedback in the app, which a
     /// list redrawn by scrolling can ask for many times a minute (loop F3d item 7, from F4's
-    /// review R1-7). The service takes 60 reads a key in ten minutes.
+    /// review R1-7), after a read that failed as after one that went through (loop Z1). The
+    /// service takes 60 reads a key in ten minutes.
     public static let openedGap: TimeInterval = 60
 
     /// `ledger` is the process's sessions, whose every end drops the replies held in memory
@@ -201,13 +204,14 @@ public final class FeedbackInbox {
     }
 
     /// How long after the last ask `asking` waits: a day for the daily one, or a quarter of an
-    /// hour when the last read failed; `openedGap` on opening, or nothing when the last read
-    /// failed, so opening Help again after a failure asks again (loop F7e, from W2b's review
-    /// R1-5); nothing after a recovery or a reply's notification.
+    /// hour when the last read failed; `openedGap` on opening, whether the last read went
+    /// through or failed, so a Help row drawn again while reads fail (a 429 included) does not
+    /// ask at every redraw (loop Z1, from F7e's review, R1-3; from F7e until then a failed read
+    /// held nothing off); nothing after a recovery or a reply's notification.
     private func wait(before asking: Asking) -> TimeInterval {
         switch asking {
         case .daily: lastAskFailed ? Self.retryAfterFailure : Self.day
-        case .opened: lastAskFailed ? 0 : openedGapInUse
+        case .opened: openedGapInUse
         case .recovered, .notified: 0
         }
     }
@@ -313,16 +317,19 @@ public final class FeedbackInbox {
 
     /// The thread was opened: every reply of Kainor's read so far is seen, kept in the
     /// Keychain item with the request. The badge clears even when the item will not take it.
+    /// Nothing is written once an organization's erase has removed the item while this waited
+    /// for the gate, which would write it back (Z1, from F7e's review, R1-5).
     public func markSeen(_ reference: String) async {
         guard let thread = thread(reference), unseen(reference) > 0 else { return }
+        let asked = gate.erasures
         let mark = thread.newestMark
         for index in requests.indices where FeedbackReference.same(requests[index].reference, reference) {
             requests[index].seen = mark
             requests[index].legacySeenCount = nil
         }
-        await gate.enter()
+        let inTurn = await gate.turn(since: asked)
         defer { gate.leave() }
-        guard var record = try? store.load() else { return }
+        guard inTurn, var record = try? store.load() else { return }
         record.markSeen(reference, through: mark)
         // Read back once kept, so a list loaded while this waited for the gate is not left behind.
         if (try? store.save(record)) != nil { reload() }

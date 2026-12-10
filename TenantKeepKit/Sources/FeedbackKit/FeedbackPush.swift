@@ -28,6 +28,13 @@ import UserNotifications
 //   than `resendAfter` (7 days) after the service last took the address sends it once more
 //   whatever the hash says, so an address dropped without the phone hearing of it is put back
 //   within a week. The item keeps the date it was last taken beside the hash, never the address.
+// - Those sends of an address the service already took are spread (loop Z1, from F7e's
+//   review, R2-2): at most `resendsPerLaunch` (5) calls in one launch, the requests whose
+//   address was taken longest ago first, so the service's 20 push changes in ten minutes are
+//   not used up by switches nobody touched. One refused, rate limited or unanswered shows
+//   nothing under its switch: it is sent again at a later launch, and recorded in
+//   `FeedbackFailureLog`. A new address is not one of them: it goes for every request at once,
+//   and a failure shows under the switch (F7b R1-6), since replies miss this phone until then.
 // - When the organization turns feedback off (`feedback.disabled`), each request with the
 //   switch on is sent one off, so the service deletes its address, and the switches are cleared
 //   (F7d, R1-7, decided by Connor 2026-12-09). After that nothing is sent, but an off that was
@@ -151,6 +158,10 @@ public final class FeedbackPush {
     /// the address has not changed (F7e): the backstop for an address the service dropped, or
     /// one Apple returned to after an answer that was lost.
     public static let resendAfter: TimeInterval = 7 * 24 * 60 * 60
+    /// How many calls one launch makes to send an address the service already took, with no
+    /// date or one older than `resendAfter` (Z1): the rest wait for a later launch. A new
+    /// address is not counted.
+    public static let resendsPerLaunch = 5
     /// The line under a switch left on after a lost answer (F7d, R2-4).
     public static let unconfirmedLine = "The feedback service didn't confirm the change, so this stays on. The app will try again the next time it starts."
 
@@ -166,6 +177,8 @@ public final class FeedbackPush {
     @ObservationIgnored private var offsTried: Set<String> = []
     /// Whether this launch has gone through the offs owed.
     @ObservationIgnored private var owedOffsTried = false
+    /// The calls this launch has made to send an address the service already took (Z1).
+    @ObservationIgnored private var resentThisLaunch = 0
     @ObservationIgnored private var organizationWatch: (any NSObjectProtocol)?
 
     @ObservationIgnored private let store: any FeedbackRecordStoring
@@ -258,12 +271,15 @@ public final class FeedbackPush {
         failures[key] = nil
         unconfirmed.remove(key)
         defer { changing[key] = nil }
-        let failure = turnOn ? await turnOnChecked(reference, base: base) : await turnOffChecked(reference, base: base)
+        // An organization's erase after this point: nothing here writes the item back (Z1).
+        let asked = gate.erasures
+        let failure = turnOn ? await turnOnChecked(reference, base: base, since: asked)
+            : await turnOffChecked(reference, base: base, since: asked)
         if let failure { failures[key] = failure }
         reload()
     }
 
-    private func turnOnChecked(_ reference: String, base: URL) async -> FeedbackPushFailure? {
+    private func turnOnChecked(_ reference: String, base: URL, since asked: Int) async -> FeedbackPushFailure? {
         guard let held = try? store.load(), held.requests.contains(where: { FeedbackReference.same($0.reference, reference) }) else {
             return await recorded(.keychain)
         }
@@ -283,7 +299,7 @@ public final class FeedbackPush {
         guard let address = await addressThisLaunch() else { return await recorded(.noAddress) }
         // The switch is kept on before the address leaves, so it never leaves while it is off.
         // Not kept once the organization has turned feedback off meanwhile.
-        guard await keep(reference, on: true) else { return isOffered ? await recorded(.keychain) : nil }
+        guard await keep(reference, on: true, since: asked) else { return isOffered ? await recorded(.keychain) : nil }
         // The token is read when the call goes, so a recovery while iOS or Apple was asked
         // sends the token the phone holds then (F7b R1-9), and only while the switch is still
         // on and feedback still goes from the app, as for a new address (F7d, R2-1).
@@ -291,16 +307,16 @@ public final class FeedbackPush {
                                                    address: address, environment: environment)
         switch outcome {
         case .done(on: true)?:
-            await markSent(reference, address: address)
+            await markSent(reference, address: address, since: asked)
             return nil
         case nil:
             // The switch went off meanwhile, or the request left this phone: nothing was sent.
             return token(reference) == nil ? await recorded(.notOnRecord) : nil
         case .done(on: false)?:
             // The service answered, and holds no address for it.
-            return await putBack(reference, after: await recorded(.service))
+            return await putBack(reference, after: await recorded(.service), since: asked)
         case .failed(let failure)? where failure.nothingKept:
-            return await putBack(reference, after: failure)
+            return await putBack(reference, after: failure, since: asked)
         case .failed(let failure)?:
             // No answer, or one that does not say the address was refused: the service may
             // hold it (F7b R1-2). Off is sent before the switch shows off. If off is not taken
@@ -309,7 +325,7 @@ public final class FeedbackPush {
             let off = await sender(for: base).push(tokenAtSend: { [weak self] in self?.token(reference) },
                                                    address: nil, environment: environment)
             switch off {
-            case .done?, .failed(.notOnRecord)?, nil: return await putBack(reference, after: failure)
+            case .done?, .failed(.notOnRecord)?, nil: return await putBack(reference, after: failure, since: asked)
             case .failed?:
                 // Only while the switch is still on: the organization may have cleared it and
                 // owed its off meanwhile (F7d R1-4).
@@ -321,14 +337,14 @@ public final class FeedbackPush {
         }
     }
 
-    private func turnOffChecked(_ reference: String, base: URL) async -> FeedbackPushFailure? {
+    private func turnOffChecked(_ reference: String, base: URL, since asked: Int) async -> FeedbackPushFailure? {
         guard let held = try? store.load(), held.requests.contains(where: { FeedbackReference.same($0.reference, reference) }) else {
             return await recorded(.keychain)
         }
         switch await sender(for: base).push(tokenAtSend: { [weak self] in self?.token(reference) }, address: nil, environment: environment) {
         case .done?, .failed(.notOnRecord)?, nil:
             // Off at the service, or no record there, or on this phone, to hold an address.
-            return await keep(reference, on: false) ? nil : await recorded(.keychain)
+            return await keep(reference, on: false, since: asked) ? nil : await recorded(.keychain)
         case .failed(let failure)?:
             // Still on at the service, so it still shows on.
             return failure
@@ -355,18 +371,19 @@ public final class FeedbackPush {
     }
 
     /// Records that the service took `address` for `reference`, and when, while its switch is on.
-    private func markSent(_ reference: String, address: String) async {
-        await gate.enter()
+    /// Nothing once an organization's erase has removed the item since `asked` (Z1).
+    private func markSent(_ reference: String, address: String, since asked: Int) async {
+        let inTurn = await gate.turn(since: asked)
         defer { gate.leave() }
-        guard var record = try? store.load() else { return }
+        guard inTurn, var record = try? store.load() else { return }
         record.markPushSent(reference, hash: sentHash(address), at: now())
         try? store.save(record)
     }
 
     /// Puts the switch back off after a turn-on the service did not take. A Keychain item that
     /// will not take that is recorded too: the switch then stays on (F7b R1-5).
-    private func putBack(_ reference: String, after failure: FeedbackPushFailure) async -> FeedbackPushFailure {
-        if !(await keep(reference, on: false)) { _ = await recorded(.keychain) }
+    private func putBack(_ reference: String, after failure: FeedbackPushFailure, since asked: Int) async -> FeedbackPushFailure {
+        if !(await keep(reference, on: false, since: asked)) { _ = await recorded(.keychain) }
         return failure
     }
 
@@ -376,10 +393,13 @@ public final class FeedbackPush {
     }
 
     /// Keeps the switch in the Keychain item. False when the item would not take it, or, to
-    /// turn on, once feedback no longer goes from the app (F7d, R1-7).
-    private func keep(_ reference: String, on value: Bool) async -> Bool {
-        await gate.enter()
+    /// turn on, once feedback no longer goes from the app (F7d, R1-7), or once an
+    /// organization's erase has removed the item since `asked`, which this does not write back
+    /// (Z1, from F7e's review, R1-5).
+    private func keep(_ reference: String, on value: Bool, since asked: Int) async -> Bool {
+        let inTurn = await gate.turn(since: asked)
         defer { gate.leave() }
+        guard inTurn else { return false }
         if value, !isOffered { return false }
         guard var record = try? store.load() else { return false }
         record.setPush(reference, on: value)
@@ -445,26 +465,49 @@ public final class FeedbackPush {
     /// being changed, which sends its own. Whether a request has the switch on is read again when its
     /// call goes, not from the list read at the start, so a request turned off while earlier
     /// ones were sent is not sent the address (F7b R1-1). One the service no longer knows is
-    /// turned off here; any other failure is shown under its switch (F7b R1-6).
+    /// turned off here.
+    ///
+    /// A request the service last took another address for, or none, is sent this one, and a
+    /// failure shows under its switch (F7b R1-6): Apple gave a new address, so replies would
+    /// not reach this phone until it is taken. A request the service took this very address
+    /// for, whose date is missing or more than `resendAfter` old, is the backstop: at most
+    /// `resendsPerLaunch` such calls in a launch, the date longest ago first (none before
+    /// any, then the oldest request), and any other failure shows nothing under the switch,
+    /// which the person did not touch: the request is sent again at a later launch (Z1, from
+    /// F7e's review, R2-2; until then each was sent in one launch and each failure shown).
     private func resend(_ address: String) async {
         guard address == self.address, case .inApp(let base) = route(), let record = try? store.load() else { return }
+        // An organization's erase after this point: nothing here writes the item back (Z1).
+        let asked = gate.erasures
         let hash = sentHash(address)
-        for request in record.requests where request.push && !takenLately(request, hash: hash) {
+        let due = record.requests.filter { $0.push && !takenLately($0, hash: hash) }
+        // A request the service last took another address for, or none, is sent this one as
+        // before (F7d R2-5), every one, and a failure shows (F7b R1-6). A request the service
+        // took this very address for, with no date or one more than `resendAfter` ago, is the
+        // backstop (F7e): spread, oldest first, and quiet (Z1).
+        let fresh = due.filter { $0.pushSent != hash }.sorted { $0.sent < $1.sent }
+        let backstop = due.filter { $0.pushSent == hash }
+            .sorted { ($0.pushSentAt ?? .distantPast, $0.sent) < ($1.pushSentAt ?? .distantPast, $1.sent) }
+        for (request, isBackstop) in fresh.map({ ($0, false) }) + backstop.map({ ($0, true) }) {
+            if isBackstop, resentThisLaunch >= Self.resendsPerLaunch { break }
             let key = FeedbackReference.key(request.reference)
             let outcome = await sender(for: base).push(tokenAtSend: { [weak self] in
                 self?.tokenToResend(request.reference, address: address)
             }, address: address, environment: environment)
+            if isBackstop, outcome != nil { resentThisLaunch += 1 }
             switch outcome {
             case nil:
                 continue
             case .failed(.notOnRecord)?:
-                _ = await keep(request.reference, on: false)
+                _ = await keep(request.reference, on: false, since: asked)
             case .failed(let failure)?:
-                if changing[key] == nil { failures[key] = failure }
+                // Recorded by the sender. A backstop shows nothing under the switch (Z1).
+                if !isBackstop, changing[key] == nil { failures[key] = failure }
             case .done(on: false)?:
-                if changing[key] == nil { failures[key] = await recorded(.service) }
+                let failure = await recorded(.service)
+                if !isBackstop, changing[key] == nil { failures[key] = failure }
             case .done(on: true)?:
-                await markSent(request.reference, address: address)
+                await markSent(request.reference, address: address, since: asked)
                 if changing[key] == nil {
                     failures[key] = nil
                     unconfirmed.remove(key)

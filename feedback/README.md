@@ -2,7 +2,7 @@
 
 Feedback from inside the app: a bug, a feature request, a question or a security problem, sent from Send Feedback, kept as an issue in Kainor's private GitHub repository, with Kainor's replies coming back to the app. The plan is `FEEDBACK-PLAN.md` in the private repository; this is loop F2, the service's core, with App Attest from loop F2b, what is deleted when from loop F2c, recovery by email from loop F5, and the service's part of push for replies from loop F7a.
 
-It is not published, and nothing here has been run against Azure, GitHub, Apple's push service or a real App Attest key. The app's part of push for replies is in the app (loops F7b and F7d); the Mac's side (F6) is a later loop. Recovery by email needs a mail resource on a Kainor domain that has not been made, so until it is, both recovery endpoints answer `503 recovery_unavailable`. Push for replies needs the service's own APNs key and the GitHub webhook, neither yet made, so until they are, `POST /feedback/push` and `POST /github/webhook` answer `503 unavailable`.
+It is not published, and nothing here has been run against Azure, GitHub, Apple's push service or a real App Attest key. The app's part of push for replies is in the app (loops F7b and F7d); the Mac menu bar app sends feedback by email only (F6b) and calls nothing here, though the service would take its App Attest key (App Attest, below). Recovery by email needs a mail resource on a Kainor domain that has not been made, so until it is, both recovery endpoints answer `503 recovery_unavailable`. Push for replies needs the service's own APNs key and the GitHub webhook, neither yet made, so until they are, `POST /feedback/push` and `POST /github/webhook` answer `503 unavailable`.
 
 ## What It Does
 

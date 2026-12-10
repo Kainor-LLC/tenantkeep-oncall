@@ -186,7 +186,10 @@ final class FeedbackPushAddressRefreshTests: XCTestCase {
         XCTAssertEqual(pushes(service).count, 1)
     }
 
-    func testAnAddressNotTakenAtAWeeksResendIsShownUnderItsSwitchAndKeepsItsDate() async {
+    /// A week's resend the service does not take shows nothing under the switch, which nobody
+    /// touched, and keeps the old date, so a later launch sends it again (loop Z1, item 11, from
+    /// F7e's review R2-2; until Z1 the failure was shown, as for a new address, F7b R1-6).
+    func testAnAddressNotTakenAtAWeeksResendShowsNothingAndKeepsItsDate() async {
         let store = F4.store([on(1)])
         let clock = F4Clock()
         var status = 200
@@ -199,8 +202,13 @@ final class FeedbackPushAddressRefreshTests: XCTestCase {
         let launch = AddressLaunch(store: store, service: service, clock: clock)
         await launch.registerAndSend()
         XCTAssertEqual(pushes(service).count, 2)
-        XCTAssertEqual(launch.push.line("TK-1"), FeedbackPushFailure.service.line)
+        XCTAssertNil(launch.push.line("TK-1"), "a resend nobody asked for shows nothing (Z1)")
         XCTAssertEqual(store.record.requests[0].pushSentAt, taken, "not taken, so the next launch tries again")
+
+        status = 200
+        await AddressLaunch(store: store, service: service, clock: clock).registerAndSend()
+        XCTAssertEqual(pushes(service).count, 3, "sent again at the next launch")
+        XCTAssertEqual(store.record.requests[0].pushSentAt, clock.now)
     }
 
     // MARK: - item 3 (R2-2): Apple returns to an earlier address after a lost answer

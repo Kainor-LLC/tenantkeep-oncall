@@ -531,14 +531,15 @@ final class PrivilegedAccessServiceTests: XCTestCase {
 
     func test_activationWithoutAnObjectIdIsNotSent() async {
         // Without the oid there is no principal to activate for, and guessing would target
-        // a nonexistent directory object. Nothing is sent, so it is `notSent`, not Microsoft
-        // refusing (L8-c, from L8-b's review R1-3).
+        // a nonexistent directory object. Nothing is sent, so it is not Microsoft refusing
+        // (L8-c, from L8-b's review R1-3), and it is `noObjectId`, which diagnostics record as
+        // a missing identifier, not `notSent`, a cancellation (Z1, L8-c's review, R2-1).
         auth.account = AdminAccount(id: "x.y", tenantId: "t", username: "u", objectId: nil)
         do {
             _ = try await service.activate(role, justification: "j", ticketNumber: nil, duration: "PT1H")
-            XCTFail("expected notSent")
+            XCTFail("expected noObjectId")
         } catch {
-            XCTAssertEqual(error as? PrivilegedAccessError, .notSent)
+            XCTAssertEqual(error as? PrivilegedAccessError, .noObjectId)
         }
         XCTAssertTrue(StubProtocol.requests.isEmpty, "nothing should reach the network")
     }

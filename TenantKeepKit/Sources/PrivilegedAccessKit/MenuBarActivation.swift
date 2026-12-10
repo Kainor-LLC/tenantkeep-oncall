@@ -58,7 +58,7 @@ public enum MenuBarActivation {
             case .refused(let status):      return "PIM refused: " + status + "."
             }
         } catch let error as PrivilegedAccessError {
-            return line(for: error)
+            return line(for: error, name: access.displayName ?? "The role")
         } catch {
             return ticketNumberLine
         }
@@ -66,6 +66,11 @@ public enum MenuBarActivation {
 
     /// What an activation that was refused says. Each says nothing was activated, or why.
     static func line(for error: PrivilegedAccessError) -> String {
+        line(for: error, name: "The role")
+    }
+
+    /// The same, with the access's name for one already active (Z1).
+    static func line(for error: PrivilegedAccessError, name: String) -> String {
         switch error {
         case .claimsChallenge(let challenge) where challenge.asksForAuthenticationContext:
             // The service signed in again with the claims and sent it once more.
@@ -80,12 +85,18 @@ public enum MenuBarActivation {
             return "You're signed out, so nothing was activated."
         case .signInDidNotFinish:
             return "The sign-in this needed didn't finish, so nothing was activated. Check your connection and try again."
+        // The connection failed before Microsoft answered: the activation may have left the
+        // Mac first, so not "Nothing was activated", as the iPhone says it (Z1).
         case .transport:
-            return "Couldn't reach Microsoft. Check the connection and try again. Nothing was activated."
+            return ActivationLines.activationConnectionFailed
         case .cancelled:
             return cutOffLine
-        case .notSent:
+        case .notSent, .noObjectId:
             return notSentLine
+        // Microsoft says it is already active: nothing to do, and not the ticket-number line,
+        // as the iPhone and the watch say it (Z1, from Q1's review, R1-6).
+        case .alreadyActive:
+            return name + " is already active."
         // A 401 with no claims challenge, a server error and a 403 each say what they are,
         // as the iPhone says them, not that a ticket number may be needed (L8-c's review,
         // R1-4). The ticket-number line stays for what is left, a 400 most of all.

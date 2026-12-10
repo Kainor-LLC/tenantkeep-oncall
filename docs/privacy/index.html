@@ -231,7 +231,7 @@
         signed in, and nothing new is sent to us</td>
         <td>Standard iOS app preferences</td>
         <td>Until you go back to TenantKeep's registrations, your organization removes them, a wipe,
-        or you delete the app</td>
+        Microsoft says the signed-in account is disabled or deleted, or you delete the app</td>
       </tr>
       <tr>
         <td>Your feedback requests, once you send one from the app: for each, its reference (such as
@@ -486,8 +486,8 @@
     Kainor's own reading. Never the report, the reply email or the replies, and never anything from a
     security problem.</p>
     <p><strong>Replies.</strong> Kainor's replies on the private issue come back to the app, which asks
-    for them when you open Help or Send Feedback (at most once a minute after an ask that went
-    through, and again at once after one that failed), when the app is started and each time it comes
+    for them when you open Help or Send Feedback (at most once a minute, whether the ask before went
+    through or failed), when the app is started and each time it comes
     to the front (at most once a day while it stays running, or a quarter of an hour after an ask that
     failed), when you open a reply's notification, and after Find my requests finds your requests, and
     only while it holds a request. The phone keeps the time of the last ask in memory only, so the
@@ -496,9 +496,14 @@
     answer you write in the app is added to the private issue.</p>
     <p><strong>Notify me of replies.</strong> Off for each request until you turn it on. Only then does
     the phone send the service its Apple push address, and whether it is a test build's or not, for that
-    request alone; turning it off deletes it. The app sends the address again when Apple gives it a new
-    one, when the service says it no longer holds it, and at most once a week otherwise, so an address
-    the service dropped is put back. A notification says only "Kainor replied to your request." with
+    request alone; turning it off deletes it. The app sends the address again, for every request with
+    the switch on, when Apple gives it a new one and at the next start after the service says it no
+    longer holds it; a
+    send of those that does not get through is shown under that request's switch. Otherwise it sends
+    the same address again at most once a week, so an address the service dropped without saying is
+    put back: for at most five requests each time the app is started, those it was sent for longest
+    ago first, and the rest at a later start; one of those that does not get through shows nothing
+    under a switch you did not touch and is tried again at a later start. A notification says only "Kainor replied to your request." with
     the reference, never the reply, and goes from the service through Apple, not through the Instant
     alerts relay. When your organization turns feedback from the app off, the phone sends the service
     one request to turn notifications off for each request that has them on, so it deletes the
@@ -521,7 +526,11 @@
     posted or among the 20 newest posted (never the answer, which is on the issue), and, while Notify
     me of replies is on, the push address and whether it is a test
     build's. For each App Attest key: its identifier, its public half, a counter and which app it is
-    for. For an address sent a recovery code: a keyed hash of the code waiting and that day's counts,
+    for, and whether App Attest's production or development environment attested it. For a request
+    whose private issue GitHub no longer shows, the date it first went missing. For each App Attest
+    challenge that has been used, its random part and when it expires, so it cannot be used twice. For
+    each delivery from GitHub that sent a notification, GitHub's delivery identifier and when it was
+    seen, so a delivery sent again sends nothing. For an address sent a recovery code: a keyed hash of the code waiting and that day's counts,
     under the address's keyed hash. It never keeps your text, your report or your email; those are in
     the private issue only. Its logs record the kind of a failure, status codes and a reference, never
     what you wrote, your email, a token or a push address. The address your connection comes from is
@@ -529,7 +538,8 @@
     <p><strong>How long.</strong> A request's record, with its push address, is deleted 90 days after
     its private issue is closed, at the next daily run once the issue is deleted, or once GitHub has
     not found the issue for 180 days; an open issue keeps it. An App Attest key no call has used for 180 days is deleted. A recovery code's record goes once
-    its ten minutes are up and its day is over.</p>
+    its ten minutes are up and its day is over. A used challenge goes a day after it expired, and a
+    delivery's record a week after it was seen.</p>
     <p><strong>Where, and who else.</strong> The service runs in Microsoft Azure; its setup places it
     in the Central US region. GitHub holds the issues, Microsoft's Azure Communication Services sends a
     recovery code, and Apple delivers a notification of a reply. Each receives only what is described

@@ -303,8 +303,14 @@ final class ModuleOutcomeMapperTests: XCTestCase {
             (.transport, .transportError),
             (.cancelled, .userCancelled),
             (.notSent, .userCancelled),
+            // Z1: signed in with no object ID is the identifier missing, not a cancellation
+            // (L8-c's review, R2-1).
+            (.noObjectId, .missingIdentifier),
             (.decodeFailure, .decodeFailure),
             (.serviceError(status: 400, code: "RoleAssignmentRequestPolicyValidationFailed"), .badRequest),
+            // Z1: a plain 401 is not authorized, as every other 401 is recorded, not badRequest.
+            (.serviceError(status: 401, code: nil), .notAuthorized),
+            (.serviceError(status: 401, code: "InvalidAuthenticationToken"), .notAuthorized),
             (.serviceError(status: 499, code: nil), .badRequest),
             (.serviceError(status: 500, code: nil), .serviceUnavailable),
         ]
@@ -325,6 +331,17 @@ final class ModuleOutcomeMapperTests: XCTestCase {
         XCTAssertEqual(graph.endpointTemplate, path)
         XCTAssertEqual(graph.msalErrorCode, -50002)
         XCTAssertNil(graph.urlErrorCode)
+
+        // Z1: a plain 401 keeps Graph's status and code, recorded as not authorized.
+        let plain401 = ActivationDiagnostics.event(for: .serviceError(status: 401, code: "InvalidAuthenticationToken"),
+                                                   activationPath: path, detail: nil)
+        XCTAssertEqual(plain401.outcome, .notAuthorized)
+        XCTAssertEqual(plain401.httpStatus, 401)
+        XCTAssertEqual(plain401.graphErrorCode, "InvalidAuthenticationToken")
+        let noObjectId = ActivationDiagnostics.event(forThrown: PrivilegedAccessError.noObjectId, activationPath: path,
+                                                     detail: nil, capturedCode: nil)
+        XCTAssertEqual(noObjectId.outcome, .missingIdentifier)
+        XCTAssertNil(noObjectId.httpStatus, "nothing was sent")
 
         let noGraphStatus = ActivationDiagnostics.event(for: .notAuthorized, activationPath: path, detail: MapperFixtures.detail(.tokenSilent))
         XCTAssertEqual(noGraphStatus.httpStatus, 400, "the sign-in's status when Graph gave none")

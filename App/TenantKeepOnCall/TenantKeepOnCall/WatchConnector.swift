@@ -640,9 +640,9 @@ enum WatchHandlers {
     /// A sign-in that did not finish said "Your policy may need a ticket number" until fix 6
     /// (fix 3's last review, R2-3): nothing was sent then, and a ticket number would not
     /// help. Nobody signed in, a server error and a plain 401 have their own lines since
-    /// L8-c (L8-b's review, R1-4, R2-2, R2-3); a missing object ID is `notSent`. Access
-    /// already active, and no write app at all, have theirs since Q1. Every other failure
-    /// says what it said before.
+    /// L8-c (L8-b's review, R1-4, R2-2, R2-3); a missing object ID is said as `notSent`.
+    /// Access already active, and no write app at all, have theirs since Q1, and a connection
+    /// that failed since Z1. Every other failure says what it said before.
     static func activationFailed(_ error: Error, name: String) -> WatchReply {
         switch error as? PrivilegedAccessError {
         case .signInDidNotFinish(.sessionEnded(let heard))?, .sessionEnded(_, let heard)?:
@@ -664,10 +664,15 @@ enum WatchHandlers {
             // Cut off before Microsoft answered: it may have arrived, so this does not say it
             // was not activated, and nothing sends it again (loop task 37).
             return WatchReply(outcome: .failed, message: "Activating " + name + " was interrupted before Microsoft answered, so it may or may not be active. Check your active roles before you try again.")
-        case .notSent?:
-            // Stopped before it was sent, as when the session ended first: nothing reached
-            // Microsoft (C3).
+        case .notSent?, .noObjectId?:
+            // Stopped before it was sent, as when the session ended first, or for an account
+            // with no object ID (Z1): nothing reached Microsoft (C3).
             return WatchReply(outcome: .failed, message: "TenantKeep stopped before sending the activation, so " + name + " was not activated.")
+        case .transport?:
+            // The connection failed before Microsoft answered: the request may have left the
+            // phone first, so not "not activated", and not the ticket-number line, which a
+            // ticket number would not help (Z1).
+            return WatchReply(outcome: .failed, message: activationConnectionFailedMessage(name))
         case .notAuthorized?:
             // Microsoft refused the activation with a 403: a missing permission, which a
             // ticket number would not help, so this says what to do on the iPhone, as its
@@ -685,6 +690,12 @@ enum WatchHandlers {
         default:
             return WatchReply(outcome: .failed, message: "Couldn't activate " + name + ". Your policy may need a ticket number; use your iPhone.")
         }
+    }
+
+    /// An activation whose connection failed before Microsoft answered, on the wrist (Z1).
+    static func activationConnectionFailedMessage(_ name: String) -> String {
+        "The connection failed before Microsoft answered, so TenantKeep can't tell whether " + name
+            + " was activated. Check your active roles before you try again."
     }
 
     /// What the wrist is told when Microsoft ended the session, by where it was heard: the

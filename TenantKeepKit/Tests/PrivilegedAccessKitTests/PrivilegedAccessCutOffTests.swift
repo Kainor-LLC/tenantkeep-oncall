@@ -236,7 +236,7 @@ final class PrivilegedAccessCutOffTests: XCTestCase {
     // MARK: - the Mac menu bar app
 
     @MainActor
-    func testTheMacSaysACutOffActivationMayHaveArrivedAndADroppedOneThatNothingWasActivated() async {
+    func testTheMacSaysACutOffActivationOrADroppedOneMayHaveArrived() async {
         CutOffProtocol.failures = [PrivilegedAccessGraph.roleActivationPath: .cancelled]
         let cutOff = await MenuBarActivation.activate(role, justification: "INC-1", duration: "PT1H", through: service,
                                                       signIn: {}, check: { .go })
@@ -251,8 +251,12 @@ final class PrivilegedAccessCutOffTests: XCTestCase {
         CutOffProtocol.failures = [PrivilegedAccessGraph.roleActivationPath: .networkConnectionLost]
         let dropped = await MenuBarActivation.activate(role, justification: "INC-1", duration: "PT1H", through: service,
                                                        signIn: {}, check: { .go })
-        XCTAssertEqual(dropped, "Couldn't reach Microsoft. Check the connection and try again. Nothing was activated.")
-        XCTAssertEqual(posts, 1)
+        // Sent, then the connection dropped before Microsoft answered: it may have arrived, so
+        // not "Nothing was activated", as the iPhone says it (Z1; that was said until then).
+        XCTAssertEqual(dropped, ActivationLines.activationConnectionFailed)
+        XCTAssertFalse(dropped.contains("Nothing was activated"))
+        XCTAssertFalse(dropped.contains("ticket number"))
+        XCTAssertEqual(posts, 1, "not sent again")
     }
 
     func testTheMacRolesReadSaysNothingForACutOffReadOverAListAlreadyRead() async {

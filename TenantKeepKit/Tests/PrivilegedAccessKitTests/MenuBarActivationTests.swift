@@ -267,10 +267,23 @@ final class MenuBarActivationTests: XCTestCase {
         }
     }
 
+    /// Z1 (Q1's review, R1-6): a role already active says so by its name, not the
+    /// ticket-number line; an account with no object ID says the activation was not sent.
+    func testAnAlreadyActiveRoleAndNoObjectIdSayWhatTheyAre() {
+        XCTAssertEqual(MenuBarActivation.line(for: .alreadyActive, name: "Helpdesk Administrator"),
+                       "Helpdesk Administrator is already active.")
+        XCTAssertEqual(MenuBarActivation.line(for: .alreadyActive), "The role is already active.")
+        XCTAssertEqual(MenuBarActivation.line(for: .noObjectId), MenuBarActivation.notSentLine)
+        for error in [PrivilegedAccessError.alreadyActive, .noObjectId, .transport] {
+            XCTAssertFalse(MenuBarActivation.line(for: error).contains("ticket number"), "\(error)")
+        }
+    }
+
     func testTheWordsFollowTheRules() {
         let lines = [MenuBarActivation.ticketNumberLine, MenuBarActivation.signInLine, MenuBarActivation.organizationSignInLine]
             + [PrivilegedAccessError.transport, .cancelled, .sessionEnded(scopes: [], heard: .home), .signInDidNotFinish(.userCancelled),
-               .signInDidNotFinish(.noAccount), .signInDidNotFinish(.interactionRequired), .notAuthorized].map(MenuBarActivation.line(for:))
+               .signInDidNotFinish(.noAccount), .signInDidNotFinish(.interactionRequired), .notAuthorized,
+               .alreadyActive, .noObjectId].map(MenuBarActivation.line(for:))
             + [PrivilegedAccessError.consentRequired, .notAuthorized, .transport, .decodeFailure].compactMap { MenuBarActivation.eligibleReadLine(for: $0) }
         for line in lines {
             XCTAssertFalse(line.contains("\u{2014}"), "no em dash: " + line)

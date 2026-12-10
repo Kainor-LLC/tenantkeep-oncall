@@ -335,9 +335,7 @@ final class AppProtection {
         }
         // Each policy is kept on its own, so ManagedConfigStore combines them to the stricter
         // value. An earlier build kept one dictionary here; it is replaced on this first read.
-        var fromAppChannel = Self.storeAppChannel(answer: answer, in: .standard)
-        // A managed devices policy that disagrees with keys only kept ends their keeping (A6d).
-        if ManagedConfigStore.endKeepingWhereDeliveredDisagrees(in: .standard) { fromAppChannel = [] }
+        let fromAppChannel = Self.settleAppChannel(answer: answer, in: .standard)
         let seen = "policy " + (managed ? "in force" : "none") + ", notifications " + detail.rawValue
             + ", configuration keys kept " + ManagedConfiguration.keptKeyNames(fromAppChannel).joined(separator: " ")
             + ", arrived " + arrived.sorted().joined(separator: " ")
@@ -371,19 +369,32 @@ final class AppProtection {
         return settled.policies
     }
 
+    /// What `refresh` does with the SDK's answer: puts it where `ManagedConfigStore` reads the
+    /// app channel (`storeAppChannel`), then ends a keeping a managed devices policy disagrees
+    /// with (A6d). Returns what is held now. Its own function so a test reaches the end step
+    /// `refresh` runs beside Microsoft's SDK (Z1, from A6d's review, R1-7).
+    nonisolated static func settleAppChannel(answer: [[String: Any]]?, in defaults: UserDefaults) -> [[String: Any]] {
+        let held = storeAppChannel(answer: answer, in: defaults)
+        return ManagedConfigStore.endKeepingWhereDeliveredDisagrees(in: defaults) ? [] : held
+    }
+
     /// Before the SDK is asked to unenrol: a change of app registrations keeps the app
     /// channel's `signIn.` keys and `tenant.pin` until the next enrolment answers; anything
     /// else (an ordinary sign-out) keeps nothing. When a managed devices policy already
-    /// disagrees with what is kept, its kept keys are recorded beside it, so that disagreement
-    /// goes on counting as it was and does not end the keeping (A6d R1-1).
+    /// disagrees with what is kept as the keeping begins, its kept keys are recorded beside it,
+    /// so that disagreement goes on counting as it was and does not end the keeping (A6d R1-1).
+    /// Only as it begins (nothing was kept before): a marked unenrolment while a keeping is
+    /// under way leaves what was recorded, so a disagreeing policy that arrived meanwhile is
+    /// not taken as one that already stood (Z1, from A6d's review, R2-1).
     nonisolated static func beforeUnenrolment(changeOfRegistrations: Bool, in defaults: UserDefaults) {
         let key = ManagedConfiguration.appChannelDefaultsKey
         let held = defaults.object(forKey: key)
+        let begins = keepState(in: defaults) == nil
         let kept = AppChannelKeep.beforeUnenrolment(changeOfRegistrations: changeOfRegistrations,
                                                     stored: ManagedConfiguration.storedAppPolicies(held))
         hold(kept.policies, held: held, in: defaults)
         setKeepState(kept.state, in: defaults)
-        if kept.state != nil {
+        if kept.state != nil, begins {
             setBesideDisagreement(AppChannelKeep.besideDisagreement(
                 device: defaults.dictionary(forKey: ManagedConfiguration.userDefaultsKey), kept: kept.policies), in: defaults)
         }

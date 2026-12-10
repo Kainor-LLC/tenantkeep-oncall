@@ -146,6 +146,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         }
     }
 
+    /// iOS discarded scenes: an iPad window closed for good, now or while the app was not
+    /// running. A Send Feedback draft kept in one of those windows is let go, with its token
+    /// (Z1, from F7e's review, R2-3). Whether SwiftUI's own delegate passes this on to this one
+    /// is not seen on a device (verify).
+    func application(_ application: UIApplication, didDiscardSceneSessions sceneSessions: Set<UISceneSession>) {
+        let sessions = sceneSessions.map(\.persistentIdentifier)
+        Task { @MainActor in UnansweredFeedback.shared.scenesDiscarded(sessions) }
+    }
+
     func application(
         _ app: UIApplication,
         open url: URL,
@@ -3272,7 +3281,10 @@ final class AppRootModel {
 
     /// Reads what the signed-in user could activate.
     func loadEligibleAccess() async -> Result<[EligibleAccess], PrivilegedAccessError> {
-        guard let session = liveSession else { return .failure(.notAuthorized) }
+        // No live session: nobody is signed in in this window, so nothing is sent, and the
+        // form says so, as Activate's does. It was `notAuthorized`, worded as Microsoft
+        // refusing a request it never saw (Z1, from L8-c's review, R1-3).
+        guard let session = liveSession else { return .failure(.signInDidNotFinish(.noAccount)) }
         do {
             return .success(try await session.privileged.eligibleAccess())
         } catch let error as PrivilegedAccessError {
@@ -3330,7 +3342,8 @@ final class AppRootModel {
         _ requestId: String,
         for access: EligibleAccess
     ) async -> Result<ActivationOutcome, PrivilegedAccessError> {
-        guard let session = liveSession else { return .failure(.notAuthorized) }
+        // Nobody signed in in this window: said as that, as the read above says it (Z1).
+        guard let session = liveSession else { return .failure(.signInDidNotFinish(.noAccount)) }
         do {
             let outcome = try await session.privileged
                 .status(ofRequest: requestId, for: access)
@@ -3559,7 +3572,12 @@ struct AppRootView: View {
                     // after this layout pass. At a launch the restore's end opens it instead.
                     if !root.isRestoringSession { Task { @MainActor in openPendingFeedbackThread() } }
                 },
-                found: { scene in lockPresenter.attach(to: scene, model: appLock) }))
+                found: { scene in
+                    lockPresenter.attach(to: scene, model: appLock)
+                    // Which scene this window's Send Feedback drafts belong to, so closing the
+                    // window for good lets go of them (Z1).
+                    UnansweredFeedback.shared.window(root.feedbackWindow, inScene: scene.session.persistentIdentifier)
+                }))
             .task {
                 #if DEBUG
                 AppRootModel.noteLaunchTask()

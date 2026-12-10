@@ -310,13 +310,14 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
             // has no object ID when it has no account, and this guard comes before any token
             // is asked for, so the screens then say to sign in (L8-c's review, R1-1). An
             // account can also be signed in with no object ID, rarely; nothing is sent then
-            // either, and the screens say it was not sent. Both were
+            // either, the screens say it was not sent, and diagnostics record a missing
+            // identifier (`noObjectId`, Z1). Both were
             // `notAuthorized` until L8-c, worded as Microsoft refusing a request it never saw
             // (L8-b's review, R1-3).
             if await auth.currentAccount == nil {
                 throw PrivilegedAccessError.signInDidNotFinish(.noAccount)
             }
-            throw PrivilegedAccessError.notSent
+            throw PrivilegedAccessError.noObjectId
         }
 
         let prepared = ActivationRequest.selfActivate(

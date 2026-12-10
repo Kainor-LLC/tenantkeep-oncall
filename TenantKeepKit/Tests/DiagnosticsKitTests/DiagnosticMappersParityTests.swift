@@ -104,7 +104,12 @@ private enum Legacy {
             case .transport: return .transportError
             case .cancelled: return .userCancelled
             case .notSent: return .userCancelled
+            // Changed on purpose in Z1 (taken on the standing word 2026-12-10): a signed-in
+            // account with no object ID is a missing identifier, not a cancellation (L8-c's
+            // review, R2-1), and a plain 401 is not authorized, not `badRequest`.
+            case .noObjectId: return .missingIdentifier
             case .decodeFailure: return .decodeFailure
+            case .serviceError(401, _): return .notAuthorized
             case .serviceError(let status, _): return status < 500 ? .badRequest : .serviceUnavailable
             }
         }()
@@ -296,7 +301,8 @@ private enum Inputs {
             .claimsChallenge(try MapperFixtures.challenge()), .signInRenewal(try MapperFixtures.renewal()),
             .sessionEnded(scopes: ["RoleManagement.ReadWrite.Directory"], heard: .home),
             .consentRequired, .noEligibleAccess, .alreadyActive, .notAuthorized, .transport, .cancelled,
-            .notSent, .decodeFailure, .serviceError(status: 400, code: "RoleAssignmentExists"),
+            .notSent, .noObjectId, .decodeFailure, .serviceError(status: 400, code: "RoleAssignmentExists"),
+            .serviceError(status: 401, code: nil), .serviceError(status: 401, code: "InvalidAuthenticationToken"),
             .serviceError(status: 403, code: nil), .serviceError(status: 499, code: "x"),
             .serviceError(status: 500, code: nil), .serviceError(status: 503, code: "ServiceUnavailable"),
         ]

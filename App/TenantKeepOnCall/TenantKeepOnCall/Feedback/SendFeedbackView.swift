@@ -330,6 +330,38 @@ final class UnansweredFeedback {
         forgetKeptTokens(but: { [weak self] in self?.keptTokens ?? [] })
     }
 
+    /// Each window's scene, by its session's `persistentIdentifier`: the window its Send
+    /// Feedback screens name to the shelf (`AppRootModel.feedbackWindow`). Recorded when the
+    /// window's view reaches its scene (`AppRootView`), so a scene discarded later can be told
+    /// apart from the others (Z1).
+    private var windows: [String: ObjectIdentifier] = [:]
+
+    /// The window `window` is shown in the scene whose session is `session`.
+    func window(_ window: ObjectIdentifier, inScene session: String) {
+        windows[session] = window
+    }
+
+    /// iOS discarded the scenes whose sessions are `sessions` (an iPad window closed for good,
+    /// from the app delegate's `application(_:didDiscardSceneSessions:)`): every model kept in
+    /// each of their windows is let go, with the person's text, email, report and token, and
+    /// the tokens kept in the Keychain item for them removed, as at leaving the demo. Another
+    /// window's draft and token stay, and so does one kept with no window named. A session the
+    /// shelf never heard of lets go of nothing: never everything, as `letGoOfEverything()` with
+    /// no window does (Z1, from F7e's review, R2-3; until then such a draft was let go only by a
+    /// session end).
+    func scenesDiscarded(_ sessions: [String]) {
+        var gone: Set<ObjectIdentifier> = []
+        for session in sessions {
+            guard let window = windows.removeValue(forKey: session) else { continue }
+            gone.insert(window)
+        }
+        // The same identity still recorded for a scene that stays is that scene's: its drafts stay.
+        gone.subtract(windows.values)
+        guard !gone.isEmpty else { return }
+        kept.removeAll { $0.window.map(gone.contains) ?? false }
+        forgetKeptTokens(but: { [weak self] in self?.keptTokens ?? [] })
+    }
+
     /// The reply tokens of the models kept now, in this session.
     private var keptTokens: Set<String> {
         letGoIfEnded()

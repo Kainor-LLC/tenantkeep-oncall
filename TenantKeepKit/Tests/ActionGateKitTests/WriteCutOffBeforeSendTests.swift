@@ -5,7 +5,8 @@ import AuthKit
 // L2 R1-3, folded into Q1 (Q1 review R1-5): a write whose task is cut off after its token and
 // before its first send sends nothing. The Graph client records it as never sent and throws
 // `GraphError.cancelled`, and the runner ends it as a cancellation, which the screen words as
-// "Cancelled." and the shift log as "cancelled", neither of which may have happened. Until Q1
+// "Cancelled. Nothing was sent." (Z1; "Cancelled." until then) and the shift log as
+// "cancelled", neither of which may have happened. Until Q1
 // it was a transport failure with status 0, which the screen worded as "The request may still
 // have arrived" and the shift log as "not known: no answer".
 
@@ -63,6 +64,8 @@ final class WriteCutOffBeforeSendTests: XCTestCase {
         guard case .failed(let failure) = outcome else { return XCTFail("not a failure") }
         XCTAssertFalse(failure.mayHaveHappened, "nothing was sent")
         XCTAssertFalse(failure.description.contains("may still have arrived"))
+        // Z1: the screen says nothing was sent, not "Cancelled." alone.
+        XCTAssertEqual(failure.description, "Cancelled. Nothing was sent.")
         XCTAssertEqual(CountsSends.count, 0, "nothing sent")
         let entries = await log.entries(tenantId: tenant)
         XCTAssertEqual(entries.map(\.outcome), ["cancelled"])
