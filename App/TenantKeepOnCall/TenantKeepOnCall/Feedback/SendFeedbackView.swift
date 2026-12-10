@@ -97,11 +97,17 @@ final class SendFeedbackModel {
     /// The model the screen shows once it appears: the kept one, when there is one and
     /// nothing has been put into this one yet. A screen's model is made when its view is
     /// made, and a link makes its view when the screen it sits on is drawn, which can be
-    /// before another way in kept a send (review note R1-2 of F3c). A model with a draft,
-    /// or one that has sent or is sending, stays as it is.
+    /// before another way in kept a send (review note R1-2 of F3c). A model with a draft, or
+    /// one that is sending, stays as it is. So does one showing the Sent page of a reference
+    /// this phone could not keep, since that page is the only place it is shown; one showing
+    /// the Sent page of a reference kept in My Requests gives way to the kept draft (loop F3d,
+    /// review note R2-3 of F3c).
     func reopened() -> SendFeedbackModel {
-        guard let kept = shelf?.model, kept !== self, state == .editing, text.isEmpty, email.isEmpty else { return self }
-        return kept
+        guard let kept = shelf?.model, kept !== self else { return self }
+        switch state {
+        case .editing where text.isEmpty && email.isEmpty, .sent(_, kept: true): return kept
+        default: return self
+        }
     }
 
     func setReport(_ report: String?) { self.report = report }
@@ -130,7 +136,8 @@ final class SendFeedbackModel {
         guard canSend, let sender else { return }
         state = .sending
         // Kept from the start, so leaving the screen while it sends brings this model back.
-        // Another model kept already keeps its place, and its token (R1-4 of F3c).
+        // Another model kept already keeps its place, and its token (R1-4 of F3c); this one
+        // waits behind it with its own (loop F3d).
         shelf?.keep(self)
         let outcome = await sender.send(draft)
         if !sender.hasUnansweredSend { shelf?.release(self) }
@@ -193,54 +200,84 @@ final class SendFeedbackModel {
     static let doNotInclude = "Don't include passwords, keys, or the names of people, devices or organizations."
 }
 
-/// The Send Feedback model whose send has not been answered with a reference, kept in memory
-/// so the screen opened again is the same draft with the same reply token. Never written
-/// anywhere.
+/// The Send Feedback models whose sends have not been answered with a reference, kept in
+/// memory so the screen opened again is the same draft with the same reply token. The draft
+/// is never written anywhere; the token is also kept in the seventh Keychain item, with only
+/// what tells a retry of the same request (`FeedbackKeychainRecord.pendingSends`, loop F3d).
+/// The screen opens the first one kept; a second, from another iPad window, waits behind it
+/// with its own token, and opens once the first is answered (loop F3d).
 ///
 /// Kept only for the session it was sent in: once a session ends in the process (a sign-out,
 /// an organization's erase, Microsoft ending the session, in any window or in a launch with
-/// none), the model is let go, with the person's text, email, report and token, and the
-/// screen opens empty (review note R1-1 of F3c). Every sign-in manager ends its sessions in
-/// the process's one ledger, so this reads the ledger's count instead of being told by each
-/// of those paths. Leaving the demo ends no session in the ledger, so it does not let go.
+/// none), the models are let go, with the person's text, email, report and token, the
+/// tokens kept in the Keychain item are removed, and the screen opens empty (review note
+/// R1-1 of F3c). Every sign-in manager ends its sessions in the process's one ledger, so this
+/// reads the ledger's count instead of being told by each of those paths. Leaving the demo
+/// ends no session in the ledger, so it does not let go.
 @MainActor
 final class UnansweredFeedback {
     nonisolated deinit {} // DeinitPathTests
-    static let shared = UnansweredFeedback(ledger: .process)
+    static let shared = UnansweredFeedback(ledger: .process, store: KeychainFeedbackStore())
 
     private let ledger: SharedSessionLedger
-    private var kept: (model: SendFeedbackModel, session: Int)?
+    /// Where the tokens are kept across a relaunch, or nil (the tests' shelves that have none).
+    private let store: (any FeedbackRecordStoring)?
+    private let gate: FeedbackCallGate
+    private var kept: [(model: SendFeedbackModel, session: Int)] = []
     private var observer: ObserverToken?
 
-    init(ledger: SharedSessionLedger) {
+    init(ledger: SharedSessionLedger, store: (any FeedbackRecordStoring)? = nil, gate: FeedbackCallGate? = nil) {
         self.ledger = ledger
+        self.store = store
+        self.gate = gate ?? .shared
         // Let go as soon as a session ends, not only when the screen next opens.
         observer = ObserverToken(NotificationCenter.default.addObserver(
             forName: SharedSessionLedger.endedNotification, object: ledger, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.letGoIfEnded() }
+            MainActor.assumeIsolated {
+                self?.letGoIfEnded()
+                self?.forgetKeptTokens()
+            }
         })
+        // A session that ended in this process before the shelf was made.
+        if ledger.ended > 0 { forgetKeptTokens() }
     }
 
-    /// The model kept, while the session it was kept in is still going on.
+    /// The model kept first, while the session it was kept in is still going on.
     var model: SendFeedbackModel? {
         letGoIfEnded()
-        return kept?.model
+        return kept.first?.model
     }
 
-    /// Keeps `model`, unless another one is kept already.
+    /// Keeps `model`, behind any kept already. Kept already, it stays where it is.
     func keep(_ model: SendFeedbackModel) {
-        if let current = self.model, current !== model { return }
-        kept = (model, ledger.ended)
+        letGoIfEnded()
+        guard !kept.contains(where: { $0.model === model }) else { return }
+        kept.append((model, ledger.ended))
     }
 
-    /// Lets go of `model`, if it is the one kept.
+    /// Lets go of `model`, if it is kept.
     func release(_ model: SendFeedbackModel) {
-        if kept?.model === model { kept = nil }
+        kept.removeAll { $0.model === model }
     }
 
     private func letGoIfEnded() {
-        if let kept, kept.session != ledger.ended { self.kept = nil }
+        let ended = ledger.ended
+        kept.removeAll { $0.session != ended }
+    }
+
+    /// Removes the tokens kept in the Keychain item for a relaunch, after any call to the
+    /// service that is out, so a send that ends after the session cannot put one back.
+    private func forgetKeptTokens() {
+        guard let store else { return }
+        let gate = gate
+        Task { @MainActor in
+            await gate.enter()
+            defer { gate.leave() }
+            guard var record = try? store.load(), !record.pendingSends.isEmpty else { return }
+            record.pendingSends = []
+            try? store.save(record)
+        }
     }
 }
 

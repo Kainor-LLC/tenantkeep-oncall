@@ -7,7 +7,7 @@ import Security
 // newest one opened, F4b, and which of those without a time the app could read, each by the
 // SHA-256 of its text, F4d), which requests have Notify me of replies on (loop F7b: a flag, never
 // the push address, which is asked of Apple at each launch; since F7d also the SHA-256 of the
-// address the service last took, and the off owed after the organization turned feedback off), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
+// address the service last took, and the off owed after the organization turned feedback off), a failed send's reply token with the SHA-256 that tells a retry of the same request (loop F3d, decided by Connor 2026-12-08), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
 // and held in memory only. After first unlock, this device only, never
 // synchronized. Nothing a person wrote is in it: not the text, the report or the email.
 //
@@ -149,19 +149,38 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         }
     }
 
+    /// A send that made a reply token and got no answer naming its reference (loop F3d,
+    /// decided by Connor 2026-12-08), kept so that quitting between a dropped connection and
+    /// the retry cannot file the request twice. Only the token and what tells a retry of the
+    /// same request (`FeedbackDraft.sendIdentity`, a SHA-256): never the text, the email or
+    /// the report.
+    struct PendingSend: Codable, Equatable, Sendable {
+        var token: String
+        /// `FeedbackDraft.sendIdentity` of the request the token went with.
+        var draft: String
+    }
+
     var requests: [Request] = []
     /// `DCAppAttestService`'s ID for this install's key, kept from when it is made.
     var attestKeyId: String?
     /// Whether the service has taken the key's attestation.
     var attestKeyAttested = false
+    /// Sends with no answer naming their reference, oldest first, at most `pendingLimit`.
+    /// Removed once the service names the reference, and at every session end
+    /// (`UnansweredFeedback`), as the kept draft is.
+    var pendingSends: [PendingSend] = []
 
-    init(requests: [Request] = [], attestKeyId: String? = nil, attestKeyAttested: Bool = false) {
+    /// Two iPad windows can each leave one; more than this and the oldest goes.
+    static let pendingLimit = 5
+
+    init(requests: [Request] = [], attestKeyId: String? = nil, attestKeyAttested: Bool = false, pendingSends: [PendingSend] = []) {
         self.requests = requests
         self.attestKeyId = attestKeyId
         self.attestKeyAttested = attestKeyAttested
+        self.pendingSends = pendingSends
     }
 
-    enum CodingKeys: String, CodingKey { case requests, attestKeyId, attestKeyAttested }
+    enum CodingKeys: String, CodingKey { case requests, attestKeyId, attestKeyAttested, pendingSends }
 
     /// A field a later build adds, or an earlier one left out, reads as its default.
     init(from decoder: Decoder) throws {
@@ -169,6 +188,34 @@ nonisolated struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         requests = try container.decodeIfPresent([Request].self, forKey: .requests) ?? []
         attestKeyId = try container.decodeIfPresent(String.self, forKey: .attestKeyId)
         attestKeyAttested = try container.decodeIfPresent(Bool.self, forKey: .attestKeyAttested) ?? false
+        pendingSends = try container.decodeIfPresent([PendingSend].self, forKey: .pendingSends) ?? []
+    }
+
+    /// Writes the pending sends only when there are any.
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(requests, forKey: .requests)
+        try container.encodeIfPresent(attestKeyId, forKey: .attestKeyId)
+        try container.encode(attestKeyAttested, forKey: .attestKeyAttested)
+        if !pendingSends.isEmpty { try container.encode(pendingSends, forKey: .pendingSends) }
+    }
+
+    /// The token kept for a send of the request `draft` names, or nil.
+    func pendingToken(for draft: String) -> String? {
+        pendingSends.last { $0.draft == draft }?.token
+    }
+
+    /// Keeps `token` as the one a retry of the request `draft` names sends, in place of any
+    /// earlier one for the same request.
+    mutating func keepPending(token: String, draft: String) {
+        pendingSends.removeAll { $0.draft == draft || $0.token == token }
+        pendingSends.append(PendingSend(token: token, draft: draft))
+        if pendingSends.count > Self.pendingLimit { pendingSends.removeFirst(pendingSends.count - Self.pendingLimit) }
+    }
+
+    /// The service named the reference of the request `token` went with: nothing to retry.
+    mutating func settlePending(token: String) {
+        pendingSends.removeAll { $0.token == token }
     }
 
     /// Adds a request once; the same reference again replaces the earlier entry, keeping which

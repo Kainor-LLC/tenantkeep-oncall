@@ -13,7 +13,9 @@ import Foundation
 // 3. A send whose answer was lost (a dropped connection) keeps its reply token, so sending the
 //    same draft again sends the same token. The service then answers `409 token_used`, and the
 //    reference is looked up with `GET /feedback/threads` before a new token is made, so the
-//    report is not filed twice.
+//    report is not filed twice. The token is kept in the seventh Keychain item with the
+//    SHA-256 that tells the same request (kind, text and reply email, never the report), so a
+//    relaunch between the drop and the retry keeps it too (loop F3d).
 // 4. My Requests (loop F4): `GET /feedback/threads` for the kept tokens and
 //    `POST /feedback/threads/{ref}/reply` for an answer, with the same key. An answer whose
 //    response was lost keeps its reply ID, so trying the same text again sends the same ID; the
@@ -129,10 +131,12 @@ final class FeedbackSender {
     /// My Requests' each hold one, and the service needs a key's assertions in order.
     private let gate: FeedbackCallGate
 
-    /// The draft of the last send that was not answered with a reference, and the token it
-    /// went with: any send that got as far as making a token and then failed, a lost answer,
-    /// a 429, a 400 or a refused attestation alike. In memory only.
-    private var pending: (draft: FeedbackDraft, token: String)?
+    /// The request of the last send that was not answered with a reference
+    /// (`FeedbackDraft.sendIdentity`), and the token it went with: any send that got as far as
+    /// making a token and then failed, a lost answer, a 429, a 400 or a refused attestation
+    /// alike. Also kept in the seventh Keychain item, so a relaunch keeps it (loop F3d); this
+    /// copy covers a launch whose Keychain write failed.
+    private var pending: (draft: String, token: String)?
 
     /// Whether the last send made a token and was not answered with a reference, so the
     /// token is kept for trying the same draft again. Any failure after the Keychain read,
@@ -189,8 +193,11 @@ final class FeedbackSender {
         var record: FeedbackKeychainRecord
         do { record = try store.load() } catch { throw Stop(failure: .keychain) }
 
-        var token = try (pending?.draft == draft ? pending?.token : nil) ?? newToken()
-        pending = (draft, token)
+        // The same request again, whether or not its report has finished building since, and
+        // after a relaunch too (loop F3d), goes with the same token.
+        let identity = draft.sendIdentity
+        var token = try (pending?.draft == identity ? pending?.token : nil) ?? record.pendingToken(for: identity) ?? newToken()
+        keepPending(token: token, draft: identity, record: &record)
         var keyRenewed = false
         var tokenRenewed = false
 
@@ -220,15 +227,25 @@ final class FeedbackSender {
                 guard !tokenRenewed else { throw Stop(failure: .service, http: 409) }
                 tokenRenewed = true
                 token = try newToken()
-                pending = (draft, token)
+                keepPending(token: token, draft: identity, record: &record)
             default:
                 throw Self.stop(for: answer)
             }
         }
     }
 
+    /// Keeps `token` for a retry of the request `draft` names, in memory and in the Keychain
+    /// item before it is sent. A Keychain write that fails does not stop the send: the copy in
+    /// memory still covers this launch.
+    private func keepPending(token: String, draft: String, record: inout FeedbackKeychainRecord) {
+        pending = (draft, token)
+        record.keepPending(token: token, draft: draft)
+        try? store.save(record)
+    }
+
     private func finish(reference: String, token: String, kind: FeedbackKind, record: inout FeedbackKeychainRecord) -> FeedbackSendOutcome {
         pending = nil
+        record.settlePending(token: token)
         record.add(.init(reference: reference, token: token, sent: now(), kind: kind.rawValue))
         let kept = (try? store.save(record)) != nil
         return .sent(reference: reference, kept: kept)

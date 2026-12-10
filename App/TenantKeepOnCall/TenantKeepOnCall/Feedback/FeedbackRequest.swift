@@ -84,6 +84,15 @@ nonisolated struct FeedbackDraft: Equatable, Sendable {
     }
 
     var canSend: Bool { !textIsEmpty && !textIsTooLong && emailIsAcceptable }
+
+    /// What makes a retry the same request, so it goes with the same reply token (loop F3d):
+    /// the SHA-256 of the kind, the text and the reply email as sent, never any of them. The
+    /// report is left out: a send can start before it has finished building, and it is built
+    /// again at each launch, so a retry would otherwise never match.
+    var sendIdentity: String {
+        let parts = (try? JSONEncoder().encode([kind.rawValue, text, sentEmail ?? ""])) ?? Data()
+        return SHA256.hash(data: parts).map { String(format: "%02x", $0) }.joined()
+    }
 }
 
 /// The body of `POST /feedback`, in the order the service's README writes it.
