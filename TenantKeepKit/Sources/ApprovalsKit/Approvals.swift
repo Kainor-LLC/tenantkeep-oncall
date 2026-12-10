@@ -451,7 +451,18 @@ public actor ApprovalsService: ApprovalsProviding {
     /// (418, say) says. Such a refusal may last, so this does not say "just now" or "try
     /// again shortly" (L1, from C5's review R1-2). Only the lookup went out.
     public static func lookupUnexpectedLine(status: Int) -> String {
-        "Microsoft Entra answered with an error TenantKeep didn't expect (HTTP " + String(status) + ") when it read this request's approval, so your decision wasn't sent. If it happens again, send a diagnostics report from Settings."
+        "Microsoft Entra answered with an error TenantKeep didn't expect (HTTP " + String(status) + ") when it read this request's approval, so your decision wasn't sent. If it happens again, send a diagnostics report " + fromSettings
+    }
+
+    private static let fromSettings = "from Settings."
+
+    /// A refusal's reason as the Apple Watch shows it, whose Settings are on the iPhone: a
+    /// reason that ends by pointing at Settings (`lookupUnexpectedLine`, today the only one)
+    /// says "Settings on your iPhone", as the watch's own lines do; any other reason is left
+    /// as it is (L8, from L1's review R2-4).
+    public static func onTheWatch(_ reason: String) -> String {
+        guard reason.hasSuffix(fromSettings) else { return reason }
+        return String(reason.dropLast(fromSettings.count)) + "from Settings on your iPhone."
     }
 
     /// What a failed stage lookup met, as the decision's outcome (loop task 43b). Nothing was

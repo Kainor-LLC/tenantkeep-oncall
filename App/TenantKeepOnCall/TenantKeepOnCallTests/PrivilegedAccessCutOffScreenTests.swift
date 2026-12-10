@@ -557,7 +557,7 @@ final class PrivilegedAccessCutOffScreenTests: XCTestCase {
         CutOffGraph.reset()
         let first = await handlers.glance()
         XCTAssertEqual(first.eligible.map(\.id), [])
-        XCTAssertEqual(first.problem, "Microsoft refused to list what you can activate (HTTP 500). Try again shortly; if it persists, send a diagnostics report from Settings on your iPhone.")
+        XCTAssertEqual(first.problem, "Microsoft couldn't list what you can activate just now (HTTP 500). Try again shortly; if it persists, send a diagnostics report from Settings on your iPhone.")
     }
 
     /// L1, item 2: an activation from the wrist whose read of what can be activated failed

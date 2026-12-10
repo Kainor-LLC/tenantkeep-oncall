@@ -313,6 +313,27 @@ enum WatchHandlers {
     /// eligible", which would be a guess (L1). Nothing was sent.
     static let eligibleReadFailedMessage = "Couldn't check what you can activate, so nothing was activated. Try again."
 
+    /// What an activation from the wrist says when its read of what can be activated failed
+    /// (L8, from L1's review R2-2). Trying again cannot help when the read needs consent, a
+    /// permission or a fresh sign-in, so those say what to do on the iPhone, as the glance's
+    /// lines for them do (`glanceEligibleFailedLine`). Anything else keeps
+    /// `eligibleReadFailedMessage`, a token request that failed included: the activation
+    /// reads with `eligibleAccessTellingRefusalsApart()`, so that is `signInDidNotFinish`
+    /// and `notAuthorized` is only Microsoft's 401 or 403 (L8-b's review, R1-1). Nothing was
+    /// sent either way.
+    static func eligibleReadFailedMessage(for error: Error) -> String {
+        switch error as? PrivilegedAccessError {
+        case .consentRequired?:
+            return "TenantKeep hasn't been granted permission to check what you can activate in this organization, so nothing was activated. Open Privileged Access on your iPhone."
+        case .notAuthorized?:
+            return "Microsoft refused to list what you can activate, so nothing was activated. The permissions may not be approved for your organization; open Privileged Access on your iPhone to see who can approve them."
+        case .signInRenewal?:
+            return "Checking what you can activate needs a fresh sign-in, so nothing was activated. Open Privileged Access on your iPhone."
+        default:
+            return eligibleReadFailedMessage
+        }
+    }
+
     /// The glance's line when a read of what can be activated failed other than by being cut
     /// off: a dropped connection, a server error, an answer that could not be read, a claims
     /// challenge, or a refusal (consent required, not authorized). The list already read
@@ -327,6 +348,9 @@ enum WatchHandlers {
             return "Couldn't reach Microsoft to check what you can activate. Update now to try again."
         case .signInRenewal?:
             return "Checking what you can activate needs a fresh sign-in. Open Privileged Access on your iPhone."
+        case .serviceError(let status, _)? where status >= 500:
+            // A server error is Microsoft not answering, not a refusal (L8, from L1's review R2-3).
+            return "Microsoft couldn't list what you can activate just now (HTTP " + String(status) + "). Try again shortly; if it persists, send a diagnostics report from Settings on your iPhone."
         case .serviceError(let status, _)?:
             return "Microsoft refused to list what you can activate (HTTP " + String(status) + "). Try again shortly; if it persists, send a diagnostics report from Settings on your iPhone."
         case .consentRequired?:
@@ -536,7 +560,9 @@ enum WatchHandlers {
                 var known = memory.eligible.first(where: { $0.id == id })
                 if known == nil {
                     do {
-                        known = try await privileged.eligibleAccess().first(where: { $0.id == id })
+                        // Told apart, so a token request that failed here is not worded as
+                        // Microsoft refusing (L8-b's review, R1-1).
+                        known = try await privileged.eligibleAccessTellingRefusalsApart().first(where: { $0.id == id })
                     } catch PrivilegedAccessError.cancelled {
                         // Cut off before Microsoft answered: not "no longer eligible", which
                         // would be a guess (C3). Nothing was sent.
@@ -546,8 +572,9 @@ enum WatchHandlers {
                     } catch PrivilegedAccessError.sessionEnded(_, let heard) {
                         return WatchReply(outcome: .failed, message: endedLine(heard))
                     } catch {
-                        // Failed: not known, so not "no longer eligible" (L1). Nothing was sent.
-                        return WatchReply(outcome: .failed, message: eligibleReadFailedMessage)
+                        // Failed: not known, so not "no longer eligible" (L1), and what to do
+                        // when trying again cannot help (L8). Nothing was sent.
+                        return WatchReply(outcome: .failed, message: eligibleReadFailedMessage(for: error))
                     }
                 }
                 guard let access = known else {
@@ -595,6 +622,12 @@ enum WatchHandlers {
             // Stopped before it was sent, as when the session ended first: nothing reached
             // Microsoft (C3).
             return WatchReply(outcome: .failed, message: "TenantKeep stopped before sending the activation, so " + name + " was not activated.")
+        case .notAuthorized?:
+            // Microsoft refused the activation (a 401 or 403), or the sign-in carried no
+            // account to activate for: a missing permission, which a ticket number would not
+            // help, so this says what to do on the iPhone, as its form says for the same
+            // refusal (L8, from L1's review R2-2).
+            return WatchReply(outcome: .failed, message: "Microsoft refused to activate " + name + ". The permissions may not be approved for your organization; open Privileged Access on your iPhone to see who can approve them.")
         default:
             return WatchReply(outcome: .failed, message: "Couldn't activate " + name + ". Your policy may need a ticket number; use your iPhone.")
         }
@@ -744,7 +777,8 @@ enum WatchHandlers {
         case .needsActivation, .notAuthorized:
             return WatchReply(outcome: .failed, message: "Microsoft refused: you are not an approver for this request.")
         case .failed(let failure):
-            if case .refused(let reason) = failure { return WatchReply(outcome: .failed, message: reason) }
+            // A reason that points at Settings points at the iPhone's (L8, from L1's review R2-4).
+            if case .refused(let reason) = failure { return WatchReply(outcome: .failed, message: ApprovalsService.onTheWatch(reason)) }
             return WatchReply(outcome: .failed, message: failure.description)
         }
     }

@@ -241,4 +241,20 @@ final class ApprovalLookupOutcomeTests: XCTestCase {
         let entries = await log.entries(tenantId: "t")
         XCTAssertEqual(entries.map(\.outcome), ["not sent: session ended", "not sent: session ended"])
     }
+
+    /// On the Apple Watch, whose Settings are on the iPhone, the unexpected-status line points
+    /// there; any other reason is left as it is (L8, from L1's review R2-4).
+    func testTheWatchPointsAnUnexpectedStatusAtSettingsOnTheIPhone() {
+        for status in [418, 409, 451] {
+            XCTAssertEqual(
+                ApprovalsService.onTheWatch(ApprovalsService.lookupUnexpectedLine(status: status)),
+                "Microsoft Entra answered with an error TenantKeep didn't expect (HTTP " + String(status) + ") when it read this request's approval, so your decision wasn't sent. If it happens again, send a diagnostics report from Settings on your iPhone.")
+        }
+        XCTAssertEqual(ApprovalsService.lookupUnexpectedLine(status: 418),
+                       "Microsoft Entra answered with an error TenantKeep didn't expect (HTTP 418) when it read this request's approval, so your decision wasn't sent. If it happens again, send a diagnostics report from Settings.",
+                       "the iPhone's line is unchanged")
+        for other in [ApprovalsService.lookupFailedLine, ApprovalsService.lookupRefusedLine, ApprovalsService.lookupCutOffLine, "Nothing to do with Settings"] {
+            XCTAssertEqual(ApprovalsService.onTheWatch(other), other)
+        }
+    }
 }

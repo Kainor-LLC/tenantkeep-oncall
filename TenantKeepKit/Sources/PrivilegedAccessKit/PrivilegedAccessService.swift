@@ -74,8 +74,24 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
     /// except when both fail, which is a real error and is thrown, and when one fails and the
     /// other reads empty, where what the failed one holds is not known and its error is thrown.
     public func eligibleAccess() async throws -> [EligibleAccess] {
-        async let rolesResult = attemptList(.roles)
-        async let groupsResult = attemptList(.groups)
+        try await eligibleAccess(tokenFailuresAsSignIn: false)
+    }
+
+    /// `eligibleAccess()`, except that a silent token request that failed other than on
+    /// consent, a needed prompt or an ended session (nobody signed in, a refresh that could
+    /// not reach Microsoft, the sign-in library's own error) throws `signInDidNotFinish` with
+    /// why, rather than `notAuthorized`. `notAuthorized` is then only Microsoft's own 401 or
+    /// 403. The watch's activation reads this, so its line saying Microsoft refused is said
+    /// only when Microsoft did (L8-b's review, R1-1). Every other caller keeps
+    /// `eligibleAccess()`: the watch's glance finds nobody signed in after an end by its
+    /// `notAuthorized`, and the iPhone, the Mac and the gate word that case themselves.
+    public func eligibleAccessTellingRefusalsApart() async throws -> [EligibleAccess] {
+        try await eligibleAccess(tokenFailuresAsSignIn: true)
+    }
+
+    private func eligibleAccess(tokenFailuresAsSignIn: Bool) async throws -> [EligibleAccess] {
+        async let rolesResult = attemptList(.roles, tokenFailuresAsSignIn: tokenFailuresAsSignIn)
+        async let groupsResult = attemptList(.groups, tokenFailuresAsSignIn: tokenFailuresAsSignIn)
 
         let roles = await rolesResult
         let groups = await groupsResult
@@ -156,17 +172,17 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
     }
 
     /// The trimmed read first; a 400 for it is remembered, and the whole objects asked for.
-    private func attemptList(_ surface: Surface) async -> Result<[EligibleAccess], PrivilegedAccessError> {
+    private func attemptList(_ surface: Surface, tokenFailuresAsSignIn: Bool) async -> Result<[EligibleAccess], PrivilegedAccessError> {
         let trimmed = !refusals.isRefused(surface.path)
-        let result = await attemptList(surface, trimmed: trimmed)
+        let result = await attemptList(surface, trimmed: trimmed, tokenFailuresAsSignIn: tokenFailuresAsSignIn)
         if trimmed, case .failure(.serviceError(status: 400, _)) = result {
             refusals.refuse(surface.path)
-            return await attemptList(surface, trimmed: false)
+            return await attemptList(surface, trimmed: false, tokenFailuresAsSignIn: tokenFailuresAsSignIn)
         }
         return result
     }
 
-    private func attemptList(_ surface: Surface, trimmed: Bool) async -> Result<[EligibleAccess], PrivilegedAccessError> {
+    private func attemptList(_ surface: Surface, trimmed: Bool, tokenFailuresAsSignIn: Bool) async -> Result<[EligibleAccess], PrivilegedAccessError> {
         do {
             // Reading eligibility never needs interaction: it is a plain read, and a consent
             // prompt here would appear before the user has asked to activate anything.
@@ -194,7 +210,7 @@ public struct PrivilegedAccessService: PrivilegedAccessProviding {
             case .sessionEnded(let heard):
                 return .failure(.sessionEnded(scopes: [surface.scope], heard: heard))
             default:
-                return .failure(.notAuthorized)
+                return .failure(tokenFailuresAsSignIn ? .signInDidNotFinish(error) : .notAuthorized)
             }
         } catch is CancellationError {
             // Cut off while the token was asked for: a cancellation, not a network failure.
