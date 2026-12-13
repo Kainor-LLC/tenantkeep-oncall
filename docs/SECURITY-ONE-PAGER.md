@@ -100,9 +100,10 @@ only if they type one, and a random reply token, proved to come from the genuine
 Apple's App Attest. It becomes an issue in Kainor's private GitHub repository; the service keeps
 a hash of the token and a keyed hash of the email, never the text, and, only for a request with
 Notify me of replies on, the phone's push address. Find my requests sends the email the person
-types, then the code mailed to it. A security problem is never published. This
-version of the app has no address for the service, so Send Feedback offers email instead. Full
-detail: the privacy policy and `feedback/README.md`.
+types, then the code mailed to it. A security problem is never published. The service is
+`kainor-feedback-prod-func.azurewebsites.net`, in Azure's Central US region; until its push key
+and mail sender are set up, it turns down Notify me of replies being turned on and Find my
+requests. Full detail: the privacy policy and `feedback/README.md`.
 
 **No analytics, telemetry or crash reporting of any kind**, on any tier. Diagnostics exist,
 but are assembled on the device only when the administrator asks, are shown in full before

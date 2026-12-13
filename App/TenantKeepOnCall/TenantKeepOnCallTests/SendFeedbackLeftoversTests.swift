@@ -353,12 +353,16 @@ final class SendFeedbackLeftoversTests: XCTestCase {
     }
 
     func testTheAppsScreenReadsTheOrganizationsSettingLive() async {
+        // The build carries the service's address (loop FS1) and the simulator has no App
+        // Attest, so the device's reason is the one left when the organization allows it.
         let model = SendFeedbackModel.live()
-        XCTAssertEqual(model.route, .emailOnly(.notInThisBuild))
+        let deviceReason = model.route
+        XCTAssertNotEqual(deviceReason, .emailOnly(.organizationTurnedOff))
+        XCTAssertNotEqual(deviceReason, .emailOnly(.notInThisBuild))
         await setFeedbackDisabled(true)
         XCTAssertEqual(model.route, .emailOnly(.organizationTurnedOff), "the organization's choice is the reason, as soon as it arrives")
         await setFeedbackDisabled(false)
-        XCTAssertEqual(model.route, .emailOnly(.notInThisBuild))
+        XCTAssertEqual(model.route, deviceReason)
     }
 
     // MARK: - 3. a service address with a path

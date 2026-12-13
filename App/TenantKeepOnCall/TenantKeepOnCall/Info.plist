@@ -73,7 +73,7 @@
 		<string>intunemam-mtd</string>
 	</array>
 	<key>TKFeedbackServiceURL</key>
-	<string></string>
+	<string>https://kainor-feedback-prod-func.azurewebsites.net</string>
 	<key>TKAppIdentifierPrefix</key>
 	<string>$(AppIdentifierPrefix)</string>
 	<key>UIApplicationSceneManifest</key>

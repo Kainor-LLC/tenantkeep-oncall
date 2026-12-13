@@ -470,12 +470,27 @@ final class SendFeedbackTests: XCTestCase {
         }
     }
 
-    func testThisBuildCarriesAnEmptyServiceAddressSoItOffersEmail() {
-        XCTAssertEqual(FeedbackRoute.bundledAddress, "", "the Info.plist key is there, and empty until the service is published")
+    /// Loop FS1: the shipped Info.plist names the published service, and it reads as a valid
+    /// base address, so a device with App Attest sends from the app. The simulator has no App
+    /// Attest, so here the screen offers email for that reason and never for the build's, and
+    /// nothing in the test host reaches the service.
+    func testThisBuildCarriesThePublishedServiceAddress() throws {
+        let shipped = "https://kainor-feedback-prod-func.azurewebsites.net"
+        XCTAssertEqual(FeedbackRoute.bundledAddress, shipped, "the Info.plist key names the published service")
+        let base = try XCTUnwrap(FeedbackRoute.serviceURL(FeedbackRoute.bundledAddress), "the shipped address parses")
+        XCTAssertEqual(base.absoluteString, shipped)
+        XCTAssertEqual(base.scheme, "https")
+        XCTAssertEqual(base.host, "kainor-feedback-prod-func.azurewebsites.net")
+        XCTAssertEqual(base.path, "", "routes at the root, no /api")
+        XCTAssertEqual(FeedbackRoute.decide(feedbackDisabled: false, serviceAddress: FeedbackRoute.bundledAddress, attestSupported: true),
+                       .inApp(base), "with App Attest, Send Feedback sends from the app")
+
         let model = SendFeedbackModel.live(config: ManagedConfiguration())
-        XCTAssertEqual(model.route, .emailOnly(.notInThisBuild))
-        XCTAssertFalse(model.sendOffered)
-        XCTAssertEqual(model.emailReason, .notInThisBuild)
+        XCTAssertNotEqual(model.route, .emailOnly(.notInThisBuild), "the screen no longer says this build can't send")
+        if !DeviceAppAttest().isSupported {
+            XCTAssertEqual(model.route, .emailOnly(.attestUnsupported))
+            XCTAssertFalse(model.sendOffered)
+        }
     }
 
     func testFeedbackDisabledLeavesEmailOnly() {

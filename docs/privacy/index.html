@@ -87,7 +87,7 @@
     <div class="head-main">
       <span class="eyebrow">TenantKeep On-Call</span>
       <h1 class="display">Privacy Policy</h1>
-      <p class="updated">Effective 10 December 2026</p>
+      <p class="updated">Effective 12 December 2026</p>
     </div>
   </div>
 </header>
@@ -370,9 +370,9 @@
     and the <a href="https://github.com/Kainor-LLC/TenantKeep-OnCall/blob/main/docs/RELAY-API.md">relay contract</a>,
     and the source of both services is in the same repository.</p>
     <p><strong>Send Feedback.</strong> When you tap Send or use Find my requests, and afterwards to
-    read Kainor's replies to what you sent, the phone contacts Kainor's feedback service, as <a href="#feedback">that section</a>
-    describes. This version of the app has no address for that service yet, so it offers email
-    instead and contacts no feedback service.</p>
+    read Kainor's replies to what you sent, the phone contacts Kainor's feedback service at
+    <code>kainor-feedback-prod-func.azurewebsites.net</code>, as <a href="#feedback">that section</a>
+    describes. When it offers email instead, it contacts no feedback service.</p>
     <p><strong>Microsoft's Intune App SDK.</strong> TenantKeep On-Call includes Microsoft's Intune App SDK,
     so that an organization can protect the app with an Intune app protection policy. It is Microsoft's
     software, not ours, and it contacts Microsoft on its own account:</p>
@@ -460,12 +460,21 @@
     <p>Send Feedback, in Settings under Help and on the diagnostics page, sends Kainor a bug, a feature
     request, a question or a security problem. Nothing is sent until you tap Send, and the preview shows
     exactly what will be sent.</p>
-    <p><strong>By email.</strong> This version of the app has no address for Kainor's feedback service
-    yet, so Send Feedback opens your mail app with an email to support@kainor.com holding the kind,
-    your text and, if you leave it attached, the diagnostic report. It also offers email only when your
-    organization has turned feedback from the app off, or when the device cannot use Apple's App
-    Attest. Nothing leaves until you send that email, and it then reaches us as any email does. The
-    rest of this section is about sending from the app, once the service's address is in it.</p>
+    <p><strong>By email.</strong> When your organization has turned feedback from the app off, or the
+    device cannot use Apple's App Attest, Send Feedback opens your mail app with an email to
+    support@kainor.com holding the kind, your text and, if you leave it attached, the diagnostic
+    report. After a send from the app that failed, it offers the same email. Nothing leaves until you
+    send that email, and it then reaches us as any email does. The rest of this section is about
+    sending from the app, to Kainor's feedback service at
+    <code>kainor-feedback-prod-func.azurewebsites.net</code>.</p>
+    <p><strong>Not available yet.</strong> Two parts of the service are not set up yet: the key it
+    needs to send a notification through Apple, and the mail sender for a recovery code. Until each
+    is, the service turns down Notify me of replies being turned on, and Find my requests, and keeps
+    nothing from the request it turns down: not the push address, not the email you type. A phone
+    that has not yet proved itself to the service does that first, as described under Proving it is
+    the app below, and the service keeps that key and the challenge it used as What the service
+    keeps says. Turning Notify me of replies off is
+    still taken. What follows describes both as they work once they are set up.</p>
     <p><strong>What a send from the app carries.</strong> The kind, your text (up to 5,000 characters),
     the diagnostic report if you leave <em>Attach diagnostic report</em> on (it starts on for bugs, and
     you can read it first), a reply email only if you type one (it is never filled in from your

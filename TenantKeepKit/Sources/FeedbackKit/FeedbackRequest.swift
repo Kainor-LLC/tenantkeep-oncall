@@ -218,8 +218,8 @@ public enum FeedbackRoute: Equatable, Sendable {
         return .inApp(url)
     }
 
-    /// The Info.plist key that holds the service's address. Empty until the service is
-    /// published.
+    /// The Info.plist key that holds the service's address. The iPhone app's names the
+    /// published service (loop FS1); a build where it is empty offers email only.
     public static let infoKey = "TKFeedbackServiceURL"
 
     /// The service's base address from the setting: https, a host, no query, no fragment, no
