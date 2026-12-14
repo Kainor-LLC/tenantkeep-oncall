@@ -494,6 +494,33 @@ final class SendFeedbackTests: XCTestCase {
         }
     }
 
+    /// Loop FS3 (FS1's review note R2-2): the privacy manifest in the built app declares what
+    /// a send from the app gives Kainor's feedback service: the request's text, the optional
+    /// reply email and the optional diagnostic report, each linked, not tracking, for App
+    /// Functionality. It reads the manifest Xcode copied into the host app, so a manifest that
+    /// loses one of them, or is left out of the app, fails it.
+    func testThePrivacyManifestDeclaresWhatSendFeedbackCollects() throws {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"),
+                                "the app carries its privacy manifest")
+        let data = try Data(contentsOf: url)
+        let manifest = try XCTUnwrap(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        XCTAssertEqual(manifest["NSPrivacyTracking"] as? Bool, false, "no tracking")
+        let collected = try XCTUnwrap(manifest["NSPrivacyCollectedDataTypes"] as? [[String: Any]])
+        let expected = ["NSPrivacyCollectedDataTypeCustomerSupport",
+                        "NSPrivacyCollectedDataTypeEmailAddress",
+                        "NSPrivacyCollectedDataTypeOtherDiagnosticData"]
+        let declared = collected.compactMap { $0["NSPrivacyCollectedDataType"] as? String }
+        XCTAssertEqual(declared.sorted(), expected.sorted(), "exactly the three Send Feedback types")
+        XCTAssertEqual(Set(declared).count, declared.count, "each declared once")
+        for entry in collected {
+            let type = entry["NSPrivacyCollectedDataType"] as? String ?? "?"
+            XCTAssertEqual(entry["NSPrivacyCollectedDataTypeLinked"] as? Bool, true, type + " is linked")
+            XCTAssertEqual(entry["NSPrivacyCollectedDataTypeTracking"] as? Bool, false, type + " is not tracking")
+            XCTAssertEqual(entry["NSPrivacyCollectedDataTypePurposes"] as? [String],
+                           ["NSPrivacyCollectedDataTypePurposeAppFunctionality"], type + " is for App Functionality")
+        }
+    }
+
     /// Loop FS1b (FS1's review note R2-1): nothing in the test host reaches the published
     /// service, whether or not the device has App Attest. The live routes of Send Feedback,
     /// My Requests and Notify me of replies all read `FeedbackRoute.bundledAddress`, which in

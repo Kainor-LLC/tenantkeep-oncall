@@ -7,11 +7,21 @@
 	docs/NETWORK-TRANSPARENCY.md and the isolation check that fails the build if the
 	credential module gains a logging or analytics dependency.
 
-	Tracking: none. Collected data types: none. The app has no analytics, telemetry or crash
-	reporting, and the one server request it can make (after an organization activates a
-	license) carries a tenant identifier, which identifies an organization, not a user, and
-	is not linked to or used to track anyone. It is therefore not a collected data type under
-	Apple's definitions, and the nutrition label is "Data Not Collected".
+	Tracking: none. The app has no analytics, telemetry or crash reporting. The license check
+	(after an organization activates a license) carries a tenant identifier, which identifies
+	an organization, not a user, and is not linked to or used to track anyone, so it is not a
+	collected data type under Apple's definitions.
+
+	Collected data types: Send Feedback only (release 2.2, loop FS3). A send from the app
+	carries the request's text (Customer Support), an optional reply email (Email Address) and
+	an optional diagnostic report (Other Diagnostic Data) to Kainor's feedback service, which
+	keeps them in a private issue, and the email as an HMAC for Find my requests. Each is
+	linked, because the email ties a person's requests together; none is used for tracking;
+	the purpose is App Functionality, which covers customer support. A send by email from the
+	person's own mail app is not collection by the app. The push address sent while Notify me
+	of replies is on is not a device identifier in Apple's sense and is not declared.
+	SendFeedbackTests.testThePrivacyManifestDeclaresWhatSendFeedbackCollects reads this file
+	from the built app and fails if one of the three goes.
 
 	Required-reason APIs: UserDefaults, for the app's own settings (appearance, whether
 	BitLocker rotation is enabled). Reason CA92.1: accessing only the app's own preferences.
@@ -22,7 +32,44 @@
 	<key>NSPrivacyTrackingDomains</key>
 	<array/>
 	<key>NSPrivacyCollectedDataTypes</key>
-	<array/>
+	<array>
+		<dict>
+			<key>NSPrivacyCollectedDataType</key>
+			<string>NSPrivacyCollectedDataTypeCustomerSupport</string>
+			<key>NSPrivacyCollectedDataTypeLinked</key>
+			<true/>
+			<key>NSPrivacyCollectedDataTypeTracking</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypePurposes</key>
+			<array>
+				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyCollectedDataType</key>
+			<string>NSPrivacyCollectedDataTypeEmailAddress</string>
+			<key>NSPrivacyCollectedDataTypeLinked</key>
+			<true/>
+			<key>NSPrivacyCollectedDataTypeTracking</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypePurposes</key>
+			<array>
+				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyCollectedDataType</key>
+			<string>NSPrivacyCollectedDataTypeOtherDiagnosticData</string>
+			<key>NSPrivacyCollectedDataTypeLinked</key>
+			<true/>
+			<key>NSPrivacyCollectedDataTypeTracking</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypePurposes</key>
+			<array>
+				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSPrivacyAccessedAPITypes</key>
 	<array>
 		<dict>
