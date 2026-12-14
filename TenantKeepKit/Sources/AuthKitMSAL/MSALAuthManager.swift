@@ -1520,11 +1520,28 @@ public actor MSALAuthManager: AuthManaging {
             interactionRequired: error.code == MSALError.interactionRequired.rawValue)
     }
 
+    /// The sign-in library's internal codes for a sign-in page it could not present: no view
+    /// controller to present it on, or a request made where no page can be shown (an
+    /// extension). Microsoft was not asked.
+    static let pageNotPresentedCodes: Set<Int> = [
+        MSALInternalError.internalErrorNoViewController.rawValue,
+        MSALInternalError.internalErrorAttemptToOpenURLFromExtension.rawValue,
+        MSALInternalError.internalErrorUINotSupportedInExtension.rawValue,
+    ]
+
     /// Maps MSAL errors onto AuthError. Never includes secret material in the message.
-    private static func map(_ error: Error?) -> AuthError {
+    /// Internal rather than private only so the app's tests can run it (`MSALFailureDetailTests`).
+    static func map(_ error: Error?) -> AuthError {
         guard let error = error as NSError? else { return .underlying("unknown") }
 
         if error.domain == MSALErrorDomain {
+            // The page was never shown, so the line says so rather than that Microsoft
+            // stopped the sign-in (I1c item 2). Read before the other codes: MSAL reports it
+            // as an internal error, which otherwise maps to "MSAL error -50000".
+            if let internalCode = (error.userInfo[MSALInternalErrorCodeKey] as? NSNumber)?.intValue,
+               pageNotPresentedCodes.contains(internalCode) {
+                return .signInPageNotShown
+            }
             if error.code == MSALError.interactionRequired.rawValue {
                 return .interactionRequired
             }
@@ -1652,7 +1669,7 @@ private enum MainActorUI {
             let scene = activeScene ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
             let root = (scene.keyWindow ?? scene.windows.first)?.rootViewController
         else {
-            throw AuthError.underlying("no presenting view controller")
+            throw AuthError.signInPageNotShown
         }
 
         var top = root

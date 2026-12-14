@@ -108,6 +108,14 @@ public enum AuthError: Error, Sendable, Equatable, SessionEndCarrying {
     /// Kainor's write registration is not used in its place, so Microsoft is never asked.
     /// Named so a screen can say so in plain words, as the Mac reveals do (A5d item 4).
     public static let noWriteApp = AuthError.underlying("the organization's configuration has no write app")
+
+    /// What an interactive request is refused with when Microsoft's sign-in page could not be
+    /// shown: the app found no window to present it on (`MainActorUI.topViewController`), or
+    /// the sign-in library could not present it (`MSALAuthManager.map`). Microsoft was never
+    /// asked. Named so a reveal can say the page was not shown and what to do, where it said
+    /// Microsoft stopped the sign-in with an error (I1c item 2). The words are the ones the
+    /// window check always threw, so every other screen reads it as before.
+    public static let signInPageNotShown = AuthError.underlying("no presenting view controller")
 }
 
 /// Where a refused refresh that ended the session was heard: in the person's own

@@ -56,4 +56,36 @@ final class MSALFailureDetailTests: XCTestCase {
         XCTAssertEqual(detail.msalErrorCode, MSALError.internal.rawValue)
         XCTAssertNil(detail.urlErrorCode)
     }
+
+    // MARK: - a sign-in page MSAL could not present (I1c item 2)
+
+    private func internalError(_ code: MSALInternalError) -> NSError {
+        NSError(domain: MSALErrorDomain, code: MSALError.internal.rawValue,
+                userInfo: [MSALInternalErrorCodeKey: NSNumber(value: code.rawValue)])
+    }
+
+    /// MSAL could not present its page: no view controller, or a request where no page can be
+    /// shown. Mapped to the page that was not shown, which the reveal words as such.
+    func testAPageMSALCouldNotPresentIsThePageNotShown() {
+        for code in [MSALInternalError.internalErrorNoViewController,
+                     .internalErrorAttemptToOpenURLFromExtension,
+                     .internalErrorUINotSupportedInExtension] {
+            XCTAssertEqual(MSALAuthManager.map(internalError(code)), AuthError.signInPageNotShown, "\(code.rawValue)")
+        }
+    }
+
+    /// Every other MSAL failure maps as before: another internal code, a plain internal error,
+    /// interaction required and a cancelled prompt.
+    func testOtherMSALFailuresMapAsBefore() {
+        XCTAssertEqual(MSALAuthManager.map(internalError(.internalErrorInteractiveSessionAlreadyRunning)),
+                       .underlying("MSAL error \(MSALError.internal.rawValue)"))
+        XCTAssertEqual(MSALAuthManager.map(NSError(domain: MSALErrorDomain, code: MSALError.internal.rawValue, userInfo: nil)),
+                       .underlying("MSAL error \(MSALError.internal.rawValue)"))
+        XCTAssertEqual(MSALAuthManager.map(NSError(domain: MSALErrorDomain, code: MSALError.interactionRequired.rawValue, userInfo: nil)),
+                       .interactionRequired)
+        XCTAssertEqual(MSALAuthManager.map(NSError(domain: MSALErrorDomain, code: MSALError.userCanceled.rawValue, userInfo: nil)),
+                       .userCancelled)
+        XCTAssertNotEqual(MSALAuthManager.map(NSError(domain: "Other", code: MSALInternalError.internalErrorNoViewController.rawValue, userInfo: nil)),
+                          AuthError.signInPageNotShown)
+    }
 }

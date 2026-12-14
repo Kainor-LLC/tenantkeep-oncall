@@ -36,6 +36,29 @@ final class DeviceDetailModel {
     var secondsRemaining = 0
     var progress: Double = 0
     var errorMessage: String?
+    /// Which reveal `errorMessage` is about, so the screen shows it, and the rows that go with
+    /// it, under that reveal's section: the password's under Local Administrator Password, a
+    /// BitLocker key's under BitLocker Recovery Keys (I1c item 1). Set when a reveal starts,
+    /// which also clears the last failure, so one failure is on screen at a time. A FileVault
+    /// reveal's failure is `fileVaultError`, in its own section.
+    private(set) var errorPlace: RevealErrorPlace = .password
+
+    /// Where a reveal's failure is shown.
+    enum RevealErrorPlace: Equatable {
+        /// The Local Administrator Password section: a password reveal, Windows or Mac.
+        case password
+        /// The BitLocker Recovery Keys section: the reveal of the key with this ID.
+        case bitLockerKey(id: String)
+    }
+
+    /// The failure the Local Administrator Password section shows: a password reveal's only.
+    var passwordErrorMessage: String? { errorPlace == .password ? errorMessage : nil }
+
+    /// The failure the BitLocker Recovery Keys section shows at its top: a key reveal's only.
+    var bitLockerRevealErrorMessage: String? {
+        if case .bitLockerKey = errorPlace { return errorMessage }
+        return nil
+    }
 
     /// True when the last failure was specifically "your account holds no role that can
     /// read this", which is the one error a user can fix from inside the app.
@@ -519,6 +542,7 @@ final class DeviceDetailModel {
 
     func reveal() async {
         errorMessage = nil
+        errorPlace = .password
         fileVaultError = nil
         lastFailureWasMissingRole = false
         statusNote = nil
@@ -776,7 +800,10 @@ final class DeviceDetailModel {
     /// (`anAdministratorMayHaveToApprove`), unless this reveal's own request failed on the
     /// connection (`offerRevealApproval`).
     static func revealMayNeedApproval(_ error: Error, detail: AuthFailureDetail?) -> Bool {
-        anAdministratorMayHaveToApprove(error) && detail?.urlErrorCode == nil
+        // Nor where Microsoft's sign-in page could not be shown: Microsoft was never asked,
+        // so nothing says an administrator has to approve anything (I1c item 2).
+        guard (error as? AuthError) != AuthError.signInPageNotShown else { return false }
+        return anAdministratorMayHaveToApprove(error) && detail?.urlErrorCode == nil
     }
 
     /// The sign-in layer's allowlisted detail for a reveal that failed there, as the sign-in
@@ -813,6 +840,8 @@ final class DeviceDetailModel {
     /// Reveals one recovery key. Same order as the password path: gate, then fetch.
     func revealBitLockerKey(_ info: BitLockerKeyInfo) async {
         errorMessage = nil
+        errorPlace = .bitLockerKey(id: info.id)
+        fileVaultError = nil
         lastFailureWasMissingRole = false
         statusNote = nil
         clearRevealApproval()
@@ -912,6 +941,7 @@ final class DeviceDetailModel {
     /// charge only AFTER a key comes back. The same allowance as passwords and BitLocker.
     func revealFileVaultKey() async {
         errorMessage = nil
+        errorPlace = .password
         fileVaultError = nil
         lastFailureWasMissingRole = false
         statusNote = nil
@@ -1205,6 +1235,10 @@ final class DeviceDetailModel {
         case .differentAccount:
             let sentence = subject.named.prefix(1).uppercased() + subject.named.dropFirst()
             return "Microsoft signed in a different account, so TenantKeep did not use it and removed it from this device. \(sentence) wasn't shown."
+        case .underlying where error == AuthError.signInPageNotShown:
+            // No window to present Microsoft's page on, or the sign-in library could not
+            // present it: Microsoft was never asked, so it did not stop anything (I1c item 2).
+            return "TenantKeep couldn't open Microsoft's sign-in page for \(subject.named), so \(subject.short) wasn't shown. Bring TenantKeep to the front and try again."
         case .underlying where error == AuthError.noWriteApp:
             // The organization's own app registrations name no write app, so there is no app
             // to ask the Mac reveals' permission through: Microsoft was never asked (A5d
@@ -1703,38 +1737,47 @@ struct DeviceDetailView: View {
                 SignInAgainButton(signIn: model.credentialSignIn)
             }
 
-            if let error = model.errorMessage {
-                Text(error)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-
-                // Where an administrator may have to approve the refused reveal's permissions:
-                // the link for those two, as the key list hands over its own (I1b). The Reveal
-                // control above is the way to try again.
-                revealApprovalRows
-
-                // The whole point of the PIM work. The copy above already tells the user
-                // Cloud Device Administrator can be activated just-in-time; this turns that
-                // sentence into something they can act on without leaving the bench.
-                //
-                // Shown only when the failure was a missing role AND the user has opted in,
-                // because offering an action whose permission was never granted just
-                // produces a second failure they cannot act on either.
-                if model.lastFailureWasMissingRole,
-                   privilegedSheet != nil,
-                   settings.roleActivationOn(demo: model.isDemo) {
-                    Button {
-                        privilegedSheetEntry = .refusedReveal
-                    } label: {
-                        Label("Activate your role", systemImage: "person.badge.key")
-                            .font(.footnote.weight(.medium))
-                    }
-                }
+            // A password reveal's failure only: a key reveal's shows under BitLocker Recovery
+            // Keys (I1c item 1).
+            if let error = model.passwordErrorMessage {
+                revealFailureRows(error)
             }
         } header: {
             Text("Local Administrator Password")
         } footer: {
             credentialFooter
+        }
+    }
+
+    /// A failed reveal's line and what goes with it, in the section of the reveal that failed
+    /// (`DeviceDetailModel.errorPlace`).
+    @ViewBuilder
+    private func revealFailureRows(_ error: String) -> some View {
+        Text(error)
+            .font(.footnote)
+            .foregroundStyle(.red)
+
+        // Where an administrator may have to approve the refused reveal's permissions:
+        // the link for those two, as the key list hands over its own (I1b). The Reveal
+        // control in the same section is the way to try again.
+        revealApprovalRows
+
+        // The whole point of the PIM work. The copy above already tells the user
+        // Cloud Device Administrator can be activated just-in-time; this turns that
+        // sentence into something they can act on without leaving the bench.
+        //
+        // Shown only when the failure was a missing role AND the user has opted in,
+        // because offering an action whose permission was never granted just
+        // produces a second failure they cannot act on either.
+        if model.lastFailureWasMissingRole,
+           privilegedSheet != nil,
+           settings.roleActivationOn(demo: model.isDemo) {
+            Button {
+                privilegedSheetEntry = .refusedReveal
+            } label: {
+                Label("Activate your role", systemImage: "person.badge.key")
+                    .font(.footnote.weight(.medium))
+            }
         }
     }
 
@@ -1910,6 +1953,12 @@ struct DeviceDetailView: View {
         // just raise a question with no answer.
         if model.device.platform == .windows {
             Section {
+                // A key reveal's failure, at the top of the section, whatever the list below
+                // shows (I1c item 1). The list's own failure and its Ask for permission rows
+                // are below, as they were.
+                if let error = model.bitLockerRevealErrorMessage {
+                    revealFailureRows(error)
+                }
                 if !model.device.hasEntraDeviceIdentity {
                     explanation(
                         "This device isn't joined to Microsoft Entra ID, so no recovery keys are backed up to it.",

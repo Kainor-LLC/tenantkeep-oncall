@@ -6,6 +6,7 @@ import DiagnosticsKit
 import InventoryKit
 import LicensingKit
 import PlatformSecurity
+import SwiftUI
 @testable import TenantKeepOnCall
 
 // I1b: a reveal refused at the sign-in says Microsoft's code and gives a way forward. A first
@@ -573,5 +574,181 @@ final class RevealRefusalNextStepTests: XCTestCase {
         }
         XCTAssertEqual(DeviceDetailView.revealApprovalWords(.windowsLapsPassword).reading, "Windows LAPS passwords")
         XCTAssertEqual(DeviceDetailView.revealApprovalWords(.bitLockerKeys).reading, "BitLocker recovery keys")
+    }
+
+    // MARK: - where the line shows, and a page that never showed (I1c)
+
+    /// A failed key reveal's line, and the approval rows that go with it, are BitLocker
+    /// Recovery Keys' and not the password's; a failed password reveal's are the password's
+    /// and not BitLocker's. The next reveal takes the last one's line away, wherever it was,
+    /// so one failure is on screen at a time.
+    func testAKeyRevealsFailureShowsUnderBitLockerAndThePasswordsUnderThePassword() async throws {
+        let run = live(.consentRequired, noting: consentRefused)
+        await run.screen.revealBitLockerKey(key)
+        let keyLine = "Microsoft didn't grant TenantKeep permission to read recovery keys in this organization, so the key wasn't shown. An administrator may need to approve it. Microsoft's code: AADSTS65001."
+        XCTAssertEqual(run.screen.bitLockerRevealErrorMessage, keyLine)
+        XCTAssertNil(run.screen.passwordErrorMessage, "nothing under the password")
+        XCTAssertEqual(run.screen.errorPlace, .bitLockerKey(id: key.id))
+        XCTAssertEqual(run.screen.revealApprovalArea, .bitLockerKeys)
+        XCTAssertEqual(query(try XCTUnwrap(run.screen.revealApprovalURL))["scope"], bitLockerBoth)
+
+        await run.screen.reveal()
+        let passwordLine = "Microsoft didn't grant TenantKeep permission to read local administrator passwords in this organization, so the password wasn't shown. An administrator may need to approve it. Microsoft's code: AADSTS65001."
+        XCTAssertEqual(run.screen.passwordErrorMessage, passwordLine)
+        XCTAssertNil(run.screen.bitLockerRevealErrorMessage, "the key's line is gone")
+        XCTAssertEqual(run.screen.revealApprovalArea, .windowsLapsPassword)
+        XCTAssertEqual(query(try XCTUnwrap(run.screen.revealApprovalURL))["scope"], lapsBoth)
+
+        await run.screen.revealBitLockerKey(key)
+        XCTAssertEqual(run.screen.bitLockerRevealErrorMessage, keyLine)
+        XCTAssertNil(run.screen.passwordErrorMessage, "the password's line is gone")
+        nothingShownOrCharged(run, "key")
+    }
+
+    /// The same, as the screen draws it (review R1-1): after a refused key reveal, its line
+    /// and its approval rows come after the BitLocker Recovery Keys header and not between
+    /// the Local Administrator Password header and it; after a refused password reveal, the
+    /// other way round.
+    func testTheScreenDrawsEachRevealsFailureInItsOwnSection() async throws {
+        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW), "libAccessibility")
+        typealias Enabled = @convention(c) () -> Bool
+        typealias SetEnabled = @convention(c) (Bool) -> Void
+        let enabled = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSApplicationAccessibilityEnabled")), to: Enabled.self)
+        let setEnabled = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSApplicationAccessibilitySetEnabled")), to: SetEnabled.self)
+        let wasEnabled = enabled()
+        setEnabled(true)
+        defer { setEnabled(wasEnabled) }
+
+        let run = live(.consentRequired, noting: consentRefused)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 400, height: 4000)
+        window.traitOverrides.horizontalSizeClass = .compact
+        window.rootViewController = UIHostingController(rootView: NavigationStack { DeviceDetailView(model: run.screen) })
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        try? await Task.sleep(for: .seconds(1))
+
+        let passwordHeader = "Local Administrator Password", keysHeader = "BitLocker Recovery Keys"
+        let keyLine = "Microsoft didn't grant TenantKeep permission to read recovery keys in this organization, so the key wasn't shown. An administrator may need to approve it. Microsoft's code: AADSTS65001."
+        let passwordLine = "Microsoft didn't grant TenantKeep permission to read local administrator passwords in this organization, so the password wasn't shown. An administrator may need to approve it. Microsoft's code: AADSTS65001."
+        let keyRow = "Send the approval link for BitLocker recovery keys to an administrator"
+        let passwordRow = "Send the approval link for Windows LAPS passwords to an administrator"
+
+        /// The drawn labels with where each sits on screen, once `wanted` shows, or after
+        /// three seconds. Subview order is not screen order, so each is placed by its frame.
+        func drawn(showing wanted: String) async throws -> [(label: String, y: CGFloat)] {
+            let root = try XCTUnwrap(window.rootViewController?.view)
+            for _ in 0..<30 {
+                root.setNeedsLayout()
+                root.layoutIfNeeded()
+                if placed(root).contains(where: { $0.label.contains(wanted) }) { break }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            return placed(root)
+        }
+        /// Where `text` sits in `read`: inside the password section, after the keys header,
+        /// or above both.
+        func place(_ text: String, in read: [(label: String, y: CGFloat)]) -> String {
+            guard let at = read.first(where: { $0.label.contains(text) })?.y else { return "not drawn" }
+            guard let password = read.first(where: { $0.label == passwordHeader })?.y,
+                  let keys = read.first(where: { $0.label == keysHeader })?.y else { return "headers not drawn" }
+            if at > password && at < keys { return "password" }
+            if at > keys { return "keys" }
+            return "above both"
+        }
+
+        await run.screen.revealBitLockerKey(key)
+        let afterKey = try await drawn(showing: keyLine)
+        XCTAssertEqual(place(keyLine, in: afterKey), "keys", "\(afterKey)")
+        XCTAssertEqual(place(keyRow, in: afterKey), "keys", "\(afterKey)")
+        XCTAssertEqual(place(passwordLine, in: afterKey), "not drawn")
+        XCTAssertEqual(place(passwordRow, in: afterKey), "not drawn")
+
+        await run.screen.reveal()
+        let afterPassword = try await drawn(showing: passwordLine)
+        XCTAssertEqual(place(passwordLine, in: afterPassword), "password", "\(afterPassword)")
+        XCTAssertEqual(place(passwordRow, in: afterPassword), "password", "\(afterPassword)")
+        XCTAssertEqual(place(keyLine, in: afterPassword), "not drawn")
+        XCTAssertEqual(place(keyRow, in: afterPassword), "not drawn")
+    }
+
+    /// Every label shown on screen, with the top of its frame in screen coordinates. A view
+    /// that is hidden, transparent or outside the window is skipped, with all it holds.
+    private func placed(_ object: NSObject) -> [(label: String, y: CGFloat)] {
+        if let view = object as? UIView {
+            if view.isHidden || view.alpha == 0 { return [] }
+            if let window = view.window, !view.convert(view.bounds, to: window).intersects(window.bounds) { return [] }
+        }
+        var all: [(label: String, y: CGFloat)] = []
+        if let label = object.accessibilityLabel, !label.isEmpty {
+            all.append((label, object.accessibilityFrame.minY))
+        }
+        for element in (object.accessibilityElements ?? []).compactMap({ $0 as? NSObject }) { all += placed(element) }
+        if let view = object as? UIView { for subview in view.subviews { all += placed(subview) } }
+        return all
+    }
+
+    /// A key reveal that stops before any request (out of reveals) says so under BitLocker
+    /// Recovery Keys too, not under the password.
+    func testAKeyRevealStoppedBeforeTheRequestShowsUnderBitLocker() async {
+        let answer = SignInAnswer(.consentRequired, noting: nil)
+        let auth = RefusingAuth(answer: answer)
+        let meter = RevealMeter(policy: RevealAllowancePolicy(freeRevealsPerWindow: 0), store: InMemoryRevealLedgerStore())
+        let screen = DeviceDetailModel(
+            device: windows, provider: WindowsLapsProvider(auth: auth), bitLocker: BitLockerService(auth: auth),
+            isDemo: false, meter: meter,
+            gateAvailability: { .biometricsAvailable(kind: .faceID) },
+            authenticate: { _ in .authenticated })
+        await screen.revealBitLockerKey(key)
+        XCTAssertNotNil(screen.bitLockerRevealErrorMessage)
+        XCTAssertNil(screen.passwordErrorMessage)
+        await screen.reveal()
+        XCTAssertNotNil(screen.passwordErrorMessage)
+        XCTAssertNil(screen.bitLockerRevealErrorMessage)
+        XCTAssertEqual(answer.requests, 0)
+    }
+
+    /// A key reveal takes away a FileVault reveal's line too, as the other two reveals do.
+    func testAKeyRevealClearsTheFileVaultLine() async {
+        let run = live(.consentRequired, noting: nil)
+        run.screen.fileVaultError = "an earlier FileVault line"
+        await run.screen.revealBitLockerKey(key)
+        XCTAssertNil(run.screen.fileVaultError)
+    }
+
+    /// Microsoft's sign-in page could not be shown (no window to present it on, or the sign-in
+    /// library could not present it): every reveal says so and what to do, offers no approval
+    /// link, and names no code. A failure Microsoft gave keeps its own line.
+    func testAPageThatCouldNotBeShownSaysSoAndMicrosoftsRefusalKeepsItsLine() async {
+        let notShown = AuthError.signInPageNotShown
+        let expected: [Path: String] = [
+            .password: "TenantKeep couldn't open Microsoft's sign-in page for the password, so the password wasn't shown. Bring TenantKeep to the front and try again.",
+            .bitLocker: "TenantKeep couldn't open Microsoft's sign-in page for the recovery key, so the key wasn't shown. Bring TenantKeep to the front and try again.",
+        ]
+        let silentRefused = AuthFailureDetail(step: .tokenSilent, msalErrorCode: -50002, aadErrorCode: "AADSTS65001",
+                                              oauthError: "invalid_grant", correlationId: correlation)
+        for path in Path.allCases {
+            let run = live(notShown, noting: silentRefused, then: Prompt(noting: nil))
+            await tap(path, on: run.screen)
+            let line = path == .password ? run.screen.passwordErrorMessage : run.screen.bitLockerRevealErrorMessage
+            XCTAssertEqual(line, expected[path], "\(path)")
+            XCTAssertFalse(line?.contains("Microsoft stopped") == true, "\(path)")
+            XCTAssertNil(run.screen.revealApprovalURL, "\(path): Microsoft was never asked")
+            XCTAssertNil(run.screen.revealApprovalArea, "\(path)")
+            XCTAssertEqual(run.built.password + run.built.bitLocker, 0, "\(path)")
+            nothingShownOrCharged(run, "\(path)")
+
+            run.answer.set(.underlying("MSAL error -50000"), noting: nil)
+            await tap(path, on: run.screen)
+            XCTAssertEqual(run.screen.errorMessage, plainLine(path, AuthError.underlying("MSAL error -50000")), "\(path)")
+            XCTAssertTrue(run.screen.errorMessage?.hasPrefix("Microsoft stopped the sign-in for") == true, "\(path)")
+            XCTAssertNotNil(run.screen.revealApprovalURL, "\(path): as before")
+        }
+        XCTAssertEqual(DeviceDetailModel.describe(notShown, platform: .macOS),
+                       "TenantKeep couldn't open Microsoft's sign-in page for the password, so the password wasn't shown. Bring TenantKeep to the front and try again.")
+        XCTAssertEqual(DeviceDetailModel.describeFileVaultReveal(notShown),
+                       "TenantKeep couldn't open Microsoft's sign-in page for the recovery key, so the key wasn't shown. Bring TenantKeep to the front and try again.")
     }
 }
