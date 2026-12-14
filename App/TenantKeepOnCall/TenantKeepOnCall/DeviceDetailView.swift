@@ -558,8 +558,10 @@ final class DeviceDetailModel {
         errorMessage = nil
         errorPlace = .password
         fileVaultError = nil
-        // A key reveal's Sign in again goes with its failure line: one at a time (I1d item 2).
+        // A key reveal's Sign in again goes with its failure line: one at a time (I1d item 2),
+        // and on a Mac the FileVault reveal's the same way (I1e).
         withdraw(keyRevealSignIn)
+        withdraw(fileVaultSignIn)
         lastFailureWasMissingRole = false
         statusNote = nil
         clearRevealApproval()
@@ -980,6 +982,9 @@ final class DeviceDetailModel {
         errorMessage = nil
         errorPlace = .password
         fileVaultError = nil
+        // The password reveal's Sign in again goes with its failure line, as a key reveal
+        // takes it; the rotation details' stays (I1e).
+        if credentialSignInRead == Self.passwordRead { withdraw(credentialSignIn) }
         lastFailureWasMissingRole = false
         statusNote = nil
         clearRevealApproval()
@@ -1180,12 +1185,19 @@ final class DeviceDetailModel {
             return "You're signed out. Sign in again, then ask for permission."
         case .tenantMismatch:
             return "Microsoft answered for a different organization than this one, so TenantKeep didn't use the answer."
+        case .underlying where auth == AuthError.signInPageNotShown:
+            // Microsoft's page was never shown, so nothing was asked and the connection is
+            // not the cause: I1c's words for the reveals, for the list (I1e).
+            return bitLockerPermissionPageNotShown
         case .underlying:
             return "Permission wasn't granted. Check your connection and try again."
         default:
             return "Couldn't ask for permission. Check your connection and try again."
         }
     }
+
+    /// The key list's ask, when Microsoft's sign-in page could not be shown.
+    static let bitLockerPermissionPageNotShown = "TenantKeep couldn't open Microsoft's sign-in page, so permission wasn't asked for. Bring TenantKeep to the front and try again."
 
     /// Whether the approval link is offered after an ask. Consent named outright gets it.
     /// So do a closed prompt and a failure the sign-in layer does not name, because

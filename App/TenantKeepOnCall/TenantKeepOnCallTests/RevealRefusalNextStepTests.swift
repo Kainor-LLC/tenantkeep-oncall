@@ -966,11 +966,110 @@ final class RevealRefusalNextStepTests: XCTestCase {
             XCTAssertTrue(run.screen.bitLockerListNeedsPermission, "\(error): still offers to ask")
         }
     }
+
+    // MARK: - the key list's ask for a page not shown, the key's Sign in again, a Mac (I1e)
+
+    /// I1e item 1: when Microsoft's sign-in page could not be shown, the key list's Ask for
+    /// permission says so and how to go on, not to check the connection; a failure Microsoft
+    /// gave unnamed keeps its line.
+    func testTheKeyListsAskSaysAPageNotShownWasNotAskedAndOtherFailuresKeepTheirLine() async {
+        let cases: [(AuthError, String)] = [
+            (.signInPageNotShown,
+             "TenantKeep couldn't open Microsoft's sign-in page, so permission wasn't asked for. Bring TenantKeep to the front and try again."),
+            (.underlying("MSAL error -50000"), "Permission wasn't granted. Check your connection and try again."),
+            (.noWriteApp, "Permission wasn't granted. Check your connection and try again."),
+        ]
+        for (error, expected) in cases {
+            let run = live(.interactionRequired, noting: nil)
+            await run.screen.loadBitLockerKeys()
+            XCTAssertTrue(run.screen.bitLockerListNeedsPermission, "\(error)")
+            run.answer.set(error, noting: nil)
+            await run.screen.askForBitLockerListPermission()
+            XCTAssertEqual(run.screen.bitLockerPermissionNote, expected, "\(error)")
+            XCTAssertEqual(DeviceDetailModel.describeBitLockerPermission(error), expected, "\(error)")
+        }
+    }
+
+    /// I1e item 2 (I1d's review, R1-1): the key reveal's own Sign in again, tapped while the
+    /// rotation details also wait on a sign-in, makes the key reveal again from the meter and
+    /// Face ID, and the one sign-in reads the rotation details again too: the key shows, one
+    /// reveal is charged, and neither Sign in again is left on screen.
+    func testTheKeyRevealsSignInAgainRevealsTheKeyAndReadsTheRotationDetailsAgain() async {
+        let page = switching(metadata: claimsChallenge([LapsCredentialScopes.metadataBasic]), password: nil,
+                             key: claimsChallenge([LapsCredentialScopes.bitLockerKeys]))
+        let screen = page.run.screen
+        await screen.loadMetadata()
+        await screen.revealBitLockerKey(key)
+        XCTAssertNotNil(screen.credentialSignInLine)
+        XCTAssertNotNil(screen.keyRevealSignInLine)
+        XCTAssertEqual(page.run.faceID.prompts.count, 1)
+        XCTAssertEqual(page.password.metadataReads, 1)
+        nothingShownOrCharged(page.run, "challenged")
+
+        page.password.set(metadata: nil)
+        page.keys.answerWithAKey()
+        await screen.keyRevealSignIn.signIn()
+
+        XCTAssertEqual(page.run.faceID.prompts.count, 2, "Face ID again, before the key")
+        XCTAssertEqual(screen.revealedItem, .bitLockerKey(id: key.id))
+        XCTAssertNotNil(screen.revealedBitLockerSecret)
+        XCTAssertEqual(page.run.meter.remaining(isPro: false), 4, "one reveal charged")
+        XCTAssertEqual(page.password.metadataReads, 2, "the rotation details read again by the same sign-in")
+        XCTAssertNil(screen.keyRevealSignInLine)
+        XCTAssertNil(screen.credentialSignInLine)
+        XCTAssertFalse(screen.credentialSignIn.offer.isWaiting(on: DeviceDetailModel.metadataRead))
+    }
+
+    /// I1e item 3 (I1d's review, R1-2): on a Mac, the password reveal and the FileVault key
+    /// reveal take each other's Sign in again away as they start, so one reveal's offer shows
+    /// at a time, as a key reveal and the password do on Windows.
+    func testOnAMacThePasswordAndFileVaultRevealsClearEachOthersSignInAgain() async {
+        let password = SwitchingPassword(metadata: nil, reveal: claimsChallenge([LapsCredentialScopes.macOSReveal]),
+                                         platform: .macOS)
+        let vault = SwitchingFileVault(reveal: claimsChallenge([LapsCredentialScopes.fileVaultKey]))
+        let faceID = StandInFaceID()
+        let screen = DeviceDetailModel(
+            device: mac,
+            provider: password,
+            bitLocker: SwitchingBitLocker(reveal: nil),
+            isDemo: false,
+            meter: RevealMeter(policy: RevealAllowancePolicy(freeRevealsPerWindow: 5), store: InMemoryRevealLedgerStore()),
+            fileVault: vault,
+            fileVaultRevealEnabled: { true },
+            gateAvailability: { .biometricsAvailable(kind: .faceID) },
+            authenticate: { faceID.authenticate($0) })
+
+        await screen.revealFileVaultKey()
+        XCTAssertEqual(screen.fileVaultSignIn.offer.line, SignInRenewal.needsRenewingLine)
+        XCTAssertNil(screen.credentialSignInLine)
+
+        await screen.reveal()
+        XCTAssertEqual(screen.credentialSignInLine, SignInRenewal.needsRenewingLine)
+        XCTAssertNil(screen.fileVaultSignIn.offer.line, "the FileVault reveal's Sign in again is gone")
+        XCTAssertFalse(screen.fileVaultSignIn.offer.metChallenge)
+
+        await screen.revealFileVaultKey()
+        XCTAssertEqual(screen.fileVaultSignIn.offer.line, SignInRenewal.needsRenewingLine)
+        XCTAssertNil(screen.credentialSignInLine, "the password reveal's Sign in again is gone")
+        XCTAssertFalse(screen.credentialSignIn.offer.metChallenge)
+
+        // It goes when the other reveal starts, whatever that reveal's own answer is.
+        password.set(reveal: URLError(.networkConnectionLost))
+        await screen.reveal()
+        XCTAssertNil(screen.fileVaultSignIn.offer.line)
+        password.set(reveal: claimsChallenge([LapsCredentialScopes.macOSReveal]))
+        await screen.reveal()
+        XCTAssertNotNil(screen.credentialSignInLine)
+        vault.set(reveal: URLError(.networkConnectionLost))
+        await screen.revealFileVaultKey()
+        XCTAssertNil(screen.credentialSignInLine)
+        XCTAssertNotNil(screen.fileVaultError)
+    }
 }
 
 /// A password reader whose rotation details and reveal answers change between taps.
 private final class SwitchingPassword: LocalAdminCredentialProviding, @unchecked Sendable {
-    let platform: DevicePlatform = .windows
+    let platform: DevicePlatform
     let capabilities = CredentialCapabilities(supportsMetadata: true, supportsReveal: true, usesBetaAPI: false,
                                               offersPortalHandoff: false, unavailabilityReason: nil)
     let metadataScopes = [LapsCredentialScopes.metadataBasic]
@@ -978,11 +1077,17 @@ private final class SwitchingPassword: LocalAdminCredentialProviding, @unchecked
     private let lock = NSLock()
     private var metadataError: Error?
     private var revealError: Error?
-    init(metadata: Error?, reveal: Error?) { metadataError = metadata; revealError = reveal }
+    private var metadataCount = 0
+    init(metadata: Error?, reveal: Error?, platform: DevicePlatform = .windows) {
+        metadataError = metadata; revealError = reveal; self.platform = platform
+    }
     func set(reveal error: Error?) { lock.withLock { revealError = error } }
+    func set(metadata error: Error?) { lock.withLock { metadataError = error } }
+    /// How many times the rotation details were read.
+    var metadataReads: Int { lock.withLock { metadataCount } }
 
     func metadata(for target: DeviceCredentialTarget) async throws -> CredentialMetadata {
-        if let error = lock.withLock({ metadataError }) { throw error }
+        if let error = lock.withLock({ metadataCount += 1; return metadataError }) { throw error }
         return CredentialMetadata(lastBackupDateTime: nil, lastRotationDateTime: nil)
     }
     func reveal(for target: DeviceCredentialTarget) async throws -> RevealedCredential {
@@ -999,14 +1104,33 @@ private final class SwitchingBitLocker: BitLockerKeyProviding, @unchecked Sendab
     let revealScopes = [LapsCredentialScopes.bitLockerKeys]
     private let lock = NSLock()
     private var revealError: Error?
+    private var answers = false
     init(reveal: Error?) { revealError = reveal }
     func set(reveal error: Error?) { lock.withLock { revealError = error } }
+    /// From now on, a reveal with no error answers with a key.
+    func answerWithAKey() { lock.withLock { answers = true; revealError = nil } }
 
     func keys(forEntraDeviceId entraDeviceId: String) async throws -> [BitLockerKeyInfo] { [key] }
     func requestListPermission() async throws {}
     func reveal(keyId: String, info: BitLockerKeyInfo) async throws -> RevealedRecoveryKey {
-        if let error = lock.withLock({ revealError }) { throw error }
-        XCTFail("every reveal here is refused")
-        throw CredentialError.notAuthorized
+        let (error, answers) = lock.withLock { (revealError, self.answers) }
+        if let error { throw error }
+        guard answers else {
+            XCTFail("every reveal here is refused")
+            throw CredentialError.notAuthorized
+        }
+        return RevealedRecoveryKey(info: info, secret: SensitiveValue(bytes: Array("111111-222222".utf8), encoding: .utf8))
+    }
+}
+
+/// A Mac's FileVault key reader whose answer changes between taps. Every answer is a refusal.
+private final class SwitchingFileVault: FileVaultKeyProviding, @unchecked Sendable {
+    let revealScopes = [LapsCredentialScopes.fileVaultKey]
+    private let lock = NSLock()
+    private var revealError: Error
+    init(reveal: Error) { revealError = reveal }
+    func set(reveal error: Error) { lock.withLock { revealError = error } }
+    func reveal(for target: DeviceCredentialTarget) async throws -> SensitiveValue {
+        throw lock.withLock { revealError }
     }
 }
