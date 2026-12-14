@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.Azure.Functions.Worker;
+using Microsoft.Extensions.Logging;
 
 namespace Kainor.TenantKeep.Feedback.Tests;
 
@@ -46,6 +47,61 @@ public sealed class HostLoggingTests
         var open = levels.Where(l => BelowWarning(l.Value)).Select(l => l.Key).Order().ToArray();
         Assert.Equal(expected.Order().ToArray(), open);
         Assert.All(expected, category => Assert.Equal("Information", levels[category]));
+    }
+
+    /// <summary>Each line that reaches the provider, by its category and level.</summary>
+    sealed class Lines : ILoggerProvider
+    {
+        public List<(string Category, LogLevel Level)> Seen { get; } = [];
+        public ILogger CreateLogger(string categoryName) => new Line(this, categoryName);
+        public void Dispose() { }
+
+        sealed class Line(Lines lines, string category) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+                lines.Seen.Add((category, logLevel));
+        }
+    }
+
+    [Fact]
+    public void TheWorkerLetsThroughRetentionsAndTheWebhooksInformationLinesAndNoOneElses()
+    {
+        // Loop FS4c, review note R2-4: Program.cs's filters run here as the worker runs them,
+        // through ILogger<T> for each type, so a filter that no longer names its type's category
+        // drops that type's count line and fails this test.
+        var lines = new Lines();
+        using (var factory = LoggerFactory.Create(logging =>
+        {
+            WorkerLogging.Configure(logging);
+            logging.AddProvider(lines);
+        }))
+        {
+            void Both<T>()
+            {
+                var log = factory.CreateLogger<T>();
+                log.LogInformation("count line");
+                log.LogWarning("warning");
+            }
+            Both<Retention>();
+            Both<WebhookHandler>();
+            Both<RecoveryHandler>();
+            Both<FeedbackHandler>();
+            Both<PushHandler>();
+        }
+
+        string Name<T>() => typeof(T).FullName!;
+        Assert.Equal(
+            new[]
+            {
+                (Name<Retention>(), LogLevel.Information), (Name<Retention>(), LogLevel.Warning),
+                (Name<WebhookHandler>(), LogLevel.Information), (Name<WebhookHandler>(), LogLevel.Warning),
+                (Name<RecoveryHandler>(), LogLevel.Warning),
+                (Name<FeedbackHandler>(), LogLevel.Warning),
+                (Name<PushHandler>(), LogLevel.Warning),
+            },
+            lines.Seen);
     }
 
     [Fact]

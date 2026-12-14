@@ -11,12 +11,7 @@ using Microsoft.Extensions.Logging;
 var builder = FunctionsApplication.CreateBuilder(args);
 builder.ConfigureFunctionsWebApplication();
 
-// Warning and above only, and the code never logs anything a request carried.
-builder.Logging.SetMinimumLevel(LogLevel.Warning);
-// Except Retention's one run line a day, and the webhook's line for each delivery's pushes
-// (loop F7c), which carry counts only.
-builder.Logging.AddFilter("Kainor.TenantKeep.Feedback.Retention", LogLevel.Information);
-builder.Logging.AddFilter("Kainor.TenantKeep.Feedback.WebhookHandler", LogLevel.Information);
+WorkerLogging.Configure(builder.Logging);
 
 var options = FeedbackOptions.FromEnvironment();
 TokenCredential identity = new ManagedIdentityCredential(ManagedIdentityId.SystemAssigned);
@@ -101,3 +96,23 @@ builder.Services.AddSingleton<WebhookHandler>();
 builder.Services.AddSingleton<Retention>();
 
 builder.Build().Run();
+
+namespace Kainor.TenantKeep.Feedback
+{
+    /// <summary>What the worker lets through to the host, kept here so a test runs the same filters.</summary>
+    static class WorkerLogging
+    {
+        /// <summary>
+        /// Warning and above only, and the code never logs anything a request carried. Except
+        /// Retention's one run line a day, and the webhook's line for each delivery's pushes (loop
+        /// F7c), which carry counts only. The categories are the types' own names, which is what
+        /// ILogger&lt;T&gt; logs under, so renaming either type cannot drop its line (loop FS4c).
+        /// </summary>
+        internal static void Configure(ILoggingBuilder logging)
+        {
+            logging.SetMinimumLevel(LogLevel.Warning);
+            logging.AddFilter(typeof(Retention).FullName, LogLevel.Information);
+            logging.AddFilter(typeof(WebhookHandler).FullName, LogLevel.Information);
+        }
+    }
+}

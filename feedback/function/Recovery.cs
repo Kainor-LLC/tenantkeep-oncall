@@ -92,7 +92,10 @@ public sealed class RecoveryHandler
         // From the lookup on, every start taken is answered at the same moment, StartHold after
         // the lookup began, whether or not a record matched: storing and mailing a code run
         // beside the hold and are not waited for, so the time an answer takes says nothing
-        // about the address either (review finding R1-1).
+        // about the address either (review finding R1-1). A code still being sent then is not
+        // waited for: waiting would make a match answer later than a miss. So whatever it logs
+        // after the answer is lost, since the host keeps a line only while the run is executing
+        // (loop FS4c, feedback/README.md, What It Logs), and the warning below says so first.
         var began = _time.GetTimestamp();
         IReadOnlyList<FeedbackRecord> records;
         try
@@ -107,23 +110,29 @@ public sealed class RecoveryHandler
         var sending = records.Count > 0 ? SendCodeAsync(key, hmac, email) : Task.CompletedTask;
         var left = StartHold - _time.GetElapsedTime(began);
         if (left > TimeSpan.Zero) await Task.Delay(left, _time, CancellationToken.None);
-        if (!sending.IsCompleted) _log.LogWarning("A recovery code was still being stored or mailed when the start was answered.");
+        if (!sending.IsCompleted) _log.LogWarning(StillSending);
         return Accepted;
     }
 
     /// <summary>
     /// How long after its lookup began every start taken is answered: longer than storing a code
     /// and handing it to Azure's mail service take, so a match and a miss answer together. A
-    /// code still being sent then is not waited for; it goes on, and is logged by kind if it fails.
+    /// code still being sent then is not waited for; it goes on, and whether it was stored and
+    /// mailed is not logged, because a line written after the answer is dropped by the host.
     /// </summary>
     public static readonly TimeSpan DefaultStartHold = TimeSpan.FromSeconds(3);
+
+    /// <summary>Written before the answer when the code is still being sent, the last line about it that is kept.</summary>
+    internal const string StillSending =
+        "A recovery code was still being stored or mailed when the start was answered; whether it was stored and mailed is not logged.";
 
     /// <summary>The hold in use: DefaultStartHold, shorter only in tests.</summary>
     internal TimeSpan StartHold { get; init; } = DefaultStartHold;
 
     /// <summary>
     /// Stores a new code for the address, replacing any waiting, then mails it. A failure here
-    /// is logged by kind and the caller is still answered as if the code went: answering it
+    /// is logged by kind (kept only when it comes before the start's answer, StartHold) and the
+    /// caller is still answered as if the code went: answering it
     /// otherwise would say the address has requests. The person asks again. So is an address
     /// over its daily ceiling (MaxStartsPerDay codes, or MaxWrongPerDay wrong tries): no code is
     /// stored or mailed, and the answer and its time are the same as ever. A code whose mail

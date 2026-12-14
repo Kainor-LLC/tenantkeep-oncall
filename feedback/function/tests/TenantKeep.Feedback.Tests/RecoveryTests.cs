@@ -160,6 +160,32 @@ public sealed class RecoveryTests
     }
 
     [Fact]
+    public async Task AMailStillGoingAtTheHoldIsSaidNotToBeLoggedBeforeTheAnswerAndItsFailureComesAfter()
+    {
+        // Loop FS4c: the host drops a line written after the run has ended, so a failure after
+        // the answer is lost. The answer still does not wait for it (a match would then answer
+        // later than a miss), and the last line written before it says the outcome is not logged.
+        Report(142, OldToken);
+        var mail = new HeldMail();
+
+        var start = Recovery(mail, hold: TimeSpan.FromMilliseconds(300)).StartAsync(StartBody(), From(), default);
+        Assert.Equal(Email, await mail.Asked.Task);
+        var answeredFirst = await Task.WhenAny(start, Task.Delay(TimeSpan.FromSeconds(10))) == start;
+
+        Assert.True(answeredFirst, "the answer waited for a mail that had not gone");
+        Assert.Equal(RecoveryHandler.Accepted.Body, (await start).Body);
+        var beforeTheAnswer = _log.All;
+        Assert.Contains(RecoveryHandler.StillSending, beforeTheAnswer);
+        Assert.Contains("whether it was stored and mailed is not logged", beforeTheAnswer);
+        Assert.DoesNotContain("could not be mailed", beforeTheAnswer);
+
+        mail.Release.SetException(new InvalidOperationException("could not send to " + Email));
+        for (var waited = 0; waited < 100 && !_log.All.Contains("could not be mailed"); waited++) await Task.Delay(50);
+        Assert.Contains("could not be mailed: InvalidOperationException", _log.All);
+        Assert.DoesNotContain("example.invalid", _log.All, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task AMissIsHeldAsLongAsAMatch()
     {
         Report(142, OldToken);
