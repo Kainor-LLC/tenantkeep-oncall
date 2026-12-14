@@ -33,8 +33,8 @@
 	types; the break-glass addresses are used once and not kept; the administrator's sign-in
 	token is checked and nothing from it is kept but the organization; the check-in time and
 	the last events seen are the service's own bookkeeping. The break-glass accounts' object IDs
-	are kept; they belong to accounts the organization names, not to the person using the app,
-	and whether they are User ID is Connor's to settle (loop FS3b report).
+	are kept and are not declared as User ID: they belong to accounts the organization names,
+	not data collected from the person using the app (decided by Connor 2026-12-14).
 
 	SendFeedbackTests.testThePrivacyManifestDeclaresExactlyTheCollectedTypes reads this file from
 	the built app and fails if one of the four goes.
