@@ -986,6 +986,17 @@ final class AppRootModel {
                                                        source: source)
     }
 
+    /// The same for reading Windows LAPS passwords, the two Windows LAPS permissions alone,
+    /// for a password reveal refused where an administrator may have to approve (I1b).
+    func passwordApprovalURL() async -> URL? {
+        guard let auth else { return nil }
+        let source = registrations
+        guard source.organization == nil else { return nil }
+        let route = await auth.registrationRoute
+        return DeviceDetailModel.passwordApprovalLink(route: route, tenant: operatingTenantId ?? signedInTenantId,
+                                                      source: source)
+    }
+
     /// Contract section 7.7: `storeKit || tier != free`. StoreKit is not wired yet, so the
     /// second operand is a literal false. When it lands, it goes here and nowhere else.
     private(set) var isPro = false
@@ -3934,6 +3945,7 @@ struct AppRootView: View {
                                         isPro: root.isPro,
                                         bitLockerApprovalLink: { await root.bitLockerApprovalURL() },
                                         bitLockerApprovalInEntra: root.registrations.organization != nil,
+                                        passwordApprovalLink: { await root.passwordApprovalURL() },
                                         // After Microsoft ended the session: what the session
                                         // check gives, never a sign-in over a live session
                                         // (fix 5b; fix 8, from fix 5b's review, R2-4).

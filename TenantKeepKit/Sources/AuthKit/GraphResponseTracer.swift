@@ -124,7 +124,9 @@ public final class GraphResponseTracer: @unchecked Sendable {
 /// caller that records the token request itself: the Mac menu bar app's session line reads
 /// it, so it never carries the codes of an earlier request the manager kept for its last
 /// failure (C10c, C10b's review R2-1). Nil when no request made in the bound task failed, as
-/// when the token request threw before asking Microsoft anything.
+/// when the token request threw before asking Microsoft anything. Forgotten when the sign-in
+/// manager begins an attempt of its own in the bound task (`forget`): a prompt, a claims
+/// renewal, a sign-in or a switch, as it forgets its last failure then.
 public final class TokenRequestNote: @unchecked Sendable {
     @TaskLocal public static var current: TokenRequestNote?
 
@@ -146,6 +148,19 @@ public final class TokenRequestNote: @unchecked Sendable {
         lock.lock()
         noted = detail
         code = detail.urlErrorCode
+        lock.unlock()
+    }
+
+    /// An attempt of the sign-in manager's own begins within the bound task (a prompt, a
+    /// claims renewal, a sign-in, a switch): what an earlier request of the same task noted is
+    /// forgotten, so a prompt that fails before asking Microsoft anything (no
+    /// window to present it on) is not read with the silent request's code that came before
+    /// it (I1b, R1-1; the rule `KeptAuthFailure.begin` keeps for the manager's last failure,
+    /// C2's first review, R1-1).
+    public func forget() {
+        lock.lock()
+        noted = nil
+        code = nil
         lock.unlock()
     }
 

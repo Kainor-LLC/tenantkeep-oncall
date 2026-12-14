@@ -163,6 +163,30 @@ final class DeviceDetailModel {
     @ObservationIgnored private let signInAfterEnd: (@MainActor () async -> Void)?
     var revealedKeyInfo: BitLockerKeyInfo?
 
+    // The approval link at a refused reveal (I1b)
+    /// The approval link for the permissions of the reveal whose sign-in just failed where an
+    /// administrator may have to approve (`anAdministratorMayHaveToApprove`): the two Windows
+    /// LAPS permissions after a password reveal, the two BitLocker permissions after a
+    /// recovery key reveal. Shown under that reveal's line, and gone when another reveal starts.
+    private(set) var revealApprovalURL: URL?
+    /// Which permissions `revealApprovalURL`, or the Entra words in its place, are for.
+    private(set) var revealApprovalArea: RevealApprovalArea?
+    /// True when that reveal ended where an administrator may have to approve, under the
+    /// organization's own app registrations: its line is followed by
+    /// `SignInView.organizationApprovalLine` in place of the link, as the key list's is.
+    private(set) var revealApprovalInEntraShown = false
+    /// Builds the password's approval link when it is needed, as `bitLockerApprovalLink` does
+    /// for BitLocker's. Nil in demo, which never needs one.
+    @ObservationIgnored private let passwordApprovalLink: (@MainActor () async -> URL?)?
+
+    /// The permissions a refused reveal's approval link asks for.
+    enum RevealApprovalArea: Equatable {
+        /// `DeviceLocalCredential.ReadBasic.All` and `DeviceLocalCredential.Read.All`.
+        case windowsLapsPassword
+        /// `BitLockerKey.ReadBasic.All` and `BitLockerKey.Read.All`.
+        case bitLockerKeys
+    }
+
     // FileVault (2.1 item 9a)
     /// Why the last FileVault key reveal did not show a key, in that section and in FileVault
     /// words. Apart from `errorMessage`, which the password section shows.
@@ -244,6 +268,7 @@ final class DeviceDetailModel {
         isPro: Bool = false,
         bitLockerApprovalLink: (@MainActor () async -> URL?)? = nil,
         bitLockerApprovalInEntra: Bool = false,
+        passwordApprovalLink: (@MainActor () async -> URL?)? = nil,
         signInAfterEnd: (@MainActor () async -> Void)? = nil,
         fileVault: (any FileVaultKeyProviding)? = nil,
         fileVaultRevealEnabled: @escaping @Sendable () -> Bool = { false },
@@ -257,6 +282,7 @@ final class DeviceDetailModel {
         self.bitLocker = bitLocker
         self.bitLockerApprovalLink = bitLockerApprovalLink
         self.bitLockerApprovalInEntra = bitLockerApprovalInEntra
+        self.passwordApprovalLink = passwordApprovalLink
         self.signInAfterEnd = signInAfterEnd
         self.capabilities = provider.capabilities
         self.isDemo = isDemo
@@ -496,6 +522,7 @@ final class DeviceDetailModel {
         fileVaultError = nil
         lastFailureWasMissingRole = false
         statusNote = nil
+        clearRevealApproval()
 
         // Structural blocks first, no gate, no network, just an explanation.
         if let blocked = device.revealBlockedReason {
@@ -554,8 +581,13 @@ final class DeviceDetailModel {
         // Time the NETWORK call, not the human. Measuring from before the Face ID prompt
         // folded think-time into the duration and made Graph look slow.
         let fetchStarted = Date()
+        // Microsoft's code for this reveal's own token requests, and no other's
+        // (`revealSignInDetail`).
+        let note = TokenRequestNote()
         do {
-            let credential = try await provider.reveal(for: device.credentialTarget)
+            let credential = try await TokenRequestNote.$current.withValue(note) {
+                try await provider.reveal(for: device.credentialTarget)
+            }
             // Current first, then history. One response, so one credit covers all of them.
             lapsVersions = [CredentialVersion(
                 accountName: credential.accountName,
@@ -596,10 +628,19 @@ final class DeviceDetailModel {
                 await self?.reveal()
                 await self?.readWaitingAgain(except: .credential)
             } != nil
-            if !challenged { errorMessage = Self.describe(error, platform: device.platform) }
+            // A Mac's password asks for its permission at the Settings switch, not here, so
+            // the code and the approval link are the Windows password's (I1b).
+            let windows = device.platform == .windows
+            let signIn = windows ? Self.revealSignInDetail(error, noted: note) : nil
+            if !challenged {
+                errorMessage = Self.withMicrosoftCode(Self.describe(error, platform: device.platform),
+                                                      for: error, detail: signIn)
+                if windows { await offerRevealApproval(.windowsLapsPassword, after: error, detail: signIn) }
+            }
             lastFailureWasMissingRole = (error as? CredentialError).map { if case .notAuthorized = $0 { return true } else { return false } } ?? false
             await Self.record(.credentialReveal, Self.outcome(for: error),
-                              urlErrorCode: DiagnosticEvent.urlErrorCode(of: error),
+                              urlErrorCode: DiagnosticEvent.urlErrorCode(of: error) ?? signIn?.urlErrorCode,
+                              signIn: signIn,
                               endpoint: revealEndpoint,
                               platform: device.platform, since: fetchStarted, demo: isDemo)
         }
@@ -693,11 +734,88 @@ final class DeviceDetailModel {
                              source: source)
     }
 
+    /// The approval link for reading Windows LAPS passwords: the two Windows LAPS permissions
+    /// and nothing else, built as `bitLockerApprovalLink(route:tenant:source:)` builds the
+    /// BitLocker one, through the registration the organization's reads go through.
+    static func passwordApprovalLink(route: RegistrationRoute, tenant: String?, source: RegistrationSource) -> URL? {
+        AdminConsentLink.url(registration: route.client(for: .read), tenant: tenant,
+                             scopes: [LapsCredentialScopes.metadataBasic, LapsCredentialScopes.reveal],
+                             source: source)
+    }
+
+    // MARK: - a refused reveal's next step (I1b)
+
+    private func clearRevealApproval() {
+        revealApprovalURL = nil
+        revealApprovalArea = nil
+        revealApprovalInEntraShown = false
+    }
+
+    /// After a reveal whose sign-in failed where an administrator may have to approve, by the
+    /// key list's rule (`anAdministratorMayHaveToApprove`): the approval link for `area`'s two
+    /// permissions, or under the organization's own app registrations the words saying where
+    /// its administrator grants consent. Reveal again is the way to try again.
+    ///
+    /// Not where the sign-in noted the URL system's code for this reveal's request
+    /// (`detail.urlErrorCode`): that refusal was the connection, which no approval mends, as
+    /// a renewal with an expired token and no network ends (I1b's first review, R1-2).
+    private func offerRevealApproval(_ area: RevealApprovalArea, after error: Error, detail: AuthFailureDetail?) async {
+        guard Self.revealMayNeedApproval(error, detail: detail) else { return }
+        revealApprovalArea = area
+        if bitLockerApprovalInEntra {
+            revealApprovalInEntraShown = true
+            return
+        }
+        switch area {
+        case .windowsLapsPassword: revealApprovalURL = await passwordApprovalLink?()
+        case .bitLockerKeys: revealApprovalURL = await bitLockerApprovalLink?()
+        }
+    }
+
+    /// Whether a refused reveal gets the approval link: the key list's rule
+    /// (`anAdministratorMayHaveToApprove`), unless this reveal's own request failed on the
+    /// connection (`offerRevealApproval`).
+    static func revealMayNeedApproval(_ error: Error, detail: AuthFailureDetail?) -> Bool {
+        anAdministratorMayHaveToApprove(error) && detail?.urlErrorCode == nil
+    }
+
+    /// The sign-in layer's allowlisted detail for a reveal that failed there, as the sign-in
+    /// manager noted it for this reveal's own token requests: the reveal binds a fresh
+    /// `TokenRequestNote` around its one call to the reader, and the manager notes into the
+    /// note bound to the task whose request failed (`MSALAuthManager.recording`). So a code
+    /// can come only from a request this reveal made, never from the manager's last failure
+    /// (`lastAuthFailure`), which can be an earlier request's. Nor from an earlier request of
+    /// this same reveal: a prompt forgets what the reveal's silent request noted when it
+    /// begins (`KeptAuthFailure.begin`, `TokenRequestNote.forget`), so a prompt that failed
+    /// before MSAL was asked (no window to present it on) or that answered and was then
+    /// refused here (another account, another organization) has no code, and a prompt that
+    /// Microsoft refused has its own. Nil for a failure that is not the sign-in's (Graph's
+    /// answer, the connection), and when the last token request of this reveal did not fail.
+    static func revealSignInDetail(_ error: Error, noted note: TokenRequestNote) -> AuthFailureDetail? {
+        guard error is AuthError else { return nil }
+        return note.detail
+    }
+
+    /// A reveal's line with Microsoft's code at the end, when the sign-in layer kept one for
+    /// this reveal (`revealSignInDetail`) and the line is one of the three that need it:
+    /// consent required, interaction required and a failure the sign-in layer does not name.
+    /// Only the allowlisted code (`AuthFailureDetail.aadErrorCode`), never Microsoft's text.
+    static func withMicrosoftCode(_ line: String, for error: Error, detail: AuthFailureDetail?) -> String {
+        guard let auth = error as? AuthError, let code = detail?.aadErrorCode else { return line }
+        switch auth {
+        case .consentRequired, .interactionRequired, .underlying:
+            return line + " Microsoft's code: \(code)."
+        default:
+            return line
+        }
+    }
+
     /// Reveals one recovery key. Same order as the password path: gate, then fetch.
     func revealBitLockerKey(_ info: BitLockerKeyInfo) async {
         errorMessage = nil
         lastFailureWasMissingRole = false
         statusNote = nil
+        clearRevealApproval()
 
         if isCaptured {
             errorMessage = RevealRevocation.screenRecording.message
@@ -734,8 +852,11 @@ final class DeviceDetailModel {
         }
 
         let started = Date()
+        let note = TokenRequestNote()
         do {
-            let revealed = try await bitLocker.reveal(keyId: info.id, info: info)
+            let revealed = try await TokenRequestNote.$current.withValue(note) {
+                try await bitLocker.reveal(keyId: info.id, info: info)
+            }
             bitLockerSecret = revealed.secret
             revealedKeyInfo = info
             revealedItem = .bitLockerKey(id: info.id)
@@ -751,10 +872,15 @@ final class DeviceDetailModel {
                 await self?.revealBitLockerKey(info)
                 await self?.readWaitingAgain(except: .credential)
             } != nil
-            if !challenged { errorMessage = Self.describeBitLockerReveal(error) }
+            let signIn = Self.revealSignInDetail(error, noted: note)
+            if !challenged {
+                errorMessage = Self.withMicrosoftCode(Self.describeBitLockerReveal(error), for: error, detail: signIn)
+                await offerRevealApproval(.bitLockerKeys, after: error, detail: signIn)
+            }
             lastFailureWasMissingRole = (error as? CredentialError).map { if case .notAuthorized = $0 { return true } else { return false } } ?? false
             await Self.record(.credentialReveal, Self.outcome(for: error),
-                              urlErrorCode: DiagnosticEvent.urlErrorCode(of: error),
+                              urlErrorCode: DiagnosticEvent.urlErrorCode(of: error) ?? signIn?.urlErrorCode,
+                              signIn: signIn,
                               endpoint: "/v1.0/informationProtection/bitlocker/recoveryKeys/{id}",
                               platform: device.platform, since: started, demo: isDemo)
         }
@@ -789,6 +915,7 @@ final class DeviceDetailModel {
         fileVaultError = nil
         lastFailureWasMissingRole = false
         statusNote = nil
+        clearRevealApproval()
 
         guard device.platform == .macOS, let fileVault else { return }
 
@@ -1194,19 +1321,30 @@ final class DeviceDetailModel {
         _ op: DiagnosticOperation,
         _ outcome: DiagnosticOutcome,
         urlErrorCode: Int? = nil,
+        signIn detail: AuthFailureDetail? = nil,
         endpoint: String? = nil,
         platform: DevicePlatform? = nil,
         since started: Date,
         demo: Bool
     ) async {
-        await DiagnosticsRecorder.shared.record(
-            op, outcome,
+        // `detail`, a reveal's own sign-in failure (`revealSignInDetail`), adds its MSAL code,
+        // Microsoft's code, the OAuth error, the correlation ID and the broker flag, each
+        // allowlisted by `DiagnosticEvent` too. Not its HTTP status, which on this line is
+        // Graph's.
+        await DiagnosticsRecorder.shared.record(DiagnosticEvent(
+            operation: op,
+            outcome: outcome,
             endpointTemplate: endpoint,
             devicePlatform: platform?.rawValue,
             durationMs: Int(Date().timeIntervalSince(started) * 1000),
+            msalErrorCode: detail?.msalErrorCode,
+            aadErrorCode: detail?.aadErrorCode,
+            oauthError: detail?.oauthError,
+            correlationId: detail?.correlationId,
+            brokerInvolved: detail?.brokerInvolved,
             urlErrorCode: urlErrorCode,
             demo: demo
-        )
+        ))
     }
 
     /// A reveal or a key read whose request the URL system failed, or whose task was
@@ -1570,6 +1708,11 @@ struct DeviceDetailView: View {
                     .font(.footnote)
                     .foregroundStyle(.red)
 
+                // Where an administrator may have to approve the refused reveal's permissions:
+                // the link for those two, as the key list hands over its own (I1b). The Reveal
+                // control above is the way to try again.
+                revealApprovalRows
+
                 // The whole point of the PIM work. The copy above already tells the user
                 // Cloud Device Administrator can be activated just-in-time; this turns that
                 // sentence into something they can act on without leaving the bench.
@@ -1854,6 +1997,42 @@ struct DeviceDetailView: View {
                 Label("Open the approval page", systemImage: "safari")
             }
             .accessibilityLabel("Open the approval page")
+        }
+    }
+
+    /// Under a refused reveal's line: where an administrator may have to approve, the approval
+    /// link for that reveal's two permissions and nothing more, or under the organization's
+    /// own app registrations where its administrator grants consent.
+    @ViewBuilder
+    private var revealApprovalRows: some View {
+        if let area = model.revealApprovalArea {
+            if model.revealApprovalInEntraShown {
+                Text(SignInView.organizationApprovalLine)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let url = model.revealApprovalURL {
+                let words = Self.revealApprovalWords(area)
+                Text("An administrator can approve it for everyone in your organization from this link. It asks for the two \(words.permissions) permissions and nothing else.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                ShareLink(item: url, message: Text("Please approve TenantKeep On-Call reading \(words.reading) in our organization. This link asks for those two permissions only.")) {
+                    Label("Send the approval link to an administrator", systemImage: "square.and.arrow.up")
+                }
+                .accessibilityLabel("Send the approval link for \(words.reading) to an administrator")
+                Link(destination: url) {
+                    Label("Open the approval page", systemImage: "safari")
+                }
+                .accessibilityLabel("Open the approval page for \(words.reading)")
+            }
+        }
+    }
+
+    /// What a reveal's approval rows call its permissions, and what they read.
+    static func revealApprovalWords(_ area: DeviceDetailModel.RevealApprovalArea) -> (permissions: String, reading: String) {
+        switch area {
+        case .windowsLapsPassword: return ("Windows LAPS", "Windows LAPS passwords")
+        case .bitLockerKeys: return ("BitLocker", "BitLocker recovery keys")
         }
     }
 

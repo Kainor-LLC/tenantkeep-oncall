@@ -1574,8 +1574,14 @@ struct KeptAuthFailure: Sendable, Equatable {
     /// A silent request does not begin one: a module read's renewal records its own code
     /// with its call (`TokenRequestNote`), and what the last one that failed kept stays for
     /// the support report until another failure replaces it or an attempt begins.
+    ///
+    /// The note bound to the task that asked (`TokenRequestNote.current`) forgets too: a
+    /// reveal's prompt that follows its own refused silent request and then fails before
+    /// asking Microsoft anything was read with the silent request's code, an older request's
+    /// than the one that failed (I1b's first review, R1-1).
     mutating func begin() {
         detail = nil
+        TokenRequestNote.current?.forget()
     }
 }
 
