@@ -13,17 +13,20 @@ extension FeedbackPush {
     /// The app's, on the seventh Keychain item and this build's service address.
     static let shared = FeedbackPush.live()
 
-    static func live() -> FeedbackPush {
-        let attest = DeviceAppAttest()
+    /// The routes are always this build's. A test gives its own item, App Attest and sender
+    /// (loop FS1c, FS1b's review note R1-2), to see the address the routes hand the sender.
+    static func live(store: (any FeedbackRecordStoring)? = nil, attest: (any FeedbackAttesting)? = nil,
+                     makeSender: (@MainActor (URL) -> FeedbackSender)? = nil) -> FeedbackPush {
+        let attest = attest ?? DeviceAppAttest()
         let supported = attest.isSupported
-        return FeedbackPush(store: KeychainFeedbackStore(), route: {
+        return FeedbackPush(store: store ?? KeychainFeedbackStore(), route: {
             FeedbackRoute.decide(feedbackDisabled: ManagedConfigStore.shared.config.feedbackDisabled,
                                  serviceAddress: FeedbackRoute.bundledAddress, attestSupported: supported)
         }, serviceBase: {
             if case .inApp(let base) = FeedbackRoute.decide(feedbackDisabled: false, serviceAddress: FeedbackRoute.bundledAddress,
                                                             attestSupported: supported) { return base }
             return nil
-        }, makeSender: { FeedbackSender(base: $0, attest: attest, store: KeychainFeedbackStore()) },
+        }, makeSender: makeSender ?? { FeedbackSender(base: $0, attest: attest, store: KeychainFeedbackStore()) },
         // The same rule as Instant alerts': an Xcode build's address is Apple's sandbox's.
         environment: RelayCoordinator.environment,
         notificationStatus: { await UNUserNotificationCenter.current().notificationSettings().authorizationStatus },

@@ -513,6 +513,68 @@ final class SendFeedbackTests: XCTestCase {
         }
     }
 
+    /// Loop FS1c (FS1b's review note R1-2): the routes `FeedbackInbox.live()` and
+    /// `FeedbackPush.live()` build themselves, with App Attest given as supported, hand their
+    /// sender the test address and never the published one: My Requests' read, a switch
+    /// turned off (the push route) and an owed off (the push service base). A live route that
+    /// read `TKFeedbackServiceURL` itself would hand its sender the published address here,
+    /// and this fails. Only the item, App Attest and the sender are the test's.
+    func testTheLiveInboxAndPushRoutesHandTheirSenderTheTestAddress() async throws {
+        try XCTSkipIf(ManagedConfigStore.shared.config.feedbackDisabled,
+                      "the test host's managed configuration turns feedback off, so no route sends")
+        let expected = try XCTUnwrap(FeedbackRoute.serviceURL(FeedbackRoute.testHostAddress))
+        let published = try XCTUnwrap(URL(string: "https://kainor-feedback-prod-func.azurewebsites.net"))
+        let service = F4Service()
+        service.answer = { request, _ in
+            if request.url!.path == "/feedback/threads" { return F4Service.threadsAnswer(["token-1": F4.thread("TK-1")])(request) }
+            return (200, ["reference": "TK-1", "push": false])
+        }
+        let attest = F4Attest()
+        attest.isSupported = true
+        let bases = BasesSeen()
+        func recording(_ store: F4Store) -> @MainActor (URL) -> FeedbackSender {
+            { base in
+                bases.list.append(base)
+                return FeedbackSender(base: base, transport: service, attest: attest, store: store,
+                                      failures: FeedbackFailureLog(), gate: FeedbackCallGate())
+            }
+        }
+
+        // My Requests: the read on opening.
+        let inboxStore = F4.store([F4.request(1)])
+        let inbox = FeedbackInbox.live(store: inboxStore, attest: attest, makeSender: recording(inboxStore))
+        let read = await inbox.refresh(.opened)
+        XCTAssertTrue(read, "the live route sends from the app with App Attest")
+
+        // Notify me of replies: turning a switch off goes by the route.
+        var on = F4.request(1)
+        on.push = true
+        let switchStore = F4.store([on])
+        let switched = FeedbackPush.live(store: switchStore, attest: attest, makeSender: recording(switchStore))
+        await switched.set("TK-1", on: false)
+        XCTAssertFalse(switched.isOn("TK-1"), "the off was taken")
+
+        // An owed off goes by the service base, whatever the organization says.
+        var owed = F4.request(1)
+        owed.pushOffOwed = 1
+        let owedStore = F4.store([owed])
+        let owing = FeedbackPush.live(store: owedStore, attest: attest, makeSender: recording(owedStore))
+        owing.followOrganization()
+        let deadline = Date().addingTimeInterval(10)
+        while service.requests(to: "/feedback/push").count < 2, Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        XCTAssertEqual(bases.list, [expected, expected, expected], "each live route built one sender, at the test address")
+        XCTAssertEqual(service.requests(to: "/feedback/threads").count, 1)
+        XCTAssertEqual(service.requests(to: "/feedback/push").count, 2)
+        XCTAssertFalse(service.requests.isEmpty)
+        for request in service.requests {
+            XCTAssertEqual(request.url?.host, expected.host)
+            XCTAssertNotEqual(request.url?.host, published.host)
+        }
+    }
+
     func testFeedbackDisabledLeavesEmailOnly() {
         let config = ManagedConfiguration.parse(["feedback.disabled": true])
         let model = SendFeedbackModel.live(config: config)
@@ -608,4 +670,10 @@ final class SendFeedbackTests: XCTestCase {
         XCTAssertLessThanOrEqual(FeedbackReport.fitted(big).utf8.count, FeedbackLimits.reportBytes)
         XCTAssertEqual(FeedbackReport.fitted("small"), "small")
     }
+}
+
+/// The addresses the live routes handed their sender (loop FS1c).
+@MainActor
+private final class BasesSeen {
+    var list: [URL] = []
 }

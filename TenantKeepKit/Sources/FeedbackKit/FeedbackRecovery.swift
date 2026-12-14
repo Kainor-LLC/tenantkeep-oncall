@@ -49,7 +49,7 @@ public struct FeedbackRecoveredRequest: Equatable, Sendable {
 
 /// Why finding requests by email did not go, by kind. The only thing recorded about it.
 public enum FeedbackRecoveryFailure: String, CaseIterable, Sendable {
-    /// The service has no mail sender yet (`503 recovery_unavailable`), or this build or
+    /// `503 recovery_unavailable`: the service has no mail sender configured. Or this build or
     /// organization does not send to the service.
     case notAvailable
     /// The service would not take the address (`400 bad_email`).

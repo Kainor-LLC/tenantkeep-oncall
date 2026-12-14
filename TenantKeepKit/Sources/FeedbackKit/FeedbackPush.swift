@@ -53,7 +53,7 @@ public enum FeedbackPushFailure: String, CaseIterable, Sendable {
     case notificationsOff
     /// Apple's push service gave no address in time, or refused this phone.
     case noAddress
-    /// The service has no push key yet (`503 unavailable` to turning on).
+    /// `503 unavailable` to turning on: the service has no push key configured.
     case notAvailable
     /// `404 not_found`: the service knows no request for this token.
     case notOnRecord

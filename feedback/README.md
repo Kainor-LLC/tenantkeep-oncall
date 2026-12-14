@@ -212,7 +212,7 @@ The workflows' comments are posted by `github-actions[bot]` through GitHub's own
 
 ## Setup
 
-`infra/New-FeedbackService.ps1` makes the Azure side: the resource group, a storage account reached by identity only and the table, a capped Log Analytics workspace and Application Insights, a Key Vault with the email key (made in memory), the App's private key (from a file), for recovery by email the mail resource's connection string (from a file), and for push for replies the APNs key and the webhook's secret (each from a file), the Flex Consumption function app with `httpsOnly` set and read back, the identity's four roles, and the app settings. `-WhatIf` reads what exists and changes nothing. It has not been run.
+`infra/New-FeedbackService.ps1` makes the Azure side: the resource group, a storage account reached by identity only and the table, a capped Log Analytics workspace and Application Insights, a Key Vault with the email key (made in memory), the App's private key (from a file), for recovery by email the mail resource's connection string (from a file), and for push for replies the APNs key and the webhook's secret (each from a file), the Flex Consumption function app with `httpsOnly` set and read back, the identity's four roles, and the app settings. `-WhatIf` reads what exists and changes nothing. It was run for the first publish on 12 December 2026, and twice on 13 December 2026: with `-ApnsKeyId`, `-ApnsKeyPath` and `-WebhookSecretPath` for push for replies, and with `-MailSender` and `-MailConnectionPath` for recovery by email.
 
 ```
 pwsh ./feedback/infra/New-FeedbackService.ps1 -GitHubAppId <id> -GitHubInstallationId <number> -WhatIf
