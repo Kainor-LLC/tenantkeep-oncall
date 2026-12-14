@@ -118,6 +118,8 @@ Copy `feedback/github/workflows/publish.yml` and `feedback/github/workflows/stat
 
 The TenantKeep Feedback App (the plan, GitHub; `feedback/README.md`, GitHub) is installed on both feedback repositories only. The workflows do not use it: the service opens the private issues and posts the app's replies through it. Check under Kainor-LLC, Settings, GitHub Apps, TenantKeep Feedback, Configure, that "Only select repositories" lists exactly the two.
 
+**Whoever answers requests must have public membership of Kainor-LLC.** On github.com/orgs/Kainor-LLC/people, set each such person's membership to Public. The feedback service reads a request's comments with the App's token, and the App has no Members permission, so GitHub does not give it a private member's comments as `MEMBER`, and the app does not show them as Kainor's replies. The webhook's payload does say `MEMBER`, so such a reply still sends its notification: the person's phone says Kainor replied, and the reply is not in the app. Seen on 13 December 2026 and cured by making the membership public. Giving the App the Members permission instead is Connor's decision, not taken.
+
 ## 11. Mail to Connor
 
 - Each repository, Watch, All Activity.

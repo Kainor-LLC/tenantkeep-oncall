@@ -35,7 +35,8 @@
        Contributor (the Functions host's own storage), Storage Table Data Contributor (the
        feedback table), Key Vault Secrets User (the vault's secrets: the email key, the App's
        private key and, once stored, the mail connection string, the APNs key and the webhook
-       secret).
+       secret). Any other role the identity holds on the storage account or the vault is
+       reported as a warning and left as it is.
     7. The app settings the function reads (feedback/function/FeedbackOptions.cs). MAIL_SENDER
        and MAIL_CONNECTION_SECRET_URI only with -MailSender, and only once mail-connection is
        in the vault; until then recovery by email answers 503 recovery_unavailable.
@@ -43,6 +44,9 @@
        apns-key is in the vault; until then POST /feedback/push answers 503 unavailable.
        GITHUB_WEBHOOK_SECRET_URI once github-webhook-secret is in the vault; until then
        POST /github/webhook answers 503 unavailable.
+       Then a plain AzureWebJobsStorage, the key-based setting az functionapp create writes,
+       is removed: the storage account refuses shared keys, so the host could not reach its
+       storage while it was there. Only the settings' names are read, never a value.
 
     The mail resource, its Kainor domain and the domain's DNS records are not made here: they
     are Connor's, by hand (feedback/README.md). The identity needs no further role for mail:
@@ -328,6 +332,16 @@ if ($principal) {
             Invoke-Az role assignment create --assignee-object-id $principal --assignee-principal-type ServicePrincipal --role $w.Role --scope $w.Scope --output none
         }
     }
+    # Any other role the identity holds on the storage account or the vault is reported and
+    # left alone: removing a role is Connor's, by hand (FS2: it once also held Storage Blob
+    # Data Contributor, which nothing here grants).
+    foreach ($scope in @(@{ Name = $storage; Id = $storageId }, @{ Name = $vault; Id = $vaultId })) {
+        $listed = @($wanted | Where-Object { $_.Scope -eq $scope.Id } | ForEach-Object { $_.Role })
+        $heldNames = @(Read-Az role assignment list --assignee $principal --scope $scope.Id --query '[].roleDefinitionName')
+        foreach ($extra in @($heldNames | Where-Object { $_ -and $listed -notcontains $_ } | Sort-Object -Unique)) {
+            Write-Warning "The identity of $function also holds $extra on $($scope.Name), which this script does not grant. It was left as it is; remove it by hand if nothing needs it."
+        }
+    }
 }
 
 # 7. The app settings
@@ -353,10 +367,30 @@ if ($apnsReady) {
 if ($webhookReady) {
     $settings['GITHUB_WEBHOOK_SECRET_URI'] = "https://$vault.vault.azure.net/secrets/$webhookSecret"
 }
+$identitySettingSet = $false
 if ($site -or $WhatIfPreference) {
     if ($PSCmdlet.ShouldProcess($function, "Set the app settings: $($settings.Keys -join ', ')")) {
         $pairs = @($settings.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
         Invoke-Az functionapp config appsettings set --name $function --resource-group $group --settings @pairs --output none
+        $identitySettingSet = $true
+    } elseif ($WhatIfPreference) {
+        $identitySettingSet = $true
+    }
+}
+
+# functionapp create writes a key-based AzureWebJobsStorage beside the identity-based
+# AzureWebJobsStorage__accountName, and the storage account refuses shared keys, so the host
+# reports itself unhealthy (KeyBasedAuthenticationNotPermitted) until it is gone (FS2). Only
+# the settings' names are read, never a value, and it is removed only once the identity-based
+# one is set. A function app -WhatIf has not made would be created with it.
+if ($identitySettingSet) {
+    $keyBased = if ($site) {
+        $names = @(Read-Az functionapp config appsettings list --name $function --resource-group $group --query '[].name')
+        $names -contains 'AzureWebJobsStorage'
+    } else { [bool]$WhatIfPreference }
+    if ($keyBased -and $PSCmdlet.ShouldProcess($function, 'Remove the key-based AzureWebJobsStorage setting; the host reaches its storage through AzureWebJobsStorage__accountName')) {
+        Invoke-Az functionapp config appsettings delete --name $function --resource-group $group --setting-names AzureWebJobsStorage --output none
+        Write-Information "Removed the key-based AzureWebJobsStorage setting from $function; the host reaches its storage by identity, through AzureWebJobsStorage__accountName." -InformationAction Continue
     }
 }
 

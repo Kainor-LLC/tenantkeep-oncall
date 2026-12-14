@@ -34,16 +34,44 @@ BeforeAll {
             return ''
         }
         if ($line -like 'functionapp identity show*') { return 'principal-id' }
-        if ($line -like 'role assignment list*') { return '[]' }
+        $all = @($args)
+        function Arg([string] $Flag) { $i = [array]::IndexOf($all, $Flag); if ($i -ge 0 -and $i + 1 -lt $all.Count) { $all[$i + 1] } }
+        if ($line -like 'role assignment list*') {
+            $scope = Arg '--scope'
+            $held = @(if ($state.Roles.ContainsKey($scope)) { $state.Roles[$scope] })
+            $role = Arg '--role'
+            if ($role) { return (ConvertTo-Json -InputObject @($held | Where-Object { $_ -eq $role } | ForEach-Object { @{ roleDefinitionName = $_ } })) }
+            if ((Arg '--query') -ne '[].roleDefinitionName') { throw 'The fake Azure CLI lists roles by name only.' }
+            return (ConvertTo-Json -InputObject @($held))
+        }
+        if ($line -like 'role assignment create*') {
+            $scope = Arg '--scope'
+            if (-not $state.Roles.ContainsKey($scope)) { $state.Roles[$scope] = [System.Collections.Generic.List[string]]::new() }
+            $state.Roles[$scope].Add((Arg '--role'))
+            return ''
+        }
+        if ($line -like 'functionapp config appsettings list*') {
+            # Only the names: a read without the query would bring every value into the run.
+            if ((Arg '--query') -ne '[].name') { throw 'The fake Azure CLI lists app settings by name only.' }
+            return (ConvertTo-Json -InputObject @($state.Settings))
+        }
+        if ($line -like 'functionapp config appsettings delete*') { [void]$state.Settings.Remove((Arg '--setting-names')); return '' }
+        if ($line -like 'functionapp config appsettings set*') {
+            $i = [array]::IndexOf($all, '--settings')
+            for ($j = $i + 1; $j -lt $all.Count -and -not "$($all[$j])".StartsWith('--'); $j++) { [void]$state.Settings.Add("$($all[$j])".Split('=')[0]) }
+            return ''
+        }
         if ($line -like 'group create*') { [void]$state.Exists.Add('group'); return '' }
         if ($line -like 'storage account create*') { [void]$state.Exists.Add('storage'); return '' }
         if ($line -like 'storage table create*') { [void]$state.Exists.Add('table'); return '' }
         if ($line -like 'monitor log-analytics workspace create*') { [void]$state.Exists.Add('workspace'); return '' }
         if ($line -like 'monitor app-insights component create*') { [void]$state.Exists.Add('insights'); return '' }
         if ($line -like 'keyvault create*') { [void]$state.Exists.Add('vault'); return '' }
-        if ($line -like 'functionapp create*') { [void]$state.Exists.Add('function'); return '' }
+        if ($line -like 'functionapp create*') {
+            # As the real one does: a key-based AzureWebJobsStorage beside what the script sets.
+            [void]$state.Exists.Add('function'); [void]$state.Settings.Add('AzureWebJobsStorage'); return ''
+        }
         if ($line -like 'functionapp update*') { $state.HttpsOnly = $state.UpdateTakes; return '' }
-        if ($line -like 'role assignment create*' -or $line -like 'functionapp config appsettings set*') { return '' }
         throw "The fake Azure CLI has no answer for: az $line"
     }
 
@@ -57,7 +85,7 @@ BeforeAll {
     }
 
     function script:Changes {
-        @($global:FakeAz.Calls | Where-Object { $_ -match ' create|functionapp update|appsettings set' })
+        @($global:FakeAz.Calls | Where-Object { $_ -match ' create|functionapp update|appsettings set|appsettings delete' })
     }
 
     # A host that answers -Confirm's question itself: No to the one step whose question names
@@ -80,6 +108,7 @@ namespace FeedbackSetupTests
         readonly AnsweringUI _ui;
         public AnsweringHost(string refuse) { _ui = new AnsweringUI(refuse); }
         public List<string> Asked { get { return _ui.Asked; } }
+        public List<string> Written { get { return _ui.Written; } }
         public override CultureInfo CurrentCulture { get { return CultureInfo.InvariantCulture; } }
         public override CultureInfo CurrentUICulture { get { return CultureInfo.InvariantCulture; } }
         readonly Guid _id = Guid.NewGuid();
@@ -99,6 +128,7 @@ namespace FeedbackSetupTests
         readonly string _refuse;
         public AnsweringUI(string refuse) { _refuse = refuse; }
         public List<string> Asked = new List<string>();
+        public List<string> Written = new List<string>();
         public override PSHostRawUserInterface RawUI { get { return null; } }
         public override int PromptForChoice(string caption, string message, Collection<ChoiceDescription> choices, int defaultChoice)
         {
@@ -114,7 +144,7 @@ namespace FeedbackSetupTests
         public override SecureString ReadLineAsSecureString() { throw new NotSupportedException(); }
         public override void Write(string value) { }
         public override void Write(ConsoleColor foregroundColor, ConsoleColor backgroundColor, string value) { }
-        public override void WriteLine(string value) { }
+        public override void WriteLine(string value) { Written.Add(value); }
         public override void WriteDebugLine(string message) { }
         public override void WriteErrorLine(string value) { }
         public override void WriteProgress(long sourceId, ProgressRecord record) { }
@@ -126,8 +156,10 @@ namespace FeedbackSetupTests
     }
 
     # Runs the script with -Confirm under the answering host, against the same fake Azure CLI
-    # and Key Vault. Returns the questions asked and the warnings written.
-    function script:Invoke-SetupAnswering([string] $No, [hashtable] $Parameters) {
+    # and Key Vault. Returns the questions asked, the warnings written and the lines the host
+    # was given. With -WhatIf in place of -Confirm, those lines are its "What if" lines, which
+    # go to the host and not to any stream a caller can redirect.
+    function script:Invoke-SetupAnswering([string] $No, [hashtable] $Parameters, [switch] $WhatIf) {
         $answering = [FeedbackSetupTests.AnsweringHost]::new($No)
         $runspace = [runspacefactory]::CreateRunspace($answering)
         $runspace.Open()
@@ -138,10 +170,11 @@ namespace FeedbackSetupTests
             [void]$ps.AddScript("function global:az { ${function:global:az} }`nfunction global:Invoke-RestMethod { ${function:global:Invoke-RestMethod} }")
             $ps.Invoke() | Out-Null
             $ps.Commands.Clear()
-            [void]$ps.AddCommand($script:Setup).AddParameters(@{ GitHubAppId = '123456'; GitHubInstallationId = '777'; Confirm = $true } + $Parameters)
+            $asking = if ($WhatIf) { @{ WhatIf = $true } } else { @{ Confirm = $true } }
+            [void]$ps.AddCommand($script:Setup).AddParameters(@{ GitHubAppId = '123456'; GitHubInstallationId = '777' } + $asking + $Parameters)
             $ps.Invoke() | Out-Null
             if ($ps.Streams.Error.Count -gt 0) { throw "The setup failed: $($ps.Streams.Error[0])" }
-            [pscustomobject]@{ Asked = @($answering.Asked); Warnings = @($ps.Streams.Warning | ForEach-Object { $_.Message }) -join "`n" }
+            [pscustomobject]@{ Asked = @($answering.Asked); Warnings = @($ps.Streams.Warning | ForEach-Object { $_.Message }) -join "`n"; Written = @($answering.Written) -join "`n" }
         } finally {
             $runspace.Dispose()
         }
@@ -163,6 +196,8 @@ Describe 'New-FeedbackService.ps1' {
             HttpsOnly  = $false
             UpdateTakes = $true
             SecretListFails = $false
+            Settings   = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            Roles      = @{}
         }
     }
 
@@ -384,6 +419,98 @@ Describe 'New-FeedbackService.ps1' {
         $yes.Warnings | Should -Not -Match 'mail-connection was not stored'
         ($global:FakeAz.Vault | Where-Object { $_.Uri -like '*/secrets/mail-connection*' }).Body | Should -Match 'not-a-real-key'
         ($global:FakeAz.Calls | Where-Object { $_ -like 'functionapp config appsettings set*' }) | Should -Match 'MAIL_SENDER=DoNotReply@mail.kainor.com'
+    }
+
+    It 'removes the key-based AzureWebJobsStorage a new function app is created with, after setting the identity one, and says so' {
+        $out = Invoke-Setup
+        $calls = @($global:FakeAz.Calls)
+        $set = [array]::FindIndex([string[]]$calls, [Predicate[string]] { param($c) $c -like 'functionapp config appsettings set*' })
+        $delete = [array]::FindIndex([string[]]$calls, [Predicate[string]] { param($c) $c -like 'functionapp config appsettings delete*' })
+        $set | Should -BeGreaterOrEqual 0
+        $delete | Should -BeGreaterThan $set
+        $calls[$delete] | Should -Match '--setting-names AzureWebJobsStorage --output none'
+        $global:FakeAz.Settings.Contains('AzureWebJobsStorage') | Should -BeFalse
+        $global:FakeAz.Settings.Contains('AzureWebJobsStorage__accountName') | Should -BeTrue
+        $out | Should -Match 'Removed the key-based AzureWebJobsStorage setting from kainor-feedback-prod-func'
+    }
+
+    It 'removes a key-based AzureWebJobsStorage from a function app that exists, and leaves an app without one alone' {
+        foreach ($thing in 'group', 'storage', 'table', 'workspace', 'insights', 'vault', 'function') { [void]$global:FakeAz.Exists.Add($thing) }
+        $global:FakeAz.Secrets = @('feedback-email-key', 'github-app-key')
+        $global:FakeAz.HttpsOnly = $true
+        foreach ($name in 'AzureWebJobsStorage', 'AzureWebJobsStorage__accountName', 'FEEDBACK_STORAGE_ACCOUNT') { [void]$global:FakeAz.Settings.Add($name) }
+        $out = Invoke-Setup
+        @($global:FakeAz.Calls | Where-Object { $_ -like 'functionapp config appsettings delete*' }).Count | Should -Be 1
+        $global:FakeAz.Settings.Contains('AzureWebJobsStorage') | Should -BeFalse
+        $out | Should -Match 'Removed the key-based AzureWebJobsStorage'
+
+        $global:FakeAz.Calls.Clear()
+        $out = Invoke-Setup
+        $global:FakeAz.Calls | Where-Object { $_ -like 'functionapp config appsettings delete*' } | Should -BeNullOrEmpty
+        $out | Should -Not -Match 'Removed the key-based'
+        $global:FakeAz.Settings.Contains('AzureWebJobsStorage__accountName') | Should -BeTrue
+    }
+
+    It 'shows the removal with -WhatIf and removes nothing, for a function app that exists and one it would create' {
+        foreach ($thing in 'group', 'storage', 'table', 'workspace', 'insights', 'vault', 'function') { [void]$global:FakeAz.Exists.Add($thing) }
+        $global:FakeAz.Secrets = @('feedback-email-key', 'github-app-key')
+        $global:FakeAz.HttpsOnly = $true
+        [void]$global:FakeAz.Settings.Add('AzureWebJobsStorage')
+        $shown = (Invoke-SetupAnswering -WhatIf -Parameters @{}).Written
+        $shown | Should -Match 'What if: .*Remove the key-based AzureWebJobsStorage setting'
+        Changes | Should -BeNullOrEmpty
+        $global:FakeAz.Settings.Contains('AzureWebJobsStorage') | Should -BeTrue
+
+        # Without the setting there, nothing to show.
+        [void]$global:FakeAz.Settings.Remove('AzureWebJobsStorage')
+        (Invoke-SetupAnswering -WhatIf -Parameters @{}).Written | Should -Not -Match 'AzureWebJobsStorage setting'
+
+        $global:FakeAz.Calls.Clear()
+        $global:FakeAz.Exists.Clear()
+        $shown = (Invoke-SetupAnswering -WhatIf -Parameters @{}).Written
+        $shown | Should -Match 'What if: .*Remove the key-based AzureWebJobsStorage setting'
+        Changes | Should -BeNullOrEmpty
+    }
+
+    It 'leaves the key-based AzureWebJobsStorage when the identity one was not set' {
+        foreach ($thing in 'group', 'storage', 'table', 'workspace', 'insights', 'vault', 'function') { [void]$global:FakeAz.Exists.Add($thing) }
+        $global:FakeAz.Secrets = @('feedback-email-key', 'github-app-key')
+        $global:FakeAz.HttpsOnly = $true
+        [void]$global:FakeAz.Settings.Add('AzureWebJobsStorage')
+        $answered = Invoke-SetupAnswering -No 'Set the app settings' -Parameters @{}
+        @($answered.Asked | Where-Object { $_ -like '*Set the app settings*' }).Count | Should -Be 1
+        @($answered.Asked | Where-Object { $_ -like '*AzureWebJobsStorage setting*' }).Count | Should -Be 0
+        $global:FakeAz.Calls | Where-Object { $_ -like 'functionapp config appsettings delete*' } | Should -BeNullOrEmpty
+        $global:FakeAz.Settings.Contains('AzureWebJobsStorage') | Should -BeTrue
+    }
+
+    It 'reports a role on the storage account or the vault beyond its list, and removes none' {
+        foreach ($thing in 'group', 'storage', 'table', 'workspace', 'insights', 'vault', 'function') { [void]$global:FakeAz.Exists.Add($thing) }
+        $global:FakeAz.Secrets = @('feedback-email-key', 'github-app-key')
+        $global:FakeAz.HttpsOnly = $true
+        $global:FakeAz.Roles['/storage'] = [System.Collections.Generic.List[string]]@('Storage Blob Data Owner', 'Storage Queue Data Contributor', 'Storage Table Data Contributor', 'Storage Blob Data Contributor')
+        $global:FakeAz.Roles['/vault'] = [System.Collections.Generic.List[string]]@('Key Vault Secrets User', 'Key Vault Secrets Officer')
+        $out = Invoke-Setup
+        $out | Should -Match 'also holds Storage Blob Data Contributor on kainorfeedbackprodst, which this script does not grant'
+        $out | Should -Match 'also holds Key Vault Secrets Officer on kainor-feedback-prod-kv'
+        $out | Should -Not -Match 'also holds Storage Blob Data Owner|also holds Storage Queue|also holds Storage Table|also holds Key Vault Secrets User'
+        $global:FakeAz.Calls | Where-Object { $_ -like 'role assignment create*' -or $_ -like 'role assignment delete*' } | Should -BeNullOrEmpty
+        $global:FakeAz.Roles['/storage'] | Should -Contain 'Storage Blob Data Contributor'
+        $global:FakeAz.Roles['/vault'] | Should -Contain 'Key Vault Secrets Officer'
+    }
+
+    It 'reports no extra role when the identity holds exactly its list, and reports with -WhatIf too' {
+        $out = Invoke-Setup
+        $out | Should -Not -Match 'also holds'
+
+        foreach ($thing in 'group', 'storage', 'table', 'workspace', 'insights', 'vault', 'function') { [void]$global:FakeAz.Exists.Add($thing) }
+        $global:FakeAz.Secrets = @('feedback-email-key', 'github-app-key')
+        $global:FakeAz.HttpsOnly = $true
+        $global:FakeAz.Roles['/storage'].Add('Storage Blob Data Contributor')
+        $global:FakeAz.Calls.Clear()
+        $out = Invoke-Setup -WhatIf
+        $out | Should -Match 'also holds Storage Blob Data Contributor on kainorfeedbackprodst'
+        Changes | Should -BeNullOrEmpty
     }
 
     It 'stores no mail secret with -WhatIf' {
