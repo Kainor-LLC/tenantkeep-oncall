@@ -472,17 +472,18 @@ final class SendFeedbackTests: XCTestCase {
 
     /// Loop FS1: the shipped Info.plist names the published service, and it reads as a valid
     /// base address, so a device with App Attest sends from the app. The simulator has no App
-    /// Attest, so here the screen offers email for that reason and never for the build's, and
-    /// nothing in the test host reaches the service.
+    /// Attest, so here the screen offers email for that reason and never for the build's.
     func testThisBuildCarriesThePublishedServiceAddress() throws {
         let shipped = "https://kainor-feedback-prod-func.azurewebsites.net"
-        XCTAssertEqual(FeedbackRoute.bundledAddress, shipped, "the Info.plist key names the published service")
-        let base = try XCTUnwrap(FeedbackRoute.serviceURL(FeedbackRoute.bundledAddress), "the shipped address parses")
+        let inPlist = Bundle.main.object(forInfoDictionaryKey: FeedbackRoute.infoKey) as? String
+        XCTAssertEqual(inPlist, shipped, "the Info.plist key names the published service")
+        XCTAssertEqual(FeedbackRoute.address(bundled: inPlist, hostsTests: false), shipped, "outside a test host the app sends to it")
+        let base = try XCTUnwrap(FeedbackRoute.serviceURL(inPlist), "the shipped address parses")
         XCTAssertEqual(base.absoluteString, shipped)
         XCTAssertEqual(base.scheme, "https")
         XCTAssertEqual(base.host, "kainor-feedback-prod-func.azurewebsites.net")
         XCTAssertEqual(base.path, "", "routes at the root, no /api")
-        XCTAssertEqual(FeedbackRoute.decide(feedbackDisabled: false, serviceAddress: FeedbackRoute.bundledAddress, attestSupported: true),
+        XCTAssertEqual(FeedbackRoute.decide(feedbackDisabled: false, serviceAddress: inPlist, attestSupported: true),
                        .inApp(base), "with App Attest, Send Feedback sends from the app")
 
         let model = SendFeedbackModel.live(config: ManagedConfiguration())
@@ -490,6 +491,25 @@ final class SendFeedbackTests: XCTestCase {
         if !DeviceAppAttest().isSupported {
             XCTAssertEqual(model.route, .emailOnly(.attestUnsupported))
             XCTAssertFalse(model.sendOffered)
+        }
+    }
+
+    /// Loop FS1b (FS1's review note R2-1): nothing in the test host reaches the published
+    /// service, whether or not the device has App Attest. The live routes of Send Feedback,
+    /// My Requests and Notify me of replies all read `FeedbackRoute.bundledAddress`, which in
+    /// this process is the test address, so with App Attest the one sender they can build is
+    /// at that address. The screen's own model is checked whenever the device has App Attest.
+    func testTheTestHostNeverHasThePublishedServiceAddress() throws {
+        let published = try XCTUnwrap(URL(string: "https://kainor-feedback-prod-func.azurewebsites.net"))
+        XCTAssertTrue(FeedbackRoute.processHostsTests, "the app's test host is seen as one")
+        XCTAssertEqual(FeedbackRoute.bundledAddress, FeedbackRoute.testHostAddress)
+        let base = try XCTUnwrap(FeedbackRoute.serviceURL(FeedbackRoute.bundledAddress))
+        XCTAssertNotEqual(base.host, published.host)
+        let withAttest = FeedbackRoute.decide(feedbackDisabled: false, serviceAddress: FeedbackRoute.bundledAddress, attestSupported: true)
+        XCTAssertEqual(withAttest, .inApp(base), "with App Attest, the only sender is at the test address")
+        XCTAssertNotEqual(withAttest, .inApp(published))
+        if DeviceAppAttest().isSupported {
+            XCTAssertEqual(SendFeedbackModel.live(config: ManagedConfiguration()).route, .inApp(base))
         }
     }
 

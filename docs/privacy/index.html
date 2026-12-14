@@ -87,7 +87,7 @@
     <div class="head-main">
       <span class="eyebrow">TenantKeep On-Call</span>
       <h1 class="display">Privacy Policy</h1>
-      <p class="updated">Effective 12 December 2026</p>
+      <p class="updated">Effective 13 December 2026</p>
     </div>
   </div>
 </header>
@@ -467,14 +467,6 @@
     send that email, and it then reaches us as any email does. The rest of this section is about
     sending from the app, to Kainor's feedback service at
     <code>kainor-feedback-prod-func.azurewebsites.net</code>.</p>
-    <p><strong>Not available yet.</strong> Two parts of the service are not set up yet: the key it
-    needs to send a notification through Apple, and the mail sender for a recovery code. Until each
-    is, the service turns down Notify me of replies being turned on, and Find my requests, and keeps
-    nothing from the request it turns down: not the push address, not the email you type. A phone
-    that has not yet proved itself to the service does that first, as described under Proving it is
-    the app below, and the service keeps that key and the challenge it used as What the service
-    keeps says. Turning Notify me of replies off is
-    still taken. What follows describes both as they work once they are set up.</p>
     <p><strong>What a send from the app carries.</strong> The kind, your text (up to 5,000 characters),
     the diagnostic report if you leave <em>Attach diagnostic report</em> on (it starts on for bugs, and
     you can read it first), a reply email only if you type one (it is never filled in from your
@@ -525,8 +517,9 @@
     removes the address.</p>
     <p><strong>Finding your requests again.</strong> On a new phone, or after the app was deleted,
     <em>Find my requests</em> takes the email you gave with your requests. If any of them carries it, the
-    service emails a six-digit code to it, through Microsoft's Azure Communication Services from a Kainor
-    address, with no tracking; the answer is the same whether or not it did. The code lasts ten minutes
+    service emails a six-digit code to it from DoNotReply@mail.kainor.com, through Microsoft's Azure
+    Communication Services, with no tracking and with its data kept in the United States; the answer
+    is the same whether or not it did. The code lasts ten minutes
     and allows five tries. An address gets at most five codes and fifteen wrong tries a day, counted
     in UTC. The right code gives your requests new reply tokens on this phone, the old ones stop
     working, and any push address held for them is deleted.</p>

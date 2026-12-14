@@ -239,8 +239,31 @@ public enum FeedbackRoute: Equatable, Sendable {
         return URL(string: trimmed)
     }
 
-    /// The address in this build's Info.plist.
+    /// The address the app sends to: the one in this build's Info.plist, except in a debug
+    /// build's process that hosts an XCTest run, where it is `testHostAddress` (loop FS1b,
+    /// FS1's review note R2-1). So no test reaches the published service, also on a device
+    /// with App Attest. Every live route in the app reads it here.
     public static var bundledAddress: String? {
-        Bundle.main.object(forInfoDictionaryKey: infoKey) as? String
+        address(bundled: Bundle.main.object(forInfoDictionaryKey: infoKey) as? String, hostsTests: processHostsTests)
+    }
+
+    /// The address used in a process that hosts tests. `.invalid` never resolves.
+    public static let testHostAddress = "https://feedback.example.invalid"
+
+    /// The bundled address, or `testHostAddress` when the process hosts tests.
+    public static func address(bundled: String?, hostsTests: Bool) -> String? {
+        hostsTests ? testHostAddress : bundled
+    }
+
+    /// True when this process hosts an XCTest run. Debug builds only: a Release build always
+    /// uses the bundled address.
+    public static var processHostsTests: Bool {
+        #if DEBUG
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestConfigurationFilePath"] != nil || environment["XCTestSessionIdentifier"] != nil
+            || environment["XCTestBundlePath"] != nil || NSClassFromString("XCTestCase") != nil
+        #else
+        return false
+        #endif
     }
 }
