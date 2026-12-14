@@ -6,6 +6,7 @@ import DiagnosticsKit
 import InventoryKit
 import LicensingKit
 import PlatformSecurity
+import PrivilegedAccessKit
 import SwiftUI
 @testable import TenantKeepOnCall
 
@@ -170,6 +171,7 @@ final class RevealRefusalNextStepTests: XCTestCase {
     private func live(_ error: AuthError, noting detail: AuthFailureDetail?, then prompt: Prompt? = nil,
                       inEntra: Bool = false,
                       provider: (any LocalAdminCredentialProviding)? = nil,
+                      bitLocker: (any BitLockerKeyProviding)? = nil,
                       device: ManagedDeviceSummary? = nil) -> Run {
         let answer = SignInAnswer(error, noting: detail, then: prompt)
         let auth = RefusingAuth(answer: answer)
@@ -179,7 +181,7 @@ final class RevealRefusalNextStepTests: XCTestCase {
         let screen = DeviceDetailModel(
             device: device ?? windows,
             provider: provider ?? WindowsLapsProvider(auth: auth),
-            bitLocker: BitLockerService(auth: auth),
+            bitLocker: bitLocker ?? BitLockerService(auth: auth),
             isDemo: false,
             meter: meter,
             bitLockerApprovalLink: {
@@ -750,5 +752,261 @@ final class RevealRefusalNextStepTests: XCTestCase {
                        "TenantKeep couldn't open Microsoft's sign-in page for the password, so the password wasn't shown. Bring TenantKeep to the front and try again.")
         XCTAssertEqual(DeviceDetailModel.describeFileVaultReveal(notShown),
                        "TenantKeep couldn't open Microsoft's sign-in page for the recovery key, so the key wasn't shown. Bring TenantKeep to the front and try again.")
+    }
+
+    // MARK: - where Sign in again shows, the key list's ask, Activate your role (I1d)
+
+    /// A claims challenge carrying `scopes`, as a reader hands it on.
+    private func claimsChallenge(_ scopes: [String]) -> CredentialError {
+        let claims = #"{"access_token":{"nbf":{"essential":true,"value":"1764032400"}}}"#
+        return .signInRenewal(SignInRenewal(challenge: ClaimsChallenge(json: claims)!, scopes: scopes, auth: QuietAuth()))
+    }
+
+    /// The page with readers whose answers change between taps: the password's rotation
+    /// details and reveal, and the key's reveal.
+    private func switching(metadata: Error? = nil, password: Error?, key keyError: Error?)
+        -> (run: Run, password: SwitchingPassword, keys: SwitchingBitLocker) {
+        let password = SwitchingPassword(metadata: metadata, reveal: password)
+        let keys = SwitchingBitLocker(reveal: keyError)
+        let run = live(.consentRequired, noting: nil, provider: password, bitLocker: keys)
+        return (run, password, keys)
+    }
+
+    /// I1d items 1 to 3: a claims challenge on a key reveal offers Sign in again with the key
+    /// reveal's own line (BitLocker Recovery Keys'), not the password's; on a password reveal,
+    /// the reverse; and the next reveal takes the last one's away, wherever it was, as it does
+    /// the failure line. A reveal that fails some other way still clears it as it starts.
+    func testAKeyRevealsSignInAgainIsBitLockersAndThePasswordsIsThePasswords() async {
+        let page = switching(password: claimsChallenge([LapsCredentialScopes.reveal]),
+                             key: claimsChallenge([LapsCredentialScopes.bitLockerKeys]))
+        let screen = page.run.screen
+
+        await screen.revealBitLockerKey(key)
+        XCTAssertEqual(screen.keyRevealSignInLine, SignInRenewal.needsRenewingLine)
+        XCTAssertTrue(screen.keyRevealSignIn.offer.isOffered)
+        XCTAssertNil(screen.credentialSignInLine, "nothing under the password")
+        XCTAssertFalse(screen.credentialSignIn.offer.metChallenge)
+
+        await screen.reveal()
+        XCTAssertEqual(screen.credentialSignInLine, SignInRenewal.needsRenewingLine)
+        XCTAssertTrue(screen.credentialSignIn.offer.isOffered)
+        XCTAssertNil(screen.keyRevealSignInLine, "the key's Sign in again is gone")
+        XCTAssertFalse(screen.keyRevealSignIn.offer.metChallenge)
+
+        await screen.revealBitLockerKey(key)
+        XCTAssertEqual(screen.keyRevealSignInLine, SignInRenewal.needsRenewingLine)
+        XCTAssertNil(screen.credentialSignInLine, "the password's Sign in again is gone")
+
+        // A password reveal that fails on the connection, with no challenge, still takes the
+        // key's away: it goes when the reveal starts, not with the password's own answer.
+        page.password.set(reveal: URLError(.networkConnectionLost))
+        await screen.reveal()
+        XCTAssertNil(screen.keyRevealSignInLine)
+        XCTAssertNotNil(screen.passwordErrorMessage)
+
+        // And the other way.
+        page.password.set(reveal: claimsChallenge([LapsCredentialScopes.reveal]))
+        await screen.reveal()
+        XCTAssertNotNil(screen.credentialSignInLine)
+        page.keys.set(reveal: URLError(.networkConnectionLost))
+        await screen.revealBitLockerKey(key)
+        XCTAssertNil(screen.credentialSignInLine)
+        XCTAssertNotNil(screen.bitLockerRevealErrorMessage)
+        nothingShownOrCharged(page.run, "challenges")
+    }
+
+    /// The rotation details' Sign in again is not a reveal's: a key reveal leaves it under the
+    /// password, and its own shows under BitLocker beside it.
+    func testAKeyRevealLeavesTheRotationDetailsSignInAgain() async {
+        let page = switching(metadata: claimsChallenge([LapsCredentialScopes.metadataBasic]), password: nil,
+                             key: claimsChallenge([LapsCredentialScopes.bitLockerKeys]))
+        let screen = page.run.screen
+        await screen.loadMetadata()
+        XCTAssertTrue(screen.credentialSignIn.offer.isWaiting(on: DeviceDetailModel.metadataRead))
+
+        await screen.revealBitLockerKey(key)
+        XCTAssertEqual(screen.credentialSignInLine, SignInRenewal.needsRenewingLine, "the rotation details' stays")
+        XCTAssertTrue(screen.credentialSignIn.offer.isWaiting(on: DeviceDetailModel.metadataRead))
+        XCTAssertEqual(screen.keyRevealSignInLine, SignInRenewal.needsRenewingLine)
+    }
+
+    /// Hosts the page as the app shows it on an iPhone, tall enough for every section.
+    private func host(_ view: DeviceDetailView) throws -> UIWindow {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 400, height: 4000)
+        window.traitOverrides.horizontalSizeClass = .compact
+        window.rootViewController = UIHostingController(rootView: NavigationStack { view })
+        window.isHidden = false
+        window.layoutIfNeeded()
+        return window
+    }
+
+    /// Runs `body` with the accessibility tree built, as VoiceOver would have it.
+    private func withAccessibility(_ body: () async throws -> Void) async throws {
+        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW), "libAccessibility")
+        typealias Enabled = @convention(c) () -> Bool
+        typealias SetEnabled = @convention(c) (Bool) -> Void
+        let enabled = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSApplicationAccessibilityEnabled")), to: Enabled.self)
+        let setEnabled = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSApplicationAccessibilitySetEnabled")), to: SetEnabled.self)
+        let wasEnabled = enabled()
+        setEnabled(true)
+        defer { setEnabled(wasEnabled) }
+        try await body()
+    }
+
+    /// The drawn labels with where each sits, once `wanted` shows, or after three seconds.
+    private func drawn(in window: UIWindow, showing wanted: (String) -> Bool) async throws -> [(label: String, y: CGFloat)] {
+        let root = try XCTUnwrap(window.rootViewController?.view)
+        for _ in 0..<30 {
+            root.setNeedsLayout()
+            root.layoutIfNeeded()
+            if placed(root).contains(where: { wanted($0.label) }) { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return placed(root)
+    }
+
+    /// Every section a label equal to `text` is drawn in: "password" between the Local
+    /// Administrator Password and BitLocker Recovery Keys headers, "keys" after the second,
+    /// "above both" before the first. Empty when it is not drawn. A set: one control is
+    /// read more than once, by its cell and by itself.
+    private func sections(of text: String, in read: [(label: String, y: CGFloat)]) -> Set<String> {
+        guard let password = read.first(where: { $0.label == "Local Administrator Password" })?.y,
+              let keys = read.first(where: { $0.label == "BitLocker Recovery Keys" })?.y else { return ["headers not drawn"] }
+        return Set(read.filter { $0.label == text }.map { at in
+            if at.y > password && at.y < keys { return "password" }
+            if at.y > keys { return "keys" }
+            return "above both"
+        })
+    }
+
+    /// I1d item 3, as the screen draws it: after a claims challenge on a key reveal, its line
+    /// and Sign in again are drawn under BitLocker Recovery Keys and nowhere under the
+    /// password; after one on a password reveal, under the password and nowhere under
+    /// BitLocker.
+    func testTheScreenDrawsEachRevealsSignInAgainInItsOwnSection() async throws {
+        try await withAccessibility {
+            let page = switching(password: claimsChallenge([LapsCredentialScopes.reveal]),
+                                 key: claimsChallenge([LapsCredentialScopes.bitLockerKeys]))
+            let window = try host(DeviceDetailView(model: page.run.screen))
+            defer { window.isHidden = true }
+            try? await Task.sleep(for: .seconds(1))
+            let line = SignInRenewal.needsRenewingLine, button = "Sign in again"
+
+            await page.run.screen.revealBitLockerKey(key)
+            let afterKey = try await drawn(in: window) { $0 == line }
+            XCTAssertEqual(sections(of: line, in: afterKey), ["keys"], "\(afterKey)")
+            XCTAssertEqual(sections(of: button, in: afterKey), ["keys"], "\(afterKey)")
+
+            await page.run.screen.reveal()
+            let afterPassword = try await drawn(in: window) { [self] _ in
+                sections(of: line, in: placed(window)) == ["password"]
+            }
+            XCTAssertEqual(sections(of: line, in: afterPassword), ["password"], "\(afterPassword)")
+            XCTAssertEqual(sections(of: button, in: afterPassword), ["password"], "\(afterPassword)")
+        }
+    }
+
+    /// I1d item 5 (I1c's review, R2-2): after a key reveal refused for want of a role, with
+    /// role activation on, Activate your role is drawn under BitLocker Recovery Keys and not
+    /// under the password; after a password reveal refused the same way, under the password.
+    func testTheScreenDrawsActivateYourRoleUnderTheRefusedReveal() async throws {
+        let was = AppSettings.shared.privilegedActivationEnabled
+        AppSettings.shared.privilegedActivationEnabled = true
+        defer { AppSettings.shared.privilegedActivationEnabled = was }
+        try await withAccessibility {
+            let page = switching(password: CredentialError.notAuthorized, key: CredentialError.notAuthorized)
+            let sheet = {
+                PrivilegedAccessView(deviceName: nil,
+                                     loadEligible: { .success([]) },
+                                     activate: { _, _, _, _, _ in .failure(.noEligibleAccess) },
+                                     requestConsent: nil,
+                                     policy: { _ in .unknown })
+            }
+            let window = try host(DeviceDetailView(model: page.run.screen, privilegedSheet: sheet, settings: .shared))
+            defer { window.isHidden = true }
+            try? await Task.sleep(for: .seconds(1))
+            let activate = "Activate your role"
+
+            await page.run.screen.revealBitLockerKey(key)
+            XCTAssertTrue(page.run.screen.lastFailureWasMissingRole)
+            let afterKey = try await drawn(in: window) { $0 == activate }
+            XCTAssertEqual(sections(of: activate, in: afterKey), ["keys"], "\(afterKey)")
+
+            await page.run.screen.reveal()
+            let afterPassword = try await drawn(in: window) { [self] _ in
+                sections(of: activate, in: placed(window)) == ["password"]
+            }
+            XCTAssertEqual(sections(of: activate, in: afterPassword), ["password"], "\(afterPassword)")
+        }
+    }
+
+    /// I1d item 4 (I1c's review, R1-3): the key list's Ask for permission follows the
+    /// reveal's rule. Where Microsoft's sign-in page could not be shown, or the ask dropped on
+    /// the connection, it offers no approval link; a failure Microsoft gave unnamed still gets
+    /// it, as before.
+    func testTheKeyListsAskOffersNoLinkForAPageNotShownOrADroppedConnection() async {
+        let dropped = AuthFailureDetail(step: .tokenInteractive, urlErrorCode: -1005)
+        let cases: [(AuthError, AuthFailureDetail?, Bool)] = [
+            (.signInPageNotShown, nil, false),
+            (.underlying("MSAL error"), dropped, false),
+            (.underlying("MSAL error -50000"), nil, true),
+            (.consentRequired, consentRefused, true),
+        ]
+        for (error, detail, offered) in cases {
+            let run = live(.interactionRequired, noting: nil)
+            await run.screen.loadBitLockerKeys()
+            XCTAssertTrue(run.screen.bitLockerListNeedsPermission, "\(error)")
+            run.answer.set(error, noting: detail)
+            await run.screen.askForBitLockerListPermission()
+            XCTAssertNotNil(run.screen.bitLockerPermissionNote, "\(error)")
+            XCTAssertEqual(run.screen.bitLockerApprovalURL != nil, offered, "\(error) \(String(describing: detail))")
+            XCTAssertEqual(run.built.bitLocker, offered ? 1 : 0, "\(error)")
+            XCTAssertTrue(run.screen.bitLockerListNeedsPermission, "\(error): still offers to ask")
+        }
+    }
+}
+
+/// A password reader whose rotation details and reveal answers change between taps.
+private final class SwitchingPassword: LocalAdminCredentialProviding, @unchecked Sendable {
+    let platform: DevicePlatform = .windows
+    let capabilities = CredentialCapabilities(supportsMetadata: true, supportsReveal: true, usesBetaAPI: false,
+                                              offersPortalHandoff: false, unavailabilityReason: nil)
+    let metadataScopes = [LapsCredentialScopes.metadataBasic]
+    let revealScopes = [LapsCredentialScopes.reveal]
+    private let lock = NSLock()
+    private var metadataError: Error?
+    private var revealError: Error?
+    init(metadata: Error?, reveal: Error?) { metadataError = metadata; revealError = reveal }
+    func set(reveal error: Error?) { lock.withLock { revealError = error } }
+
+    func metadata(for target: DeviceCredentialTarget) async throws -> CredentialMetadata {
+        if let error = lock.withLock({ metadataError }) { throw error }
+        return CredentialMetadata(lastBackupDateTime: nil, lastRotationDateTime: nil)
+    }
+    func reveal(for target: DeviceCredentialTarget) async throws -> RevealedCredential {
+        if let error = lock.withLock({ revealError }) { throw error }
+        XCTFail("every reveal here is refused")
+        throw CredentialError.notAuthorized
+    }
+    func portalURL(for target: DeviceCredentialTarget) -> URL? { nil }
+}
+
+/// A BitLocker reader whose key reveal answer changes between taps. The list has one key.
+private final class SwitchingBitLocker: BitLockerKeyProviding, @unchecked Sendable {
+    let listScopes = [LapsCredentialScopes.bitLockerKeysBasic]
+    let revealScopes = [LapsCredentialScopes.bitLockerKeys]
+    private let lock = NSLock()
+    private var revealError: Error?
+    init(reveal: Error?) { revealError = reveal }
+    func set(reveal error: Error?) { lock.withLock { revealError = error } }
+
+    func keys(forEntraDeviceId entraDeviceId: String) async throws -> [BitLockerKeyInfo] { [key] }
+    func requestListPermission() async throws {}
+    func reveal(keyId: String, info: BitLockerKeyInfo) async throws -> RevealedRecoveryKey {
+        if let error = lock.withLock({ revealError }) { throw error }
+        XCTFail("every reveal here is refused")
+        throw CredentialError.notAuthorized
     }
 }

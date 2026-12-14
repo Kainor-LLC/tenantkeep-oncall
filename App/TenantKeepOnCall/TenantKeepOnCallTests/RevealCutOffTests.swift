@@ -326,6 +326,11 @@ final class RevealCutOffTests: XCTestCase {
             if path == .fileVault {
                 XCTAssertTrue(run.screen.fileVaultSignIn.offer.isOffered)
                 XCTAssertEqual(run.screen.fileVaultSignIn.offer.line, SignInRenewal.needsRenewingLine)
+            } else if path == .bitLocker {
+                // A key reveal's is its own, under BitLocker Recovery Keys (I1d).
+                XCTAssertTrue(run.screen.keyRevealSignIn.offer.isOffered)
+                XCTAssertEqual(run.screen.keyRevealSignInLine, SignInRenewal.needsRenewingLine)
+                XCTAssertNil(run.screen.credentialSignInLine)
             } else {
                 XCTAssertTrue(run.screen.credentialSignIn.offer.isOffered, "\(path)")
                 XCTAssertEqual(run.screen.credentialSignInLine, SignInRenewal.needsRenewingLine, "\(path)")

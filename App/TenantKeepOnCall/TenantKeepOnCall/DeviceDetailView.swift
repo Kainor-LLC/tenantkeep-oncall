@@ -68,16 +68,27 @@ final class DeviceDetailModel {
     /// and it would break silently, the button would just stop appearing.
     var lastFailureWasMissingRole = false
     var statusNote: String?
-    /// Sign in again, for the password and key reveals and the rotation details, whose
-    /// errors show in the credential section, when Microsoft refused one with a claims
-    /// challenge. A reveal made again after signing in starts from the meter, then the gate.
+    /// Sign in again, for the password reveal and the rotation details, whose errors show in
+    /// the credential section, when Microsoft refused one with a claims challenge. A reveal
+    /// made again after signing in starts from the meter, then the gate.
     let credentialSignIn = SignInAgain()
+    /// Sign in again, for the BitLocker key reveals, shown at the top of BitLocker Recovery
+    /// Keys with the key reveal's failure line (I1d item 1). Until I1d the key reveals shared
+    /// `credentialSignIn`, so their line showed under the password.
+    let keyRevealSignIn = SignInAgain()
+    /// The read `credentialSignIn` last heard about: the rotation details or the password
+    /// reveal. A key reveal's start takes the password reveal's line away and leaves the
+    /// rotation details' (I1d item 2).
+    @ObservationIgnored private var credentialSignInRead: String?
     /// Sign in again, for the BitLocker key list.
     let keysSignIn = SignInAgain()
     /// What the credential section says while its last read has met a claims challenge, with
     /// Sign in again under it. Apart from `errorMessage`, so the line goes when that read is
     /// answered, and the button is never drawn under a line about something else.
     var credentialSignInLine: String? { credentialSignIn.offer.line }
+    /// What BitLocker Recovery Keys says at its top while the last key reveal has met a
+    /// claims challenge, with Sign in again under it.
+    var keyRevealSignInLine: String? { keyRevealSignIn.offer.line }
     /// The credential section's reads, as `credentialSignIn` names them.
     static let metadataRead = "metadata"
     static let passwordRead = "password"
@@ -496,6 +507,7 @@ final class DeviceDetailModel {
         do {
             metadata = try await provider.metadata(for: device.credentialTarget)
             credentialSignIn.readAnswered(read: Self.metadataRead)
+            credentialSignInRead = Self.metadataRead
         } catch {
             // Metadata failing is not worth an alarming error: the reveal path can still
             // work. Note it quietly. Except a claims challenge: the reveal would meet one
@@ -505,14 +517,16 @@ final class DeviceDetailModel {
                 await self?.loadMetadata()
                 await self?.readWaitingAgain(except: .credential)
             } != nil
+            credentialSignInRead = Self.metadataRead
             if !challenged {
                 statusNote = Self.metadataNote(for: error, platform: device.platform)
             }
         }
     }
 
-    /// The screen's sections that offer Sign in again.
-    private enum SignInSection { case credential, keys, record, fileVault }
+    /// The screen's sections that offer Sign in again. `keyReveal` is the key reveals' line
+    /// at the top of BitLocker Recovery Keys: none of the three reads below is its own.
+    private enum SignInSection { case credential, keys, keyReveal, record, fileVault }
 
     /// The Management section's model, once the device actions have built it. Weak: the
     /// actions container owns it.
@@ -544,6 +558,8 @@ final class DeviceDetailModel {
         errorMessage = nil
         errorPlace = .password
         fileVaultError = nil
+        // A key reveal's Sign in again goes with its failure line: one at a time (I1d item 2).
+        withdraw(keyRevealSignIn)
         lastFailureWasMissingRole = false
         statusNote = nil
         clearRevealApproval()
@@ -637,6 +653,7 @@ final class DeviceDetailModel {
             revealedItem = .lapsPassword
             beginVisibleWindow()
             credentialSignIn.readAnswered(read: Self.passwordRead)
+            credentialSignInRead = Self.passwordRead
             // Charge only now. A cancelled prompt, a permission error or a network
             // failure must never cost a credit, the user pays for reveals that actually
             // produced a password, and nothing else.
@@ -652,6 +669,7 @@ final class DeviceDetailModel {
                 await self?.reveal()
                 await self?.readWaitingAgain(except: .credential)
             } != nil
+            credentialSignInRead = Self.passwordRead
             // A Mac's password asks for its permission at the Settings switch, not here, so
             // the code and the approval link are the Windows password's (I1b).
             let windows = device.platform == .windows
@@ -716,11 +734,18 @@ final class DeviceDetailModel {
         bitLockerPermissionNote = nil
         bitLockerApprovalURL = nil
         bitLockerApprovalInEntraShown = false
+        // Microsoft's code for this ask's own token request, so a dropped connection is told
+        // from a refusal, as a reveal's is (`revealSignInDetail`).
+        let note = TokenRequestNote()
         do {
-            try await bitLocker.requestListPermission()
+            try await TokenRequestNote.$current.withValue(note) {
+                try await bitLocker.requestListPermission()
+            }
         } catch {
             bitLockerPermissionNote = Self.describeBitLockerPermission(error)
-            if Self.anAdministratorMayHaveToApprove(error) {
+            // The reveal's rule (I1d item 4): no link where Microsoft's page could not be
+            // shown, or where the ask dropped on the connection, since no approval mends either.
+            if Self.revealMayNeedApproval(error, detail: Self.revealSignInDetail(error, noted: note)) {
                 if bitLockerApprovalInEntra {
                     bitLockerApprovalInEntraShown = true
                 } else {
@@ -768,6 +793,15 @@ final class DeviceDetailModel {
     }
 
     // MARK: - a refused reveal's next step (I1b)
+
+    /// Takes a reveal's Sign in again line off screen when another reveal starts. An empty
+    /// outcome withdraws the offer and keeps which reads have had their sign-in, so a reveal
+    /// that is still refused after one says so again rather than offering it a second time.
+    /// A sign-in already with Microsoft is left to finish.
+    private func withdraw(_ signIn: SignInAgain) {
+        _ = signIn.readsEnded([])
+        if signIn === credentialSignIn { credentialSignInRead = nil }
+    }
 
     private func clearRevealApproval() {
         revealApprovalURL = nil
@@ -842,6 +876,9 @@ final class DeviceDetailModel {
         errorMessage = nil
         errorPlace = .bitLockerKey(id: info.id)
         fileVaultError = nil
+        // The password reveal's Sign in again goes with its failure line; the rotation
+        // details' stays, as it is not a reveal's (I1d item 2).
+        if credentialSignInRead == Self.passwordRead { withdraw(credentialSignIn) }
         lastFailureWasMissingRole = false
         statusNote = nil
         clearRevealApproval()
@@ -890,16 +927,16 @@ final class DeviceDetailModel {
             revealedKeyInfo = info
             revealedItem = .bitLockerKey(id: info.id)
             beginVisibleWindow()
-            credentialSignIn.readAnswered(read: Self.keyRead)
+            keyRevealSignIn.readAnswered(read: Self.keyRead)
             remainingReveals = meter.recordReveal(deviceIdentifier: device.id, isPro: isPro)
             NotificationCenter.default.post(name: .revealMeterDidChange, object: nil)
             await Self.record(.credentialReveal, .success,
                               endpoint: "/v1.0/informationProtection/bitlocker/recoveryKeys/{id}",
                               platform: device.platform, since: started, demo: isDemo)
         } catch {
-            let challenged = credentialSignIn.readFailed(error, read: Self.keyRead) { [weak self] in
+            let challenged = keyRevealSignIn.readFailed(error, read: Self.keyRead) { [weak self] in
                 await self?.revealBitLockerKey(info)
-                await self?.readWaitingAgain(except: .credential)
+                await self?.readWaitingAgain(except: .keyReveal)
             } != nil
             let signIn = Self.revealSignInDetail(error, noted: note)
             if !challenged {
@@ -1955,7 +1992,14 @@ struct DeviceDetailView: View {
             Section {
                 // A key reveal's failure, at the top of the section, whatever the list below
                 // shows (I1c item 1). The list's own failure and its Ask for permission rows
-                // are below, as they were.
+                // are below, as they were. A key reveal's Sign in again shows here too, not
+                // under the password (I1d item 1).
+                if let line = model.keyRevealSignInLine {
+                    Text(line)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                    SignInAgainButton(signIn: model.keyRevealSignIn)
+                }
                 if let error = model.bitLockerRevealErrorMessage {
                     revealFailureRows(error)
                 }
