@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 <#
 .SYNOPSIS
-    Sets up the feedback service's Azure side (FEEDBACK-PLAN.md, loop F2). Not run yet.
+    Sets up the feedback service's Azure side (FEEDBACK-PLAN.md, loop F2).
 
 .DESCRIPTION
     Run in Kainor's subscription, signed in with the Azure CLI (az login --tenant kainor.com),

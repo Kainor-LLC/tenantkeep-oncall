@@ -499,7 +499,11 @@ final class SendFeedbackTests: XCTestCase {
     /// reply email and the optional diagnostic report, each linked, not tracking, for App
     /// Functionality. It reads the manifest Xcode copied into the host app, so a manifest that
     /// loses one of them, or is left out of the app, fails it.
-    func testThePrivacyManifestDeclaresWhatSendFeedbackCollects() throws {
+    ///
+    /// Loop FS3b (FS3's review note R1-1): it also declares Device ID, for the push address the
+    /// feedback service keeps while Notify me of replies is on and the alert service keeps
+    /// while Instant alerts is on, so exactly four types.
+    func testThePrivacyManifestDeclaresExactlyTheCollectedTypes() throws {
         let url = try XCTUnwrap(Bundle.main.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"),
                                 "the app carries its privacy manifest")
         let data = try Data(contentsOf: url)
@@ -508,9 +512,10 @@ final class SendFeedbackTests: XCTestCase {
         let collected = try XCTUnwrap(manifest["NSPrivacyCollectedDataTypes"] as? [[String: Any]])
         let expected = ["NSPrivacyCollectedDataTypeCustomerSupport",
                         "NSPrivacyCollectedDataTypeEmailAddress",
-                        "NSPrivacyCollectedDataTypeOtherDiagnosticData"]
+                        "NSPrivacyCollectedDataTypeOtherDiagnosticData",
+                        "NSPrivacyCollectedDataTypeDeviceID"]
         let declared = collected.compactMap { $0["NSPrivacyCollectedDataType"] as? String }
-        XCTAssertEqual(declared.sorted(), expected.sorted(), "exactly the three Send Feedback types")
+        XCTAssertEqual(declared.sorted(), expected.sorted(), "exactly the three Send Feedback types and Device ID")
         XCTAssertEqual(Set(declared).count, declared.count, "each declared once")
         for entry in collected {
             let type = entry["NSPrivacyCollectedDataType"] as? String ?? "?"

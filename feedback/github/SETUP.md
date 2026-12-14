@@ -1,6 +1,8 @@
 # Setting Up the Feedback Repositories
 
-Every step here is Connor's, in this order. Nothing in this repository creates a repository, a key, a token or a secret. The commands are PowerShell with the GitHub CLI (`gh`), signed in as an owner of Kainor-LLC. None of it has been run.
+Every step here is Connor's, in this order. Nothing in this repository creates a repository, a key, a token or a secret. The commands are PowerShell with the GitHub CLI (`gh`), signed in as an owner of Kainor-LLC.
+
+Where it stands on 13 December 2026: steps 1 to 3 and 10 are done (the private repository and its labels, the public repository, the GitHub App on both). Steps 4 to 9 and 11 are not. Checked with `gh` that day: the private repository has no Actions variables, no Actions secrets and no workflows (it is empty), LAPSlock-internal has no deploy key, and `pre-push-scan.sh` has no `--export-patterns` option. The Project (step 4) and the mail settings (step 11) were not checked, because the session's `gh` lacks the scopes to read them.
 
 What it sets up: the private repository where the feedback service opens an issue for each request, the public repository where what Connor publishes appears, the two workflows in the private repository (`workflows/publish.yml` and `workflows/status-sync.yml` here), and the mail that tells Connor a request has landed.
 
