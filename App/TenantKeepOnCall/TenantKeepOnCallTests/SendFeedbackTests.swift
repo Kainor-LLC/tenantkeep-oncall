@@ -519,9 +519,14 @@ final class SendFeedbackTests: XCTestCase {
     /// turned off (the push route) and an owed off (the push service base). A live route that
     /// read `TKFeedbackServiceURL` itself would hand its sender the published address here,
     /// and this fails. Only the item, App Attest and the sender are the test's.
+    ///
+    /// Loop FS1d (FS1c's review note R1-1): the test sets the organization's switch itself
+    /// and never skips. The first two stages run with `feedback.disabled` cleared; the owed off
+    /// runs with it on, since the service base ignores it; the settings are cleared afterwards.
     func testTheLiveInboxAndPushRoutesHandTheirSenderTheTestAddress() async throws {
-        try XCTSkipIf(ManagedConfigStore.shared.config.feedbackDisabled,
-                      "the test host's managed configuration turns feedback off, so no route sends")
+        await resetManagedConfiguration()
+        addTeardownBlock { await resetManagedConfiguration() }
+        XCTAssertFalse(ManagedConfigStore.shared.config.feedbackDisabled, "the first two stages run with feedback on")
         let expected = try XCTUnwrap(FeedbackRoute.serviceURL(FeedbackRoute.testHostAddress))
         let published = try XCTUnwrap(URL(string: "https://kainor-feedback-prod-func.azurewebsites.net"))
         let service = F4Service()
@@ -554,11 +559,15 @@ final class SendFeedbackTests: XCTestCase {
         await switched.set("TK-1", on: false)
         XCTAssertFalse(switched.isOn("TK-1"), "the off was taken")
 
-        // An owed off goes by the service base, whatever the organization says.
+        // An owed off goes by the service base, whatever the organization says: here the
+        // organization has turned feedback off.
+        UserDefaults.standard.set(["feedback.disabled": true], forKey: ManagedConfiguration.userDefaultsKey)
+        await waitFor(within: .seconds(4)) { ManagedConfigStore.shared.config.feedbackDisabled }
         var owed = F4.request(1)
         owed.pushOffOwed = 1
         let owedStore = F4.store([owed])
         let owing = FeedbackPush.live(store: owedStore, attest: attest, makeSender: recording(owedStore))
+        XCTAssertTrue(ManagedConfigStore.shared.config.feedbackDisabled, "the owed off runs with the switch on")
         owing.followOrganization()
         let deadline = Date().addingTimeInterval(10)
         while service.requests(to: "/feedback/push").count < 2, Date() < deadline {
