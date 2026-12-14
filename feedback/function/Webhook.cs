@@ -86,8 +86,9 @@ public sealed class KeyVaultWebhookSecret(SecretClient client, string name, Time
 /// GitHub's delivery ID, X-GitHub-Delivery, recorded once in the table, so a delivery sent
 /// again sends nothing. Anything that is not such a comment answers 204 and does nothing.
 ///
-/// GitHub is answered once the delivery is taken, before the pushes are sent; they go on after
-/// the answer. Apple answering BadDeviceToken or Unregistered deletes the stored address, and
+/// GitHub is answered once the delivery is taken and its pushes have finished, or after
+/// PushBudget, whichever is first; pushes still going then carry on after the answer. Apple
+/// answering BadDeviceToken or Unregistered deletes the stored address, and
 /// DeviceTokenNotForTopic deletes it once Apple has taken a push from this instance, as the
 /// watcher's rules have it. Logged: a failure's kind, Apple's status and reason, and a
 /// reference, never the address, a token, the comment or anything else the delivery carried;
@@ -176,21 +177,38 @@ public sealed class WebhookHandler
         }
 
         // From here the delivery is taken, so a delivery sent again finds it taken and sends
-        // nothing. GitHub is answered now and the pushes go on after it (loop F7c, review note
-        // F7a R1-8): GitHub gives a delivery 10 seconds and each push may take 15, so waiting
-        // for them showed a delivery that was taken as failed. Their outcome is logged instead.
+        // nothing. The pushes are waited for at most PushBudget, then GitHub is answered and any
+        // still going carry on after the answer (loop F7c, review note F7a R1-8; loop FS4).
+        // Their warnings and count line reach Application Insights only when written before the
+        // answer: the Functions host drops a line that arrives after its function's run has
+        // ended. A push still going at the budget is not lost, but its lines may be.
         var pushes = Task.Run(() => PushAllAsync(pushed));
         lock (_sendingGate) _sending = _sending.IsCompleted ? pushes : Task.WhenAll(_sending, pushes);
+        using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+        {
+            await Task.WhenAny(pushes, Task.Delay(PushBudget, _time, stop.Token));
+            stop.Cancel();
+        }
         return Nothing;
     }
+
+    /// <summary>
+    /// How long a delivery waits for its pushes before GitHub is answered (loop FS4). GitHub
+    /// gives a delivery 10 seconds and counts a slower answer as failed; the reads of the secret,
+    /// the table and the delivery come first, so 5 seconds leaves room for them. One push to an
+    /// answering Apple takes well under it, so the normal case, one reply and one push, is
+    /// logged in full during the run. Each push may take 15 seconds, so a slow Apple outlasts it.
+    /// </summary>
+    public static readonly TimeSpan PushBudget = TimeSpan.FromSeconds(5);
 
     readonly object _sendingGate = new();
     Task _sending = Task.CompletedTask;
     int _topicTaken;
 
     /// <summary>
-    /// The pushes of deliveries already answered that have not finished. Nothing in the service
-    /// waits for it; a test does, to read what the pushes did.
+    /// The pushes of deliveries not yet finished, including those that outlasted PushBudget
+    /// after GitHub was answered. Nothing in the service waits for it; a test does, to read
+    /// what the pushes did.
     /// </summary>
     internal Task Sending
     {

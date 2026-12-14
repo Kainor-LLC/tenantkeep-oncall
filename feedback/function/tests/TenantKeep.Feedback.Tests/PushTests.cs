@@ -558,7 +558,8 @@ public sealed class PushTests
         Assert.Equal(fresh, Stored().PushToken);
     }
 
-    // GitHub is answered before the pushes finish (loop F7c, review note F7a R1-8).
+    // GitHub is answered when the pushes finish or at the budget, whichever is first (loop F7c,
+    // review note F7a R1-8; loop FS4).
 
     /// APNs held: each push waits until the test lets it go, as a slow Apple would.
     sealed class HeldApns : IApnsSender
@@ -574,19 +575,82 @@ public sealed class PushTests
         }
     }
 
+    /// The clock's timers held: the handler's wait for its pushes ends only when the test fires
+    /// it, so a test reads the handler while it waits and then at the budget, without waiting 5 seconds.
+    sealed class HeldClock(DateTimeOffset now) : TimeProvider
+    {
+        public TaskCompletionSource<HeldTimer> Created { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override DateTimeOffset GetUtcNow() => now;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new HeldTimer(callback, state, dueTime);
+            Created.TrySetResult(timer);
+            return timer;
+        }
+    }
+
+    sealed class HeldTimer(TimerCallback callback, object? state, TimeSpan dueTime) : ITimer
+    {
+        public TimeSpan DueTime => dueTime;
+        public void Fire() => callback(state);
+        public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+        public void Dispose() { }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    /// APNs that answers a moment later, as a real Apple does, so the pushes finish on another
+    /// thread after the handler has started waiting rather than at once.
+    sealed class LateApns(ApnsResult answer) : IApnsSender
+    {
+        public bool Configured => true;
+        public async Task<ApnsResult> SendAsync(string deviceToken, string environment, string reference, CancellationToken cancel)
+        {
+            await Task.Delay(100, CancellationToken.None);
+            return answer;
+        }
+    }
+
     [Fact]
-    public async Task GitHubIsAnsweredBeforeASlowPushFinishesAndThePushGoesOn()
+    public async Task PushesThatFinishInsideTheBudgetAreLoggedBeforeGitHubIsAnswered()
+    {
+        // The host keeps a line only while the function runs (loop FS4): the count line and
+        // every warning are written before the handler returns.
+        Report(push: Device, environment: "production");
+        var handler = Webhook(apns: new LateApns(new ApnsResult(429, "TooManyRequests")));
+        var body = Comment();
+
+        var answer = await handler.HandleAsync(body, Sign(body), "issue_comment", Delivery, default).WaitAsync(TimeSpan.FromSeconds(4));
+        var atAnswer = _log.Lines.ToArray();
+
+        Assert.Equal(204, answer.Status);
+        Assert.True(handler.Sending.IsCompleted, "the pushes finished before the answer");
+        Assert.Contains(atAnswer, l => l.StartsWith("Apple refused the push for TK-142: status 429, TooManyRequests."));
+        Assert.Contains(atAnswer, l => l.StartsWith("Webhook pushes sent=0 refused=1 failed=0 dropped=0"));
+    }
+
+    [Fact]
+    public async Task GitHubIsAnsweredAtTheBudgetWhenAPushHangsAndThePushGoesOn()
     {
         Report(push: Device, environment: "production");
         var apns = new HeldApns();
-        var handler = Webhook(apns: apns);
+        var clock = new HeldClock(Now);
+        var handler = new WebhookHandler(new WebhookSecret(Secret), _store, _store, apns, Options, clock, _log);
         var body = Comment();
 
-        var answer = await handler.HandleAsync(body, Sign(body), "issue_comment", Delivery, default).WaitAsync(TimeSpan.FromSeconds(5));
+        var handling = handler.HandleAsync(body, Sign(body), "issue_comment", Delivery, default);
+        await apns.Asked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var budget = await clock.Created.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(TimeSpan.FromSeconds(5), WebhookHandler.PushBudget);
+        Assert.Equal(WebhookHandler.PushBudget, budget.DueTime);
+        Assert.True(_store.Deliveries.ContainsKey(Delivery), "the delivery is taken before any push");
+        await Task.Delay(100);
+        Assert.False(handling.IsCompleted, "the handler waits for its pushes until the budget");
+
+        budget.Fire();
+        var answer = await handling.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Equal(204, answer.Status);
-        Assert.True(_store.Deliveries.ContainsKey(Delivery), "the delivery is taken before the answer");
-        await apns.Asked.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.False(handler.Sending.IsCompleted);
         Assert.DoesNotContain(_log.Lines, l => l.StartsWith("Webhook pushes"));
 
