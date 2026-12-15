@@ -391,9 +391,38 @@ public final class FeedbackInbox {
         return answerFailures[FeedbackReference.key(reference)]?.answerLine
     }
 
-    /// Whether to offer removing the request: the service has no record of it.
+    /// Whether to offer removing the request from My Requests: any request this device holds,
+    /// whatever the service says of it (FS6), but not while its Notify me of replies is being
+    /// changed, nor in the demo.
     public func offersRemoval(_ reference: String) -> Bool {
-        answerBlock(reference) == .notOnRecord
+        !isDemo && request(reference) != nil && push?.isChanging(reference) != true
+    }
+
+    /// The confirmation's message for removing `reference`: what removing it means for this
+    /// request, as the service last answered.
+    public func removalMessage(_ reference: String) -> String {
+        notOnRecord.contains(FeedbackReference.key(reference)) ? Self.removalMessageNotOnRecord : Self.removalMessageOnRecord
+    }
+
+    public static let removalMessageOnRecord = "Kainor's replies to it will no longer reach this device. The request itself stays with Kainor."
+    public static let removalMessageNotOnRecord = "The feedback service no longer has it, so no reply can reach it."
+
+    /// Requests still open, newest first: every one whose last read status is not Done or
+    /// Won't Do, including one not read yet (FS6).
+    public var openRequests: [FeedbackKeychainRecord.Request] {
+        requests.filter { !isClosed($0.reference) }
+    }
+
+    /// Requests Kainor closed as Done or Won't Do, newest first, shown apart under Closed (FS6).
+    public var closedRequests: [FeedbackKeychainRecord.Request] {
+        requests.filter { isClosed($0.reference) }
+    }
+
+    public func isClosed(_ reference: String) -> Bool {
+        switch thread(reference)?.status {
+        case .done?, .wontDo?: true
+        default: false
+        }
     }
 
     /// Sends the person's answer. Returns true when it went, so the box can be emptied.
@@ -426,12 +455,24 @@ public final class FeedbackInbox {
         return false
     }
 
-    /// Forgets a request the service no longer has on record, from the list and the item.
-    /// Once an organization's erase has removed the item while this waited for the gate,
-    /// nothing is written, which would write the item back (Z2, from Z1's review, R1-1): the
-    /// erase removed the request with everything else, and the list is read again.
+    /// Forgets a request, from the list and the item, whether or not the service still has it
+    /// (FS6): this device only, nothing is deleted at the service. When its Notify me of
+    /// replies is on, or an address is held as sent, or an off is owed, the item keeps that
+    /// off owed (its reference and reply token only, `FeedbackKeychainRecord.offsOwed`) and
+    /// `push` sends it now; one not taken is tried at later launches, so the service does not
+    /// go on pushing replies this device can no longer match. Nothing while the request's
+    /// switch is being changed. Once an organization's erase has removed the item while this
+    /// waited for the gate, nothing is written, which would write the item back (Z2, from
+    /// Z1's review, R1-1): the erase removed the request with everything else, and the list is
+    /// read again.
     public func remove(_ reference: String) async {
         let key = FeedbackReference.key(reference)
+        // Not while its switch is being changed: said in the list and on its page (R1-4), and
+        // offered again once the change is over.
+        guard push?.isChanging(reference) != true else {
+            removalFailures.insert(key)
+            return
+        }
         removalFailures.remove(key)
         let asked = gate.erasures
         let inTurn = await gate.turn(since: asked)
@@ -445,10 +486,14 @@ public final class FeedbackInbox {
             removalFailures.insert(key)
             return
         }
-        record.remove(reference)
+        let owed = record.remove(reference, offTries: FeedbackPush.offTries)
         do { try store.save(record) } catch {
             removalFailures.insert(key)
             return
+        }
+        if let push {
+            push.reload()
+            if !owed.isEmpty { push.sendRemovedOffs() }
         }
         requests.removeAll { FeedbackReference.same($0.reference, reference) }
         threads[key] = nil
@@ -462,6 +507,14 @@ public final class FeedbackInbox {
     public func removalLine(_ reference: String) -> String? {
         removalFailures.contains(FeedbackReference.key(reference))
             ? "This phone couldn't remove it from My Requests. Try again." : nil
+    }
+
+    /// The same, under the list, for removals asked by a swipe (FS6 R1-4): the requests still
+    /// listed that could not be removed, by reference, or nil.
+    public var removalListLine: String? {
+        let failed = requests.filter { removalFailures.contains(FeedbackReference.key($0.reference)) }.map(\.reference)
+        guard !failed.isEmpty else { return nil }
+        return "This phone couldn't remove " + failed.joined(separator: ", ") + " from My Requests. Try again."
     }
 
     /// A request just sent: listed at once, and Received, which the service's answer said.

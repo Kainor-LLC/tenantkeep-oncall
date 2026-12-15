@@ -71,7 +71,7 @@ final class FeedbackRepliesTests: XCTestCase {
             XCTAssertEqual(inbox.answerBlock("TK-142"), item.block)
             XCTAssertEqual(inbox.answerLine("TK-142"), item.line)
             XCTAssertFalse(inbox.canAnswer("TK-142"), "the box is disabled")
-            XCTAssertFalse(inbox.offersRemoval("TK-142"))
+            XCTAssertEqual(inbox.removalMessage("TK-142"), FeedbackInbox.removalMessageOnRecord, "still on record (FS6: removal is offered for any request)")
             let again = await inbox.answer("TK-142", text: answerText)
             XCTAssertFalse(again)
             XCTAssertEqual(service.requests(to: "/feedback/threads/TK-142/reply").count, 1, "nothing more is sent")
@@ -182,7 +182,7 @@ final class FeedbackRepliesTests: XCTestCase {
             XCTAssertFalse(sent)
             XCTAssertNil(inbox.answerBlock("TK-142"), "\(body)")
             XCTAssertTrue(inbox.canAnswer("TK-142"))
-            XCTAssertFalse(inbox.offersRemoval("TK-142"))
+            XCTAssertEqual(inbox.removalMessage("TK-142"), FeedbackInbox.removalMessageOnRecord, "not taken as no longer on record")
             XCTAssertEqual(inbox.answerLine("TK-142"), FeedbackFailure.service.answerLine)
             let entries = await log.entries
             XCTAssertEqual(entries.map(\.failure), [.service])
@@ -264,6 +264,7 @@ final class FeedbackRepliesTests: XCTestCase {
         XCTAssertFalse(sent)
         XCTAssertEqual(inbox.answerLine("TK-142"), "This request is no longer on record.")
         XCTAssertTrue(inbox.offersRemoval("TK-142"))
+        XCTAssertEqual(inbox.removalMessage("TK-142"), FeedbackInbox.removalMessageNotOnRecord)
         XCTAssertFalse(inbox.canAnswer("TK-142"))
 
         await inbox.remove("TK-142")
@@ -282,7 +283,7 @@ final class FeedbackRepliesTests: XCTestCase {
             let sent = await inbox.answer("TK-142", text: answerText)
             XCTAssertFalse(sent)
             XCTAssertNil(inbox.answerBlock("TK-142"), "\(body)")
-            XCTAssertFalse(inbox.offersRemoval("TK-142"), "the only copy of the token is not offered up")
+            XCTAssertEqual(inbox.removalMessage("TK-142"), FeedbackInbox.removalMessageOnRecord, "not taken as no longer on record, so the message says the service still has it")
             XCTAssertTrue(inbox.canAnswer("TK-142"))
             XCTAssertEqual(inbox.answerLine("TK-142"), FeedbackFailure.service.answerLine)
             XCTAssertEqual(inbox.statusWords("TK-142"), "Received")
@@ -297,10 +298,10 @@ final class FeedbackRepliesTests: XCTestCase {
         let service = F4Service()
         let (inbox, _) = await readInbox(service) { _ in (404, ["error": "not_found"]) }
         await inbox.answer("TK-142", text: answerText)
-        XCTAssertTrue(inbox.offersRemoval("TK-142"))
+        XCTAssertEqual(inbox.removalMessage("TK-142"), FeedbackInbox.removalMessageNotOnRecord)
         await inbox.refresh(.opened) // the read still returns TK-142
         XCTAssertNil(inbox.answerBlock("TK-142"))
-        XCTAssertFalse(inbox.offersRemoval("TK-142"))
+        XCTAssertEqual(inbox.removalMessage("TK-142"), FeedbackInbox.removalMessageOnRecord)
         XCTAssertTrue(inbox.canAnswer("TK-142"))
     }
 

@@ -4,26 +4,27 @@ import SwiftUI
 // what each control does are decided by `FeedbackInbox`, which the tests run; these views only
 // lay them out.
 
-/// The section in Send Feedback: each kept request, newest first, with its reference, kind,
-/// when it was sent, its status in words, and a count of Kainor's replies not yet opened; and,
-/// where Send Feedback sends from the app, Find my requests (loop F5), so a new phone with no
-/// requests kept still has the section.
+/// The section in Send Feedback: each kept request still open, newest first, with its
+/// reference, kind, when it was sent, its status in words, and a count of Kainor's replies not
+/// yet opened; and, where Send Feedback sends from the app, Find my requests (loop F5), so a new
+/// phone with no requests kept still has the section. Requests Kainor closed as Done or Won't
+/// Do follow under Closed (FS6). Every row can be removed from My Requests by a swipe, behind
+/// the same confirmation as the request's own page.
 struct MyRequestsSection: View {
     let inbox: FeedbackInbox
+
+    /// The request whose removal is being confirmed, by reference.
+    @State private var removing: String?
 
     var body: some View {
         if !inbox.requests.isEmpty || inbox.keychainUnreadable || inbox.offersRecovery {
             Section {
-                ForEach(inbox.requests, id: \.reference) { request in
-                    NavigationLink {
-                        FeedbackThreadView(inbox: inbox, reference: request.reference)
-                    } label: {
-                        row(request)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(inbox.rowLabel(request))
-                    }
-                    .badge(inbox.unseen(request.reference))
-                    .accessibilityHint("Shows the replies and lets you answer.")
+                ForEach(inbox.openRequests, id: \.reference) { request in
+                    requestRow(request)
+                }
+                if inbox.openRequests.isEmpty && !inbox.closedRequests.isEmpty {
+                    Text("No open requests.")
+                        .foregroundStyle(.secondary)
                 }
                 if inbox.offersRecovery {
                     NavigationLink {
@@ -36,12 +37,59 @@ struct MyRequestsSection: View {
             } header: {
                 Text("My Requests")
             } footer: {
-                if let line = inbox.listLine {
-                    Text(line)
-                } else if inbox.reading {
-                    Text("Checking for replies…")
+                VStack(alignment: .leading, spacing: 4) {
+                    // A removal asked by a swipe that did not go (FS6 R1-4).
+                    if let line = inbox.removalListLine {
+                        Text(line)
+                    }
+                    if let line = inbox.listLine {
+                        Text(line)
+                    } else if inbox.reading {
+                        Text("Checking for replies…")
+                    }
                 }
             }
+            if !inbox.closedRequests.isEmpty {
+                Section {
+                    ForEach(inbox.closedRequests, id: \.reference) { request in
+                        requestRow(request)
+                    }
+                } header: {
+                    Text("Closed")
+                }
+            }
+        }
+    }
+
+    /// One request's row: opens its page, shows its unread replies, and offers Remove by a swipe.
+    private func requestRow(_ request: FeedbackKeychainRecord.Request) -> some View {
+        NavigationLink {
+            FeedbackThreadView(inbox: inbox, reference: request.reference)
+        } label: {
+            row(request)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(inbox.rowLabel(request))
+        }
+        .badge(inbox.unseen(request.reference))
+        .accessibilityHint("Shows the replies and lets you answer.")
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if inbox.offersRemoval(request.reference) {
+                Button {
+                    removing = request.reference
+                } label: {
+                    Label("Remove", systemImage: "trash")
+                }
+                .tint(.red)
+            }
+        }
+        .confirmationDialog("Remove \(request.reference) from My Requests?", isPresented: Binding(
+            get: { removing == request.reference },
+            set: { if !$0, removing == request.reference { removing = nil } }), titleVisibility: .visible) {
+            Button("Remove", role: .destructive) {
+                Task { await inbox.remove(request.reference) }
+            }
+        } message: {
+            Text(inbox.removalMessage(request.reference))
         }
     }
 
@@ -86,6 +134,9 @@ struct FeedbackThreadView: View {
             }
             repliesSection
             answerSection
+            if !inbox.isDemo, inbox.request(reference) != nil {
+                removalSection
+            }
         }
         .navigationTitle(reference)
         // Again whenever a read brings a new reply of Kainor's while it is open, even one that
@@ -101,7 +152,7 @@ struct FeedbackThreadView: View {
                 }
             }
         } message: {
-            Text("The feedback service no longer has it, so no reply can reach it.")
+            Text(inbox.removalMessage(reference))
         }
     }
 
@@ -201,24 +252,33 @@ struct FeedbackThreadView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            if inbox.offersRemoval(reference) {
-                Button(role: .destructive) {
-                    confirmingRemoval = true
-                } label: {
-                    Label("Remove from My Requests", systemImage: "trash")
-                }
-                if let line = inbox.removalLine(reference) {
-                    Text(line)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
         } header: {
             Text("Your Answer")
         } footer: {
             Text(FeedbackAnswerText.isTooLong(text)
                  ? "Over the limit of \(FeedbackLimits.textCharacters.formatted()) characters."
                  : "\(text.count.formatted()) of \(FeedbackLimits.textCharacters.formatted()) characters")
+        }
+    }
+}
+
+extension FeedbackThreadView {
+    /// Remove from My Requests (FS6): offered for any request this device holds, behind the
+    /// confirmation.
+    var removalSection: some View {
+        Section {
+            Button(role: .destructive) {
+                confirmingRemoval = true
+            } label: {
+                Label("Remove from My Requests", systemImage: "trash")
+            }
+            .disabled(!inbox.offersRemoval(reference))
+            .accessibilityHint("Removes this request from this device only.")
+            if let line = inbox.removalLine(reference) {
+                Text(line)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }

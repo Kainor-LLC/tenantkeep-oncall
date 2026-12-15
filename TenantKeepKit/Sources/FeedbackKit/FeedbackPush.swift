@@ -178,6 +178,8 @@ public final class FeedbackPush {
     @ObservationIgnored private var offsTried: Set<String> = []
     /// Whether this launch has gone through the offs owed.
     @ObservationIgnored private var owedOffsTried = false
+    /// The reply tokens of removed requests whose owed off was tried in this launch: once a launch (FS6).
+    @ObservationIgnored private var removedOffsTried: Set<String> = []
     /// The calls this launch has made to send an address the service already took (Z1).
     @ObservationIgnored private var resentThisLaunch = 0
     @ObservationIgnored private var organizationWatch: (any NSObjectProtocol)?
@@ -628,7 +630,14 @@ public final class FeedbackPush {
             }
             gate.leave()
         }
-        guard let base = serviceBase(), let record = try? store.load() else { return }
+        guard let base = serviceBase() else {
+            // No service to send to: each removed request's off still counts a try (FS6 R1-6),
+            // so one that can never be sent does not stay in the item for good.
+            await settleRemovedOffs(base: nil, since: asked)
+            reload()
+            return
+        }
+        guard let record = try? store.load() else { return }
         owedOffsTried = true
         for request in record.requests where (request.pushOffOwed ?? 0) > 0 {
             let key = FeedbackReference.key(request.reference)
@@ -652,7 +661,68 @@ public final class FeedbackPush {
             // The item is gone: nothing is owed any more, and nothing more is sent.
             guard inTurn else { break }
         }
+        await settleRemovedOffs(base: base, since: asked)
         reload()
+    }
+
+    // MARK: - a request removed from My Requests (FS6)
+
+    /// A request was just removed from My Requests and left an off owed: it is sent now, after
+    /// any organization's off under way, whatever the organization's switch says, as an owed
+    /// off is. One not taken is tried again at each later launch (`followOrganization()`),
+    /// at most `offTries` times in all, with no request left in the list to show it.
+    public func sendRemovedOffs() {
+        let previous = settling
+        settling = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await self.settleRemovedOffs(base: self.serviceBase(), since: self.gate.erasures)
+            self.reload()
+        }
+    }
+
+    /// Sends each off owed for a removed request, once in this launch: taken, or the service
+    /// has no such request, and it goes; otherwise one fewer try is left. With no service to
+    /// send to (`base` nil) each still counts a try not taken, so an off that can never be sent
+    /// goes once its tries are used, as one refused does (R1-6). Nothing once an organization's
+    /// erase has removed the item since `asked`.
+    ///
+    /// After `offTries` tries not taken the off is given up, as F7d gives up the organization's
+    /// (decided by Connor 2026-12-14, FS6 R1-6): the service may then keep the address, so a
+    /// notification of Kainor's reply, which carries no text, can still arrive for a request
+    /// this device no longer holds, and opening it shows nothing.
+    private func settleRemovedOffs(base: URL?, since asked: Int) async {
+        guard let record = try? store.load() else { return }
+        for off in record.offsOwed where !removedOffsTried.contains(off.token) {
+            removedOffsTried.insert(off.token)
+            let taken: Bool
+            if let base {
+                let outcome = await sender(for: base).push(tokenAtSend: { [weak self] in
+                    self?.removedOffToken(off.token)
+                }, address: nil, environment: environment)
+                switch outcome {
+                case nil: continue
+                case .done?, .failed(.notOnRecord)?: taken = true
+                case .failed?: taken = false
+                }
+            } else {
+                taken = false
+            }
+            let inTurn = await gate.turn(since: asked)
+            if inTurn, var record = try? store.load() {
+                record.settleRemovedOff(token: off.token, taken: taken)
+                try? store.save(record)
+            }
+            gate.leave()
+            guard inTurn else { break }
+        }
+    }
+
+    /// The reply token to send a removed request's owed off with, read as the call goes: nil
+    /// once none is owed for it.
+    private func removedOffToken(_ token: String) -> String? {
+        guard let record = try? store.load(), record.offsOwed.contains(where: { $0.token == token }) else { return nil }
+        return token
     }
 
     /// The reply token to send an owed off with, read as the call goes: nil once none is owed,

@@ -8,7 +8,7 @@ import Security
 // newest one opened, F4b, and which of those without a time the app could read, each by the
 // SHA-256 of its text, F4d), which requests have Notify me of replies on (loop F7b: a flag, never
 // the push address, which is asked of Apple at each launch; since F7d also the SHA-256 of the
-// address the service last took, with the date it was last sent since F7e, and the off owed after the organization turned feedback off), a failed send's reply token with the SHA-256 that tells a retry of the same request (loop F3d, decided by Connor 2026-12-08), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
+// address the service last took, with the date it was last sent since F7e, and the off owed after the organization turned feedback off; since FS6 the off owed for a request removed from My Requests, by its reference and reply token only), a failed send's reply token with the SHA-256 that tells a retry of the same request (loop F3d, decided by Connor 2026-12-08), and the App Attest key ID. Kainor's replies and the person's answers are read from the service each time
 // and held in memory only. After first unlock, this device only, never
 // synchronized. Nothing a person wrote is in it: not the text, the report or the email.
 // When it is removed (a sign-out, an organization's erase) is the app's to say.
@@ -183,6 +183,23 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         }
     }
 
+    /// The off owed for a request removed from My Requests (FS6) whose Notify me of replies was
+    /// on, held an address as sent, or was owed an off: only what sends it, the reference, the
+    /// reply token and how many more launches try it, nothing shown. Kept apart from `requests`
+    /// so a removed request is read, listed and sent nothing else. Goes once the service takes
+    /// the off, or says it has no such request, or the tries are used.
+    public struct OwedOff: Codable, Equatable, Sendable {
+        public var reference: String
+        public var token: String
+        public var tries: Int
+
+        public init(reference: String, token: String, tries: Int) {
+            self.reference = reference
+            self.token = token
+            self.tries = tries
+        }
+    }
+
     public var requests: [Request] = []
     /// `DCAppAttestService`'s ID for this install's key, kept from when it is made.
     public var attestKeyId: String?
@@ -192,18 +209,22 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
     /// Removed once the service names the reference, and at every session end
     /// (`UnansweredFeedback`), as the kept draft is.
     public var pendingSends: [PendingSend] = []
+    /// Offs owed for requests removed from My Requests (FS6), oldest first.
+    public var offsOwed: [OwedOff] = []
 
     /// Two iPad windows can each leave one; more than this and the oldest goes.
     public static let pendingLimit = 5
 
-    public init(requests: [Request] = [], attestKeyId: String? = nil, attestKeyAttested: Bool = false, pendingSends: [PendingSend] = []) {
+    public init(requests: [Request] = [], attestKeyId: String? = nil, attestKeyAttested: Bool = false, pendingSends: [PendingSend] = [],
+                offsOwed: [OwedOff] = []) {
         self.requests = requests
         self.attestKeyId = attestKeyId
         self.attestKeyAttested = attestKeyAttested
         self.pendingSends = pendingSends
+        self.offsOwed = offsOwed
     }
 
-    public enum CodingKeys: String, CodingKey { case requests, attestKeyId, attestKeyAttested, pendingSends }
+    public enum CodingKeys: String, CodingKey { case requests, attestKeyId, attestKeyAttested, pendingSends, offsOwed }
 
     /// A field a later build adds, or an earlier one left out, reads as its default.
     public init(from decoder: Decoder) throws {
@@ -212,15 +233,17 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         attestKeyId = try container.decodeIfPresent(String.self, forKey: .attestKeyId)
         attestKeyAttested = try container.decodeIfPresent(Bool.self, forKey: .attestKeyAttested) ?? false
         pendingSends = try container.decodeIfPresent([PendingSend].self, forKey: .pendingSends) ?? []
+        offsOwed = try container.decodeIfPresent([OwedOff].self, forKey: .offsOwed) ?? []
     }
 
-    /// Writes the pending sends only when there are any.
+    /// Writes the pending sends and the offs owed only when there are any.
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(requests, forKey: .requests)
         try container.encodeIfPresent(attestKeyId, forKey: .attestKeyId)
         try container.encode(attestKeyAttested, forKey: .attestKeyAttested)
         if !pendingSends.isEmpty { try container.encode(pendingSends, forKey: .pendingSends) }
+        if !offsOwed.isEmpty { try container.encode(offsOwed, forKey: .offsOwed) }
     }
 
     /// The token kept for a send of `draft`, or nil: each entry's hash worked out again with
@@ -371,9 +394,36 @@ public struct FeedbackKeychainRecord: Codable, Equatable, Sendable {
         }
     }
 
-    /// Forgets a request, as the person asks once the service no longer has it on record.
-    public mutating func remove(_ reference: String) {
+    /// Forgets a request, as the person asks, whether or not the service still has it (FS6).
+    /// One whose Notify me of replies is on, holds an address as sent, or is owed an off leaves
+    /// an off owed (`offsOwed`) with its reference and reply token only, tried `tries` times, or
+    /// as many as were left of an off already owed. The offs owed, or none.
+    @discardableResult
+    public mutating func remove(_ reference: String, offTries tries: Int) -> [OwedOff] {
+        var owed: [OwedOff] = []
+        for request in requests where FeedbackReference.same(request.reference, reference) {
+            let left = request.pushOffOwed ?? 0
+            guard request.push || request.pushSent != nil || left > 0 else { continue }
+            let off = OwedOff(reference: request.reference, token: request.token, tries: left > 0 && !request.push ? left : tries)
+            offsOwed.removeAll { $0.token == off.token }
+            offsOwed.append(off)
+            owed.append(off)
+        }
         requests.removeAll { FeedbackReference.same($0.reference, reference) }
+        return owed
+    }
+
+    /// One try of the off owed for a removed request with `token` is over: taken (or the
+    /// service has no such request), so it goes; or not, so one fewer try is left, and it goes
+    /// once they are used.
+    public mutating func settleRemovedOff(token: String, taken: Bool) {
+        for index in offsOwed.indices.reversed() where offsOwed[index].token == token {
+            if taken || offsOwed[index].tries <= 1 {
+                offsOwed.remove(at: index)
+            } else {
+                offsOwed[index].tries -= 1
+            }
+        }
     }
 
     /// Forgets the App Attest key, so the next send makes and attests a new one.

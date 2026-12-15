@@ -245,9 +245,11 @@
         <td>iOS Keychain, marked device-only so it is not synced to iCloud or restored to another
         device, readable after the phone is first unlocked</td>
         <td>Kept through sign-out. Removed by an organization's wipe, or when Microsoft says the
-        signed-in account is disabled or deleted, or one request at a time when
-        Kainor's service no longer holds it and you remove it. iOS may keep Keychain items after the
-        app is deleted</td>
+        signed-in account is disabled or deleted, or one request at a time when you remove it from
+        My Requests, which removes it from this device only. When Notify me of replies was on for a
+        removed request, its reference and reply token stay, out of sight, until Kainor's service
+        has taken the request to stop notifications, or after three tries. iOS may keep Keychain
+        items after the app is deleted</td>
       </tr>
       <tr>
         <td>Diagnostic events</td>
@@ -511,7 +513,11 @@
     alerts relay. When your organization turns feedback from the app off, the phone sends the service
     one request to turn notifications off for each request that has them on, so it deletes the
     address; an off that does not get through is tried again at later launches, three tries in all,
-    and after that the phone sends nothing more.</p>
+    and after that the phone sends nothing more. Removing a request with notifications on from My
+    Requests sends the service one request to turn them off in the same way, tried again at later
+    launches if it does not get through, three tries in all; if none gets through, a notification
+    with no content may still arrive for that request until the service's retention removes the
+    address.</p>
     <p><strong>After an organization's wipe.</strong> A wipe removes your requests from the phone and
     sends the service nothing. For a request sent before it with Notify me of replies on, a notification
     that Kainor replied, with no content, may still arrive on the phone until the service's retention
